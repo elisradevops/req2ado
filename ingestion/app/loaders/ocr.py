@@ -3,13 +3,27 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
+from dataclasses import replace
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from pdf2image import convert_from_path
 from pypdf import PdfReader
 
 from app.canonical.model import Block, BlockKind, CanonicalDoc, Document, DocumentFormat, SourceRef
-from app.loaders.pdf_loader import load_pdf, ocr_image_to_text_filtered, page_has_extractable_text
+from app.leveling.code_shape import CodeShape, learn_code_shape
+from app.leveling.customer_id import opens_a_requirement
+from app.loaders.pdf_loader import (
+    _BOILERPLATE_RECURRENCE_FRACTION,
+    _FURNITURE_BAND_POINTS,
+    OcrRow,
+    _normalize_digits,
+    load_pdf,
+    ocr_image_to_rows,
+    ocr_image_to_text_filtered,
+    page_has_extractable_text,
+)
+from app.loaders.plain_headings import promote_numbered_headings
 
 # TBD, and OPEN followed by a colon, in any case; OPEN followed by a space only in capitals, so the ordinary word ("SOSA Open VPX",
 # "open the hatch") is not a placeholder.
@@ -37,6 +51,114 @@ def ocr_page_to_text_filtered(
     return ocr_image_to_text_filtered(
         images[0], languages=languages, confidence_threshold=confidence_threshold
     )
+
+
+def ocr_page_to_rows(path: str, page_index: int, languages: str = "eng", confidence_threshold: int = 30) -> list[OcrRow]:
+    """The page's rows, read as a person reads it (pdf_loader.ocr_image_to_rows), with the same confidence filter."""
+    images = convert_from_path(path, first_page=page_index + 1, last_page=page_index + 1)
+    return ocr_image_to_rows(images[0], languages=languages, confidence_threshold=confidence_threshold)
+
+
+# The deep header and footer band of a text PDF (pdf_loader._FURNITURE_BAND_POINTS) as a share of an A4 page's height.
+_FURNITURE_BAND = _FURNITURE_BAND_POINTS / 842.0
+# OCR reads the same printed line a little differently from page to page (a logo read as a word on some pages, a dropped character):
+# rows this alike are one line.
+_SAME_LINE = 0.8
+_CONTENTS_TITLE = re.compile(r"^(?:table of )?contents$", re.IGNORECASE)
+_ENDS_A_LINE = (".", ":", ";", "?", "!")
+_SECTION_NUMBER_OPENS = re.compile(r"\d+(?:\.\d+)+\.?\s+\w")
+
+
+def _furniture_place(row: OcrRow) -> bool:
+    return row.upright or row.top <= _FURNITURE_BAND or row.bottom >= 1 - _FURNITURE_BAND
+
+
+def without_page_furniture(pages: list[list[OcrRow]]) -> list[list[OcrRow]]:
+    """The scanned pages without their furniture: a row in the header or footer band, or set up the margin, whose text (page numbers
+    aside) recurs on most pages (at least 3) is a running header, a footer or a margin notice, not the page's content. The same test the
+    text PDF applies to its lines (pdf_loader._detect_positional_furniture): recurring text alone is not enough, the place counts too. A
+    row that went on from a row left out here starts a paragraph of its own."""
+
+    def key(row: OcrRow) -> str:
+        return _normalize_digits(" ".join(row.text.split())).casefold()
+
+    keyed = [[key(r) for r in rows if _furniture_place(r)] for rows in pages]
+    threshold = max(3, len(pages) * _BOILERPLATE_RECURRENCE_FRACTION)
+
+    def recurs(text: str) -> bool:
+        pages_with_it = 0
+        for keys in keyed:
+            if any(k == text or SequenceMatcher(None, k, text).ratio() >= _SAME_LINE for k in keys):
+                pages_with_it += 1
+                if pages_with_it >= threshold:
+                    return True
+        return False
+
+    # A running header is one block: a row of it OCR reads only on some pages (a logo's second line) is inside the rows that recur, so the
+    # page's furniture reaches from the top to its lowest recurring header row, and from its highest recurring footer row to the bottom.
+    furniture: dict[str, bool] = {}
+    kept_pages: list[list[OcrRow]] = []
+    for rows in pages:
+        recurring = [r for r in rows if _furniture_place(r) and furniture.setdefault(key(r), recurs(key(r)))]
+        header_end = max((r.bottom for r in recurring if r.top <= _FURNITURE_BAND), default=-1.0)
+        footer_start = min((r.top for r in recurring if r.bottom >= 1 - _FURNITURE_BAND), default=2.0)
+        kept: list[OcrRow] = []
+        dropped_last = False
+        for row in rows:
+            if (row.upright and row in recurring) or row.bottom <= header_end or row.top >= footer_start:
+                dropped_last = True
+                continue
+            kept.append(replace(row, continues=False) if row.continues and (dropped_last or not kept) else row)
+            dropped_last = False
+        kept_pages.append(kept)
+    return kept_pages
+
+
+def page_paragraphs(rows: list[OcrRow], code_shape: CodeShape | None = None) -> list[str]:
+    """The page's paragraphs: each row, with the rows that go on from it (a wrapped line) joined to it. A row ending in a split word
+    ("Over-") always goes on in the next, joining the word. A row that ends a sentence or a label ("Satisfies:") ends its paragraph, as a
+    text PDF's line that ends a sentence does (a sentence that happens to end at the edge only parts two paragraphs of one item, never two
+    items). A row that opens with a section number ("1.3 Revision history"), a requirement code ("REQ-002: ...") or the document's own code
+    shape ("abc_12 The unit ...") starts a paragraph whatever the row above, as in a text PDF (pdf_loader._lines_to_paragraphs)."""
+    paragraphs: list[str] = []
+    for row in rows:
+        opens = bool(
+            _SECTION_NUMBER_OPENS.match(row.text) or opens_a_requirement(row.text) or (code_shape is not None and code_shape.opens(row.text))
+        )
+        split_word = bool(paragraphs) and paragraphs[-1].endswith("-") and paragraphs[-1][-2:-1].isalpha()
+        wraps = row.continues and not opens and bool(paragraphs) and not paragraphs[-1].rstrip().endswith(_ENDS_A_LINE)
+        if paragraphs and (split_word or wraps):
+            paragraphs[-1] += row.text if paragraphs[-1].endswith("-") else " " + row.text
+        else:
+            paragraphs.append(row.text)
+    return paragraphs
+
+
+def scanned_pages_paragraphs(pages: list[list[OcrRow]]) -> list[list[str]]:
+    """Every scanned page's paragraphs, its furniture left out; the code shape is learned from all its rows, as a text PDF learns it from
+    its lines."""
+    kept = without_page_furniture(pages)
+    code_shape = learn_code_shape(row.text for rows in kept for row in rows)
+    return [page_paragraphs(rows, code_shape) for rows in kept]
+
+
+def ocr_blocks(paragraphs: list[str], path: str, page: int) -> list[Block]:
+    """One block per recognised paragraph of a scanned page (ids are set by the caller). A scan marks no heading: its numbered title lines
+    are its headings (app.loaders.plain_headings), so the scan states the same tree as the file it was made from. A contents page is the
+    exception: OCR does not keep its dot leaders, so its entries would read as headings; they are left as they are, front matter before
+    the first numbered section (app.leveling.document_layout)."""
+    blocks = [
+        Block(
+            id="",
+            kind=BlockKind.OPEN_TBD if _OPEN_TBD_PATTERN.search(text) else BlockKind.PARAGRAPH,
+            text=text,
+            source_ref=SourceRef(document_path=path, start_offset=0, end_offset=len(text), page=page),
+        )
+        for text in paragraphs
+    ]
+    if any(_CONTENTS_TITLE.match(text.strip()) for text in paragraphs):
+        return blocks
+    return promote_numbered_headings(blocks)
 
 
 def load_pdf_with_ocr_fallback(
@@ -74,32 +196,24 @@ def load_pdf_with_ocr_fallback(
         else 0
     )
     scanned_done = 0
+    scanned: dict[int, list[OcrRow]] = {}
     for page_index in range(num_pages):
         if page_has_extractable_text(path, page_index):
             continue
-        ocr_text = ocr_page_to_text_filtered(path, page_index, languages=languages).strip()
+        scanned[page_index] = ocr_page_to_rows(path, page_index, languages=languages)
         scanned_done += 1
         if on_ocr_page is not None:
             try:
-                on_ocr_page(scanned_done, scanned_total, page_index + 1, num_pages, ocr_text)
+                text = "\n".join(page_paragraphs(scanned[page_index])).strip()
+                on_ocr_page(scanned_done, scanned_total, page_index + 1, num_pages, text)
             except Exception:  # noqa: BLE001 - observation must never break the job
                 on_ocr_page = None
-        if not ocr_text:
-            continue
-        kind = BlockKind.OPEN_TBD if _OPEN_TBD_PATTERN.search(ocr_text) else BlockKind.PARAGRAPH
-        blocks.append(
-            Block(
-                id="",
-                kind=kind,
-                text=ocr_text,
-                source_ref=SourceRef(
-                    document_path=path,
-                    start_offset=0,
-                    end_offset=len(ocr_text),
-                    page=page_index + 1,
-                ),
-            )
-        )
+    for page_index, paragraphs in zip(scanned, scanned_pages_paragraphs(list(scanned.values()))):
+        blocks.extend(ocr_blocks(paragraphs, path, page_index + 1))
+    # A scanned page is one picture of the page: the picture is the scan itself, read above, not a figure of the document.
+    scanned_pages = {page_index + 1 for page_index in scanned}
+    blocks = [b for b in blocks if not (b.kind == BlockKind.FIGURE and b.source_ref.page in scanned_pages)]
+    figures = [f for f in text_doc.figures if f.source_ref.page not in scanned_pages]
 
     # text_doc.blocks is page-ordered but only covers pages with extractable
     # text; OCR blocks for scanned pages were appended above in a separate
@@ -112,6 +226,4 @@ def load_pdf_with_ocr_fallback(
     for i, block in enumerate(blocks):
         block.id = f"b{i}"
 
-    return CanonicalDoc(
-        document=document, blocks=blocks, tables=text_doc.tables, figures=text_doc.figures
-    )
+    return CanonicalDoc(document=document, blocks=blocks, tables=text_doc.tables, figures=figures)

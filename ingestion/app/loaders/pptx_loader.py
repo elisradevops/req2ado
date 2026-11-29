@@ -27,6 +27,7 @@ from app.canonical.model import (
     Table,
     TableCell,
 )
+from app.leveling.numbering import numbering_depth, parse_numbering
 from app.loaders.figure_utils import append_figure
 
 logger = logging.getLogger(__name__)
@@ -635,4 +636,18 @@ def load_pptx(
                 )
                 block_id += 1
 
+    _level_numbered_titles(blocks)
     return CanonicalDoc(document=document, blocks=blocks, tables=tables, figures=figures)
+
+
+def _level_numbered_titles(blocks: list[Block]) -> None:
+    """A slide title has no level of its own, so a deck whose titles carry an outline's numbers ("2", "2.3", "2.3.1") states its tree only
+    through them: each numbered title takes its number's depth, an unnumbered one stays at the top (the file's own tree is the output
+    hierarchy, exactly). A deck with no nested number keeps every title at the top."""
+    titles = [b for b in blocks if b.kind == BlockKind.HEADING]
+    labels = [parse_numbering(b.text)[0] for b in titles]
+    if not any(label and numbering_depth(label) > 1 for label in labels):
+        return
+    for block, label in zip(titles, labels):
+        if label:
+            block.heading_level = numbering_depth(label)
