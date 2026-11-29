@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
+import { SUBSCRIBER_REDIS_OPTIONS } from '../../common/redis-subscriber';
 import { FileRulebookService } from './file-rulebook.service';
 import { StudyPreviewService } from './study-preview.service';
 import { JobsController, RESULT_CACHE_PROBE } from './jobs.controller';
@@ -250,7 +251,7 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
       // against the same `REDIS_URL` the BullMQ `Queue` in JobsService uses.
       provide: REDIS_SUBSCRIBER_FACTORY,
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => () => new Redis(config.get<string>('REDIS_URL')!),
+      useFactory: (config: ConfigService) => () => new Redis(config.get<string>('REDIS_URL')!, SUBSCRIBER_REDIS_OPTIONS),
     },
     {
       // SWEEP.md section 8a: JobEventsController.streamEvents now subscribes
@@ -285,7 +286,7 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
       inject: [ConfigService, PrismaClient],
       useFactory: (config: ConfigService, prisma: PrismaClient) =>
         new JobEventPersistenceService(
-          new Redis(config.get<string>('REDIS_URL')!) as any,
+          new Redis(config.get<string>('REDIS_URL')!, SUBSCRIBER_REDIS_OPTIONS) as any,
           new Redis(config.get<string>('REDIS_URL')!) as any,
           prisma,
         ),

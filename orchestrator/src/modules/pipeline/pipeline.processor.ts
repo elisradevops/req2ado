@@ -2,6 +2,7 @@ import { JobResultCache, releaseVersion, type ResultCacheStore } from './result-
 import type { SandboxedJob } from 'bullmq';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
+import { SUBSCRIBER_REDIS_OPTIONS } from '../../common/redis-subscriber';
 import { configSchema } from '../../config/config.schema';
 import { IngestionHttpClient } from './ingestion-http.client';
 import { DryRunService } from '../writeback/dry-run.service';
@@ -62,7 +63,7 @@ const jobEventsPublisher = new JobEventsPublisher(jobEventsPublisherRedis as any
 // per-process direct-Redis pattern as above (this child has no DI container).
 const progressService = config.LIVE_PROGRESS
   ? new ProgressService(jobEventsPublisherRedis as any, () => {
-      const subscriber = new Redis(config.REDIS_URL);
+      const subscriber = new Redis(config.REDIS_URL, SUBSCRIBER_REDIS_OPTIONS);
       // ioredis throws on an unhandled 'error' event; one subscriber per tracked job.
       subscriber.on('error', (err) => {
         // eslint-disable-next-line no-console -- worker process logging, not app logging
