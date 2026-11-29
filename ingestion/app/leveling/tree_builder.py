@@ -4,9 +4,19 @@ import hashlib
 import html
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from app.canonical.markup import html_to_cell_text, looks_like_html
-from app.canonical.model import Block, BlockKind, CanonicalDoc, Figure, SourceRef, Table, TableCell
+from app.canonical.model import (
+    Block,
+    BlockKind,
+    CanonicalDoc,
+    DocumentFormat,
+    Figure,
+    SourceRef,
+    Table,
+    TableCell,
+)
 from app.distillation.description import assemble_description, strip_leading_title
 from app.distillation.title import extract_baseline_title
 from app.leveling.autodetect import classify_numbering_branch, is_heading_style_branch
@@ -44,6 +54,9 @@ from app.workitem.model import (
     WorkItemTree,
     WorkItemType,
 )
+
+if TYPE_CHECKING:
+    from app.leveling.sheet_study import SheetStudyClient
 
 
 def _split_into_branches(doc: CanonicalDoc) -> list[list[Block]]:
@@ -83,6 +96,8 @@ def strip_repeated_titles(nodes: list[WorkItemNode]) -> None:
     keeps hashing the full source text (a re-run still matches existing items).
     Call once per node, after every fold into its description has finished."""
     for node in nodes:
+        if node.verbatim:
+            continue  # the file's own text, word for word: its title is drawn from it, so nothing is repeated to strip
         shown = strip_leading_title(node.description, node.title)
         if shown != node.description:
             node.description = shown
@@ -1032,6 +1047,44 @@ def _rehash(node: WorkItemNode) -> None:
     node.identity_hash = _hash_identity(node.description, node.source_ref)
 
 
+def _tree_from_sheet_studies(
+    doc: CanonicalDoc, rulebook: FileRulebook | None, client: SheetStudyClient | None, user_id: str | None
+) -> WorkItemTree | None:
+    """A spreadsheet whose sheets state no types, read by the study (sheet_study.py) and built as the sheet's own tree (owner, 2026-11-29:
+    **the file's own work-item tree is the output hierarchy**), in Standard mode. None (the caller builds it as before) when there is no
+    client, the file is not a spreadsheet, a sheet states its types (the stated path builds it), or any sheet could not be read: a
+    half-studied workbook is never mixed with another reading of it."""
+    from app.leveling.id_tree_builder import build_hierarchy_subtree
+    from app.leveling.sheet_study import describe_plan, study_sheet
+    from app.study.file_rules import study_tables
+
+    if client is None or doc.blocks or not doc.tables:
+        return None
+    if doc.document.format not in (DocumentFormat.XLSX, DocumentFormat.CSV):  # an .xls file loads as XLSX
+        return None
+    if study_tables(doc, rulebook):
+        return None
+    nodes: list[WorkItemNode] = []
+    warnings: list[IntegrityWarning] = []
+    for index, table in enumerate(doc.tables):
+        mapping = study_sheet(table, client, user_id)
+        if mapping.rows is None:
+            return None
+        built, built_warnings = build_hierarchy_subtree(
+            mapping.rows, f"sheet{index}_", strip_titles=False, user_id=user_id, mode=WorkItemMode.BASELINE
+        )
+        nodes.extend(built)
+        warnings.extend(built_warnings)
+        warnings.append(
+            IntegrityWarning.make(
+                WarningKind.SPREADSHEET_MAPPED,
+                raw=f'Sheet "{table.caption or table.id}" was read row by row: {mapping.item_rows} item(s).',
+                detail=describe_plan(table, mapping.plan),
+            )
+        )
+    return WorkItemTree(nodes=nodes, warnings=warnings)
+
+
 def _mark_type_stated(nodes: list[WorkItemNode], labelled: dict) -> None:
     """The headings whose label states their type ("Feature: Audio"): the file's own items (app.leveling.tree_rules, R2)."""
     for node in nodes:
@@ -1040,12 +1093,18 @@ def _mark_type_stated(nodes: list[WorkItemNode], labelled: dict) -> None:
 
 
 def build_baseline_tree(
-    doc: CanonicalDoc, rulebook: FileRulebook | None = None, leave_out_front_matter: bool = True
+    doc: CanonicalDoc,
+    rulebook: FileRulebook | None = None,
+    leave_out_front_matter: bool = True,
+    sheet_study_client: SheetStudyClient | None = None,
+    user_id: str | None = None,
 ) -> WorkItemTree:
     """See _build_baseline_tree; also sets every node's W1 identity_hash_v2/content_hash (identity_v2.assign_identity_v2). `rulebook` is what the
     pre-study learned about the file's conventions (study/model_rules.py); None builds from the conventions the code recognises, as before.
     The document's front matter is left out first and reported once (app.leveling.document_layout); `leave_out_front_matter=False` is for a
-    caller that already left it out (SURVEY's residual, adopt_baseline_structure)."""
+    caller that already left it out (SURVEY's residual, adopt_baseline_structure). `sheet_study_client` reads a spreadsheet that states no types
+    (a plain sheet) the way With AI review does, both modes using AI to read the file (owner decision 11): one study call per sheet, then code
+    builds the sheet's own tree from its answer (_tree_from_sheet_studies); without one, a spreadsheet is built as before."""
     front = find_front_matter(doc, learned_front_matter(rulebook)) if leave_out_front_matter else None
     body = without_front_matter(doc, front) if front else doc
     # A document that states its own grammar (a requirement-code shape, numbered sections) is built by it (app.leveling.document_grammar).
@@ -1055,7 +1114,7 @@ def build_baseline_tree(
         built = WorkItemTree(nodes=result.nodes, warnings=result.warnings)
         front = with_left_out_sections(front, result.left_out)
     else:
-        built = _build_baseline_tree(body, rulebook)
+        built = _tree_from_sheet_studies(body, rulebook, sheet_study_client, user_id) or _build_baseline_tree(body, rulebook)
         # A leaf section that only describes the document (Scope, Purpose, ...) is context, not a Requirement (app.leveling.informational).
         folded = fold_informational_sections(built.nodes, _rehash)
         if folded is not None:

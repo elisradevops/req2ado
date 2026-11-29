@@ -81,14 +81,16 @@ def test_a_2000_row_sheet_becomes_2000_items_from_one_model_call(tmp_path) -> No
     assert rest.tables == []
 
 
-def test_the_items_form_a_valid_tree_with_the_sheet_on_top_and_its_sections_between(tmp_path) -> None:
+def test_the_items_are_the_sheets_own_tree_its_sections_on_top_and_rows_under_them(tmp_path) -> None:
+    """The file's own tree is the output hierarchy (owner, 2026-11-29): the sheet's sections are its top level, with no item named after the
+    sheet above them; a section that holds rows is a Feature (the full build's ladder repair, tree_rules, puts root Features under an Epic)."""
     nodes, _w, _rest = detect(workbook(tmp_path, rows(50)), Studier())
 
     by_id = {n.local_id: n for n in nodes}
     roots = [n for n in nodes if n.parent_local_id is None]
-    assert [(n.type, n.title) for n in roots] == [("Epic", "P")]
     sections = [n for n in nodes if n.type == "Feature"]
-    assert len(sections) == 5 and all(by_id[n.parent_local_id].type == "Epic" for n in sections)
+    assert len(sections) == 5 and sorted(n.local_id for n in roots) == sorted(n.local_id for n in sections)
+    assert not [n for n in nodes if n.type == "Epic"]
     assert all(by_id[n.parent_local_id].type == "Feature" for n in nodes if n.type == "Requirement")
 
 

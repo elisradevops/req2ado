@@ -32,8 +32,9 @@ SAMPLE_TAIL_ROWS = 5
 SAMPLE_CELL_CHARS = 160
 SAMPLE_MAX_CHARS = 14_000
 
-# The most section levels a plan may use, and how much of the data a chosen column must fill to be believed.
-MAX_GROUP_COLUMNS = 2
+# The most section levels a plan may use (as many title levels as an Azure DevOps tree export carries: the sheet's own tree is kept, every
+# level of it; owner, 2026-11-29), and how much of the data a chosen column must fill to be believed.
+MAX_GROUP_COLUMNS = 6
 MIN_FILLED_FRACTION = 0.3
 # A column whose values are nearly all different is an identifier or free text, not a section a row falls under.
 MAX_GROUP_DISTINCT_FRACTION = 0.5
@@ -148,8 +149,10 @@ def validate_sheet_plan(raw: dict, grid: list[list[str]]) -> SheetPlan | str:
         if _int_or_none(column, width) is None or column in used or column == id_column or column in groups:
             continue
         values = {row[column].strip() for row in data if row[column].strip()}
-        # Spanned cells read as blank in a merged section column, so a section column is judged on the values it does state.
-        if 2 <= len(values) <= max(2, int(len(data) * MAX_GROUP_DISTINCT_FRACTION)):
+        # Spanned cells read as blank in a merged section column, so a section column is judged on the values it does state. The outermost
+        # section may hold one value for every row (the product the whole sheet is about): a level the file states, kept (owner, 2026-11-29).
+        fewest = 1 if not groups else 2
+        if fewest <= len(values) <= max(2, int(len(data) * MAX_GROUP_DISTINCT_FRACTION)):
             groups.append(column)
     summary = raw.get("summary")
     return SheetPlan(
@@ -170,19 +173,37 @@ def _header_labels(grid: list[list[str]], header_rows: int, width: int) -> list[
     return labels
 
 
+_CODE_LIST_ITEM = re.compile(r"^[A-Za-z][\w-]*\d[\w.-]*$")
+
+
+def _field(label: str, value: str) -> str:
+    """A further column under its heading: a list of codes ("SYS_3, MRD_11", a trace) one per line, the way documents set a trace apart;
+    any other value on the heading's line ("Priority: High")."""
+    items = [item.strip() for item in value.replace(";", ",").split(",")]
+    if len(items) > 1 and all(_CODE_LIST_ITEM.match(item) for item in items):
+        return f"{label}:\n" + "\n".join(items)
+    return f"{label}: {value}"
+
+
 def rows_from_sheet_plan(table: Table, plan: SheetPlan) -> SheetMapping:
-    """Every data row of the sheet as a hierarchy row, word for word: the sheet is the root, each distinct section value a Feature under
-    it (nested when there are two section columns), each data row a Requirement whose description is its title and text cells as written.
-    A row with content always produces an item (its cells are used whole when the chosen columns are empty in it); only a row with no
-    content at all produces nothing, and those are counted."""
+    """Every data row of the sheet as a hierarchy row, the sheet's own tree exactly (owner, 2026-11-29: **the file's own work-item tree is
+    the output hierarchy**): its section columns are its levels, outermost first, each distinct section value one item; no level the
+    sheet does not state (no item named after the sheet). A section that holds requirements is a Feature; one made only of sub-sections
+    is an Epic, unless it sits under a Feature (which holds only Features). Each data row is a Requirement: its code, from the ID column,
+    is its Customer ID, and a coded sub-item ("men_3.a" after "men_3") is a sub-Requirement of its requirement. Its description is its
+    text word for word, then each further text column set apart by a blank line under its heading ("Satisfies:", a list of codes one per
+    line). A row with content always produces an item (its cells are used whole when the chosen columns are empty in it); only a row with
+    no content at all produces nothing, and those are counted."""
     grid = _grid(table)
     width = len(grid[0]) if grid else 0
     labels = _header_labels(grid, plan.header_rows, width)
     rows: list[HierarchyRow] = []
     ref = table.source_ref
-    sheet_label = table.caption or f"Table {table.id}"
 
-    def add(label: str, node_type: str, parent: int | None, id_text: str, *, authored: bool = False, shall: bool = False) -> int:
+    def add(
+        label: str, node_type: str, parent: int | None, id_text: str, *, authored: bool = False, shall: bool = False,
+        code: str | None = None, verbatim: bool = False, title_only: bool = False,
+    ) -> int:  # fmt: skip
         rows.append(
             HierarchyRow(
                 label=label,
@@ -194,25 +215,35 @@ def rows_from_sheet_plan(table: Table, plan: SheetPlan) -> SheetMapping:
                 id_disambiguator_needed=True,
                 needs_synthesis=False,
                 id_text_is_authored=authored,
+                stated_customer_id=code,
+                verbatim_statement=verbatim,
+                label_is_title=title_only,
             )
         )
         return len(rows) - 1
 
-    root = add(sheet_label, "Epic", None, f"{table.id}_sheet")
     group_index: dict[tuple[str, ...], int] = {}
+    holds_requirements: set[int] = set()
+    requirement_by_code: dict[str, int] = {}
     last_group_values: list[str] = [""] * len(plan.group_columns)
     seen_ids: set[str] = set()
     blank_rows = 0
     items = 0
+    text_columns = ([plan.title_column] if plan.title_column is not None else []) + [c for c in plan.text_columns if c != plan.title_column]
 
-    def described(row: list[str], columns: list[int]) -> str:
-        lines = []
+    def described(row: list[str], columns: list[int], *, statement_first: bool = True) -> str:
+        """The requirement's text as written (the first chosen column), then each further column set apart under its heading. A row read
+        from all its cells (`statement_first` False) names every cell by its heading."""
+        text = ""
         for column in columns:
             value = row[column].strip()
             if not value:
                 continue
-            lines.append(value if (column == plan.title_column or not labels[column]) else f"{labels[column]}: {value}")
-        return "\n".join(lines)
+            part = value if (statement_first and not text) or not labels[column] else _field(labels[column], value)
+            # A trace (a list of codes) is set apart by a blank line, as in documents (owner rule); any other field follows on the next line.
+            separator = "\n\n" if "\n" in part and part.startswith(f"{labels[column]}:\n") else "\n"
+            text = f"{text}{separator}{part}" if text else part
+        return text
 
     for number in range(plan.header_rows, len(grid)):
         row = grid[number]
@@ -220,7 +251,7 @@ def rows_from_sheet_plan(table: Table, plan: SheetPlan) -> SheetMapping:
             blank_rows += 1
             continue
         # A section cell left empty by a merge belongs to the section above; a section cell that is really blank ends the nesting there.
-        parent = root
+        parent: int | None = None
         path: list[str] = []
         for level, column in enumerate(plan.group_columns):
             spanned = table.cells[number][column] is None
@@ -232,28 +263,40 @@ def rows_from_sheet_plan(table: Table, plan: SheetPlan) -> SheetMapping:
             path.append(value)
             key = tuple(path)
             if key not in group_index:
-                group_index[key] = add(value, "Feature", parent, f"{table.id}_g{len(group_index)}")
+                group_index[key] = add(value, "Feature", parent, f"{table.id}_g{len(group_index)}", title_only=True)
             parent = group_index[key]
-        text_columns = ([plan.title_column] if plan.title_column is not None else []) + [
-            c for c in plan.text_columns if c != plan.title_column
-        ]
         description = described(row, text_columns)
         if not description:
             # Content only outside the chosen columns: still an item, never a dropped row.
-            description = described(row, [c for c in range(width) if c != plan.id_column])
+            description = described(row, [c for c in range(width) if c != plan.id_column], statement_first=False)
         id_value = row[plan.id_column].strip() if plan.id_column is not None else ""
         authored = bool(id_value) and id_value not in seen_ids
         if authored:
             seen_ids.add(id_value)
-        add(
+        # A coded sub-item ("men_3.a") belongs under the requirement its code extends, when that requirement came before it.
+        owner = requirement_by_code.get(id_value.rsplit(".", 1)[0]) if authored and "." in id_value else None
+        if owner is None and parent is not None:
+            holds_requirements.add(parent)
+        index = add(
             description or id_value,
             "Requirement",
-            parent,
+            owner if owner is not None else parent,
             id_value if authored else f"{table.id}_r{number}",
             authored=authored,
             shall=bool(_SHALL.search(description)),
+            code=id_value if authored else None,
+            verbatim=True,
         )
+        if authored:
+            requirement_by_code[id_value] = index
         items += 1
+    # The ladder over the sheet's own sections, parents before children (the order they were added): an area that holds requirements is
+    # a Feature, one made only of sub-areas an Epic, and anything under a Feature a Feature.
+    for index in group_index.values():
+        parent_index = rows[index].parent_index
+        under_feature = parent_index is not None and rows[parent_index].node_type == "Feature"
+        node_type = "Feature" if index in holds_requirements or under_feature else "Epic"
+        rows[index] = rows[index]._replace(node_type=node_type)
     return SheetMapping(rows=rows, plan=plan, reason=None, blank_rows=blank_rows, item_rows=items)
 
 

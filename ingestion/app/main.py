@@ -2814,13 +2814,21 @@ async def level(
             ),
             doc,
         )
-    tree = build_baseline_tree(doc, rulebook)
+    # A spreadsheet is read by the model too, both modes (owner decision 11): a plain sheet is studied once and built as its own tree
+    # (build_baseline_tree's sheet_study_client). Fail-open: with no model client the sheet is built as before.
+    client = None
+    if user_id and not doc.blocks and doc.tables:
+        try:
+            client = await _survey_client(model, user_id)
+        except Exception as exc:  # noqa: BLE001 -- fail-open: the sheet is built from what the code reads alone
+            logger.warning("Spreadsheet study skipped: no model client (%s)", type(exc).__name__)
+    tree = await run_in_threadpool(build_baseline_tree, doc, rulebook, True, client, user_id)
     tree.warnings.extend(stale_rulebook)
     # Both modes read the file with AI (owner decision, 2026-11-25): a job's requirements get short titles. A call without a user (the
     # wizard's left-out preview) has no model of its own and keeps the extracted titles.
     if user_id and _needs_model_passes(tree):
         try:
-            client = await _survey_client(model, user_id)
+            client = client or await _survey_client(model, user_id)
         except Exception as exc:  # noqa: BLE001 -- fail-open: titles are an enhancement, never a dependency of the tree
             logger.warning("Requirement titles skipped: no model client (%s)", type(exc).__name__)
             tree.warnings.append(

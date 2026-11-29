@@ -1664,3 +1664,59 @@ CASES += [
         frozenset({"structure"}),
     ),
 ]
+
+
+# --- study_spreadsheet v2: every level of the sheet's own tree (owner, 2026-11-29: the file's own tree is the output hierarchy) -------------
+# The TV twin's plain sheet (fictional): sections in columns 0-3, outermost first, column 0 the product (one value for every row); the code
+# in column 4, the text in 5, the trace in 6. Code keeps the sheet's own tree only when the model names every section column.
+
+
+def _plain_sheet_sample() -> dict:
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from app.dispatch import dispatch_by_extension
+    from app.leveling.sheet_study import sheet_sample
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures" / "tv_twin"))
+    from build_tv_twin_sheets import plain_rows, write_csv
+
+    path = write_csv(plain_rows(), Path(tempfile.mkdtemp()) / "tv_twin_plain.csv")
+    return sheet_sample(dispatch_by_extension(path.name, str(path)).tables[0])
+
+
+def _check_sheet_levels(result: object) -> Checks:
+    ok = isinstance(result, dict)
+    get = result.get if ok else (lambda _k, _d=None: None)
+    texts = get("text_columns") or []
+    return {
+        "kind": (ok and get("kind") == "requirements_list", "not read as a list of requirements"),
+        "levels": (get("group_columns") == [0, 1, 2, 3], f"section columns {get('group_columns')!r}, not every level [0, 1, 2, 3] in order"),
+        "id": (get("id_column") == 4, f"id column {get('id_column')!r}, not 4"),
+        "text": (isinstance(texts, list) and 5 in texts and 4 not in texts, f"text columns {texts!r} miss the requirement text or hold the code"),
+    }
+
+
+def _sheet_reply(**changes: object) -> str:
+    answer = {"kind": "requirements_list", "summary": "Television requirements by section.", "header_rows": 1, "id_column": 4,
+              "title_column": None, "text_columns": [5, 6], "group_columns": [0, 1, 2, 3]}  # fmt: skip
+    answer.update(changes)
+    return _j(answer)
+
+
+CASES += [
+    Case(
+        "study_spreadsheet",
+        "names_every_level_of_the_sheets_tree",
+        lambda c: c.study_spreadsheet(_plain_sheet_sample()),
+        _check_sheet_levels,
+        [_sheet_reply()],
+        [
+            _sheet_reply(group_columns=[1, 2]),  # the product level and a deeper one left out (v1's "at most two")
+            _sheet_reply(group_columns=[3, 2, 1, 0]),  # innermost first
+            _sheet_reply(id_column=5),  # the text taken for the code
+        ],
+        frozenset({"structure"}),
+    ),
+]

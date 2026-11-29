@@ -118,9 +118,12 @@ def test_a_section_column_must_really_group_rows(tmp_path) -> None:
     # Column 0 holds a different value per row (an identifier), column 2 is the text itself: neither is a section.
     plan = validate_sheet_plan(good_answer(group_columns=[0, 2, 1, 1]), grid)
     assert plan.group_columns == (1,)
-    # One shared value does not group anything either.
+    # One shared value is a level only as the outermost section (the product the whole sheet is about: the file's own tree is the output
+    # hierarchy, owner 2026-11-29); deeper down it groups nothing.
     flat = grid_of(table_from(tmp_path, [HEADER] + [[f"R{i}", "Same", "text", "p"] for i in range(10)]))
-    assert validate_sheet_plan(good_answer(), flat).group_columns == ()
+    assert validate_sheet_plan(good_answer(), flat).group_columns == (1,)
+    deeper = grid_of(table_from(tmp_path, [HEADER] + [[f"R{i}", f"S{i % 2}", "text", "Same"] for i in range(10)]))
+    assert validate_sheet_plan(good_answer(text_columns=[], group_columns=[1, 3]), deeper).group_columns == (1,)
 
 
 def test_every_row_becomes_one_requirement_word_for_word(tmp_path) -> None:
@@ -137,15 +140,16 @@ def test_every_row_becomes_one_requirement_word_for_word(tmp_path) -> None:
     assert requirements[0].has_shall
 
 
-def test_sections_become_features_under_the_sheet_and_rows_hang_under_their_section(tmp_path) -> None:
+def test_the_sheets_own_sections_are_its_tree_and_rows_hang_under_their_section(tmp_path) -> None:
+    """The file's own tree is the output hierarchy (owner, 2026-11-29): no item named after the sheet is added above its sections."""
     table = table_from(tmp_path, [HEADER] + req_rows(8))
     mapping = rows_from_sheet_plan(table, validate_sheet_plan(good_answer(), grid_of(table)))
     rows = mapping.rows
 
-    assert (rows[0].label, rows[0].node_type, rows[0].parent_index) == ("Requirements", "Epic", None)
+    assert not any(r.label == "Requirements" for r in rows)
     features = [(i, r) for i, r in enumerate(rows) if r.node_type == "Feature"]
     assert [r.label for _, r in features] == ["Section 0", "Section 1", "Section 2", "Section 3"]
-    assert all(r.parent_index == 0 for _, r in features)
+    assert all(r.parent_index is None for _, r in features)  # the sheet's top level; the ladder repair puts them under an Epic
     by_section = {r.label: i for i, r in features}
     first = next(r for r in rows if r.node_type == "Requirement")
     assert first.parent_index == by_section["Section 0"]
@@ -168,7 +172,7 @@ def test_a_real_blank_section_cell_is_not_filled_from_the_row_above(tmp_path) ->
     mapping = rows_from_sheet_plan(table, SheetPlan(1, 0, 2, (3,), (1,), ""))
 
     parents = {r.id_text: r.parent_index for r in mapping.rows if r.node_type == "Requirement"}
-    assert parents["R2"] == 0  # under the sheet itself, not under "Power"
+    assert parents["R2"] is None  # at the sheet's top level, not under "Power" (no item stands for the sheet itself)
 
 
 def test_ids_are_used_when_unique_and_never_twice(tmp_path) -> None:

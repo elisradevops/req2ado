@@ -183,8 +183,7 @@ def test_every_column_with_values_that_is_not_read_is_named() -> None:
         "Impact Assessment HTML",
         "Node Name",
         "Area Path",
-        "Tags",
-        "Requirement Type",
+        # Tags and Requirement Type are read (owner decisions 7 and 8): kept as the items' own tags and Requirement Type, never listed here.
         "Team Project",
         "Value Area",
     ]
