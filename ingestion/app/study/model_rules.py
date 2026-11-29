@@ -1229,13 +1229,16 @@ def _rejected(source: str, reason: str) -> IntegrityWarning:
 
 
 # Bump when the sampling, validation or voting code changes meaning, so a rulebook stored under an older version is asked for again.
-# 4: front matter (validate_front_matter), the outline without the code-found front matter; 5: the grammar; 6: the document profile
-_CODE_PASS_VERSION = "6"
+# 4: front matter (validate_front_matter), the outline without the code-found front matter; 5: the grammar; 6: the document profile;
+# 7: numbered title lines are the headings of text, RTF, slides and scans (loaders/plain_headings), so a file the older pass learned nothing from
+# ("none") is asked again. The thresholds that decide whether a file is studied are part of the version by value (see prestudy_version).
+_CODE_PASS_VERSION = "7"
 
 
 def prestudy_version() -> str:
-    """Identifies how a file is studied: the prompts, the response schemas, the number of votes and the code pass. A rulebook stored under another
-    version is not reused (precedent: leveling/study_store.study_version)."""
+    """Identifies how a file is studied: the prompts, the response schemas, the number of votes, the code pass and the thresholds that decide whether
+    a file is studied and a code confirmed. A rulebook stored under another version is not reused (precedent: leveling/study_store.study_version)."""
+    from app.leveling.document_grammar import MIN_CONFIRMED_UNITS
     from app.survey._response_schemas import file_rules_document_schema, file_rules_table_schema
 
     parts = [
@@ -1245,6 +1248,8 @@ def prestudy_version() -> str:
         json.dumps(file_rules_document_schema(), sort_keys=True),
         settings.prestudy_votes,
         _CODE_PASS_VERSION,
+        MIN_DOCUMENT_HEADINGS,
+        MIN_CONFIRMED_UNITS,
     ]
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
