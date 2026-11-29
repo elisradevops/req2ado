@@ -8,6 +8,7 @@ from markdown_it import MarkdownIt
 from app.canonical.markup import html_to_markdown
 from app.canonical.model import Block, BlockKind, CanonicalDoc, Document, DocumentFormat, SourceRef
 from app.loaders.encoding_utils import read_text_degrading, unsupported_encoding_note
+from app.loaders.plain_headings import promote_numbered_headings
 
 
 def _sha256_of(path: Path) -> str:
@@ -38,7 +39,8 @@ def load_txt(path: str) -> CanonicalDoc:
             )
         )
         block_id += 1
-    return CanonicalDoc(document=document, blocks=blocks)
+    # Plain text marks no heading: its numbered title lines are its headings (app.loaders.plain_headings).
+    return CanonicalDoc(document=document, blocks=promote_numbered_headings(blocks))
 
 
 def load_markdown(path: str) -> CanonicalDoc:

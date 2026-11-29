@@ -54,12 +54,13 @@ import { Public } from '../auth/public.decorator';
 import { VALID_REQUIREMENT_TAGS } from '../../config/requirement-type-fields';
 
 // A DELIBERATE SUBSET of ingestion/app/dispatch.py's own _SUPPORTED_EXTENSIONS
-// (which also accepts .pptx/.csv/.rtf/images -- used by the KB ingest path,
-// where a wider range of reference material is a reasonable, lower-risk
-// feature since KB ingestion never writes back to ADO). Job creation is
+// (which also accepts .gif/.bmp/.webp -- used by the KB ingest path, where a
+// wider range of reference material is a reasonable, lower-risk feature
+// since KB ingestion never writes back to ADO). Job creation is
 // intentionally narrower, restricted to the formats this pipeline is
-// actually tested/hardened for end to end. This used to claim (falsely) to
-// "match ingestion's loaders" -- it never did; see
+// actually tested/hardened for end to end: each one builds the TV twin's
+// gold tree (ingestion/tests/test_tv_twin_formats.py, test_tv_twin_sheets.py
+// and, for .rtf, .pptx and scans, test_tv_twin_wave3.py). See
 // allowed-extensions.drift-guard.spec.ts for the mechanical check that this
 // subset relationship holds, so it can't silently drift further without a
 // test failure. Not a security boundary against malicious file CONTENT
@@ -67,11 +68,28 @@ import { VALID_REQUIREMENT_TAGS } from '../../config/requirement-type-fields';
 // reject-obviously-wrong-format-early gate. Exported for reuse by
 // BatchController/BatchService (NEW-05) -- a batch file must be validated
 // against the exact same rules as a single-file submit(), not a second
-// hand-maintained copy of them.
+// hand-maintained copy of them. The frontend's JOB_FILE_EXTENSIONS
+// (frontend/src/utils/extension.ts) is the same list.
 /** DI token of the ResultCacheProbe JobsController asks for GET cached-result (wired in jobs.module.ts). */
 export const RESULT_CACHE_PROBE = 'RESULT_CACHE_PROBE';
 
-export const ALLOWED_EXTENSIONS = new Set(['.txt', '.md', '.docx', '.doc', '.pdf', '.xlsx', '.xls', '.csv']);
+export const ALLOWED_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.rtf',
+  '.docx',
+  '.doc',
+  '.pdf',
+  '.xlsx',
+  '.xls',
+  '.csv',
+  '.pptx',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.tif',
+  '.tiff',
+]);
 
 // Customer ID (per-Requirement source reference, e.g. "1.1.2.2") stays a
 // free-form identifier -- no format/regex is enforced since the source

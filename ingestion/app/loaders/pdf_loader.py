@@ -6,6 +6,7 @@ import logging
 import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -517,6 +518,106 @@ def ocr_image_to_text_filtered(
         if word.strip() and int(conf) >= confidence_threshold
     ]
     return " ".join(kept_words)
+
+
+@dataclass(frozen=True)
+class OcrRow:
+    """A row of text read from a scanned page: its text, where it sits as fractions of the page's height (0 = top), and whether it goes on
+    from the row above (that row ran to the text's right edge: a line wraps only when it is full). `upright` marks text set up the margin,
+    turned on its side, kept as one row of its own."""
+
+    text: str
+    top: float
+    bottom: float
+    continues: bool = False
+    upright: bool = False
+    # A word OCR doubted (below the confidence filter) at the very start of the row, where a requirement's code sits: kept out of the text,
+    # for app.loaders.ocr to put back only when it reads as the document's own code.
+    doubtful_lead: str | None = None
+
+
+def _row_text(words: list[str]) -> str:
+    """A row's words read left to right. Printed text has no word break at an underscore, but Tesseract splits a code there ("SYS _7",
+    "sys_ 31"): a word that opens or the one before that closes with an underscore is joined to its neighbour."""
+    text = ""
+    for word in words:
+        text += word if text and (word.startswith("_") or text.endswith("_")) else (" " + word if text else word)
+    return text
+
+
+def ocr_image_to_rows(image: Image.Image, languages: str = "eng", confidence_threshold: int = 30) -> list[OcrRow]:
+    """The same confidence-filtered OCR as ocr_image_to_text_filtered, keeping the page's layout: its rows, top to bottom. A scanned page
+    states its tree through its lines (a numbered title on a line of its own, app.loaders.plain_headings; a requirement's code opening its
+    line), so they are kept apart instead of run together; app.loaders.ocr joins wrapped rows into paragraphs once the page furniture is
+    left out.
+
+    Read the way a person reads the page:
+    - row by row across the whole width. Tesseract reads each column of a layout on its own (a requirement's code in one column, its text
+      in the next), which would part a code from its text; so its words are put back into the visual rows they sit on (a word joins the
+      row whose middle line its own middle is near), each row read left to right;
+    - a row may go on from the row above when that row runs to the text's right edge (where the longest rows end): a line wraps only
+      when it is full (app.loaders.ocr.page_paragraphs decides);
+    - text set up the margin (a notice turned on its side) is a block of its own far taller than it is wide; read into the rows, its words
+      would join every row they cross. It is kept as Tesseract groups it, a row of its own after the page's rows.
+    """
+    data = pytesseract.image_to_data(image, lang=languages, output_type=Output.DICT)
+    page_height = float(image.height or 1)
+    kept = [i for i in range(len(data["text"])) if data["text"][i].strip() and int(data["conf"][i]) >= confidence_threshold]
+    upright = {
+        data["block_num"][i]
+        for i in range(len(data["text"]))
+        if data["level"][i] == 2 and data["height"][i] > 2 * data["width"][i]
+    }
+    aside: dict[tuple[int, int], list[int]] = {}
+    words: list[tuple[int, int, int, int, str]] = []  # top, bottom, left, right, text
+    doubted = [
+        i
+        for i in range(len(data["text"]))
+        if data["text"][i].strip() and 0 <= int(data["conf"][i]) < confidence_threshold and data["block_num"][i] not in upright
+    ]
+    for i in kept:
+        if data["block_num"][i] in upright:
+            aside.setdefault((data["block_num"][i], data["par_num"][i]), []).append(i)
+        else:
+            top, left = data["top"][i], data["left"][i]
+            words.append((top, top + data["height"][i], left, left + data["width"][i], data["text"][i].strip()))
+    # A word joins the row whose middle line is within half a word's height of its own: a row's band is not let grow with each word, or
+    # one tall box ("°C.") pulls the next line's words into it.
+    heights = sorted(w[1] - w[0] for w in words)
+    reach = heights[len(heights) // 2] / 2 if heights else 0
+    lines: list[list[tuple[int, int, int, int, str]]] = []
+    middles: list[float] = []
+    for word in sorted(words, key=lambda w: (w[0] + w[1]) / 2):
+        middle = (word[0] + word[1]) / 2
+        if lines and abs(middle - middles[-1]) <= reach:
+            lines[-1].append(word)
+            middles[-1] = sum((w[0] + w[1]) / 2 for w in lines[-1]) / len(lines[-1])
+        else:
+            lines.append([word])
+            middles.append(middle)
+    rows: list[OcrRow] = []
+    if lines:
+        rights = [max(w[3] for w in line) for line in lines]
+        edge = sorted(rights)[int(len(rights) * 0.9)]
+        width = edge - min(w[2] for w in words)
+        full = False
+        for line, right in zip(lines, rights):
+            text = _row_text([w[4] for w in sorted(line, key=lambda w: w[2])])
+            top, bottom = min(w[0] for w in line) / page_height, max(w[1] for w in line) / page_height
+            first = min(w[2] for w in line)
+            middle = sum((w[0] + w[1]) / 2 for w in line) / len(line)
+            leads = [
+                data["text"][i].strip()
+                for i in doubted
+                if data["left"][i] + data["width"][i] <= first and abs(data["top"][i] + data["height"][i] / 2 - middle) <= reach
+            ]
+            rows.append(OcrRow(text, top, bottom, continues=full, doubtful_lead=leads[-1] if len(leads) == 1 else None))
+            full = right >= edge - 0.08 * width
+    for ids in aside.values():
+        top = min(data["top"][i] for i in ids) / page_height
+        bottom = max(data["top"][i] + data["height"][i] for i in ids) / page_height
+        rows.append(OcrRow(" ".join(data["text"][i].strip() for i in ids), top, bottom, upright=True))
+    return rows
 
 
 # Matches pdf2image.convert_from_path's own default DPI (200) -- not a new,

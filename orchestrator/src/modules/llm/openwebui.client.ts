@@ -1130,6 +1130,16 @@ export class OpenWebUiClient implements LlmClient {
     throw new ModelInfoUnavailableError(model, failures.length > 0 ? failures.join('; ') : 'not listed by the proxy');
   }
 
+  /** A model Ollama serves (its own /api/show answered, not the proxy's model information) that reasons unless told not to. Unknown: no. */
+  private async thinksUnlessToldOnOllama(model: string): Promise<boolean> {
+    try {
+      const info = await this.showModel(model);
+      return info.source !== 'litellm' && info.capabilities.includes('thinking');
+    } catch {
+      return false;
+    }
+  }
+
   private async ollamaShowModelOrNull(model: string): Promise<ModelInfo | null> {
     // The Ollama answer keeps its original shape ({contextLength, capabilities}) so existing callers see no change.
     return this.ollamaShowModel(model);
@@ -1578,6 +1588,11 @@ export class OpenWebUiClient implements LlmClient {
     const requestChars = outboundMessages.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : 0), 0);
     const ollamaOptions = ollamaOptionsOf(opts);
     const studyCall = opts.budgetKind === 'study';
+    // This route is Open WebUI's native one: for an Ollama-served model it ignores `reasoning_effort`, `think` and `options.think`, and turns
+    // thinking off only from its own model `params` (measured against Open WebUI 0.11 on 2026-11-29: `params.think: false` answered in
+    // 0.3 s with no reasoning; every other form reasoned ~150 tokens on a one-line prompt). Without it a thinking model (qwen) reasoned
+    // ~1,900-4,600 tokens before every study answer. A model the proxy serves keeps `reasoning_effort` alone, as before.
+    const thinkOff = opts.think === false && (await this.thinksUnlessToldOnOllama(model));
     const buildBody = (a: Adaptation): string => {
       const maxTokens = effectiveMaxTokens(opts.maxTokens, a);
       const responseFormat = buildResponseFormat(opts, !a.dropSchema);
@@ -1593,6 +1608,7 @@ export class OpenWebUiClient implements LlmClient {
         // The same controls chat() sends (see its comments): the context window and sampler options for a trusted-local backend (without
         // num_ctx a local model cuts the attached file's long prompt from the front, dropping the instructions), and no reasoning when asked.
         ...(this.config.LLM_TRUSTED_LOCAL && !a.dropped.has('options') && Object.keys(ollamaOptions).length > 0 ? { options: ollamaOptions } : {}),
+        ...(thinkOff ? { params: { think: false } } : {}),
         ...(this.config.LLM_SEND_REASONING_EFFORT && !a.dropped.has('reasoning_effort') && opts.think === false ? { reasoning_effort: 'none' } : {}),
       };
       return JSON.stringify(body);

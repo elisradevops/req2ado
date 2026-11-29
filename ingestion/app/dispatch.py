@@ -169,7 +169,7 @@ def dispatch_by_extension(
     elif extension == ".rtf":
         doc = load_rtf(tmp_path)
     elif extension in _IMAGE_EXTENSIONS:
-        doc = load_image(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
+        doc = load_image(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes, languages=languages)
     else:
         doc = load_pdf_with_ocr_fallback(
             tmp_path,

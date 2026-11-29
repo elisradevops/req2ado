@@ -402,6 +402,10 @@ if ! echo "$JOB1_DIFF_ACTIONS" | grep -q "create"; then
 fi
 
 log "Confirming job #1"
+# The fixture's "1 Perimeter Intrusion Detection" is a heading (a numbered title on a line of its own): its statement has no code, so no
+# Customer ID, and the write gate (409 fix_before_writing) wants that counted notice accepted first, as a reviewer does (see write_job).
+curl -sS -b "$COOKIE_JAR" -X PATCH "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID}/warnings/acknowledged" \
+  -H 'Content-Type: application/json' -d '{"kind":"missing_source_reference","acknowledged":true}' >/dev/null || true
 CONFIRM1_RESPONSE="$(curl -sf -b "$COOKIE_JAR" -X POST "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID}/confirm")"
 CONFIRM1_CREATED_COUNT="$(echo "$CONFIRM1_RESPONSE" | jq -r '.createdCount')"
 log "Job #1 confirm response: $CONFIRM1_RESPONSE"

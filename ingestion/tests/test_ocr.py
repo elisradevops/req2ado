@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 from app.canonical.model import Block, BlockKind, CanonicalDoc, Document, DocumentFormat, SourceRef
 from app.loaders.ocr import load_pdf_with_ocr_fallback
-from app.loaders.pdf_loader import page_has_extractable_text
+from app.loaders.pdf_loader import OcrRow, page_has_extractable_text
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -95,13 +95,13 @@ def test_ocr_page_to_text_filtered_excludes_low_confidence_words(
 
 
 @patch("app.loaders.ocr.PdfReader")
-@patch("app.loaders.ocr.ocr_page_to_text_filtered")
+@patch("app.loaders.ocr.ocr_page_to_rows")
 @patch("app.loaders.ocr.page_has_extractable_text")
 @patch("app.loaders.ocr.load_pdf")
 def test_load_pdf_with_ocr_fallback_preserves_page_order_for_mixed_documents(
     mock_load_pdf: MagicMock,
     mock_page_has_extractable_text: MagicMock,
-    mock_ocr_page_to_text_filtered: MagicMock,
+    mock_ocr_page_to_rows: MagicMock,
     mock_pdf_reader: MagicMock,
 ) -> None:
     # Regression test for a real ordering bug: OCR blocks for scanned pages
@@ -133,7 +133,7 @@ def test_load_pdf_with_ocr_fallback_preserves_page_order_for_mixed_documents(
         ],
         tables=[],
     )
-    mock_ocr_page_to_text_filtered.return_value = "page two ocr text"
+    mock_ocr_page_to_rows.return_value = [OcrRow("page two ocr text", 0.4, 0.42)]
 
     doc = load_pdf_with_ocr_fallback(path)
 
@@ -223,12 +223,12 @@ def _mixed_pdf_mocks(  # noqa: ANN202
         blocks=[],
         tables=[],
     )
-    mock_ocr.side_effect = lambda _p, i, languages="eng": f"text of page {i + 1}"
+    mock_ocr.side_effect = lambda _p, i, languages="eng": [OcrRow(f"text of page {i + 1}", 0.4, 0.42)]
     return path
 
 
 @patch("app.loaders.ocr.PdfReader")
-@patch("app.loaders.ocr.ocr_page_to_text_filtered")
+@patch("app.loaders.ocr.ocr_page_to_rows")
 @patch("app.loaders.ocr.page_has_extractable_text")
 @patch("app.loaders.ocr.load_pdf")
 def test_on_ocr_page_reports_each_scanned_page_with_counts(
@@ -252,7 +252,7 @@ def test_on_ocr_page_reports_each_scanned_page_with_counts(
 
 
 @patch("app.loaders.ocr.PdfReader")
-@patch("app.loaders.ocr.ocr_page_to_text_filtered")
+@patch("app.loaders.ocr.ocr_page_to_rows")
 @patch("app.loaders.ocr.page_has_extractable_text")
 @patch("app.loaders.ocr.load_pdf")
 def test_a_failing_on_ocr_page_callback_never_changes_the_result(
@@ -278,7 +278,7 @@ def test_a_failing_on_ocr_page_callback_never_changes_the_result(
 
 
 @patch("app.loaders.ocr.PdfReader")
-@patch("app.loaders.ocr.ocr_page_to_text_filtered")
+@patch("app.loaders.ocr.ocr_page_to_rows")
 @patch("app.loaders.ocr.page_has_extractable_text")
 @patch("app.loaders.ocr.load_pdf")
 def test_on_ocr_page_is_not_called_for_a_text_pdf(

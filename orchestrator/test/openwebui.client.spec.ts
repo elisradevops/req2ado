@@ -2268,14 +2268,53 @@ describe('OpenWebUiClient.chat with an uploaded file (the pre-study\'s hybrid ro
 
   it('sends the context window, sampler options and reasoning_effort none like chat(), only where the deployment allows them', async () => {
     const opts = { fileId: 'file-9', numCtx: 65_536, topK: 20, minP: 0.05, think: false, maxTokens: 500 };
+    // The completion calls only: asking for reasoning off first looks the model up (it answers no thinking capability here).
+    const completions = () => (global.fetch as jest.Mock).mock.calls.filter(([url]) => String(url).endsWith('/api/chat/completions'));
     await new OpenWebUiClient({ ...config, LLM_TRUSTED_LOCAL: true, LLM_SEND_REASONING_EFFORT: true }).chat(messages, opts);
-    const local = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+    const local = JSON.parse(completions()[0][1].body);
     expect(local.options).toEqual({ num_ctx: 65_536, top_k: 20, min_p: 0.05 });
     expect(local.reasoning_effort).toBe('none');
     await new OpenWebUiClient(config).chat(messages, opts);
-    const remote = JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body);
+    const remote = JSON.parse(completions()[1][1].body);
     expect(remote).not.toHaveProperty('options');
     expect(remote).not.toHaveProperty('reasoning_effort');
+  });
+
+  describe('reasoning off for a thinking model Ollama serves', () => {
+    // Open WebUI's native route turns thinking off for an Ollama-served model only from its own model params: reasoning_effort, think and
+    // options.think are ignored there (measured against Open WebUI 0.11 on 2026-11-29). Without it qwen reasoned ~1,900-4,600 tokens before
+    // every study answer.
+    const answer = { ok: true, json: async () => ({ choices: [{ message: { content: '{"sheet_kind":"work_items"}' } }] }) };
+    const routed = (show: object | null) =>
+      jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).endsWith('/api/show')) return show ? { ok: true, json: async () => show } : { ok: false, status: 404, json: async () => ({}) };
+        return answer;
+      });
+    const bodyOf = () => JSON.parse((global.fetch as jest.Mock).mock.calls.find(([url]) => String(url).endsWith('/api/chat/completions'))[1].body);
+
+    it('sends params.think false beside reasoning_effort none', async () => {
+      global.fetch = routed({ capabilities: ['completion', 'vision', 'thinking'], model_info: {} });
+      await new OpenWebUiClient({ ...config, LLM_SEND_REASONING_EFFORT: true }).chat(messages, { fileId: 'file-9', think: false, maxTokens: 500 });
+      expect(bodyOf().params).toEqual({ think: false });
+      expect(bodyOf()).not.toHaveProperty('options');
+      expect(bodyOf().reasoning_effort).toBe('none');
+    });
+
+    it('leaves a model the proxy serves as before: no params, reasoning_effort alone', async () => {
+      global.fetch = routed(null);
+      await new OpenWebUiClient({ ...config, LLM_SEND_REASONING_EFFORT: true }).chat(messages, { fileId: 'file-9', think: false, maxTokens: 500 });
+      expect(bodyOf()).not.toHaveProperty('params');
+      expect(bodyOf().reasoning_effort).toBe('none');
+    });
+
+    it('adds nothing to a call that does not ask for reasoning off, or to a model that does not think', async () => {
+      global.fetch = routed({ capabilities: ['completion', 'thinking'], model_info: {} });
+      await new OpenWebUiClient(config).chat(messages, { fileId: 'file-9', maxTokens: 500 });
+      expect(bodyOf()).not.toHaveProperty('params');
+      global.fetch = routed({ capabilities: ['completion'], model_info: {} });
+      await new OpenWebUiClient(config).chat(messages, { fileId: 'file-9', think: false, maxTokens: 500 });
+      expect(bodyOf()).not.toHaveProperty('params');
+    });
   });
 
   it('returns the finish reason and the token usage, and logs the counts without content', async () => {
