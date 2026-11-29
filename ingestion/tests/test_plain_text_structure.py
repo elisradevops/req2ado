@@ -226,3 +226,14 @@ def test_a_one_page_specification_builds_its_own_tree(tmp_path: Path) -> None:
         "Battery": ("Remote control", "Feature"),
         "bat_1": ("Battery", "Requirement"),
     }
+
+
+def test_a_piece_of_the_margin_notice_read_into_the_body_is_left_out() -> None:
+    """An engine build can read part of the turned margin notice as an ordinary row in the body (Tesseract 5.5.0 on amd64, CI 2026-11-29)."""
+    notice = [OcrRow("this document belongs to Acme Ltd and", 0.2, 0.6, upright=True), OcrRow("may not be copied or shown to others", 0.2, 0.6, upright=True)]
+    pages = [[OcrRow(f"Body text of page {n}.", 0.3, 0.31), *notice] for n in range(1, 5)]
+    pages.append([OcrRow("Body text of page 5.", 0.3, 0.31), OcrRow("may not be copie! or shown to others", 0.5, 0.51), *notice])
+    pages.append([OcrRow("The written test report shall be kept for ten years.", 0.4, 0.41), *notice])
+    kept = [[r.text for r in rows] for rows in without_page_furniture(pages)]
+    assert kept[4] == ["Body text of page 5."]
+    assert kept[5] == ["The written test report shall be kept for ten years."]

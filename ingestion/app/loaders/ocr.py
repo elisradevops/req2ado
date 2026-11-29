@@ -65,6 +65,9 @@ _FURNITURE_BAND = _FURNITURE_BAND_POINTS / 842.0
 # OCR reads the same printed line a little differently from page to page (a logo read as a word on some pages, a dropped character):
 # rows this alike are one line.
 _SAME_LINE = 0.8
+# A body row that is a piece of a margin notice: at least this long, and this share of its characters inside a recurring notice line.
+_MIN_NOTICE_PIECE = 15
+_NOTICE_SHARE = 0.9
 _CONTENTS_TITLE = re.compile(r"^(?:table of )?contents$", re.IGNORECASE)
 _ENDS_A_LINE = (".", ":", ";", "?", "!")
 _SECTION_NUMBER_OPENS = re.compile(r"\d+(?:\.\d+)+\.?\s+\w")
@@ -95,6 +98,18 @@ def without_page_furniture(pages: list[list[OcrRow]]) -> list[list[OcrRow]]:
             furniture[text] = text in templates or any(SequenceMatcher(None, t, text).ratio() >= _SAME_LINE for t in templates)
         return furniture[text]
 
+    # A margin notice is the notice wherever OCR puts its words: an engine build can read a piece of the turned text as an ordinary row in the
+    # body ("may not be copied, shown to othe! r changed without the written", Tesseract 5.5.0 on amd64). A row of some length that is almost
+    # all inside a recurring margin line is left out wherever it sits; body text shares at most half its characters with such a line.
+    notices = [t for t in templates if any(r.upright and key(r) == t for rows in pages for r in rows)]
+
+    def notice_piece(row: OcrRow) -> bool:
+        text = key(row)
+        if len(text) < _MIN_NOTICE_PIECE or not notices:
+            return False
+        matched = max(sum(b.size for b in SequenceMatcher(None, text, t, autojunk=False).get_matching_blocks()) for t in notices)
+        return matched >= _NOTICE_SHARE * len(text)
+
     # A running header is one block: a row of it OCR reads only on some pages (a logo's second line) is inside the rows that recur, so the
     # page's furniture reaches from the top to its lowest recurring header row, and from its highest recurring footer row to the bottom.
     kept_pages: list[list[OcrRow]] = []
@@ -105,7 +120,7 @@ def without_page_furniture(pages: list[list[OcrRow]]) -> list[list[OcrRow]]:
         kept: list[OcrRow] = []
         dropped_last = False
         for row in rows:
-            if (row.upright and row in recurring) or row.bottom <= header_end or row.top >= footer_start:
+            if (row.upright and row in recurring) or row.bottom <= header_end or row.top >= footer_start or notice_piece(row):
                 dropped_last = True
                 continue
             kept.append(replace(row, continues=False) if row.continues and (dropped_last or not kept) else row)
