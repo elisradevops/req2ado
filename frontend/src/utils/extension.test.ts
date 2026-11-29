@@ -20,8 +20,24 @@ describe('extensionOf', () => {
 });
 
 describe('the file types a job can be made from', () => {
-  it('include the older Word and Excel formats and CSV, as well as the current ones', () => {
-    expect(JOB_FILE_EXTENSIONS.split(',')).toEqual(['.txt', '.md', '.docx', '.doc', '.pdf', '.xlsx', '.xls', '.csv']);
+  it('include the older Word and Excel formats, CSV, rich text, decks and scans, as well as the current ones', () => {
+    expect(JOB_FILE_EXTENSIONS.split(',')).toEqual([
+      '.txt',
+      '.md',
+      '.rtf',
+      '.docx',
+      '.doc',
+      '.pdf',
+      '.xlsx',
+      '.xls',
+      '.csv',
+      '.pptx',
+      '.png',
+      '.jpg',
+      '.jpeg',
+      '.tif',
+      '.tiff',
+    ]);
   });
 
   it('are the same set the dropzone shows as labels, so the page never offers a type it then refuses', () => {

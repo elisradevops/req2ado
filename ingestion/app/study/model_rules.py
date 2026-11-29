@@ -80,7 +80,8 @@ MIN_LADDER_SHARE = 0.6  # of the rows that state a type, the share that must map
 MIN_SECTION_PARENT_SHARE = 0.5  # of the rows that have children, the share that must be an Epic or a Feature
 MAX_INVERSION_SHARE = 0.1  # of the imported rows, the share allowed to nest in a way the ladder does not allow
 MAX_HEADINGS = 400
-MIN_DOCUMENT_HEADINGS = 6
+# A document with a single heading is studied too: a short specification states its tree as surely as a long one, and costs seconds.
+MIN_DOCUMENT_HEADINGS = 1
 LABEL_SEPARATORS = (":", "-", "–", "—", ".")
 ROLES = (
     "type",
@@ -910,12 +911,12 @@ def validate_profile(raw: dict, headings: list[dict], cover: list[dict] | None) 
 
 def validate_grammar(raw: dict, headings: list[dict], doc: CanonicalDoc | None) -> dict:
     """The grammar the model named, each part checked against the document on its own (a part that fails is dropped, never the answer):
-      * requirement_codes: every code opens a paragraph of the document, they share one shape, and that shape opens at least
-        MIN_UNITS paragraphs;
+      * requirement_codes: every code opens a paragraph of the document and they share one shape (MIN_CONFIRMED_UNITS: the model named
+        them and code found each, so a small file's few codes count);
       * leaf_convention, empty_sections: one of the known values (anything else is no answer);
       * context_headings: sections with no paragraph opened by the requirement code and no requirement;
       * back_matter_headings: the same, and after the last requirement of the document."""
-    from app.leveling.document_grammar import MIN_UNITS
+    from app.leveling.document_grammar import MIN_CONFIRMED_UNITS
     from app.study.rulebook import EMPTY_TREATMENTS, LEAF_CONVENTIONS
 
     result: dict = {
@@ -934,7 +935,7 @@ def validate_grammar(raw: dict, headings: list[dict], doc: CanonicalDoc | None) 
     if isinstance(codes, list) and codes and all(isinstance(c, str) for c in codes):
         named = sorted({c.strip() for c in codes if c.strip()})[:12]
         shape = CodeShape.from_examples(named) if all(c in opening for c in named) else None
-        if shape is not None and sum(1 for t in paragraphs if shape.opens(t)) >= MIN_UNITS:
+        if shape is not None and sum(1 for t in paragraphs if shape.opens(t)) >= MIN_CONFIRMED_UNITS:
             result["requirement_codes"] = tuple(named)
         else:
             shape = None

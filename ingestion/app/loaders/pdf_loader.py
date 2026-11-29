@@ -531,6 +531,9 @@ class OcrRow:
     bottom: float
     continues: bool = False
     upright: bool = False
+    # A word OCR doubted (below the confidence filter) at the very start of the row, where a requirement's code sits: kept out of the text,
+    # for app.loaders.ocr to put back only when it reads as the document's own code.
+    doubtful_lead: str | None = None
 
 
 def _row_text(words: list[str]) -> str:
@@ -567,6 +570,11 @@ def ocr_image_to_rows(image: Image.Image, languages: str = "eng", confidence_thr
     }
     aside: dict[tuple[int, int], list[int]] = {}
     words: list[tuple[int, int, int, int, str]] = []  # top, bottom, left, right, text
+    doubted = [
+        i
+        for i in range(len(data["text"]))
+        if data["text"][i].strip() and 0 <= int(data["conf"][i]) < confidence_threshold and data["block_num"][i] not in upright
+    ]
     for i in kept:
         if data["block_num"][i] in upright:
             aside.setdefault((data["block_num"][i], data["par_num"][i]), []).append(i)
@@ -596,7 +604,14 @@ def ocr_image_to_rows(image: Image.Image, languages: str = "eng", confidence_thr
         for line, right in zip(lines, rights):
             text = _row_text([w[4] for w in sorted(line, key=lambda w: w[2])])
             top, bottom = min(w[0] for w in line) / page_height, max(w[1] for w in line) / page_height
-            rows.append(OcrRow(text, top, bottom, continues=full))
+            first = min(w[2] for w in line)
+            middle = sum((w[0] + w[1]) / 2 for w in line) / len(line)
+            leads = [
+                data["text"][i].strip()
+                for i in doubted
+                if data["left"][i] + data["width"][i] <= first and abs(data["top"][i] + data["height"][i] / 2 - middle) <= reach
+            ]
+            rows.append(OcrRow(text, top, bottom, continues=full, doubtful_lead=leads[-1] if len(leads) == 1 else None))
             full = right >= edge - 0.08 * width
     for ids in aside.values():
         top = min(data["top"][i] for i in ids) / page_height

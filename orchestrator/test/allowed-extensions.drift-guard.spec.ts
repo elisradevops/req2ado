@@ -41,6 +41,15 @@ describe('ALLOWED_EXTENSIONS drift guard', () => {
   });
 });
 
+describe('the job upload lists drift guard', () => {
+  it("equals the frontend's JOB_FILE_EXTENSIONS: the page never offers a type the server refuses, nor hides one it takes", () => {
+    const source = readFileSync(join(__dirname, '../../frontend/src/utils/extension.ts'), 'utf-8');
+    const match = /JOB_FILE_EXTENSIONS = '([^']*)'/.exec(source);
+    if (!match) throw new Error('Could not find JOB_FILE_EXTENSIONS in frontend/src/utils/extension.ts');
+    expect(match[1].split(',').sort()).toEqual([...ALLOWED_EXTENSIONS].sort());
+  });
+});
+
 describe('KB_SUPPORTED_EXTENSIONS drift guard', () => {
   it('equals ingestion dispatch.py\'s full _SUPPORTED_EXTENSIONS, images included: a file the KB page calls "Not supported" is one ingestion cannot read', () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports

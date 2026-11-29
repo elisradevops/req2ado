@@ -78,6 +78,9 @@ MIN_PART_LABEL_COUNT = 3
 MAX_MARKER_WORDS = 6
 # A code shape is applied only when it opens at least this many paragraphs and the document numbers at least this many headings.
 MIN_UNITS = 5
+# A shape the pre-study confirmed (the model named the codes, code checked each opens a paragraph of the file) is the file's own, however
+# small the file: a one-page specification with four requirements builds its own tree too.
+MIN_CONFIRMED_UNITS = 1
 MIN_SECTIONS = 3
 # ... and when at least this share of its headings carry a number (the sections nest by their numbers).
 MIN_NUMBERED_SHARE = 0.8
@@ -156,7 +159,7 @@ def learn_grammar(doc: CanonicalDoc, rulebook: object | None = None) -> Document
     headings = [b for b in doc.blocks if b.kind == BlockKind.HEADING]
     numbered = sum(1 for b in headings if parse_numbering(b.text)[0] is not None)
     # The grammar nests sections by their numbers: a document whose headings are mostly unnumbered is built as before.
-    if units < MIN_UNITS or numbered < MIN_SECTIONS or numbered < MIN_NUMBERED_SHARE * len(headings):
+    if units < (MIN_CONFIRMED_UNITS if source == "model" else MIN_UNITS) or numbered < MIN_SECTIONS or numbered < MIN_NUMBERED_SHARE * len(headings):
         return None
     return DocumentGrammar(
         code=code,

@@ -4,10 +4,12 @@ fixtures/tv_twin/build_tv_twin_wave3.py. The study, the gold titles and the proj
 (test_tv_twin_formats.py), so every format is held to the same target the same way.
 
 MD, TXT, RTF and PPTX state their text exactly, so they must build the gold tree exactly. A scan is read by OCR (app.loaders.ocr): its
-hierarchy (every Epic and Feature, its nesting and order) must be exact; its requirements are held to a floor, because the OCR engine
-misreads some characters on this rendering: the font draws "l" and "I" alike, so "blt_1" reads "bit_1" (and "bIt_3", which no longer
-opens as a code, so its text joins the requirement before it), a superscript "²" reads "?", and at 300 dpi Tesseract splits a few trace
-codes at the underscore and scores the piece too low to keep. The floor is what this engine reads today: a change that reads less fails.
+hierarchy (every Epic and Feature, its nesting and order) must be exact, and every requirement must be built: a code OCR misread so it
+misses the document's shape ("bIt_3", "biIt_5") or doubted below the filter is read back as the document's code (app.loaders.ocr), so no
+requirement is lost. Their text is held to a floor, because the OCR engine misreads some characters on this rendering: the font draws "l"
+and "i" alike, so some "blt_1" read "bit_1" (a code of the right shape, which nothing on the page marks as wrong), a superscript "²" reads
+"?", one code is not seen at all at 300 dpi, and Tesseract splits a few trace codes at the underscore and scores the piece too low to keep.
+The floor is what this engine reads today: a change that reads less fails.
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ MODES = ("BASELINE", "SURVEY")
 HAS_OCR = shutil.which("tesseract") is not None
 # Requirements (of the gold's 121) a scan builds in their gold place, with their gold Customer ID and their text read to at least
 # TEXT_READ: what the OCR engine reads on this rendering today (see the module docstring for what it misreads).
-SCAN_REQUIREMENT_FLOOR = {"scanned.pdf": 115, "tiff": 109}
+SCAN_REQUIREMENT_FLOOR = {"scanned.pdf": 117, "tiff": 111}
 TEXT_READ = 0.97
 
 
@@ -118,5 +120,6 @@ def test_a_scan_reads_its_requirements_into_their_places(renderings, label: str,
     tree = _tree(label, mode, str(renderings))
     got = {x[0]: x for x in _tree_projection(tree, False) if x[1] == "Requirement"}
     want = {x[0]: x for x in _gold_projection(False) if x[1] == "Requirement"}
+    assert len(got) == len(want), f"{label}/{mode}: {len(got)} requirements built of {len(want)}"
     read = [p for p in want if p in got and SequenceMatcher(None, got[p][3], want[p][3]).ratio() >= TEXT_READ]
     assert len(read) >= SCAN_REQUIREMENT_FLOOR[label], f"{label}/{mode}: {len(read)} of {len(want)}; not read: {sorted(set(want) - set(read))[:6]}"

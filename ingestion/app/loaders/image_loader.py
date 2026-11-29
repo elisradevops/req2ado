@@ -19,11 +19,15 @@ from app.canonical.model import (
 
 logger = logging.getLogger(__name__)
 
+# A scan is a page of running text; a diagram or a photo carries a few labels at most. Below this many recognised words the image is a
+# figure, described as before, not a document.
+MIN_SCAN_WORDS = 40
+
 
 def _scanned_text(path: str, languages: str) -> list[Block]:
     """The image's text, every frame (a multi-page TIFF is a scanned document, one page per frame), read as a scanned PDF's pages are
     (app.loaders.ocr): its page furniture left out, one block per paragraph, its numbered title lines its headings. Empty when no frame
-    carries text (a photo, a diagram) or OCR cannot run."""
+    carries a page's worth of text (MIN_SCAN_WORDS: a photo, a labelled diagram) or OCR cannot run."""
     from app.loaders.ocr import ocr_blocks, scanned_pages_paragraphs
     from app.loaders.pdf_loader import ocr_image_to_rows
 
@@ -32,6 +36,8 @@ def _scanned_text(path: str, languages: str) -> list[Block]:
             pages = [ocr_image_to_rows(frame.convert("RGB"), languages=languages) for frame in ImageSequence.Iterator(image)]
     except Exception:  # noqa: BLE001 -- an unreadable frame or a missing OCR engine leaves the image a figure, as before
         logger.warning("OCR of the image failed; it is kept as a figure", exc_info=True)
+        return []
+    if sum(len(row.text.split()) for rows in pages for row in rows) < MIN_SCAN_WORDS:
         return []
     blocks: list[Block] = []
     for page, paragraphs in enumerate(scanned_pages_paragraphs(pages), start=1):
@@ -47,7 +53,7 @@ def load_image(
     on_figure_bytes: Callable[[bytes], None] | None = None,
     languages: str = "eng",
 ) -> CanonicalDoc:
-    """An image whose frames carry text is a scan: its text is the document, read by OCR frame by frame (_scanned_text), as a scanned PDF's
+    """An image whose frames carry a page's worth of text is a scan: its text is the document, read by OCR frame by frame (_scanned_text), as a scanned PDF's
     pages are; it is not described as a picture.
 
     Otherwise, a standalone image file (not embedded in a docx/pptx) is treated as

@@ -113,11 +113,12 @@ export function fileTypeGroups(extensions: string[]): { name: string; glyph: Fil
 /** The file types a drop box takes, by group: equal tiles, each the group's icon, its name and the extensions it takes. */
 export function FileTypeLegend({ extensions, label = 'File types you can drop' }: { extensions: string[]; label?: string }): React.ReactElement {
   return (
-    <ul aria-label={label} className="mt-3 grid w-full max-w-xl grid-cols-2 gap-3 sm:grid-cols-4">
+    // Equal tiles, two to a row on a phone and four on a wider screen, a short last row centred under the others.
+    <ul aria-label={label} className="mt-3 flex w-full max-w-xl flex-wrap justify-center gap-3">
       {fileTypeGroups(extensions).map((group) => (
         <li
           key={group.name}
-          className="file-legend-tile flex flex-col items-center gap-2 rounded-md border border-hairline bg-surface-alt px-2 pb-3 pt-3.5 transition-colors duration-fast"
+          className="file-legend-tile flex basis-[calc((100%-0.75rem)/2)] flex-col items-center gap-2 rounded-md border border-hairline bg-surface-alt px-2 pb-3 pt-3.5 transition-colors duration-fast sm:basis-[calc((100%-2.25rem)/4)]"
         >
           <span className="grid h-12 w-12 place-items-center rounded-md" style={{ color: group.color, backgroundColor: `${group.color}1f` }}>
             <FileGlyph glyph={group.glyph} px={32} className="h-8 w-8" />

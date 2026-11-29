@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from difflib import SequenceMatcher
@@ -11,7 +12,7 @@ from pdf2image import convert_from_path
 from pypdf import PdfReader
 
 from app.canonical.model import Block, BlockKind, CanonicalDoc, Document, DocumentFormat, SourceRef
-from app.leveling.code_shape import CodeShape, learn_code_shape
+from app.leveling.code_shape import CodeShape, leading_code_token, learn_code_shape
 from app.leveling.customer_id import opens_a_requirement
 from app.loaders.pdf_loader import (
     _BOILERPLATE_RECURRENCE_FRACTION,
@@ -82,24 +83,23 @@ def without_page_furniture(pages: list[list[OcrRow]]) -> list[list[OcrRow]]:
     def key(row: OcrRow) -> str:
         return _normalize_digits(" ".join(row.text.split())).casefold()
 
-    keyed = [[key(r) for r in rows if _furniture_place(r)] for rows in pages]
+    # The templates: what recurs word for word (page numbers aside) on most pages. A row OCR read a little differently on its page (a logo
+    # read as a word, a dropped character) is the template it is close to; only band rows are compared, and only with the few templates.
+    counts = Counter(k for rows in pages for k in {key(r) for r in rows if _furniture_place(r)})
     threshold = max(3, len(pages) * _BOILERPLATE_RECURRENCE_FRACTION)
+    templates = [k for k, count in counts.items() if count >= threshold]
+    furniture: dict[str, bool] = {}
 
     def recurs(text: str) -> bool:
-        pages_with_it = 0
-        for keys in keyed:
-            if any(k == text or SequenceMatcher(None, k, text).ratio() >= _SAME_LINE for k in keys):
-                pages_with_it += 1
-                if pages_with_it >= threshold:
-                    return True
-        return False
+        if text not in furniture:
+            furniture[text] = text in templates or any(SequenceMatcher(None, t, text).ratio() >= _SAME_LINE for t in templates)
+        return furniture[text]
 
     # A running header is one block: a row of it OCR reads only on some pages (a logo's second line) is inside the rows that recur, so the
     # page's furniture reaches from the top to its lowest recurring header row, and from its highest recurring footer row to the bottom.
-    furniture: dict[str, bool] = {}
     kept_pages: list[list[OcrRow]] = []
     for rows in pages:
-        recurring = [r for r in rows if _furniture_place(r) and furniture.setdefault(key(r), recurs(key(r)))]
+        recurring = [r for r in rows if _furniture_place(r) and recurs(key(r))]
         header_end = max((r.bottom for r in recurring if r.top <= _FURNITURE_BAND), default=-1.0)
         footer_start = min((r.top for r in recurring if r.bottom >= 1 - _FURNITURE_BAND), default=2.0)
         kept: list[OcrRow] = []
@@ -139,7 +139,44 @@ def scanned_pages_paragraphs(pages: list[list[OcrRow]]) -> list[list[str]]:
     its lines."""
     kept = without_page_furniture(pages)
     code_shape = learn_code_shape(row.text for rows in kept for row in rows)
+    if code_shape is not None:
+        kept = [[replace(row, text=_with_code(row, code_shape)) for row in rows] for rows in kept]
     return [page_paragraphs(rows, code_shape) for rows in kept]
+
+
+def _with_code(row: OcrRow, code_shape: CodeShape) -> str:
+    """The row's text with its code read as the document writes its codes: a misread glyph repaired (repaired_code), or the word OCR doubted
+    at the row's start put back when, read that way, it is the document's own code before a requirement's text."""
+    text = repaired_code(row.text, code_shape)
+    if row.doubtful_lead and not code_shape.opens(text):
+        with_lead = repaired_code(f"{row.doubtful_lead} {text}", code_shape)
+        if code_shape.opens(with_lead):
+            return with_lead
+    return text
+
+
+# What OCR mistakes in a code: in a sans-serif font a capital I and a lowercase l are one glyph, and an l can break into two narrow strokes
+# ("ii", "iI"). A run of one or two such glyphs is tried as "l", then as "i", only on a code that misses the document's own shape.
+_NARROW_GLYPHS = re.compile(r"[iIl|1]{1,2}")
+
+
+def repaired_code(text: str, code_shape: CodeShape) -> str:
+    """The row with its leading code read as the document writes its codes, when OCR misread a glyph of it ("bIt_3" -> "blt_3" in a
+    document of "abc_12" codes) or read a speck after it ("inp_8&"); the row as it is otherwise. A code that already has the document's shape is never changed (nothing on the
+    page says it is wrong), and a repair is kept only when it gives exactly that shape, so a requirement is never lost to a misread glyph."""
+    if code_shape.opens(text):
+        return text
+    token = leading_code_token(text)
+    if token is None:
+        return text
+    candidates = [token[:-1]] if not token[-1].isalnum() else []  # a speck OCR read after the code ("inp_8&")
+    head, sep, tail = token.partition("_") if "_" in token else (token, "", "")
+    for match in _NARROW_GLYPHS.finditer(head):
+        candidates += [head[: match.start()] + glyph + head[match.end() :] + sep + tail for glyph in ("l", "i")]
+    for candidate in candidates:
+        if candidate != token and code_shape.opens(text.replace(token, candidate, 1)):
+            return text.replace(token, candidate, 1)
+    return text
 
 
 def ocr_blocks(paragraphs: list[str], path: str, page: int) -> list[Block]:
@@ -158,7 +195,7 @@ def ocr_blocks(paragraphs: list[str], path: str, page: int) -> list[Block]:
     ]
     if any(_CONTENTS_TITLE.match(text.strip()) for text in paragraphs):
         return blocks
-    return promote_numbered_headings(blocks)
+    return promote_numbered_headings(blocks, scanned=True)
 
 
 def load_pdf_with_ocr_fallback(
