@@ -40,7 +40,7 @@ from typing import Literal
 from app.canonical.model import Block, BlockKind, CanonicalDoc, SourceRef, Table
 from app.distillation.description import assemble_description
 from app.distillation.title import extract_baseline_title
-from app.leveling.code_shape import CodeShape, learn_code_shape
+from app.leveling.code_shape import CodeShape, confirmed_shape, learn_code_shape
 from app.leveling.numbering import numbering_depth, parse_numbering
 from app.workitem.model import (
     IntegrityWarning,
@@ -149,7 +149,7 @@ def learn_grammar(doc: CanonicalDoc, rulebook: object | None = None) -> Document
     source: Literal["code", "model"] = "code"
     examples = tuple(getattr(document, "requirement_codes", ()) or ())
     if examples:
-        code = CodeShape.from_examples(examples)
+        code = confirmed_shape(examples, _paragraphs(doc))
         source = "model" if code is not None else "code"
     if code is None:
         code = learn_code_shape(_paragraphs(doc))
@@ -562,7 +562,7 @@ def build_grammar_tree(doc: CanonicalDoc, grammar: DocumentGrammar, doc_title: s
 def document_code_shape(doc: CanonicalDoc, rulebook: object | None = None) -> CodeShape | None:
     """The document's requirement-code shape: the one the pre-study confirmed, else the one code learns from the paragraphs."""
     examples = tuple(getattr(getattr(rulebook, "document", None), "requirement_codes", ()) or ())
-    return (CodeShape.from_examples(examples) if examples else None) or learn_code_shape(_paragraphs(doc))
+    return (confirmed_shape(examples, _paragraphs(doc)) if examples else None) or learn_code_shape(_paragraphs(doc))
 
 
 def requirement_coverage(doc: CanonicalDoc, nodes: list[WorkItemNode], rulebook: object | None = None) -> IntegrityWarning | None:

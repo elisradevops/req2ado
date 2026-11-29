@@ -32,6 +32,7 @@ from app.config import settings
 from app.job_cancel import JobCancelled, submit_in_context
 from app.leveling.code_shape import (
     CodeShape,
+    confirmed_shape,
     leading_code_token,
     learn_code_shape,
     shape_candidates,
@@ -934,7 +935,7 @@ def validate_grammar(raw: dict, headings: list[dict], doc: CanonicalDoc | None) 
     shape: CodeShape | None = None
     if isinstance(codes, list) and codes and all(isinstance(c, str) for c in codes):
         named = sorted({c.strip() for c in codes if c.strip()})[:12]
-        shape = CodeShape.from_examples(named) if all(c in opening for c in named) else None
+        shape = confirmed_shape(named, paragraphs) if all(c in opening for c in named) else None
         if shape is not None and sum(1 for t in paragraphs if shape.opens(t)) >= MIN_CONFIRMED_UNITS:
             result["requirement_codes"] = tuple(named)
         else:

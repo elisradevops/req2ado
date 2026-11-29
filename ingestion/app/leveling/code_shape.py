@@ -134,6 +134,18 @@ def shape_candidates(texts: Iterable[str]) -> list[tuple[str, list[str]]]:
     return [(shape, by_shape[shape]) for shape, _count in sorted(ranked, key=lambda kv: (-kv[1], kv[0]))]
 
 
+def confirmed_shape(examples: Iterable[str], texts: Iterable[str]) -> CodeShape | None:
+    """The shape the pre-study confirmed with a few example codes, its widths taken from every code of that shape that opens a paragraph of
+    the document (`texts`, in order). The examples are a sample: induced from them alone, a code with a shorter or longer prefix or more
+    digits ("pw_3" beside "aud_1", "btn_104" beside "btn_7") opened no requirement and its text joined the requirement before it."""
+    examples = list(examples)
+    base = CodeShape.from_examples(examples)
+    if base is None:
+        return None
+    own = [token for shape, tokens in shape_candidates(texts) if shape == base.shape for token in tokens]
+    return CodeShape.from_examples([*examples, *own]) or base
+
+
 def learn_code_shape(texts: Iterable[str]) -> CodeShape | None:
     """The document's requirement-code shape, from the texts of its paragraphs in order; None when no shape clearly dominates."""
     ranked = shape_candidates(texts)
