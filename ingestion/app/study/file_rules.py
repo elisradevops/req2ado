@@ -43,6 +43,10 @@ _CUSTOMER_ID_HEADERS = {
     "external id",
 }
 _DESCRIPTION_HEADERS = {"description", "desc", "details", "תיאור"}
+# Fields an Azure DevOps export states for each item, read by their heading: its tags (written to System.Tags, owner decision 7) and its
+# Requirement Type (it wins over the model's, decision 8).
+_TAGS_HEADERS = {"tags", "tag", "system.tags"}
+_REQUIREMENT_TYPE_HEADERS = {"requirement type", "requirementtype", "microsoft.vsts.cmmi.requirementtype"}
 _LONG_TEXT_HEADER = re.compile(
     r"description|acceptance|rationale|notes?|criteria|assessment|explanation|comments?|details",
     re.IGNORECASE,
@@ -91,6 +95,9 @@ class TableRule:
     type_map: dict[str, str | None] | None = None
     level_types: dict[int, str] | None = None
     origin: str = "stated"
+    # The export's own Tags and Requirement Type columns, read by their heading (rule_from_spec); None when the table has none.
+    tags_col: int | None = None
+    requirement_type_col: int | None = None
     rows: list[RowPlan] = field(default_factory=list)
     blank_rows: int = 0
     violations: list[str] = field(default_factory=list)
@@ -241,6 +248,10 @@ def rule_from_spec(table: Table, spec: RuleSpec) -> TableRule | None:
     # Whoever chose the columns (the header detector, the model or the user), a column named as the description is the description alone.
     named = [c for c in spec.description_cols if _norm(labels[c]) in _DESCRIPTION_HEADERS]
     description_cols = named[:1] or list(spec.description_cols)
+    # Tags and Requirement Type are fields of their own, never description text, whoever chose the columns.
+    tags_col = next((c for c, label in enumerate(labels) if _norm(label) in _TAGS_HEADERS), None)
+    requirement_type_col = next((c for c, label in enumerate(labels) if _norm(label) in _REQUIREMENT_TYPE_HEADERS), None)
+    description_cols = [c for c in description_cols if c not in (tags_col, requirement_type_col)]
     rule = TableRule(
         table_id=table.id,
         labels=labels,
@@ -252,6 +263,8 @@ def rule_from_spec(table: Table, spec: RuleSpec) -> TableRule | None:
         parent_col=spec.parent_col,
         customer_id_col=spec.customer_id_col,
         description_cols=description_cols,
+        tags_col=tags_col,
+        requirement_type_col=requirement_type_col,
         nesting=spec.nesting,
         level_col=spec.level_col,
         type_map=spec.type_map,

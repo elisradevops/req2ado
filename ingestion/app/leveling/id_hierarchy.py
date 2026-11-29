@@ -285,6 +285,14 @@ class HierarchyRow(NamedTuple):
     # field may be populated from id_text at all -- never from a cosmetic
     # counter, matching this codebase's "never fabricate" rule.
     id_text_is_authored: bool = False
+    # A sheet's own code for the requirement, from its ID column (sheet_study.py): the Customer ID as the file states it, never a code
+    # found in the row's text (its trace names other codes). None for every other source.
+    stated_customer_id: str | None = None
+    # The label is the requirement's own text, word for word: its review marks (TBD, Should, ...) are read from it, as for documents.
+    verbatim_statement: bool = False
+    # The label is only the item's name (a sheet's section): its title, with no text of its own, so its description stays empty (owner
+    # decision 3: never a copy of the title).
+    label_is_title: bool = False
 
 
 def is_letter_segment(segment: int) -> bool:

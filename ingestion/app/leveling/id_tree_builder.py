@@ -31,7 +31,7 @@ from app.distillation.description import assemble_description
 from app.distillation.title import extract_baseline_title
 from app.leveling.bounded_chunks import run_chunks_bounded
 from app.leveling.customer_id import extract_customer_requirement_code
-from app.leveling.document_grammar import invents_obligation
+from app.leveling.document_grammar import derived_marks, invents_obligation
 
 # Previously a second, independent copy of llm_leveling.py's own
 # _significant_words/_grounding_score with an ASCII-only word pattern --
@@ -1219,6 +1219,7 @@ def build_hierarchy_subtree(
     # default) is the byte-identical previous behavior.
     chunk_concurrency: int = 1,
     user_id: str | None = None,
+    mode: WorkItemMode = WorkItemMode.SURVEY,
 ) -> tuple[list[WorkItemNode], list[IntegrityWarning]]:
     """Constructs real WorkItemNodes from an already-hierarchy-resolved
     `rows` list (see `id_hierarchy.HierarchyRow`'s own docstring -- every
@@ -1298,6 +1299,9 @@ def build_hierarchy_subtree(
         local_id = f"{node_id_prefix}{row.id_text.replace('.', '_')}"
         description = row.label
         title = extract_baseline_title(description)
+        if row.label_is_title:
+            # A sheet's section: the label is its name only, and it has no text of its own (owner decision 3: never the title repeated).
+            description = ""
         identity_hash = (
             _hash_identity_for_row(description, row.source_ref, row.id_text)
             if row.id_disambiguator_needed
@@ -1331,7 +1335,7 @@ def build_hierarchy_subtree(
         # otherwise None, flagged by main.py's /level exit enforcement
         # pass, never invented.
         customer_id = (
-            (extract_customer_requirement_code(row.label) or row.id_text)
+            (row.stated_customer_id or extract_customer_requirement_code(row.label) or row.id_text)
             if node_type_enum == WorkItemType.REQUIREMENT and row.id_text_is_authored
             else None
         )
@@ -1347,9 +1351,14 @@ def build_hierarchy_subtree(
             fidelity_hash=_hash_description(description),
             identity_hash=identity_hash,
             tags=[],
-            mode=WorkItemMode.SURVEY,
+            mode=mode,
             grounding_score=_grounding_score(description, description),
             needs_synthesis=row.needs_synthesis,
+            derived_marks=derived_marks(description.split("\n\n", 1)[0])
+            if row.verbatim_statement and node_type_enum == WorkItemType.REQUIREMENT
+            else [],
+            # The file's own text, word for word (a sheet row): no model pass rewrites it, and the short-title pass names it.
+            verbatim=row.verbatim_statement and node_type_enum == WorkItemType.REQUIREMENT,
         )
         nodes.append(node)
         node_index_by_row[i] = local_id

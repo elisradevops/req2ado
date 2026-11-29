@@ -12,6 +12,7 @@ from collections import Counter
 from app.canonical.markup import html_to_markdown
 from app.canonical.model import CanonicalDoc, Table, plain_text_rows
 from app.distillation.title import shortened_title
+from app.leveling.document_grammar import derived_marks
 from app.study.file_rules import TableRule, clip_detail
 from app.workitem.model import (
     IntegrityWarning,
@@ -57,7 +58,8 @@ def _description(rule: TableRule, row: list[str], title: str) -> str:
             "details",
         }
         parts.append(value if primary else f"**{_label(rule.labels[col])}:**\n\n{value}")
-    return "\n\n".join(parts) or title
+    # No text of the item's own leaves the description empty, never a copy of the title (owner decision 3).
+    return "\n\n".join(parts)
 
 
 def build_table_nodes(
@@ -117,6 +119,13 @@ def build_table_nodes(
             tags=[],
             mode=WorkItemMode.BASELINE,
             child_type=_CHILD_TYPE[node_type],
+            # What the file states for the item: its tags (decision 7, written to System.Tags) and its Requirement Type (decision 8).
+            file_tags=_tags(row[rule.tags_col]) if rule.tags_col is not None else [],
+            requirement_type=(row[rule.requirement_type_col].strip() or None)
+            if rule.requirement_type_col is not None and node_type == WorkItemType.REQUIREMENT
+            else None,
+            # Review marks (TBD, Should, Will, No obligation) read from a requirement's own text, as for documents: never written.
+            derived_marks=derived_marks(description.split("\n\n", 1)[0]) if node_type == WorkItemType.REQUIREMENT else [],
             type_stated=True,
             # Rows of types req2ado does not import (Test Cases) directly under it: content the file states for it (tree_rules, R2).
             unimported_children=sum(1 for p in rule.rows if p.parent == position and (p.skipped or "").startswith("type:")),
@@ -211,7 +220,7 @@ def _warnings(table: Table, rule: TableRule, id_of: dict[int, str]) -> list[Inte
 def _unread_columns(table: Table, rule: TableRule) -> list[str]:
     """The labels of the columns the rule gives no role that hold a value in at least one imported row, in column order. A column that is
     empty on every imported row (an export's blank ID or Parent, a Test Case's steps) carries nothing into the items, so it is not named."""
-    read = {rule.type_col, rule.level_col, rule.title_col, rule.id_col, rule.parent_col, rule.customer_id_col}
+    read = {rule.type_col, rule.level_col, rule.title_col, rule.id_col, rule.parent_col, rule.customer_id_col, rule.tags_col, rule.requirement_type_col}
     read |= set(rule.level_cols) | set(rule.description_cols)
     grid = plain_text_rows(table)
     rows = [grid[plan.row] for plan in rule.kept if plan.row < len(grid)]
@@ -220,6 +229,11 @@ def _unread_columns(table: Table, rule: TableRule) -> list[str]:
         for col, label in enumerate(rule.labels)
         if label and col not in read and any(col < len(row) and row[col].strip() for row in rows)
     ]
+
+
+def _tags(cell: str) -> list[str]:
+    """An Azure DevOps Tags cell ("Safety; Certification") as its tags, in order, each once."""
+    return list(dict.fromkeys(tag.strip() for tag in cell.replace(",", ";").split(";") if tag.strip()))
 
 
 def type_counts(nodes: list[WorkItemNode]) -> Counter:
