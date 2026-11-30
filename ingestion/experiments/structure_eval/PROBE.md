@@ -1,45 +1,54 @@
-# Structure experiment: production probe (for the authorised operator)
+# Structure engine: production probe (for the authorised operator)
 
-What it does: reads 6 synthetic documents from `data/` (no real content) and asks the production model, through the normal
-ingestion → orchestrator → gateway route, for their structure in two ways. It scores each answer against the expected structure
-and prints **metrics only**: numbers, error class names and HTTP status codes. It never prints document text.
-- **B:** a label per unit.
-- **C:** sections and requirements with references.
+What it does: reads 7 synthetic documents from `data/` (no real content) and asks a production model for their structure through the
+new engine (`app.structure.engine`, isolated and inactive), over the normal ingestion → orchestrator → gateway route. It scores
+each run against the expected structure and prints **metrics only**: numbers, failure classes, HTTP status codes, and the
+identifiers of missed or extra synthetic requirements. It never prints document text.
+- **C** is the new engine.
 - **A** is the engine in the image with no model and no rulebook: a no-model baseline.
 
-The route was checked end to end locally on 2026-11-30, with a small local model and plumbing only.
-
 ## Models
-Run once per family, using the exact model ids from your model list:
-- **Claude Opus family:** for example `claude-opus-…`.
-- **GPT-5 reasoning family:** for example `OpenAI/gpt-5.…`.
+1. List the models your connection shows in the app's model dropdown. Report the ids; this is the qualification scope.
+2. Run the commands below once per model. At least run them for the Claude Opus family and the GPT-5 reasoning family. Then run
+   them for any other model users can select that the owner wants qualified.
 
-## Steps
-1. Copy the `experiments` folder into a running ingestion pod at `/app/experiments` (your usual copy command).
-2. In the pod, from `/app`, run both commands for each model.
+## Commands (in an ingestion pod, from /app)
+`<user id>` is your app user id: the **bare** id, without any `user:` prefix. Your model connection is used. The id is sent as a
+header only and is never printed.
 
-   `<user id>` is your app user id: the **bare** id, without any `user:` prefix. Your model connection is used. The id is sent as a
-   header only and is never printed.
+    # 1. scored runs: 6 independent documents + the TV twin (reported separately), 3 fresh runs each
+    python -m experiments.structure_eval.run --docs experiments/structure_eval/data --twin \
+        --client orchestrator --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_reader.json
 
-       # scored runs: 5 independent documents + the TV twin (reported separately), 3 fresh runs each
-       python -m experiments.structure_eval.run --docs experiments/structure_eval/data --twin \
-           --client orchestrator --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_reader.json
+    # 2. diagnostic: the 6 documents written directly from their content model, bypassing the file reader
+    python -m experiments.structure_eval.run --docs experiments/structure_eval/data --clean --candidates C \
+        --client orchestrator --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_clean.json
 
-       # diagnostic: the same 5 documents written directly from their content model, bypassing the file reader
-       python -m experiments.structure_eval.run --docs experiments/structure_eval/data --clean --candidates B,C \
-           --client orchestrator --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_clean.json
+    # 3. multi-window reading and cross-window hierarchy: the TV twin (121 requirements) and the larger document (400 requirements,
+    #    240 of them nested under another requirement), each read in several windows
+    python -m experiments.structure_eval.run --docs experiments/structure_eval/data --twin --large \
+        --only tv_twin,d7_large_nested --candidates C --client orchestrator --model <model id> --user-id <user id> \
+        --runs 1 --window-chars 12000 --out /tmp/structure_<short>_windows.json
 
-3. Send back the four JSON files, or the printed lines. They contain document names, numbers, failure classes (`transport`,
-   `schema:…`) and status codes only.
-4. Delete `/app/experiments` and `/tmp/structure_*.json` from the pod.
+Send back the three JSON files per model, or the printed lines. Then delete `/tmp/structure_*.json` from the pod. The experiment
+itself is part of the image.
 
 ## Size and time per model
-- **Calls:** the scored run makes 36 calls (6 documents × B and C × 3 runs); the diagnostic makes 30 calls (5 × 2 × 3).
+- **Calls:**
+  - command 1: 21 (7 documents × 3 runs);
+  - command 2: 18 (6 × 3);
+  - command 3: 3 windows (twin) + 6 windows (larger document).
+
+  An invalid answer is asked once more, so a window can take 2 calls.
 - **Tokens:**
-  - small documents: about 500 input and up to about 1k output each;
-  - TV twin: about 10k input, with up to about 12k output for B and about 5k for C.
+  - small documents: about 0.5–1.6k input and up to about 1k output each;
+  - the TV twin in one window: about 11–16k input and 8–12k output;
+  - the larger document: about 46k characters (601 units), read in 6 windows of up to 12k characters.
+- **Time:** about 10–15 minutes per model, longer on a model with an 8k output-tokens-per-minute quota.
 
-  Roughly 70k output tokens per model in total.
-- **Time:** on a model with an 8k output-tokens-per-minute quota, expect 429 back-offs and about 15–20 minutes.
-
-If a call fails, its run shows `"failed": "<class>", "status": <code>`. Report it as it is. Do not retry with other settings.
+## Reading the output
+- A failed run shows `"failed": "transport"` with an HTTP status, or `"failed": "schema:<problems>"` when the model's answer stayed
+  invalid after one more ask.
+- **Report every failure as it is. Do not retry with other settings.**
+- `missed` and `extra` list the identifiers of synthetic requirements, or unit numbers.
+- `vs_first_run` counts what changed between fresh runs: requirement set, sections, parents, statement bounds, trace.

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "experiments" / "structure_eval" / "data"
 
 
-def _run(*args: str) -> list[dict]:
+def _run(*args: str) -> dict[str, dict]:
     out = subprocess.run(
         [sys.executable, "-m", "experiments.structure_eval.run", "--docs", str(DATA), *args],
         cwd=ROOT,
@@ -22,37 +22,49 @@ def _run(*args: str) -> list[dict]:
         text=True,
         check=True,
     ).stdout
-    return [json.loads(line.split(" ", 1)[1]) for line in out.splitlines() if " {" in line]
+    return {
+        line.split(" ", 1)[0]: json.loads(line.split(" ", 1)[1])
+        for line in out.splitlines()
+        if " {" in line
+    }
 
 
 @pytest.fixture(scope="module")
-def oracle_lines() -> list[dict]:
+def oracle_lines() -> dict[str, dict]:
     return _run("--twin", "--client", "oracle")
 
 
-def test_the_oracle_answers_score_perfectly_for_b_and_c(oracle_lines: list[dict]) -> None:
-    """Answers derived from the truth must score 1.0: the representations can express every expected structure, and the
-    assembly and scoring code agree with the truth."""
-    assert len(oracle_lines) == 6
-    for entry in oracle_lines:
-        for cand in ("B", "C"):
-            run = entry[cand]["runs"][0]
-            assert (run["recall"], run["precision"], run["parent_accuracy"]) == (1.0, 1.0, 1.0)
-            assert run["unaccounted_units"] == 0 and entry[cand]["failed_calls"] == 0
+def test_the_oracle_answers_score_perfectly(oracle_lines: dict[str, dict]) -> None:
+    """Answers derived from the truth, read by the engine, must score 1.0 on every document: the engine can express every expected
+    structure, and the scoring agrees with the truth, including statements inside table cells (d3) and notes in a statement's own
+    paragraph (d5)."""
+    assert len(oracle_lines) == 7
+    for name, entry in oracle_lines.items():
+        run = entry["C"]["runs"][0]
+        assert (run["recall"], run["precision"], run["parent_accuracy"], run["section_recall"]) == (
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        )
+        assert run["missed"] == [] and run["extra"] == [] and run["issues"] == []
+        assert run["statement_exact"] == 1.0
+        assert run["trace_attached"] in (None, 1.0)
+        assert entry["C"]["failed_calls"] == 0
 
 
 def test_the_clean_input_diagnostic_scores_perfectly() -> None:
-    for entry in _run("--clean", "--client", "oracle", "--candidates", "B,C"):
-        for cand in ("B", "C"):
-            assert entry[cand]["runs"][0]["recall"] == 1.0
+    for entry in _run("--clean", "--client", "oracle", "--candidates", "C").values():
+        run = entry["C"]["runs"][0]
+        assert (run["recall"], run["precision"], run["parent_accuracy"]) == (1.0, 1.0, 1.0)
 
 
-def test_the_no_model_baseline_runs_and_is_labelled(oracle_lines: list[dict]) -> None:
-    assert all("A_no_model_baseline" in entry for entry in oracle_lines)
+def test_the_no_model_baseline_runs_and_is_labelled(oracle_lines: dict[str, dict]) -> None:
+    assert all("A_no_model_baseline" in entry for entry in oracle_lines.values())
 
 
-def test_the_output_carries_no_document_text(oracle_lines: list[dict]) -> None:
-    from experiments.structure_eval.harness import units_of
+def test_the_output_carries_no_document_text(oracle_lines: dict[str, dict]) -> None:
+    from app.structure.engine import units_of
     from experiments.structure_eval.run import load
 
     printed = json.dumps(oracle_lines, ensure_ascii=False)

@@ -1,0 +1,666 @@
+"""Candidate C: the model names the document's sections and requirements by reference to its units, code assembles one canonical
+source structure and checks it. Isolated and inactive (no route, no job step calls it).
+
+    units_of(doc)                     every parsed block and table row, verbatim, in reading order, with its source (block or table
+                                      row); a revision bar beside a PDF line is a signal, removed from the text only when the page's
+                                      layout shows it in the margin
+    read_structure(units, ask, ...)   windows -> one model answer per window (validated, asked once more if invalid) -> one structure
+    Structure.contract()              the canonical source structure as plain data, for the consumers (dedup, scoring, trace links)
+
+One prompt and one portable schema for every model; `ask` goes through the existing client and its capability handling. Nothing here
+falls back to another model or to the old engine.
+
+Source spans are character ranges inside a unit, so a statement inside a table cell, a note in the statement's own paragraph,
+several requirements in one paragraph and a trace line next to a statement each have their own exact reference. Every non-blank
+character of every unit is assigned to exactly one place: a section title, a requirement's identifier, statement, note or trace, the
+context of a section (or of the document), or left out.
+
+Integrity policy (never delete, invent or re-parent silently):
+- an answer with an unknown parent, a reference outside its window, a start or end that is not in the unit's text, a code that is
+  not in the text, an attachment without its requirement, or a cut-off response is invalid: asked once more, then the reading stops
+  (StructureReadFailed). No structure, so nothing can be written.
+- a unit opening with one of the document's own code shapes that is not a requirement start is a finding that blocks write-back
+  until a person confirms it (`blocks_write`).
+- content no answer claims stays in place as context of its section: kept, shown, never dropped. Trace the model did not attach is
+  therefore context, not lost; the evaluation measures how much trace is attached.
+- unaccounted content is impossible by construction; the builder asserts it (a violation is a bug and raises).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+
+from app.canonical.model import BlockKind, CanonicalDoc, DocumentFormat
+
+# --- units --------------------------------------------------------------------------------------------------------------------------
+
+_MARKS = "|¦│‖"
+_LEADING_MARK = re.compile(rf"^\s*([{_MARKS}])\s+")
+
+
+@dataclass
+class Unit:
+    id: int
+    kind: str  # heading | title | paragraph | list_item | table_row
+    text: str  # verbatim; without a revision bar the page layout puts in the margin
+    level: int | None  # the heading level the file states, if any
+    page: int | None
+    source: str = ""  # "block:<id>" or "table:<id>:row:<n>"
+    mark: str | None = None  # a revision bar printed in the margin beside this unit
+    offset: int = 0  # characters of the source text before `text` (the removed bar and its spacing)
+
+
+def _margin_lines(path: str) -> dict[int, list[str]]:
+    """Per page, the text of each line that has a revision-bar glyph printed left of the page's text column (layout evidence, from
+    the PDF itself). A bar inside the text column, or any other pipe, is not a revision mark."""
+    import pdfplumber
+
+    out: dict[int, list[str]] = {}
+    try:
+        with pdfplumber.open(path) as pdf:
+            for number, page in enumerate(pdf.pages, start=1):
+                chars = page.chars
+                body = [c for c in chars if c["text"].strip() and c["text"] not in _MARKS]
+                if not body:
+                    continue
+                column = min(c["x0"] for c in body)
+                bars = [c for c in chars if c["text"] in _MARKS and c["x1"] < column - 4]
+                for bar in bars:
+                    same_row = sorted(
+                        (c for c in body if abs(c["top"] - bar["top"]) < 2 and c["x0"] > bar["x1"]),
+                        key=lambda c: c["x0"],
+                    )
+                    line = "".join(c["text"] for c in same_row)
+                    if line:
+                        out.setdefault(number, []).append(line)
+    except Exception:  # noqa: BLE001 -- no layout evidence: no bar is removed, the text stays as read
+        return {}
+    return out
+
+
+def units_of(doc: CanonicalDoc) -> list[Unit]:
+    """Every parsed block in the parser's reading order, each table's rows after the last block that comes before the table."""
+    kinds = {
+        BlockKind.HEADING: "heading",
+        BlockKind.TITLE: "title",
+        BlockKind.LIST_ITEM: "list_item",
+    }
+    blocks = [b for b in doc.blocks if b.kind != BlockKind.NOTE and b.text.strip()]
+    margin = _margin_lines(doc.document.path) if doc.document.format == DocumentFormat.PDF else {}
+    rows_after: dict[int, list[tuple[str, int | None, str]]] = {}
+    for t in doc.tables:
+        key = (t.source_ref.page or 0, t.source_ref.start_offset)
+        at = max(
+            (
+                i
+                for i, b in enumerate(blocks)
+                if (b.source_ref.page or 0, b.source_ref.start_offset) <= key
+            ),
+            default=-1,
+        )
+        for r, row in enumerate(t.cells):
+            cells = [c.text.strip() for c in row if c is not None]
+            if any(cells):
+                rows_after.setdefault(at, []).append(
+                    (" | ".join(cells), t.source_ref.page, f"table:{t.id}:row:{r}")
+                )
+    out: list[Unit] = []
+
+    def add(kind: str, text: str, level: int | None, page: int | None, source: str) -> None:
+        unit = Unit(len(out), kind, text, level, page, source)
+        found = _LEADING_MARK.match(text) if kind != "table_row" else None
+        if found:
+            rest = "".join(text[found.end() :].split())
+            if any(
+                rest.startswith("".join(line.split())[:20]) for line in margin.get(page or 0, [])
+            ):
+                unit.text, unit.mark, unit.offset = text[found.end() :], found.group(1), found.end()
+        out.append(unit)
+
+    for text, page, source in rows_after.get(-1, []):
+        add("table_row", text, None, page, source)
+    for i, b in enumerate(blocks):
+        add(
+            kinds.get(b.kind, "paragraph"),
+            b.text,
+            b.heading_level,
+            b.source_ref.page,
+            f"block:{b.id}",
+        )
+        for text, page, source in rows_after.get(i, []):
+            add("table_row", text, None, page, source)
+    return out
+
+
+# --- the model contract -------------------------------------------------------------------------------------------------------------
+
+# The instructions live in app/prompts/read_structure.v1.txt (prompt files are the only place prompts are written).
+PROMPT = "read_structure"
+
+
+def _system() -> str:
+    from app.prompts import load_prompt, resolve_version
+
+    return load_prompt(PROMPT, resolve_version(PROMPT))
+
+
+SYSTEM = _system()
+
+_SPAN = {"start": {"type": "string"}, "end": {"type": "string"}}
+SCHEMA = {
+    "name": "document_structure",
+    "schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["sections", "requirements", "attachments", "left_out"],
+        "properties": {
+            "sections": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["key", "title_unit", "parent"],
+                "properties": {"key": {"type": "string"}, "title_unit": {"type": "integer"}, "parent": {"type": ["string", "null"]}}}},
+            "requirements": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["key", "unit", "start", "code", "end_unit", "end", "parent"],
+                "properties": {"key": {"type": "string"}, "unit": {"type": "integer"}, **_SPAN, "code": {"type": ["string", "null"]},
+                               "end_unit": {"type": "integer"}, "parent": {"type": ["string", "null"]}}}},
+            "attachments": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["unit", "start", "end", "kind", "owner"],
+                "properties": {"unit": {"type": "integer"}, **_SPAN,
+                               "kind": {"type": "string", "enum": ["statement", "note", "trace"]}, "owner": {"type": "string"}}}},
+            "left_out": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["from_unit", "to_unit"],
+                "properties": {"from_unit": {"type": "integer"}, "to_unit": {"type": "integer"}}}},
+        },
+    },
+}  # fmt: skip
+
+PROMPT_VERSION = hashlib.sha256((SYSTEM + repr(SCHEMA)).encode()).hexdigest()[
+    :12
+]  # with the schema, for stored readings
+
+
+def window_text(
+    units: list[Unit],
+    open_sections: list[tuple[str, str]],
+    open_requirements: list[tuple[str, str]],
+) -> str:
+    head = ""
+    if open_sections:
+        head += "Open sections from earlier parts, outermost first (key | title):\n"
+        head += "\n".join(f"{k} | {t}" for k, t in open_sections) + "\n\n"
+    if open_requirements:
+        head += "Open requirements from earlier parts, outermost first (key | first words):\n"
+        head += "\n".join(f"{k} | {t}" for k, t in open_requirements) + "\n\n"
+    lines = (
+        f"[{u.id}] {u.kind}{f' level={u.level}' if u.level else ''}{' changed' if u.mark else ''}{f' p={u.page}' if u.page else ''}: {u.text}"
+        for u in units
+    )
+    return (head + "Units:\n" if head else "") + "\n".join(lines)
+
+
+# The caller's model call: (system, user text, schema) -> (answer, usage). See client_ask for the production one.
+Ask = Callable[[str, str, dict], tuple[dict, dict]]
+
+
+def client_ask(client, user_id: str | None, max_tokens: int = 16000) -> Ask:  # noqa: ANN001 -- an OrchestratorLlmClient
+    """One structured call through the existing orchestrator client (its model, capability table, negotiation and retries), unchanged."""
+    from app.prompts.assembly import DataBlock, build_call
+    from app.survey.orchestrator_llm_client import _parse_json_object, _strip_json_fence
+
+    def ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        call = build_call(
+            PROMPT, blocks=[DataBlock("source", user)]
+        )  # `system` is this same prompt file's text
+        response = client._post_chat(
+            call, client._params(schema=schema, max_tokens=max_tokens), user_id
+        )
+        response.raise_for_status()
+        body = response.json()
+        try:
+            answer = _parse_json_object(_strip_json_fence(body.get("content") or ""))
+        except ValueError:
+            answer = None
+        return (answer if isinstance(answer, dict) else {}), {
+            **(body.get("usage") or {}),
+            "finishReason": body.get("finishReason"),
+        }
+
+    return ask
+
+
+# --- locating the model's copies in the text ----------------------------------------------------------------------------------------
+
+
+def _words(text: str) -> re.Pattern | None:
+    words = text.split()
+    return re.compile(r"\s+".join(map(re.escape, words))) if words else None
+
+
+def find_start(text: str, start: str, after: int = 0) -> int:
+    """Where the model's copy of some first words begins in the unit, at or after `after`; whitespace may differ, nothing else."""
+    pattern = _words(start)
+    match = pattern.search(text, after) if pattern else None
+    return match.start() if match else -1
+
+
+def find_end(text: str, end: str, after: int = 0) -> int:
+    """Where the model's copy of some last words ends in the unit (the first such place at or after `after`); -1 if absent."""
+    pattern = _words(end)
+    match = pattern.search(text, after) if pattern else None
+    return match.end() if match else -1
+
+
+# --- windows, validation, reading ---------------------------------------------------------------------------------------------------
+
+
+class StructureReadFailed(Exception):
+    """The model could not produce a valid structure for a window, twice. Stops the reading; never replaced by another engine."""
+
+    def __init__(self, window: int, problems: list[str]) -> None:
+        super().__init__(f"window {window}: {', '.join(problems[:5])}")
+        self.window, self.problems = window, problems
+
+
+def windows(units: list[Unit], max_chars: int) -> list[list[Unit]]:
+    out: list[list[Unit]] = [[]]
+    size = 0
+    for u in units:
+        cost = len(u.text) + 30
+        if out[-1] and size + cost > max_chars:
+            out.append([])
+            size = 0
+        out[-1].append(u)
+        size += cost
+    return [w for w in out if w]
+
+
+def validate(
+    answer: dict, window: list[Unit], open_sections: set[str], open_requirements: set[str]
+) -> list[str]:
+    """The answer's problems (codes, no text); empty when it can be assembled."""
+    if not all(isinstance(answer.get(k), list) for k in SCHEMA["schema"]["required"]):
+        return ["missing_fields"]
+    problems: list[str] = []
+    ids = {u.id: u for u in window}
+    keys = [str(s.get("key")) for s in answer["sections"]] + [
+        str(r.get("key")) for r in answer["requirements"]
+    ]
+    if len(keys) != len(set(keys)):
+        problems.append("duplicate_key")
+    section_keys = {str(s.get("key")) for s in answer["sections"]} | open_sections
+    requirement_keys = {str(r.get("key")) for r in answer["requirements"]} | open_requirements
+    for s in answer["sections"]:
+        if s.get("title_unit") not in ids:
+            problems.append("section_unit_outside_window")
+        if s.get("parent") is not None and s.get("parent") not in section_keys:
+            problems.append("unknown_parent")
+    for r in answer["requirements"]:
+        unit, end_unit = ids.get(r.get("unit")), ids.get(r.get("end_unit"))
+        if unit is None or end_unit is None or end_unit.id < unit.id:
+            problems.append("requirement_unit_outside_window")
+            continue
+        begin = find_start(unit.text, str(r.get("start") or ""))
+        if begin < 0:
+            problems.append("start_not_found")
+        elif (
+            find_end(end_unit.text, str(r.get("end") or ""), begin if end_unit.id == unit.id else 0)
+            < 0
+        ):
+            problems.append("end_not_found")
+        if r.get("code") and str(r["code"]) not in unit.text:
+            problems.append("code_not_in_text")
+        if r.get("parent") is not None and r.get("parent") not in section_keys | requirement_keys:
+            problems.append("unknown_parent")
+    for a in answer["attachments"]:
+        unit = ids.get(a.get("unit"))
+        if unit is None or a.get("owner") not in requirement_keys:
+            problems.append("bad_attachment")
+            continue
+        begin = find_start(unit.text, str(a.get("start") or ""))
+        if begin < 0 or find_end(unit.text, str(a.get("end") or ""), begin) < 0:
+            problems.append("attachment_not_found")
+    return sorted(set(problems))
+
+
+@dataclass
+class Span:
+    unit: int
+    start: int  # character offsets in the unit's text; add Unit.offset for the source text
+    end: int
+
+
+@dataclass
+class Section:
+    key: str
+    title_unit: int
+    parent: str | None
+
+
+@dataclass
+class Requirement:
+    key: str
+    unit: int
+    code: str | None
+    parent: str | None
+    statement: str = ""
+    code_span: Span | None = None
+    statement_spans: list[Span] = field(default_factory=list)
+    notes: list[Span] = field(default_factory=list)
+    trace: list[Span] = field(default_factory=list)
+
+
+@dataclass
+class Finding:
+    code: str  # e.g. "coded_unit_not_a_requirement"
+    unit: int
+    blocks_write: bool  # write-back waits until a person has confirmed it
+
+
+@dataclass
+class Structure:
+    units: list[Unit]
+    sections: list[Section] = field(default_factory=list)
+    requirements: list[Requirement] = field(default_factory=list)
+    context: list[tuple[Span, str | None]] = field(
+        default_factory=list
+    )  # (span, the section it describes; None: the document)
+    left_out: list[Span] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    windows: int = 0
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def issues(self) -> list[str]:
+        return [f.code for f in self.findings]
+
+    def text(self, span: Span) -> str:
+        return self.units[span.unit].text[span.start : span.end]
+
+    def contract(self) -> dict:
+        """The canonical source structure as plain data (the contract the dedup, scoring and trace consumers read)."""
+        by_unit = {u.id: u for u in self.units}
+
+        def ref(span: Span) -> dict:
+            u = by_unit[span.unit]
+            return {"source": u.source, "page": u.page, "start": span.start + u.offset, "end": span.end + u.offset,
+                    "text": self.text(span)}  # fmt: skip
+
+        section_title = {s.key: by_unit[s.title_unit].text for s in self.sections}
+        parent_of = {s.key: s.parent for s in self.sections} | {
+            r.key: r.parent for r in self.requirements
+        }
+        requirement_keys = {r.key for r in self.requirements}
+
+        def section_path(key: str | None) -> list[str]:
+            path: list[str] = []
+            while key is not None:
+                if key in section_title:
+                    path.insert(0, section_title[key])
+                key = parent_of.get(key)
+            return path
+
+        return {
+            "sections": [{"key": s.key, "title": section_title[s.key], "parent": s.parent,
+                          "title_ref": ref(Span(s.title_unit, 0, len(by_unit[s.title_unit].text)))} for s in self.sections],
+            "requirements": [
+                {
+                    "key": r.key, "customer_id": r.code, "customer_id_ref": ref(r.code_span) if r.code_span else None,
+                    "statement": r.statement, "statement_refs": [ref(s) for s in r.statement_spans],
+                    "notes": [ref(s) for s in r.notes], "trace": [ref(s) for s in r.trace],
+                    "parent": r.parent,
+                    "parent_kind": "requirement" if r.parent in requirement_keys else ("section" if r.parent else None),
+                    "section_path": section_path(r.parent),
+                }
+                for r in self.requirements
+            ],
+            "context": [{"section": key, **ref(span)} for span, key in self.context],
+            "left_out": [ref(s) for s in self.left_out],
+            "findings": [asdict(f) for f in self.findings],
+        }  # fmt: skip
+
+
+def _open_chains(
+    merged: dict, by_id: dict[int, Unit]
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The active hierarchy after the windows read so far: the last section and its ancestors, and the last requirement and its
+    requirement ancestors (outermost first). Bounded by the document's depth, never the whole document."""
+    parents = {s["key"]: s.get("parent") for s in merged["sections"]} | {
+        r["key"]: r.get("parent") for r in merged["requirements"]
+    }
+    titles = {s["key"]: by_id[s["title_unit"]].text for s in merged["sections"]}
+    firsts = {}
+    for r in merged["requirements"]:
+        text = by_id[r["unit"]].text
+        firsts[r["key"]] = " ".join(text[max(find_start(text, r["start"]), 0) :].split()[:8])
+    sections: list[tuple[str, str]] = []
+    key = merged["sections"][-1]["key"] if merged["sections"] else None
+    while key in titles:
+        sections.insert(0, (key, titles[key]))
+        key = parents.get(key)
+    requirements: list[tuple[str, str]] = []
+    key = merged["requirements"][-1]["key"] if merged["requirements"] else None
+    while key in firsts:
+        requirements.insert(0, (key, firsts[key]))
+        key = parents.get(key)
+    return sections, requirements
+
+
+def read_structure(units: list[Unit], ask: Ask, max_chars: int = 40000) -> Structure:
+    """Reads the structure window by window; each window gets the active hierarchy (open sections and requirements) as parents."""
+    merged: dict[str, list] = {
+        "sections": [],
+        "requirements": [],
+        "attachments": [],
+        "left_out": [],
+    }
+    by_id = {u.id: u for u in units}
+    parts = windows(units, max_chars)
+    calls = tokens_in = tokens_out = 0
+    for w, part in enumerate(parts):
+        open_sections, open_requirements = _open_chains(merged, by_id)
+        known_sections, known_requirements = (
+            {k for k, _ in open_sections},
+            {k for k, _ in open_requirements},
+        )
+        problems: list[str] = []
+        for _attempt in range(2):  # asked once more when invalid; never another model
+            answer, usage = ask(SYSTEM, window_text(part, open_sections, open_requirements), SCHEMA)
+            calls += 1
+            tokens_in += int(usage.get("promptTokens") or 0)
+            tokens_out += int(usage.get("completionTokens") or 0)
+            problems = (["cut_off"] if usage.get("finishReason") == "length" else []) + validate(
+                answer, part, known_sections, known_requirements
+            )
+            if not problems:
+                break
+        if problems:
+            raise StructureReadFailed(w, problems)
+        carried = known_sections | known_requirements
+
+        def scoped(
+            key: str | None, prefix: str = f"w{w}.", carried: set[str] = carried
+        ) -> str | None:
+            return None if key is None else (key if key in carried else prefix + str(key))
+
+        merged["sections"] += [
+            {**s, "key": scoped(s["key"]), "parent": scoped(s.get("parent"))}
+            for s in answer["sections"]
+        ]
+        merged["requirements"] += [
+            {**r, "key": scoped(r["key"]), "parent": scoped(r.get("parent"))}
+            for r in answer["requirements"]
+        ]
+        merged["attachments"] += [{**a, "owner": scoped(a["owner"])} for a in answer["attachments"]]
+        merged["left_out"] += answer["left_out"]
+    structure = assemble(units, merged)
+    structure.windows, structure.calls, structure.input_tokens, structure.output_tokens = (
+        len(parts),
+        calls,
+        tokens_in,
+        tokens_out,
+    )
+    return structure
+
+
+# --- the one builder ----------------------------------------------------------------------------------------------------------------
+
+
+def assemble(units: list[Unit], answer: dict) -> Structure:
+    """Deterministic. Markers (a section title, a requirement's identifier, its statement start and end, an attachment's start and end)
+    cut the units' text into segments; each segment belongs to the state the last marker opened: section title, identifier, statement,
+    note or trace of a requirement, or context of the current section. Left-out units are left out whole."""
+    s = Structure(units)
+    by_id = {u.id: u for u in units}
+    left = {
+        i
+        for r in answer["left_out"]
+        for i in range(int(r["from_unit"]), int(r["to_unit"]) + 1)
+        if i in by_id
+    }
+    reqs: dict[str, Requirement] = {}
+    markers: list[
+        tuple[int, int, int, tuple]
+    ] = []  # (unit, offset, order at one place: closing first, then opening, state)
+    for sec in answer["sections"]:
+        s.sections.append(Section(sec["key"], sec["title_unit"], sec.get("parent")))
+        markers.append((sec["title_unit"], 0, 1, ("title", sec["key"])))
+        markers.append(
+            (sec["title_unit"], len(by_id[sec["title_unit"]].text), 0, ("context", sec["key"]))
+        )
+    for r in answer["requirements"]:
+        unit, end_unit = by_id[r["unit"]], by_id[r["end_unit"]]
+        begin = find_start(unit.text, r["start"])
+        end = find_end(end_unit.text, r["end"], begin if end_unit.id == unit.id else 0)
+        req = Requirement(r["key"], unit.id, r.get("code") or None, r.get("parent"))
+        reqs[req.key] = req
+        s.requirements.append(req)
+        code_at = unit.text.rfind(req.code, 0, begin + len(req.code)) if req.code else -1
+        if (
+            0 <= code_at < begin
+        ):  # the identifier printed before the statement (another cell, a label)
+            markers.append((unit.id, code_at, 1, ("identifier", req.key)))
+        if req.code and code_at >= 0:
+            req.code_span = Span(unit.id, code_at, code_at + len(req.code))
+        markers.append((unit.id, begin, 1, ("statement", req.key)))
+        markers.append((end_unit.id, end, 0, ("after", req.key)))
+    for a in answer["attachments"]:
+        unit = by_id[a["unit"]]
+        begin = find_start(unit.text, a["start"])
+        end = find_end(unit.text, a["end"], begin)
+        markers.append((unit.id, begin, 2, (a["kind"], a["owner"])))
+        markers.append((unit.id, end, 0, ("after", a["owner"])))
+    markers.sort(key=lambda m: (m[0], m[1], m[2]))
+    current_section: str | None = None
+    state: tuple = ("context", None)
+    k = 0
+    for u in units:
+        if u.id in left:
+            if u.text.strip():
+                s.left_out.append(Span(u.id, 0, len(u.text)))
+            while k < len(markers) and markers[k][0] == u.id:
+                k += 1  # a left-out unit carries no structure
+            continue
+        pos = 0
+        while True:
+            nxt = markers[k] if k < len(markers) and markers[k][0] == u.id else None
+            cut = nxt[1] if nxt else len(u.text)
+            _place(s, reqs, state, Span(u.id, pos, cut), current_section)
+            if nxt is None:
+                break
+            pos, k = cut, k + 1
+            kind, key = nxt[3]
+            if kind == "title":
+                current_section = key
+                state = ("title", key)
+            elif kind == "context":
+                state = ("context", key)
+            elif kind == "after":
+                state = ("context", current_section)
+            else:
+                state = (kind, key)
+    for req in s.requirements:
+        req.statement = " ".join(t for span in req.statement_spans if (t := s.text(span).strip()))
+    _assert_accounted(s)
+    _check(s)
+    return s
+
+
+def _place(
+    s: Structure,
+    reqs: dict[str, Requirement],
+    state: tuple,
+    span: Span,
+    current_section: str | None,
+) -> None:
+    if span.end <= span.start or not s.text(span).strip():
+        return
+    kind, key = state
+    req = reqs.get(key) if key is not None else None
+    if kind in ("title", "identifier"):
+        return  # a section's title unit (the section is its reference); an identifier (the requirement's code_span)
+    if kind == "statement" and req:
+        req.statement_spans.append(span)
+    elif kind == "note" and req:
+        req.notes.append(span)
+    elif kind == "trace" and req:
+        req.trace.append(span)
+    else:
+        s.context.append((span, key if kind == "context" else current_section))
+
+
+def _assert_accounted(s: Structure) -> None:
+    """Every non-blank character of every unit is in exactly one place (a bug if not)."""
+    claims: dict[int, list[tuple[int, int]]] = {}
+    for sec in {sec.title_unit for sec in s.sections}:
+        claims.setdefault(sec, []).append((0, len(s.units[sec].text)))
+    for r in s.requirements:
+        if r.code_span:
+            first = min(
+                (sp.start for sp in r.statement_spans if sp.unit == r.code_span.unit),
+                default=r.code_span.end,
+            )
+            if r.code_span.start < first:
+                claims.setdefault(r.code_span.unit, []).append((r.code_span.start, first))
+    for sp in [
+        *(x for r in s.requirements for x in (*r.statement_spans, *r.notes, *r.trace)),
+        *(x for x, _ in s.context),
+        *s.left_out,
+    ]:
+        claims.setdefault(sp.unit, []).append((sp.start, sp.end))
+    for u in s.units:
+        count = [0] * len(u.text)
+        for a, b in claims.get(u.id, []):
+            for i in range(a, b):
+                count[i] += 1
+        bad = [i for i, ch in enumerate(u.text) if ch.strip() and count[i] != 1]
+        if bad:
+            raise AssertionError(f"unit {u.id}: {len(bad)} characters not placed exactly once")
+
+
+def _check(s: Structure) -> None:
+    """Every unit that opens with one of the document's own code shapes (learned from the codes the model returned, one shape per
+    code family: "men_3" and "men_3.a" are two) and that holds no requirement start is a finding that blocks write-back."""
+    from app.leveling.code_shape import CodeShape, token_shape
+
+    families: dict[str, list[str]] = {}
+    for r in s.requirements:
+        if r.code:
+            families.setdefault(token_shape(r.code), []).append(r.code)
+    shapes = [
+        shape
+        for codes in families.values()
+        if (shape := CodeShape.from_examples(codes)) is not None
+    ]
+    starts = {r.unit for r in s.requirements}
+    left = {sp.unit for sp in s.left_out}
+    for u in s.units:
+        if (
+            u.id not in starts
+            and u.id not in left
+            and any(shape.leading(u.text) for shape in shapes)
+        ):
+            s.findings.append(Finding("coded_unit_not_a_requirement", u.id, True))
