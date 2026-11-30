@@ -339,6 +339,10 @@ interface LeveledSourceRef {
   // ingestion's WorkItemNode.source_ref.section_path docstring. Optional
   // for the same backward-compat reason as page_end above.
   section_path?: string[];
+  // The item's own first and last block (ingestion's SourceRef.block_id / last_block_id): the review's source panel shows exactly them.
+  // Optional: an older ingestion response has neither.
+  block_id?: string | null;
+  last_block_id?: string | null;
 }
 
 interface LeveledNode {
@@ -1153,6 +1157,8 @@ export async function runPipelineJob(
               pageEnd: node.source_ref.page_end ?? null,
               pageProvenance: node.source_ref.page_provenance ?? null,
               sectionPath: node.source_ref.section_path ?? [],
+              blockId: node.source_ref.block_id ?? null,
+              lastBlockId: node.source_ref.last_block_id ?? null,
             }
           : null,
         tags: node.tags ?? [],

@@ -1188,7 +1188,8 @@ def test_a_deadline_stop_logs_its_statistics_and_the_engines_own_clock(caplog) -
         handle.close()
     assert outcome.stopped_by == "deadline"
     assert _stats_lines(caplog) == [
-        _stats(reason="deadline", total=4, studied=1, budget=True, seconds=101.0, workers=2)
+        # Windows 1 and 2 were under way when the deadline passed: sent, never read, so they count as failed (production probe, 2026-11-30).
+        _stats(reason="deadline", total=4, studied=1, failed=2, budget=True, seconds=101.0, workers=2)
     ]
 
 
@@ -1202,7 +1203,7 @@ def test_a_cached_resume_logs_its_cached_windows(caplog) -> None:
     assert _stats_lines(caplog) == [_stats(reason="completed", total=4, studied=4, cached=4)]
 
 
-def test_a_cancelled_run_logs_the_same_line_with_zeros(caplog) -> None:
+def test_a_cancelled_run_logs_the_same_line_with_the_documents_window_count(caplog) -> None:
     caplog.set_level(logging.INFO)
     handle = _handle(_doc(3), _Stub(3, fail={1: JobCancelled("gone")}), concurrency=1)
     handle.start()
@@ -1211,7 +1212,7 @@ def test_a_cancelled_run_logs_the_same_line_with_zeros(caplog) -> None:
             handle.result(timeout=WAIT)
     finally:
         handle.close()
-    assert _stats_lines(caplog) == [_stats(reason="cancelled", workers=1)]
+    assert _stats_lines(caplog) == [_stats(reason="cancelled", total=3, workers=1)]  # the document's windows, though none was read
 
 
 def test_a_run_without_a_study_logs_the_same_line_with_zeros(caplog) -> None:

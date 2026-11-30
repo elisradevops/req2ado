@@ -695,7 +695,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
   describe('the optional AI summary', () => {
     const withInput = { ...OVERVIEW, profile: { summaryInput: 'Sections: 1 Scope' } };
 
-    it('shows the summary, labelled as written by a model from the headings and opening text, once it is ready, without blocking Start', async () => {
+    it('shows the summary, labelled as written by a model from the headings, opening text and a few requirements, once it is ready, without blocking Start', async () => {
       let resolve!: (value: string | null) => void;
       vi.spyOn(jobsApi, 'previewSummary').mockReturnValue(new Promise((r) => { resolve = r; }));
       await openStep3(withInput);
@@ -707,6 +707,8 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
       await waitFor(() => expect(screen.getByText('A backplane ICD covering power and thermal limits.')).toBeInTheDocument());
       expect(screen.getByText(/ai summary/i)).toBeInTheDocument();
       expect(screen.getByText(/check it against the file/i)).toBeInTheDocument();
+      // The input also carries a few of the requirements (production probe 2026-11-30, F5): the label says so.
+      expect(screen.getByText(/headings, opening text and a few of its requirements/i)).toBeInTheDocument();
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
       expect(jobsApi.previewSummary).toHaveBeenCalledWith({ summaryInput: 'Sections: 1 Scope', model: undefined }, expect.any(AbortSignal));
     });

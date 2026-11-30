@@ -341,3 +341,24 @@ def test_a_paced_run_waits_between_two_cases_and_not_before_the_first(monkeypatc
     harness.run_all(SimpleNamespace(model="m"), {"author_content"}, pause_seconds=20)
     cases = [c for c in CASES if c.family == "author_content"]
     assert slept == [20] * (len(cases) - 1)
+
+
+def test_the_image_ships_every_fixture_the_shipped_cases_build_their_samples_from() -> None:
+    """Production probe (2026-11-30, F3): the study_spreadsheet case failed in the production container before any model call, because
+    the fixture module it builds its sample from was not in the image. Every `from build_... import` in cases.py, and every file such a
+    module reads, must be copied by the Dockerfile next to the evals."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    cases = (Path(__file__).parent / "cases.py").read_text(encoding="utf-8")
+    modules = sorted(set(re.findall(r"^\s*from (build_\w+) import", cases, flags=re.MULTILINE)))
+    assert modules, "cases.py builds no sample from a fixture module: drop this test"
+    fixtures = root / "tests" / "fixtures" / "tv_twin"
+    for module in modules:
+        path = fixtures / f"{module}.py"
+        assert path.exists(), module
+        needed = [path.name, *re.findall(r'\(HERE / "([\w.]+)"\)\.read', path.read_text(encoding="utf-8"))]  # files it reads
+        for name in needed:
+            assert f"tests/fixtures/tv_twin/{name}" in dockerfile, f"the image lacks tests/fixtures/tv_twin/{name}"

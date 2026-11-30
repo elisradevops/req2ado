@@ -256,12 +256,30 @@ def test_the_budget_covers_a_large_export_read_at_its_measured_rate() -> None:
 
 
 def test_a_short_document_gets_a_short_budget_and_a_long_one_a_long_budget() -> None:
-    # The budget follows the text, not the number of windows: one 500-character window is not budgeted as a full window.
-    assert study_budget([500], 3.0, 4, 10_000) < study_budget([20_000], 3.0, 4, 10_000) / 10
+    # The budget follows the text, not the number of windows: one 500-character window is not budgeted as a full window (with no minimum
+    # time per call; the next test adds it).
+    assert study_budget([500], 3.0, 4, 10_000, min_seconds_per_window=0) < study_budget([20_000], 3.0, 4, 10_000, min_seconds_per_window=0) / 10
+
+
+def test_every_window_gets_at_least_the_time_of_one_model_call() -> None:
+    # Production probe (2026-11-30): after fast windows were measured (~0.36 s per 1,000 characters), a one-page file got a budget under a
+    # second, and every job's study stopped on its deadline after 1 s, its one call cut off. A call takes its time whatever the window's size.
+    assert study_budget([600], 0.36, 4, 2_700, min_seconds_per_window=30) >= 30
+    assert study_budget([600], 0.36, 4, 20, min_seconds_per_window=30) == 20  # still at most the ceiling
+    assert study_budget([20_000] * 4, 3.0, 4, 10_000, min_seconds_per_window=30) == study_budget([20_000] * 4, 3.0, 4, 10_000)
+
+
+def test_a_one_page_document_is_read_after_fast_windows_were_measured(caplog) -> None:  # noqa: ANN001
+    redis = _FakeRedis()
+    _build(_doc(paragraphs=40), _FakeClient(window_seconds=0.01), redis, cache=None)  # fast windows: a tiny measured rate
+    assert StudyTimings(redis, 20, 3600).median("model-a") is not None
+    study = _build(_doc(), _FakeClient(window_seconds=0.3), redis, cache=None)  # one short window, a call that takes its time
+    assert study.stats.stopped_by == "completed" and study.stats.windows_studied == study.stats.windows_total == 1
 
 
 def test_the_budget_stops_the_reading_early_with_partial_stats(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(study_module.settings, "study_default_seconds_per_window", 0.05)
+    monkeypatch.setattr(study_module.settings, "study_min_seconds_per_window", 0.0)
     monkeypatch.setattr(study_module.settings, "survey_study_concurrency", 1)
     study = _build(_doc(paragraphs=40), _FakeClient(window_seconds=0.15))
     assert study.stats.windows_total > 3
@@ -272,7 +290,21 @@ def test_the_budget_stops_the_reading_early_with_partial_stats(monkeypatch) -> N
 
     doc = _doc(paragraphs=40)
     chars = [len(w) for w in windows_of(study_text(doc, study_tables(doc)), STUDY_WINDOW_CHARS, STUDY_WINDOW_OVERLAP)]
-    assert study.stats.budget_seconds == pytest.approx(study_budget(chars, 0.05 * 1000 / STUDY_WINDOW_CHARS, 1, 10_000), abs=1e-3)
+    assert study.stats.budget_seconds == pytest.approx(study_budget(chars, 0.05 * 1000 / STUDY_WINDOW_CHARS, 1, 10_000, min_seconds_per_window=0), abs=1e-3)
+
+
+def test_a_call_cut_off_by_the_deadline_is_counted_in_the_log(monkeypatch, caplog) -> None:  # noqa: ANN001
+    """Production probe (2026-11-30): a study stopped on its deadline with its one call cut off logged windows_total=0 failed=0."""
+    import logging
+
+    # A budget of about 0.4 s: the call starts, and is cut off when the coordinator sees the deadline (as in production, after ~1 s).
+    monkeypatch.setattr(study_module.settings, "study_default_seconds_per_window", 0.001)
+    monkeypatch.setattr(study_module.settings, "study_min_seconds_per_window", 0.25)
+    with caplog.at_level(logging.INFO, logger="app.leveling.study_runner"):
+        study = _build(_doc(), _FakeClient(window_seconds=1.5), cache=None)
+    assert study.stats.stopped_by == "deadline"
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("Document study finished"))
+    assert "windows_total=1 " in line and "failed=1 " in line, line
 
 
 def test_measured_window_times_set_the_next_budget() -> None:

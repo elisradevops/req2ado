@@ -151,6 +151,17 @@ def test_section_extent_reads_from_the_heading_to_the_next_heading_at_its_level(
     )
 
 
+def test_an_items_own_blocks_are_its_excerpt_never_the_rest_of_its_section() -> None:
+    """Production probe (2026-11-30, F7): a requirement's excerpt also held the next two coded requirements of its section, with their
+    traces. An item that records its own blocks (SourceRef.block_id .. last_block_id) shows exactly them, whatever the extent asked."""
+    body = _excerpt("mock_airpro_shape.docx", 30, 65, extent="section", block_id="b2", last_block_id="b2")
+    assert body == {"text": "The unit shall accept 24V DC input.", "truncated": False, "kind": "text"}
+    two = _excerpt("mock_airpro_shape.docx", 30, 65, extent="section", block_id="b2", last_block_id="b3")
+    assert two["text"] == "The unit shall accept 24V DC input.\n\nThe unit shall tolerate reverse polarity."
+    # Ids the re-parsed file does not have (a file parsed differently): the old reading, never an error.
+    assert _excerpt("mock_airpro_shape.docx", 16, 29, extent="section", block_id="b999")["kind"] == "section"
+
+
 def test_an_unsupported_file_is_refused() -> None:
     response = client.post(
         "/source-excerpt",

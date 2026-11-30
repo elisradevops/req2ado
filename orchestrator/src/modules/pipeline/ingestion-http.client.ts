@@ -547,6 +547,8 @@ export class IngestionHttpClient {
     const form = new FormData();
     form.append('file', new Blob([fileBuffer]), filename);
     const params = new URLSearchParams({ start_offset: String(request.startOffset), end_offset: String(request.endOffset), extent: request.extent });
+    if (request.blockId) params.set('block_id', request.blockId);
+    if (request.lastBlockId) params.set('last_block_id', request.lastBlockId);
     if (request.page != null) params.set('page', String(request.page));
     if (request.rowHint) params.set('row_hint', request.rowHint);
     if (request.languages) params.set('languages', request.languages);

@@ -20,6 +20,10 @@ export interface DryRunSourceRef {
   // Root-first heading/section labels this ref was parsed from, e.g.
   // ["3 Power", "3.2 Backplane"]. Empty when no heading ancestry applies.
   sectionPath: string[];
+  // The item's own first and last block (ingestion's SourceRef.block_id /
+  // last_block_id), for the source panel. Absent on an item stored before.
+  blockId?: string | null;
+  lastBlockId?: string | null;
 }
 
 // Mirrors ingestion's quality_category_scores (app.workitem.model) --

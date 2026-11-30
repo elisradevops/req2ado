@@ -1197,7 +1197,7 @@ describe('runPipelineJob', () => {
           localId: 'n0',
           sourceRef: {
             documentPath: '/tmp/doc.docx', startOffset: 10, endOffset: 20, page: null,
-            pageEnd: null, pageProvenance: null, sectionPath: [],
+            pageEnd: null, pageProvenance: null, sectionPath: [], blockId: null, lastBlockId: null,
           },
           tags: ['functional', 'safety'],
         }),
@@ -1256,6 +1256,7 @@ describe('runPipelineJob', () => {
           source_ref: {
             document_path: '/tmp/doc.pdf', start_offset: 10, end_offset: 20, page: 12,
             page_end: 14, page_provenance: 'rendered', section_path: ['3 Power', '3.2 Backplane'],
+            block_id: 'b3', last_block_id: 'b9',
           },
           table_ids: ['t0', 't1'],
           uncaptioned_figure_ids: ['f9'],
@@ -1290,6 +1291,8 @@ describe('runPipelineJob', () => {
           sourceRef: {
             documentPath: '/tmp/doc.pdf', startOffset: 10, endOffset: 20, page: 12,
             pageEnd: 14, pageProvenance: 'rendered', sectionPath: ['3 Power', '3.2 Backplane'],
+            // The item's own blocks (Wave A): the review's source panel shows exactly them (production probe 2026-11-30, F7).
+            blockId: 'b3', lastBlockId: 'b9',
           },
           tableIds: ['t0', 't1'],
           uncaptionedFigureIds: ['f9'],

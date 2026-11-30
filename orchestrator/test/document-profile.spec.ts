@@ -420,3 +420,49 @@ describe('what counts as a requirement statement (step 3 overview)', () => {
     expect(lines).not.toMatch(/\b1 (sections|levels|tables|figures|headings|entries|standards)\b/);
   });
 });
+
+
+describe('the summary sees the requirements (production probe 2026-11-30, F5)', () => {
+  // The summary was written from the opening text and section titles only: for a one-page file and a CSV export it said there were no
+  // requirements, while the page counted 4.
+  it('gives the summary a few of the requirements a document states in its paragraphs', () => {
+    const profile = buildDocumentProfile(
+      doc([
+        h(1, null, '1 REMOTE CONTROL'),
+        p('This chapter specifies the Vireo VR-7 remote control.'),
+        h(2, null, '1.1 Buttons'),
+        p('btn_1 The remote shall have a volume up button and a volume down button.'),
+        p('Satisfies:'),
+        p('btn_2 The remote shall have a mute button next to the volume buttons.'),
+      ]),
+    );
+    expect(profile.summaryInput).toContain('Requirements, for example: btn_1 The remote shall have a volume up button and a volume down button.');
+    expect(profile.summaryInput).toContain('btn_2 The remote shall have a mute button');
+  });
+
+  it('gives the summary the requirements a spreadsheet states in its rows', () => {
+    const cell = (text: string) => ({ text });
+    const table = {
+      id: 't0',
+      cells: [
+        [cell('Work Item Type'), cell('Title'), cell('Description')],
+        [cell('Epic'), cell('Remote control'), cell('')],
+        [cell('Requirement'), cell('Battery life'), cell('The remote shall run for 12 months on two AAA cells.')],
+      ],
+    };
+    const profile = buildDocumentProfile(doc([], { tables: [table] }));
+    expect(profile.summaryInput).toContain('Requirements, for example: The remote shall run for 12 months on two AAA cells.');
+  });
+
+  it('keeps the requirements in a long document whose section list fills the input', () => {
+    const blocks = [
+      ...Array.from({ length: 2000 }, (_, i) => h(1, null, `${i + 1} Section about a very long topic name number ${i + 1}`)),
+      p('PWR-1 The unit shall accept 28 V.'),
+    ];
+    expect(buildDocumentProfile(doc(blocks)).summaryInput).toContain('Requirements, for example: PWR-1 The unit shall accept 28 V.');
+  });
+
+  it('adds no requirements line for a document that states none', () => {
+    expect(buildDocumentProfile(doc([h(1, null, '1 Scope'), p(SCOPE)])).summaryInput).not.toContain('Requirements, for example');
+  });
+});

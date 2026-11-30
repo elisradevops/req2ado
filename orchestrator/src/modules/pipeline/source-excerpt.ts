@@ -21,6 +21,10 @@ export interface SourceExcerptRequest {
   extent: 'span' | 'section';
   // The item's document id: all rows of a table share the table's ref, so ingestion narrows a table to the matching row.
   rowHint: string | null;
+  // The item's own first and last block (ingestion's SourceRef.block_id / last_block_id): when set, the excerpt is exactly those blocks,
+  // whatever the extent (production probe 2026-11-30: a section excerpt showed the next requirements too). Absent on an item stored before.
+  blockId?: string | null;
+  lastBlockId?: string | null;
 }
 
 export interface IngestionSourceExcerpt {
@@ -46,7 +50,7 @@ interface StoredJob {
 interface StoredEntry {
   localId?: unknown;
   customerId?: unknown;
-  sourceRef?: { startOffset?: unknown; endOffset?: unknown; page?: unknown } | null;
+  sourceRef?: { startOffset?: unknown; endOffset?: unknown; page?: unknown; blockId?: unknown; lastBlockId?: unknown } | null;
 }
 
 export class EntrySourceReader {
@@ -77,7 +81,7 @@ export class EntrySourceReader {
     const request = requestFor(entry, localId, job.mode);
     if (!request) return { kind: 'unavailable', reason: 'no_span' };
 
-    const key = JSON.stringify([job.id, request.startOffset, request.endOffset, request.page, request.extent, request.rowHint]);
+    const key = JSON.stringify([job.id, request.startOffset, request.endOffset, request.page, request.extent, request.rowHint, request.blockId ?? null, request.lastBlockId ?? null]);
     const cached = this.get(key);
     if (cached) return cached;
 
@@ -122,11 +126,15 @@ function requestFor(entry: StoredEntry, localId: string, mode: string): SourceEx
   const { startOffset, endOffset, page } = ref;
   if (!Number.isInteger(startOffset) || !Number.isInteger(endOffset)) return null;
   if ((startOffset as number) < 0 || (endOffset as number) <= (startOffset as number)) return null;
+  // An item that records its own blocks is shown as exactly those blocks; an older one keeps the section a SURVEY item's ref stands for.
+  const blockId = typeof ref.blockId === 'string' && ref.blockId ? ref.blockId : null;
+  const lastBlockId = typeof ref.lastBlockId === 'string' && ref.lastBlockId ? ref.lastBlockId : blockId;
   return {
     startOffset: startOffset as number,
     endOffset: endOffset as number,
     page: Number.isInteger(page) ? (page as number) : null,
-    extent: mode === 'survey' ? 'section' : 'span',
+    extent: mode === 'survey' && !blockId ? 'section' : 'span',
     rowHint: typeof entry.customerId === 'string' && entry.customerId.trim() ? entry.customerId.trim() : null,
+    ...(blockId ? { blockId, lastBlockId } : {}),
   };
 }

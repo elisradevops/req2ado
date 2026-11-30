@@ -228,6 +228,10 @@ class Settings(BaseSettings):
     # last study_timing_samples window calls measured, per model) / survey_study_concurrency, plus one window of slack, at most
     # survey_study_hard_budget_seconds. Until enough calls are measured, study_default_seconds_per_window (a full 20,000-character window) is used.
     study_default_seconds_per_window: float = Field(default=60.0, gt=0)
+    # Every window is budgeted at least this long, whatever its size: a model call takes its time even for a few hundred characters (a
+    # one-page file once got a budget under a second after fast full windows were measured, and every job's study stopped on its deadline
+    # with its call cut off). The budget is a ceiling, so a generous minimum costs nothing when calls are fast.
+    study_min_seconds_per_window: float = Field(default=30.0, ge=0)
     study_timing_samples: int = Field(default=20, ge=1)
     # The acceptance-criteria proposals (app.leveling.acceptance_criteria): how many chunks of requirements are asked at once (2 when no shared
     # limiter is available), the whole step's time budget (chunks not started by then are reported, not asked) and how long one model attempt

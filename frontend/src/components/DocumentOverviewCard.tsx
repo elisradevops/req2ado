@@ -85,7 +85,7 @@ export function DocumentOverviewCard({ overview }: { overview: DocumentOverview 
             <div className="flex flex-col gap-1">
               <span className="text-xs font-semibold text-ink-2">AI summary</span>
               <p dir="auto" className="break-words text-sm text-ink-1">{overview.aiSummary}</p>
-              <span className="text-xs text-ink-3">Written by a model from the document’s headings and opening text. Check it against the file.</span>
+              <span className="text-xs text-ink-3">Written by a model from the document’s headings, opening text and a few of its requirements. Check it against the file.</span>
             </div>
           )}
           <div className="flex flex-col gap-1">

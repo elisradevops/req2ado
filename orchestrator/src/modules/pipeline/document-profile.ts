@@ -314,6 +314,28 @@ const SUMMARY_INPUT_CHARS = 6000;
 const SUMMARY_SECTIONS = 40;
 const SUMMARY_OPENINGS = 12;
 const OPENING_SENTENCE_CHARS = 200;
+// A few of the requirements themselves, so the summary can say what they address (production probe 2026-11-30: written from the opening text
+// and the section titles alone, a one-page file's and a CSV export's summaries said there were no requirements while the page counted 4).
+const SUMMARY_REQUIREMENTS = 6;
+const REQUIREMENT_SAMPLE_CHARS = 160;
+
+/** The first requirement statements the document states: paragraphs, then table cells, that carry an obligation word, in order. */
+function requirementSamples(blocks: Block[], tables: CanonicalDoc['tables']): string[] {
+  const samples: string[] = [];
+  const add = (text: string): void => {
+    const sentence = cutAtWord(visible(text).replace(/\s+/g, ' ').trim(), REQUIREMENT_SAMPLE_CHARS).text;
+    if (sentence && samples.length < SUMMARY_REQUIREMENTS) samples.push(sentence);
+  };
+  for (const block of blocks) if (isBody(block) && OBLIGATION.test(textOf(block))) add(textOf(block));
+  for (const table of tables ?? []) {
+    for (const row of table.cells) {
+      // One sample per row: its cell that states the obligation (the requirement's text, not its title or type).
+      const cell = row.find((c) => c && OBLIGATION.test(c.text ?? ''));
+      if (cell) add(cell.text ?? '');
+    }
+  }
+  return samples;
+}
 
 function firstSentence(text: string): string {
   const sentence = visible(text).split(/(?<=[.!?])\s/)[0] ?? '';
@@ -321,11 +343,13 @@ function firstSentence(text: string): string {
 }
 
 /** What a summary may be written from, and is checked against: only text the document itself contains, plus its section titles and counts. */
-function composeSummaryInput(blocks: Block[], purpose: ProfilePurpose | null, outline: ProfileOutlineEntry[], standards: string[], structure: DocumentProfile['structure']): string {
+function composeSummaryInput(blocks: Block[], purpose: ProfilePurpose | null, outline: ProfileOutlineEntry[], standards: string[], structure: DocumentProfile['structure'], requirements: string[] = []): string {
   const lines: string[] = [];
   if (purpose) lines.push(purpose.number ? `§${purpose.number} ${purpose.title}: ${purpose.text}` : `Opening text: ${purpose.text}`);
   // The real size of the file, so a summary that says "36 figures" is quoting the file, not inventing a number.
   lines.push(`Structure: ${structure.sectionCount} sections, ${structure.depth} levels deep, ${structure.tables} tables, ${structure.figures} figures`);
+  // Early, so a long section list cut at SUMMARY_INPUT_CHARS never cuts the requirements away.
+  if (requirements.length > 0) lines.push(`Requirements, for example: ${requirements.join('; ')}`);
   if (outline.length > 0) {
     lines.push(`Sections: ${outline.slice(0, SUMMARY_SECTIONS).map((e) => sanitizeHint(`${e.number ?? ''} ${e.title}`, 80)).join('; ')}`);
     const top = blocks.filter((b) => b.kind === 'heading').reduce((least, b) => Math.min(least, levelOf(b)), Infinity);
@@ -372,7 +396,7 @@ export function buildDocumentProfile(doc: CanonicalDoc): DocumentProfile {
   return {
     format: doc.document?.format ?? 'unknown',
     purpose,
-    summaryInput: composeSummaryInput(blocks, purpose, outline, standards, structure),
+    summaryInput: composeSummaryInput(blocks, purpose, outline, standards, structure, requirementSamples(blocks, doc.tables)),
     outline,
     unresolved: findUnresolved(blocks, placed),
     standards: { count: standards.length, examples: standards.slice(0, MAX_LISTED), applicableDocuments: applicable },

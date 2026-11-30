@@ -383,6 +383,14 @@ describe('IngestionHttpClient', () => {
     expect(options.signal).toBe(signal);
   });
 
+  it("sourceExcerpt sends the item's own first and last block, when the item records them", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ text: 'x', truncated: false, kind: 'text' }) });
+    const client = new IngestionHttpClient('http://ingestion.internal');
+
+    await client.sourceExcerpt(Buffer.from('x'), 'x.txt', { startOffset: 0, endOffset: 5, page: null, extent: 'span', rowHint: null, blockId: 'b7', lastBlockId: 'b9' });
+    expect((global.fetch as jest.Mock).mock.calls[0][0]).toBe('http://ingestion.internal/source-excerpt?start_offset=0&end_offset=5&extent=span&block_id=b7&last_block_id=b9');
+  });
+
   it('sourceExcerpt leaves out what is not set, and throws on a failed request', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ text: '', truncated: false, kind: 'unavailable' }) });
     const client = new IngestionHttpClient('http://ingestion.internal');
