@@ -37,6 +37,9 @@ COPY tests/fixtures/tv_twin/build_tv_twin_sheets.py tests/fixtures/tv_twin/tv_go
 # The structure counts for a real document (numbers only, never its text, no model call), so a production probe can run
 # `python scripts/pdf_structure_counts.py --json --no-name <file.pdf>` here without supplying the script from outside.
 COPY scripts/pdf_structure_counts.py ./scripts/pdf_structure_counts.py
+# The structure experiment (synthetic documents only, metrics-only output, no endpoint; nothing in app/ imports it), so the production
+# probe can run `python -m experiments.structure_eval.run ...` here. Commands: experiments/structure_eval/PROBE.md.
+COPY experiments ./experiments
 # Optional, empty by default -- a developer on a network with TLS-intercepting
 # middleware (e.g. a corporate proxy) can supply an extra trusted CA
 # certificate via docker-compose.override.yml (gitignored, never committed).
