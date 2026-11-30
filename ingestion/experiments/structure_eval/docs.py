@@ -310,14 +310,188 @@ D5 = [
     ),
 ]
 
-TRUTH = {"d1_uncoded": D1, "d2_hierarchy": D2, "d3_tables": D3, "d4_hebrew": D4, "d5_multi": D5}
+# --- D6: the production failure shape (file 2, 2026-11-30), synthetic (PDF) -------------------------------------------------------
+# Front matter before the first requirement chapter (scope; an abbreviations table), numbered chapter and section headings at body
+# size with a bracketed code after the title, revision bars beside some headings and requirements, coded requirements each followed
+# by an "FDF Requirements:" trace line. In production this shape gave Scope and Abbreviations as the two top Epics over everything.
+D6_TITLE = "FLIGHT DATA FUNCTION - SOFTWARE REQUIREMENTS SPECIFICATION"
+D6_ABBREVIATIONS = [
+    ("FDF", "Flight Data Function"),
+    ("ADB", "Air Data Bus"),
+    ("NVM", "Non-Volatile Memory"),
+]
+# (heading, revision bar beside it, [(code, text, trace, revision bar)])
+D6_LINES = [
+    ("3 FUNCTIONAL REQUIREMENTS [SRS-FUN]", True, []),
+    (
+        "3.1 Data Acquisition [SRS-FUN-ACQ]",
+        False,
+        [
+            (
+                "SRS-101",
+                "The function shall sample the air data bus at 50 Hz.",
+                "FDF-12, FDF-19",
+                False,
+            ),
+            (
+                "SRS-102",
+                "The function shall time-stamp every sample with a resolution of 1 ms.",
+                "FDF-13",
+                True,
+            ),
+            (
+                "SRS-103",
+                "The function shall discard a sample whose parity check fails.",
+                "FDF-14",
+                False,
+            ),
+        ],
+    ),
+    (
+        "3.2 Data Recording [SRS-FUN-REC]",
+        True,
+        [
+            (
+                "SRS-110",
+                "The function shall record every valid sample in non-volatile memory.",
+                "FDF-20",
+                False,
+            ),
+            (
+                "SRS-111",
+                "The function shall keep the last 25 hours of recorded data.",
+                "FDF-21, FDF-22",
+                True,
+            ),
+        ],
+    ),
+    ("4 INTERFACE REQUIREMENTS [SRS-IFC]", False, []),
+    (
+        "4.1 Maintenance Port [SRS-IFC-MNT]",
+        True,
+        [
+            (
+                "SRS-201",
+                "The function shall provide the recorded data on the maintenance port on request.",
+                "FDF-30",
+                False,
+            ),
+            (
+                "SRS-202",
+                "The function shall refuse a maintenance download while the aircraft is in flight.",
+                "FDF-31",
+                True,
+            ),
+        ],
+    ),
+]
+D6 = [
+    (
+        "S",
+        "FUNCTIONAL REQUIREMENTS [SRS-FUN]",
+        [],
+        [
+            (
+                "S",
+                "Data Acquisition [SRS-FUN-ACQ]",
+                [],
+                [("R", c, t, []) for c, t, _, _ in D6_LINES[1][2]],
+            ),
+            (
+                "S",
+                "Data Recording [SRS-FUN-REC]",
+                [],
+                [("R", c, t, []) for c, t, _, _ in D6_LINES[2][2]],
+            ),
+        ],
+    ),
+    (
+        "S",
+        "INTERFACE REQUIREMENTS [SRS-IFC]",
+        [],
+        [
+            (
+                "S",
+                "Maintenance Port [SRS-IFC-MNT]",
+                [],
+                [("R", c, t, []) for c, t, _, _ in D6_LINES[4][2]],
+            ),
+        ],
+    ),
+]
+
+# --- D7: a larger document for multi-window reading (DOCX): 8 chapters x 4 sections, 160 coded requirements each followed by a trace
+# line, every other one refined by two sub-requirements (".a", ".b"), the ".a" ones of even chapters refined once more (".a.1"). ------
+D7_CHAPTERS = [
+    "Power",
+    "Sensing",
+    "Control",
+    "Communication",
+    "Storage",
+    "Display",
+    "Safety",
+    "Maintenance",
+]
+D7_SECTIONS = ["Start-up", "Normal operation", "Degraded operation", "Shutdown"]
+_D7_VERBS = ["report", "record", "limit", "monitor", "confirm", "reject", "restore", "display"]
+_D7_OBJECTS = ["supply voltage", "sensor reading", "valve position", "message rate", "stored event", "alarm state", "fault code",
+               "operating mode"]  # fmt: skip
+
+
+def _d7_text(c: int, s: int, n: int, suffix: str = "") -> str:
+    verb, obj = _D7_VERBS[(c + n) % 8], _D7_OBJECTS[(s + n + len(suffix)) % 8]
+    return f"The controller shall {verb} the {obj} of channel {n}{suffix} within {10 * (n + s)} ms during {D7_SECTIONS[s - 1].lower()}."
+
+
+def _d7_tree() -> list:
+    chapters = []
+    for c, chapter in enumerate(D7_CHAPTERS, 1):
+        sections = []
+        for s, section in enumerate(D7_SECTIONS, 1):
+            reqs = []
+            for n in range(1, 6):
+                code = f"CTL-{c}{s}{n:02d}"
+                children = []
+                if n % 2 == 1:
+                    grand = (
+                        [("R", f"{code}.a.1", _d7_text(c, s, n, ".a.1"), [])] if c % 2 == 0 else []
+                    )
+                    children = [
+                        ("R", f"{code}.a", _d7_text(c, s, n, ".a"), grand),
+                        ("R", f"{code}.b", _d7_text(c, s, n, ".b"), []),
+                    ]
+                reqs.append(("R", code, _d7_text(c, s, n), children))
+            sections.append(("S", f"{section} of {chapter.lower()}", [], reqs))
+        chapters.append(("S", chapter, [], sections))
+    return chapters
+
+
+D7 = _d7_tree()
+D7_TITLE = "Process Controller PC-8 System Requirements"
+D7_TRACE = {
+    req[1]: f"STK-{req[1][4:]}" for chapter in D7 for section in chapter[3] for req in section[3]
+}
+
+
+TRUTH = {
+    "d1_uncoded": D1,
+    "d2_hierarchy": D2,
+    "d3_tables": D3,
+    "d4_hebrew": D4,
+    "d5_multi": D5,
+    "d6_file2_shape": D6,
+    "d7_large_nested": D7,
+}
 FILES = {
     "d1_uncoded": "d1_uncoded.docx",
     "d2_hierarchy": "d2_hierarchy.pdf",
     "d3_tables": "d3_tables.docx",
     "d4_hebrew": "d4_hebrew.docx",
     "d5_multi": "d5_multi.md",
+    "d6_file2_shape": "d6_file2_shape.pdf",
 }
+# The larger document is read only when asked for (--large): it measures multi-window reading, not accuracy on its own.
+LARGE = {"d7_large_nested": "d7_large_nested.docx"}
 
 
 def _docx_tree(doc: Document, entries: list, level: int) -> None:
@@ -403,6 +577,61 @@ def render(out: Path) -> dict[str, Path]:
     d.save(paths["d4_hebrew"])
 
     paths["d5_multi"].write_text(D5_MD, encoding="utf-8")
+
+    c = canvas.Canvas(str(paths["d6_file2_shape"]), pagesize=(595, 842))
+    y = 790
+
+    def line(text: str, font: str, size: int, bar: bool = False) -> None:
+        nonlocal y
+        if y < 80:
+            c.showPage()
+            y = 790
+        c.setFont(font, size)
+        c.drawString(72, y, text)
+        if bar:  # a change mark in the left margin, on the same row
+            c.setFont("Helvetica", size)
+            c.drawString(40, y, "|")
+        y -= size + 9
+
+    line(D6_TITLE, "Helvetica-Bold", 16)
+    line("1 SCOPE [SRS-SCP]", "Helvetica-Bold", 11)
+    line(
+        "This specification states the software requirements of the flight data function.",
+        "Helvetica",
+        11,
+    )
+    line("2 ABBREVIATIONS [SRS-ABR]", "Helvetica-Bold", 11)
+    for term, meaning in D6_ABBREVIATIONS:
+        c.setFont("Helvetica", 11)
+        c.drawString(72, y, term)
+        c.drawString(160, y, meaning)
+        y -= 20
+    for heading, bar, reqs in D6_LINES:
+        line(
+            heading, "Helvetica-Bold", 11, bar
+        )  # headings at body size, as in the production document
+        for code, text, trace, req_bar in reqs:
+            line(f"{code} {text}", "Helvetica", 11, req_bar)
+            line(f"FDF Requirements: {trace}", "Helvetica", 11)
+    c.save()
+
+    d = Document()
+    d.add_heading(D7_TITLE, 0)
+    for c, (_, chapter, _, sections) in enumerate(D7, 1):
+        d.add_heading(f"{c} {chapter}", 1)
+        for s, (_, section, _, reqs) in enumerate(sections, 1):
+            d.add_heading(f"{c}.{s} {section}", 2)
+
+            def write(entries: list) -> None:
+                for _, code, text, children in entries:
+                    d.add_paragraph(f"{code} {text}")
+                    if code in D7_TRACE:
+                        d.add_paragraph(f"Derived from: {D7_TRACE[code]}")
+                    write(children)
+
+            write(reqs)
+    paths["d7_large_nested"] = out / LARGE["d7_large_nested"]
+    d.save(paths["d7_large_nested"])
     return paths
 
 

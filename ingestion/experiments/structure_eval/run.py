@@ -1,37 +1,42 @@
-"""Runs the Stage 1 comparison and prints metrics only (never document text).
+"""Runs the structure evaluation and prints metrics only (numbers, failure classes and identifiers of synthetic requirements; never
+document text).
 
-    python -m experiments.structure_eval.run --docs <dir> [--candidates A,B,C] [--client oracle|orchestrator] [--model M]
-        [--runs N] [--user-id U] [--twin] [--out metrics.json]
+    python -m experiments.structure_eval.run --docs <dir> [--candidates A,C] [--client oracle|orchestrator] [--model M]
+        [--user-id U] [--runs N] [--twin] [--clean] [--only d1,..] [--window-chars N] [--out metrics.json]
 
---client oracle   answers B and C from the truth (no model): proves each representation can express the truth and that assembly and
-                  scoring are right. Not a candidate result.
---client orchestrator  the real route: ORCHESTRATOR_URL and LLM_PROXY_BEARER from the environment (ingestion's own settings), the
-                  user whose model connection is used in --user-id. Only the authorised operator runs this against production.
+A  the existing engine with no model and no rulebook: a no-model baseline, not the AI-assisted production path.
+C  the new engine (app.structure.engine), reading through --client.
+
+--client oracle        answers derived from the truth (no model): proves the engine can express every expected structure and that the
+                       scoring is right. Not a candidate result.
+--client orchestrator  the real route (ORCHESTRATOR_URL and LLM_PROXY_BEARER from ingestion's environment; --user-id is the bare app user
+                       id whose model connection is used). Only the authorised operator runs this against production.
+--clean                C reads the document as its content model writes it, bypassing the file reader (reading vs understanding).
+--window-chars         the engine's window size; small values test long-document window boundaries.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
+from app.structure.engine import Ask, StructureReadFailed, Unit, client_ask, units_of
 from experiments.structure_eval import docs as D
 from experiments.structure_eval.harness import (
     Node,
-    SchemaFailure,
-    Unit,
     _norm,
     _title,
-    assemble_b,
-    assemble_c,
     candidate_a,
-    run_model,
+    candidate_c,
+    run_differences,
+    run_view,
     score,
     signature,
     truth_nodes,
     twin_truth,
-    units_of,
 )
 
 # The twin's gold tree: the copy the test suite and the image already carry (Dockerfile), never a second copy here.
@@ -48,109 +53,155 @@ def load(path: Path):
     return {".docx": load_docx, ".pdf": load_pdf, ".md": load_markdown}[path.suffix](str(path))
 
 
-def _depth(truth: list[Node], i: int) -> int:
-    d, p = 1, truth[i].parent
-    while p is not None:
-        d += truth[p].kind == "section"
-        p = truth[p].parent
-    return d
-
-
-def _starts(unit_text: str, truth: list[Node], used: set[int]) -> list[tuple[int, int]]:
-    """(position in the unit, truth index) of every truth requirement, not yet placed, whose text begins in this unit."""
-    out = []
-    for i, n in enumerate(truth):
-        if n.kind != "requirement" or i in used or _norm(n.text)[:30] not in _norm(unit_text):
-            continue
-        probe = f"{n.code} " if n.code else " ".join(n.text.split()[:5])
-        pos = unit_text.find(probe) if probe.strip() != unit_text.strip() else 0
-        if pos < 0 and n.code and unit_text.rstrip().endswith(n.code):
-            pos = len(unit_text) - len(n.code)
-        if pos >= 0:
-            out.append((pos, i))
-    return sorted(out)
-
-
-def oracle(kind: str, units, truth: list[Node]) -> dict:
-    """The answer a perfect model would give, derived from the truth (test aid only)."""
-    sec_by_title = {_title(n.text): i for i, n in enumerate(truth) if n.kind == "section"}
-    labels, sections, reqs, left = [], [], [], []
-    open_text, used, seen_section = "", set(), False
-    for u in units:
-        s = (
-            sec_by_title.get(_title(u.text))
-            if u.kind in ("heading", "title", "paragraph")
-            else None
+def truth_of(name: str) -> list[Node]:
+    if name == "tv_twin":
+        return twin_truth(json.loads(TWIN_GOLD.read_text()))
+    nodes = truth_nodes(D.TRUTH[name])
+    if name in ("d6_file2_shape", "d7_large_nested"):
+        trace = (
+            D.D7_TRACE
+            if name == "d7_large_nested"
+            else {code: t for _, _, reqs in D.D6_LINES for code, _, t, _ in reqs}
         )
-        starts = _starts(u.text, truth, used)
-        used.update(i for _, i in starts)
-        if s is not None:
-            labels.append({"id": u.id, "role": "heading", "level": _depth(truth, s), "parts": []})
-            sections.append(
-                {
-                    "key": f"s{s}",
-                    "title_unit": u.id,
-                    "parent": f"s{truth[s].parent}" if truth[s].parent is not None else None,
-                }
+        for n in nodes:
+            n.trace = trace.get(n.code or "", "")
+    return nodes
+
+
+def oracle_ask(units: list[Unit], truth: list[Node]) -> Ask:
+    """The answers a perfect model would give, window by window, derived from the truth (test aid only)."""
+    from app.structure.engine import find_end, find_start
+
+    by_id = {u.id: u for u in units}
+    sec_by_title = {_title(n.text): i for i, n in enumerate(truth) if n.kind == "section"}
+    placed: set[int] = set()
+    state = {"seen_section": False}
+
+    def first(text: str, n: int = 5) -> str:
+        return " ".join(text.split()[:n])
+
+    def last(text: str, n: int = 4) -> str:
+        return " ".join(text.split()[-n:])
+
+    def ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        open_sections: dict[str, str] = {}  # title -> key
+        open_reqs: dict[int, str] = {}  # truth index -> key
+        if "Units:\n" in user:
+            head, user = user.split("Units:\n", 1)
+            block = None
+            for line in head.splitlines():
+                if line.startswith("Open sections"):
+                    block = "s"
+                elif line.startswith("Open requirements"):
+                    block = "r"
+                elif " | " in line:
+                    key, rest = line.split(" | ", 1)
+                    if block == "s":
+                        open_sections[_title(rest)] = key
+                    else:
+                        open_reqs[int(key.rsplit("r", 1)[1])] = key
+        window = [by_id[int(m.group(1))] for m in re.finditer(r"^\[(\d+)\]", user, re.M)]
+        sections, reqs, attachments, left = [], [], [], []
+        emitted: set[str] = set()
+
+        def parent_key(p: int | None) -> str | None:
+            if p is None:
+                return None
+            own = f"{'s' if truth[p].kind == 'section' else 'r'}{p}"
+            if own in emitted:
+                return own
+            return (
+                open_sections.get(_title(truth[p].text))
+                if truth[p].kind == "section"
+                else open_reqs.get(p)
             )
-            open_text, seen_section = "", True
-        elif (
-            u.kind == "heading"
-        ):  # a heading of a section that holds no requirement (context, back matter)
-            labels.append({"id": u.id, "role": "heading", "level": 1, "parts": []})
-            sections.append({"key": f"h{u.id}", "title_unit": u.id, "parent": None})
-            open_text = ""
-        elif starts:
-            parts = []
-            for pos, i in starts:
-                n = truth[i]
-                start = (
-                    u.text[pos : pos + len(n.code)]
-                    if n.code
-                    else " ".join(u.text[pos:].split()[:5])
+
+        owner: tuple[str, Node] | None = None
+        if open_reqs:
+            i = max(open_reqs, key=lambda i: list(open_reqs).index(i))
+            owner = (open_reqs[i], truth[i])
+        for u in window:
+            s = (
+                sec_by_title.get(_title(u.text))
+                if u.kind in ("heading", "title", "paragraph")
+                else None
+            )
+            starts = []
+            for i, n in enumerate(truth):
+                if n.kind == "requirement" and i not in placed:
+                    at = find_start(u.text, first(n.text))
+                    if at >= 0 and _norm(n.text) in _norm(u.text[at:]):
+                        starts.append((at, i))
+            starts.sort()
+            if s is not None:
+                sections.append(
+                    {"key": f"s{s}", "title_unit": u.id, "parent": parent_key(truth[s].parent)}
                 )
-                parts.append({"start": start, "code": n.code})
-                parent = n.parent
-                reqs.append(
+                emitted.add(f"s{s}")
+                state["seen_section"], owner = True, None
+            elif u.kind == "heading":  # a section that holds no requirement (context, back matter)
+                sections.append({"key": f"h{u.id}", "title_unit": u.id, "parent": None})
+                owner = None
+            elif starts:
+                end = 0
+                for at, i in starts:
+                    n = truth[i]
+                    placed.add(i)
+                    end = find_end(u.text, last(n.text), at)
+                    reqs.append({"key": f"r{i}", "unit": u.id, "start": first(n.text), "code": n.code, "end_unit": u.id,
+                                 "end": last(n.text), "parent": parent_key(n.parent)})  # fmt: skip
+                    emitted.add(f"r{i}")
+                    owner = (f"r{i}", n)
+                rest = u.text[end:].strip(" |")
+                if rest.startswith("Note") and owner:
+                    attachments.append(
+                        {
+                            "unit": u.id,
+                            "start": first(rest, 2),
+                            "end": last(rest),
+                            "kind": "note",
+                            "owner": owner[0],
+                        }
+                    )
+            elif (
+                owner
+                and owner[1].trace
+                and any(t in u.text for t in owner[1].trace.replace(",", " ").split())
+            ):
+                attachments.append(
                     {
-                        "key": f"r{i}",
                         "unit": u.id,
-                        "start": start,
-                        "code": n.code,
-                        "end_unit": u.id,
-                        "parent": (
-                            f"s{parent}" if truth[parent].kind == "section" else f"r{parent}"
-                        )
-                        if parent is not None
-                        else None,
+                        "start": first(u.text, 2),
+                        "end": last(u.text),
+                        "kind": "trace",
+                        "owner": owner[0],
                     }
                 )
-                open_text = _norm(n.text)
-            level = (
-                2
-                if truth[starts[0][1]].parent is not None
-                and truth[truth[starts[0][1]].parent].kind == "requirement"
-                else 1
-            )
-            labels.append({"id": u.id, "role": "requirement", "level": level, "parts": parts})
-        elif open_text and _norm(u.text) and _norm(u.text) in open_text:
-            labels.append({"id": u.id, "role": "continuation", "level": None, "parts": []})
-            reqs[-1]["end_unit"] = u.id
-        else:
-            labels.append({"id": u.id, "role": "context", "level": None, "parts": []})
-            open_text = ""
-            if not seen_section:
+            elif owner and u.text.startswith("Note"):
+                attachments.append(
+                    {
+                        "unit": u.id,
+                        "start": first(u.text, 2),
+                        "end": last(u.text),
+                        "kind": "note",
+                        "owner": owner[0],
+                    }
+                )
+            elif not state["seen_section"]:
                 left.append({"from_unit": u.id, "to_unit": u.id})
-    return (
-        {"labels": labels}
-        if kind == "B"
-        else {"sections": sections, "requirements": reqs, "left_out": left}
-    )
+        return {
+            "sections": sections,
+            "requirements": reqs,
+            "attachments": attachments,
+            "left_out": left,
+        }, {}
+
+    return ask
 
 
 def clean_units(name: str) -> list[Unit]:
     """The document as its content model writes it, one unit per line, with no reader in between: the diagnostic that separates a
-    reading failure from a semantic one. Same unit format as the reader's."""
+    reading failure from a semantic one."""
     rows: list[tuple[str, str, int | None]] = []
     if name == "d2_hierarchy":
         rows.append(("title", D.D2_TITLE, None))
@@ -167,15 +218,32 @@ def clean_units(name: str) -> list[Unit]:
             ("paragraph", "The receiver requirements are listed in the table below.", None),
             ("table_row", "ID | Requirement | Verification", None),
         ] + [("table_row", " | ".join(r), None) for r in D.D3_NAV]
-        rows += [("heading", "Display", 1), ("table_row", "Requirement | Priority", None)] + [
-            ("table_row", " | ".join(r), None) for r in D.D3_DISPLAY
-        ]
+        rows += [("heading", "Display", 1), ("table_row", "Requirement | Priority", None)]
+        rows += [("table_row", " | ".join(r), None) for r in D.D3_DISPLAY]
         rows += [
             ("paragraph", "Reference values used by the display:", None),
             ("table_row", "Parameter | Value", None),
             ("table_row", "Update rate | 10 Hz", None),
             ("table_row", "Accuracy | 2.5 m", None),
         ]
+    elif name == "d6_file2_shape":
+        rows += [("title", D.D6_TITLE, None), ("heading", "1 SCOPE [SRS-SCP]", 1)]
+        rows.append(
+            (
+                "paragraph",
+                "This specification states the software requirements of the flight data function.",
+                None,
+            )
+        )
+        rows.append(("heading", "2 ABBREVIATIONS [SRS-ABR]", 1))
+        rows += [("table_row", f"{t} | {m}", None) for t, m in D.D6_ABBREVIATIONS]
+        for heading, _bar, reqs in D.D6_LINES:
+            rows.append(("heading", heading, heading.split()[0].count(".") + 1))
+            for code, text, trace, _ in reqs:
+                rows += [
+                    ("paragraph", f"{code} {text}", None),
+                    ("paragraph", f"FDF Requirements: {trace}", None),
+                ]
     elif name == "d5_multi":
         for line in D.D5_MD.split("\n\n"):
             line = line.strip()
@@ -191,8 +259,8 @@ def clean_units(name: str) -> list[Unit]:
             elif line:
                 rows.append(("paragraph", line, None))
     else:
-        title = {"d1_uncoded": D.D1_TITLE, "d4_hebrew": D.D4_TITLE}[name]
-        rows.append(("title", title, None))
+        titles = {"d1_uncoded": D.D1_TITLE, "d4_hebrew": D.D4_TITLE, "d7_large_nested": D.D7_TITLE}
+        rows.append(("title", titles[name], None))
 
         def walk(entries, level):
             for e in entries:
@@ -203,6 +271,9 @@ def clean_units(name: str) -> list[Unit]:
                         walk(e[3], level + 1)
                 else:
                     rows.append(("paragraph", f"{e[1]} {e[2]}" if e[1] else e[2], None))
+                    if name == "d7_large_nested" and e[1] in D.D7_TRACE:
+                        rows.append(("paragraph", f"Derived from: {D.D7_TRACE[e[1]]}", None))
+                    walk(e[3], level)
 
         walk(D.TRUTH[name], 1)
     return [Unit(i, kind, text, level, None) for i, (kind, text, level) in enumerate(rows)]
@@ -217,9 +288,9 @@ def reader_missing(truth: list[Node], units) -> int:
 def failure_kind(exc: Exception) -> str:
     import httpx
 
-    if isinstance(exc, SchemaFailure):
-        return f"schema:{exc}"
-    if isinstance(exc, (httpx.HTTPError,)):
+    if isinstance(exc, StructureReadFailed):
+        return "schema:" + "+".join(exc.problems)
+    if isinstance(exc, httpx.HTTPError):
         return "transport"
     return f"other:{type(exc).__name__}"
 
@@ -236,63 +307,76 @@ def client_from_env(model: str | None):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", required=True)
-    ap.add_argument("--candidates", default="A,B,C")
+    ap.add_argument("--candidates", default="A,C")
     ap.add_argument("--client", choices=["oracle", "orchestrator"], default="oracle")
     ap.add_argument("--model")
     ap.add_argument("--user-id")
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument(
-        "--twin", action="store_true", help="also run the TV twin PDF (regression fixture)"
+        "--twin",
+        action="store_true",
+        help="also run the TV twin PDF (regression fixture, reported separately)",
     )
     ap.add_argument("--only", help="comma-separated document names")
     ap.add_argument(
         "--clean",
         action="store_true",
-        help="diagnostic: B and C read the content model directly, bypassing the reader",
+        help="C reads the content model directly, bypassing the file reader",
+    )
+    ap.add_argument("--window-chars", type=int, default=40000)
+    ap.add_argument(
+        "--large",
+        action="store_true",
+        help="also read the larger document (multi-window time, tokens, context growth)",
     )
     ap.add_argument("--out")
     a = ap.parse_args()
     folder = Path(a.docs)
-    cases = {name: (folder / file, truth_nodes(D.TRUTH[name])) for name, file in D.FILES.items()}
-    if a.twin and not a.clean:
-        cases["tv_twin"] = (
-            folder / "tv_twin_spec.pdf",
-            twin_truth(json.loads(TWIN_GOLD.read_text())),
-        )
+    files = {**D.FILES, **D.LARGE}
+    names = (
+        list(D.FILES)
+        + (list(D.LARGE) if a.large else [])
+        + (["tv_twin"] if a.twin and not a.clean else [])
+    )
     if a.only:
-        cases = {k: v for k, v in cases.items() if k in a.only.split(",")}
+        names = [n for n in names if n in a.only.split(",")]
     client = client_from_env(a.model) if a.client == "orchestrator" else None
     report: dict = {
         "client": a.client,
         "model": a.model,
         "runs": a.runs,
         "input": "clean content model" if a.clean else "reader",
+        "window_chars": a.window_chars,
         "note": "A is the existing engine with no model and no rulebook (a no-model baseline), not the AI-assisted production path",
         "independent_documents": {},
         "regression_tv_twin": {},
     }
-    for name, (path, truth) in cases.items():
+    for name in names:
+        path = folder / ("tv_twin_spec.pdf" if name == "tv_twin" else files[name])
+        truth = truth_of(name)
         doc = load(path)
         units = clean_units(name) if a.clean else units_of(doc)
         source = " ".join(u.text for u in units)
         entry: dict = {
             "units": len(units),
             "reader_missing_requirements": 0 if a.clean else reader_missing(truth, units),
+            "units_with_margin_mark": sum(1 for u in units if u.mark),
         }
         for cand in a.candidates.split(","):
             if cand == "A" and a.clean:
                 continue  # A has its own reader: a clean-input run does not apply
-            runs_out, sigs = [], []
+            runs_out, sigs, views = [], [], []
             for _ in range(a.runs if cand != "A" else 1):
                 try:
                     if cand == "A":
                         result = candidate_a(doc)
-                    elif a.client == "oracle":
-                        result = (assemble_b if cand == "B" else assemble_c)(
-                            units, oracle(cand, units, truth)
-                        )
                     else:
-                        result = run_model(cand, units, client, a.user_id)
+                        ask = (
+                            oracle_ask(units, truth)
+                            if a.client == "oracle"
+                            else client_ask(client, a.user_id)
+                        )
+                        result = candidate_c(units, ask, a.window_chars)
                 except Exception as exc:  # noqa: BLE001 -- classified and reported, never hidden; never the message (it may quote the document)
                     runs_out.append(
                         {
@@ -302,18 +386,20 @@ def main() -> None:
                     )
                     continue
                 metrics = score(truth, result, source)
-                metrics["assembly_issues"] = sorted({w.split(":")[0] for w in result.warnings})
+                metrics["issues"] = sorted({w.split(":")[0] for w in result.warnings})
                 runs_out.append(metrics)
                 sigs.append(signature(result))
-            entry[("A_no_model_baseline" if cand == "A" else cand)] = {
+                views.append(run_view(result))
+            entry["A_no_model_baseline" if cand == "A" else cand] = {
                 "runs": runs_out,
                 "failed_calls": sum(1 for r in runs_out if "failed" in r),
                 "structure_identical_across_runs": f"{sigs.count(sigs[0])}/{len(sigs)}"
                 if sigs
                 else "0/0",
+                **(run_differences(views) if len(views) > 1 else {}),
             }
         report["regression_tv_twin" if name == "tv_twin" else "independent_documents"][name] = entry
-        print(name, json.dumps(entry), flush=True)
+        print(name, json.dumps(entry, ensure_ascii=False), flush=True)
     if a.out:
         Path(a.out).write_text(json.dumps(report, indent=2, ensure_ascii=False))
 

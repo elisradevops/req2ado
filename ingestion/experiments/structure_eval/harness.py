@@ -1,11 +1,10 @@
-"""Stage 1 structure experiment. Three candidates produce one canonical structure from the same parsed document and are scored
-against truth written independently (docs.py, the TV twin gold tree):
+"""Structure evaluation: candidates produce one canonical structure and are scored against truth written independently (docs.py,
+the TV twin gold tree):
 
-    A  the existing engine, unchanged (build_baseline_tree, no rulebook), adapted to the canonical structure
-    B  the model labels every unit; code assembles
-    C  the model names sections and requirements with source references and parents; code assembles
+    A  the existing engine, unchanged (build_baseline_tree, no rulebook): a no-model baseline
+    C  the new engine (app.structure.engine): the model names sections and requirements by reference, code assembles and checks
 
-B and C read the same units (one per parsed block or table row). Nothing in app/ imports this module.
+Nothing in app/ imports this module.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 
-from app.canonical.model import BlockKind, CanonicalDoc
+from app.canonical.model import CanonicalDoc
 
 # --- canonical structure ------------------------------------------------------------------------------------------------------------
 
@@ -28,6 +27,8 @@ class Node:
     text: str  # a section's title; a requirement's verbatim text
     code: str | None = None
     parent: int | None = None  # index into the node list
+    trace: str = ""  # a requirement's trace references (truth: the referenced codes; prediction: its trace units' text)
+    unit: int | None = None  # where it starts (predictions only), for diagnostics
 
 
 @dataclass
@@ -39,63 +40,7 @@ class Result:
     input_tokens: int = 0
     output_tokens: int = 0
     seconds: float = 0.0
-
-
-# --- units: the one input B and C share ---------------------------------------------------------------------------------------------
-
-
-@dataclass
-class Unit:
-    id: int
-    kind: str
-    text: str
-    level: int | None
-    page: int | None
-
-
-def units_of(doc: CanonicalDoc) -> list[Unit]:
-    """Every parsed block, in the parser's own reading order, with every table's rows placed after the last block that comes before the
-    table. Text verbatim; the only hints are what the parse states."""
-    kinds = {
-        BlockKind.HEADING: "heading",
-        BlockKind.TITLE: "title",
-        BlockKind.LIST_ITEM: "list_item",
-    }
-    blocks = [b for b in doc.blocks if b.kind != BlockKind.NOTE and b.text.strip()]
-    rows_after: dict[int, list[tuple[str, int | None]]] = {}
-    for t in doc.tables:
-        key = (t.source_ref.page or 0, t.source_ref.start_offset)
-        at = max(
-            (
-                i
-                for i, b in enumerate(blocks)
-                if (b.source_ref.page or 0, b.source_ref.start_offset) <= key
-            ),
-            default=-1,
-        )
-        for row in t.cells:
-            cells = [c.text.strip() for c in row if c is not None]
-            if any(cells):
-                rows_after.setdefault(at, []).append((" | ".join(cells), t.source_ref.page))
-    out: list[Unit] = []
-
-    def add(kind: str, text: str, level: int | None, page: int | None) -> None:
-        out.append(Unit(len(out), kind, text, level, page))
-
-    for text, page in rows_after.get(-1, []):
-        add("table_row", text, None, page)
-    for i, b in enumerate(blocks):
-        add(kinds.get(b.kind, "paragraph"), b.text, b.heading_level, b.source_ref.page)
-        for text, page in rows_after.get(i, []):
-            add("table_row", text, None, page)
-    return out
-
-
-def units_text(units: list[Unit]) -> str:
-    return "\n".join(
-        f"[{u.id}] {u.kind}{f' level={u.level}' if u.level else ''}{f' p={u.page}' if u.page else ''}: {u.text}"
-        for u in units
-    )
+    windows: int = 0
 
 
 # --- candidate A: the existing engine -----------------------------------------------------------------------------------------------
@@ -121,326 +66,33 @@ def candidate_a(doc: CanonicalDoc) -> Result:
     )
 
 
-# --- candidates B and C: prompts and portable schemas -------------------------------------------------------------------------------
-
-_COMMON = (
-    "The units are the document's own text, in reading order, one per line: [id] kind (heading/title/paragraph/list_item/table_row), the "
-    "heading level the file states if any, the page, then the text. Hints can be wrong or missing (lost headings, skipped numbers); decide by "
-    "the document's meaning and its own numbering. A requirement is a statement the product must satisfy, coded or not. Never invent, "
-    "rewrite or translate text: everything you return that refers to text is copied exactly from a unit."
-)
-
-B_SYSTEM = (
-    "You label every unit of a document so that code can rebuild the document's own structure. "
-    + _COMMON
-    + " Return one label per unit "
-    "id, every id exactly once, in order. role: 'heading' (a section title; level 1 = top level, 2 = its sub-section, ...); 'requirement' "
-    "(the unit begins one or more requirements: in 'parts' give each requirement's first words exactly as written, starting at its "
-    "identifier if it has one, and the identifier in 'code' or null; level 1 = directly under the current section, 2 = under the "
-    "requirement before it); 'continuation' (more text of the requirement before it); 'context' (describes a section or the document); "
-    "'leave_out' (title page, contents, revision history, page furniture, anything that is not content). Use level null and parts [] "
-    "where they do not apply."
-)
-B_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["labels"],
-    "properties": {
-        "labels": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["id", "role", "level", "parts"],
-                "properties": {
-                    "id": {"type": "integer"},
-                    "role": {
-                        "type": "string",
-                        "enum": ["heading", "requirement", "continuation", "context", "leave_out"],
-                    },
-                    "level": {"type": ["integer", "null"]},
-                    "parts": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "required": ["start", "code"],
-                            "properties": {
-                                "start": {"type": "string"},
-                                "code": {"type": ["string", "null"]},
-                            },
-                        },
-                    },
-                },
-            },
-        }
-    },
-}
-
-C_SYSTEM = (
-    "You extract the structure of a document as sections and requirements with references to its units, so that code can rebuild it. "
-    + _COMMON
-    + " sections: every section title the document has, with a key you choose, the unit id of its title, and the key of the "
-    "section it belongs to (null at the top level; a section whose numbered parent heading is missing stays at the level its own "
-    "number gives). requirements: every requirement in order, with a key, the unit id where it starts, its first words exactly as "
-    "written in 'start' (starting at its identifier if it has one), its identifier in 'code' or null, the unit id where its text ends "
-    "in 'end_unit' (the same unit when it is one unit; text after it that is not part of it, such as a reference table, is not), and its "
-    "parent: the key of the section it is in, or of the requirement it refines. left_out: "
-    "ranges of units that are not content (title page, contents, revision history, furniture)."
-)
-C_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["sections", "requirements", "left_out"],
-    "properties": {
-        "sections": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["key", "title_unit", "parent"],
-                "properties": {
-                    "key": {"type": "string"},
-                    "title_unit": {"type": "integer"},
-                    "parent": {"type": ["string", "null"]},
-                },
-            },
-        },
-        "requirements": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["key", "unit", "start", "code", "end_unit", "parent"],
-                "properties": {
-                    "key": {"type": "string"},
-                    "unit": {"type": "integer"},
-                    "start": {"type": "string"},
-                    "end_unit": {"type": ["integer", "null"]},
-                    "code": {"type": ["string", "null"]},
-                    "parent": {"type": ["string", "null"]},
-                },
-            },
-        },
-        "left_out": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["from_unit", "to_unit"],
-                "properties": {"from_unit": {"type": "integer"}, "to_unit": {"type": "integer"}},
-            },
-        },
-    },
-}
-
-
-def _find(text: str, start: str, after: int) -> int:
-    """Where `start` (the model's copy of a requirement's first words) begins in `text` at or after `after`; -1 when absent.
-    Whitespace may differ (a line break in the parse); nothing else may."""
-    words = start.split()
-    if not words:
-        return -1
-    match = re.compile(r"\s+".join(map(re.escape, words))).search(text, after)
-    return match.start() if match else -1
-
-
-def _clean_code(code: str | None, text: str, warnings: list[str]) -> str | None:
-    if code and code not in text:
-        warnings.append(f"code_not_in_text:{code}")
-        return None
-    return code or None
-
-
 def _strip_code(text: str, code: str | None) -> str:
     return text[len(code) :].lstrip(" :.-–—|") if code and text.startswith(code) else text
 
 
-def assemble_b(units: list[Unit], answer: dict) -> Result:
-    by_id = {u.id: u for u in units}
-    labels = {
-        lab["id"]: lab
-        for lab in answer.get("labels", [])
-        if isinstance(lab, dict) and lab.get("id") in by_id
-    }
-    nodes: list[Node] = []
-    warnings: list[str] = []
-    unaccounted = [u.id for u in units if u.id not in labels]
-    sections: list[tuple[int, int]] = []  # (level, node index)
-    top_reqs: list[int] = []  # node index of the last level-1 requirement, for level-2 ones
-    current: int | None = None
-    for u in units:
-        lab = labels.get(u.id)
-        if lab is None:
-            continue
-        role = lab.get("role")
-        if role == "heading":
-            level = lab.get("level") or 1
-            while sections and sections[-1][0] >= level:
-                sections.pop()
-            nodes.append(Node("section", u.text, None, sections[-1][1] if sections else None))
-            sections.append((level, len(nodes) - 1))
-            current, top_reqs = None, []
-        elif role == "requirement":
-            parts = [p for p in lab.get("parts") or [] if isinstance(p, dict) and p.get("start")]
-            positions, after = [], 0
-            for p in parts:
-                i = _find(u.text, p["start"], after)
-                if i < 0:
-                    warnings.append(f"start_not_found:{u.id}")
-                    continue
-                positions.append((i, p.get("code")))
-                after = i + 1
-            if not positions:
-                positions = [(0, None)]
-            if positions[0][0] > 0 and current is not None:
-                nodes[current].text += " " + u.text[: positions[0][0]].strip()
-            for k, (i, code) in enumerate(positions):
-                end = positions[k + 1][0] if k + 1 < len(positions) else len(u.text)
-                piece = u.text[i:end].strip()
-                code = _clean_code(code, piece, warnings)
-                level = lab.get("level") or 1
-                parent = (
-                    top_reqs[-1]
-                    if level >= 2 and top_reqs
-                    else (sections[-1][1] if sections else None)
-                )
-                nodes.append(Node("requirement", _strip_code(piece, code), code, parent))
-                current = len(nodes) - 1
-                if level < 2:
-                    top_reqs = [current]
-        elif role == "continuation":
-            if current is None:
-                warnings.append(f"continuation_without_requirement:{u.id}")
-            else:
-                nodes[current].text += " " + u.text
-    return Result(nodes, warnings, unaccounted)
+def candidate_c(doc_units, ask_fn, max_chars: int = 40000) -> Result:
+    """Candidate C through the real engine (app.structure.engine): the same code that would run in production once activated."""
+    from app.structure.engine import read_structure
 
-
-def assemble_c(units: list[Unit], answer: dict) -> Result:
-    by_id = {u.id: u for u in units}
-    warnings: list[str] = []
-    secs = [
-        s
-        for s in answer.get("sections", [])
-        if isinstance(s, dict) and s.get("title_unit") in by_id
-    ]
-    reqs = [
-        r for r in answer.get("requirements", []) if isinstance(r, dict) and r.get("unit") in by_id
-    ]
-    left = {
-        i
-        for rng in answer.get("left_out", [])
-        if isinstance(rng, dict)
-        for i in range(int(rng.get("from_unit", 0)), int(rng.get("to_unit", -1)) + 1)
-    }
-    # Starting points in reading order: (unit, offset, kind, entry)
-    starts = [(s["title_unit"], 0, "section", s) for s in secs]
-    for r in reqs:
-        i = _find(by_id[r["unit"]].text, r.get("start") or "", 0) if r.get("start") else 0
-        if i < 0:
-            warnings.append(f"start_not_found:{r['unit']}")
-            i = 0
-        starts.append((r["unit"], i, "requirement", r))
-    starts.sort(key=lambda s: (s[0], s[1], s[2] != "section"))
-    covered: set[int] = set(left)
-    nodes: list[Node] = []
-    key_index: dict[str, int] = {}
-    for k, (unit, offset, kind, entry) in enumerate(starts):
-        covered.add(unit)
-        if kind == "section":
-            nodes.append(Node("section", by_id[unit].text))
-        else:
-            nxt = starts[k + 1] if k + 1 < len(starts) else None
-            end_unit = nxt[0] if nxt else max(by_id) + 1
-            if isinstance(entry.get("end_unit"), int) and unit <= entry["end_unit"] < end_unit:
-                end_unit = (
-                    entry["end_unit"] + 1
-                )  # the model says where it ends; units after it are context
-            text = by_id[unit].text[offset : (nxt[1] if nxt and nxt[0] == unit else None)]
-            for uid in range(unit + 1, end_unit):
-                if uid in by_id and uid not in left:
-                    text += " " + by_id[uid].text
-                    covered.add(uid)
-            text = text.strip()
-            code = _clean_code(entry.get("code"), text, warnings)
-            nodes.append(Node("requirement", _strip_code(text, code), code))
-        key_index.setdefault(str(entry.get("key")), len(nodes) - 1)
-    for idx, (_, _, _, entry) in enumerate(starts):
-        parent = entry.get("parent")
-        if parent is not None:
-            if parent in key_index and key_index[parent] != idx:
-                nodes[idx].parent = key_index[parent]
-            else:
-                warnings.append(f"unknown_parent:{parent}")
-    # Units between a section title and its first requirement are context: accounted, not items.
-    first_start = min((s[0] for s in starts), default=len(units))
-    unaccounted = [
-        u.id for u in units if u.id not in covered and u.id < first_start and u.id not in left
-    ]
-    return Result(nodes, warnings, unaccounted)
-
-
-# --- model calls (through the orchestrator's /llm/chat: the production route and its capability table) ------------------------------
-
-
-def ask(
-    client, system: str, user: str, schema: dict, user_id: str | None, max_tokens: int
-) -> tuple[dict, dict]:
-    """One structured call through the existing client; returns (answer, usage). No retries beyond the client's own, no voting."""
-    from app.prompts.assembly import PromptCall, PromptIdentity
-    from app.survey.orchestrator_llm_client import _parse_json_object, _strip_json_fence
-
-    call = PromptCall(
-        identity=PromptIdentity("structure_eval", 1, hashlib.sha256(system.encode()).hexdigest()),
-        system=system,
-        user=user,
-    )
-    params = client._params(schema={"name": "structure", "schema": schema}, max_tokens=max_tokens)
-    response = client._post_chat(call, params, user_id)
-    response.raise_for_status()
-    body = response.json()
-    answer = _parse_json_object(_strip_json_fence(body["content"]))
-    return (answer if isinstance(answer, dict) else {}), {
-        **(body.get("usage") or {}),
-        "finishReason": body.get("finishReason"),
-    }
-
-
-class SchemaFailure(Exception):
-    """The answer is not the object the schema asks for (unparseable, cut off, or missing its top-level fields)."""
-
-
-def run_model(
-    kind: str, units: list[Unit], client, user_id: str | None, max_tokens: int = 16000
-) -> Result:
-    system, schema, assemble = (
-        (B_SYSTEM, B_SCHEMA, assemble_b) if kind == "B" else (C_SYSTEM, C_SCHEMA, assemble_c)
-    )
     start = time.monotonic()
-    try:
-        answer, usage = ask(client, system, units_text(units), schema, user_id, max_tokens)
-    except (
-        ValueError
-    ) as exc:  # the client's own "malformed JSON" (a JSONDecodeError is a ValueError too)
-        raise SchemaFailure("unparseable") from exc
-    if usage.get("finishReason") == "length":
-        raise SchemaFailure("cut_off")
-    if not all(isinstance(answer.get(k), list) for k in schema["required"]):
-        raise SchemaFailure("missing_fields")
-    result = assemble(units, answer)
-    result.calls, result.seconds = 1, time.monotonic() - start
-    result.input_tokens = int(
-        usage.get("promptTokens") or usage.get("prompt_tokens") or usage.get("inputTokens") or 0
+    st = read_structure(doc_units, ask_fn, max_chars=max_chars)
+    by_unit = {u.id: u for u in doc_units}
+    nodes: list[Node] = []
+    index: dict[str, int] = {}
+    for sec in st.sections:
+        index[sec.key] = len(nodes)
+        nodes.append(Node("section", by_unit[sec.title_unit].text, None, None, unit=sec.title_unit))
+    for req in st.requirements:
+        index[req.key] = len(nodes)
+        trace = " ".join(st.text(span) for span in req.trace)
+        nodes.append(Node("requirement", req.statement, req.code, None, trace=trace, unit=req.unit))
+    for entry in [*st.sections, *st.requirements]:
+        if entry.parent in index:
+            nodes[index[entry.key]].parent = index[entry.parent]
+    result = Result(
+        nodes, list(st.issues), [], st.calls, st.input_tokens, st.output_tokens, windows=st.windows
     )
-    result.output_tokens = int(
-        usage.get("completionTokens")
-        or usage.get("completion_tokens")
-        or usage.get("outputTokens")
-        or 0
-    )
-    if usage.get("finishReason") not in (None, "stop", "tool_calls"):
-        result.warnings.append(f"finish:{usage.get('finishReason')}")
+    result.seconds = time.monotonic() - start
     return result
 
 
@@ -479,13 +131,26 @@ def truth_nodes(entries: list) -> list[Node]:
     return nodes
 
 
+def _gold_trace(description: str) -> str:
+    """The codes the gold lists under "Satisfies:" (the trace references), space-separated."""
+    lines = description.split("\n")
+    if "Satisfies:" not in lines:
+        return ""
+    out = []
+    for line in lines[lines.index("Satisfies:") + 1 :]:
+        if not line.strip() or line.strip().endswith(":"):
+            break
+        out.append(line.strip())
+    return " ".join(out)
+
+
 def twin_truth(gold: dict) -> list[Node]:
     index = {n["id"]: i for i, n in enumerate(gold["nodes"])}
     return [
         Node(
             "requirement" if n["type"] == "Requirement" else "section",
             # The gold descriptions are the current engine's output (parts reordered, dashes normalised): only their first line, the
-            # requirement's own statement, is verbatim source text, so that is what is scored.
+            # requirement's own statement, is verbatim source text, so that is what is scored as the statement.
             n["description"].split("\n")[0]
             if n["type"] == "Requirement"
             else _NUMBER.sub(
@@ -493,6 +158,7 @@ def twin_truth(gold: dict) -> list[Node]:
             ),
             n.get("customer_id"),
             index.get(n["parent"]) if n.get("parent") else None,
+            trace=_gold_trace(n["description"]) if n["type"] == "Requirement" else "",
         )
         for n in gold["nodes"]
     ]
@@ -565,6 +231,19 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         for p in p_reqs
         if _norm(_strip_code(pred.nodes[p].text, pred.nodes[p].code))[:60] not in src
     )
+    with_trace = [t for t in pairs if truth[t].trace]
+    trace_ok = sum(
+        1
+        for t in with_trace
+        if all(tok in _norm(pred.nodes[pairs[t]].trace) for tok in _norm(truth[t].trace).split())
+    )
+    # Diagnostics: identifiers only (synthetic codes, unit ids), never text.
+    missed = [truth[t].code or f"uncoded#{k}" for k, t in enumerate(t_reqs) if t not in pairs]
+    extra = [
+        pred.nodes[p].code or f"unit{pred.nodes[p].unit}"
+        for p in p_reqs
+        if p not in set(pairs.values())
+    ]
     order = [pairs[t] for t in t_reqs if t in pairs]
     in_order = sum(1 for a, b in zip(order, order[1:]) if a < b)
     t_secs = {_title(n.text) for n in truth if n.kind == "section"}
@@ -574,7 +253,8 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         "predicted_requirements": len(p_reqs),
         "recall": round(found / len(t_reqs), 3) if t_reqs else None,
         "precision": round(found / len(p_reqs), 3) if p_reqs else 0.0,
-        "exact_text": round(exact / len(t_reqs), 3) if t_reqs else None,
+        "statement_exact": round(exact / len(t_reqs), 3) if t_reqs else None,
+        "trace_attached": round(trace_ok / len(with_trace), 3) if with_trace else None,
         "parent_accuracy": round(parent_correct / found, 3) if found else None,
         "code_fidelity": round(code_ok / len(with_code), 3) if with_code else None,
         "invented_codes": invented_codes,
@@ -587,16 +267,73 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         "input_tokens": pred.input_tokens,
         "output_tokens": pred.output_tokens,
         "seconds": round(pred.seconds, 2),
+        "windows": pred.windows,
+        "missed": missed,
+        "extra": extra,
     }
 
 
+def _identity(nodes: list[Node], i: int | None) -> str | None:
+    """A node's identity for run-to-run comparison: a section's title, a requirement's code or the first words of its statement."""
+    if i is None:
+        return None
+    n = nodes[i]
+    if n.kind == "section":
+        return "S:" + _title(n.text)
+    return "R:" + (n.code or " ".join(_norm(_strip_code(n.text, n.code)).split()[:8]))
+
+
+def run_view(result: Result) -> dict:
+    """What a run decided, by identity: the requirement set, the sections, each node's parent, each requirement's statement and trace."""
+    nodes = result.nodes
+    return {
+        "requirements": sorted(
+            _identity(nodes, i) for i, n in enumerate(nodes) if n.kind == "requirement"
+        ),
+        "sections": sorted(_identity(nodes, i) for i, n in enumerate(nodes) if n.kind == "section"),
+        "parents": {_identity(nodes, i): _identity(nodes, n.parent) for i, n in enumerate(nodes)},
+        "statements": {
+            _identity(nodes, i): _norm(n.text)
+            for i, n in enumerate(nodes)
+            if n.kind == "requirement"
+        },
+        "trace": {
+            _identity(nodes, i): _norm(n.trace)
+            for i, n in enumerate(nodes)
+            if n.kind == "requirement"
+        },
+    }
+
+
+def run_differences(views: list[dict]) -> dict:
+    """Per later run, which kinds of decision differ from the first run (counts, no text)."""
+    out = []
+    first = views[0]
+    for v in views[1:]:
+        common = set(first["statements"]) & set(v["statements"])
+        out.append(
+            {
+                "requirement_set": len(set(first["requirements"]) ^ set(v["requirements"])),
+                "sections": len(set(first["sections"]) ^ set(v["sections"])),
+                "parents": sum(
+                    1
+                    for k in set(first["parents"]) & set(v["parents"])
+                    if first["parents"][k] != v["parents"][k]
+                ),
+                "statement_bounds": sum(
+                    1 for k in common if first["statements"][k] != v["statements"][k]
+                ),
+                "trace": sum(1 for k in common if first["trace"][k] != v["trace"][k]),
+            }
+        )
+    return {"vs_first_run": out}
+
+
 def signature(result: Result) -> str:
-    """The structure only (kinds, normalised text, parent label): equal signatures = the same structure."""
+    """The structure only (requirement set, sections, parents): equal signatures = the same structure, whatever the text ends."""
+    v = run_view(result)
     return hashlib.sha256(
         json.dumps(
-            [
-                (n.kind, _label(result.nodes, i), _label(result.nodes, n.parent))
-                for i, n in enumerate(result.nodes)
-            ]
+            [v["requirements"], v["sections"], sorted(v["parents"].items(), key=str)]
         ).encode()
     ).hexdigest()[:16]
