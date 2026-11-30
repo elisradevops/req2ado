@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
+import { SUBSCRIBER_REDIS_OPTIONS } from '../../common/redis-subscriber';
 import { LlmModule } from '../llm/llm.module';
 import { AuthModule } from '../auth/auth.module';
 import { ChatController } from './chat.controller';
@@ -27,7 +28,7 @@ import { ChatService } from './chat.service';
       provide: 'CHAT_REDIS_SUBSCRIBER',
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
-        const redis = new Redis(config.get<string>('REDIS_URL')!);
+        const redis = new Redis(config.get<string>('REDIS_URL')!, SUBSCRIBER_REDIS_OPTIONS);
         // eslint-disable-next-line no-console -- no structured logger in this module yet
         redis.on('error', (err) => console.error('Chat Redis subscriber error:', err));
         return redis;

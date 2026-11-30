@@ -32,6 +32,7 @@ from app.config import settings
 from app.job_cancel import JobCancelled, submit_in_context
 from app.leveling.code_shape import (
     CodeShape,
+    confirmed_shape,
     leading_code_token,
     learn_code_shape,
     shape_candidates,
@@ -934,7 +935,7 @@ def validate_grammar(raw: dict, headings: list[dict], doc: CanonicalDoc | None) 
     shape: CodeShape | None = None
     if isinstance(codes, list) and codes and all(isinstance(c, str) for c in codes):
         named = sorted({c.strip() for c in codes if c.strip()})[:12]
-        shape = CodeShape.from_examples(named) if all(c in opening for c in named) else None
+        shape = confirmed_shape(named, paragraphs) if all(c in opening for c in named) else None
         if shape is not None and sum(1 for t in paragraphs if shape.opens(t)) >= MIN_CONFIRMED_UNITS:
             result["requirement_codes"] = tuple(named)
         else:
@@ -1229,13 +1230,16 @@ def _rejected(source: str, reason: str) -> IntegrityWarning:
 
 
 # Bump when the sampling, validation or voting code changes meaning, so a rulebook stored under an older version is asked for again.
-# 4: front matter (validate_front_matter), the outline without the code-found front matter; 5: the grammar; 6: the document profile
-_CODE_PASS_VERSION = "6"
+# 4: front matter (validate_front_matter), the outline without the code-found front matter; 5: the grammar; 6: the document profile;
+# 7: numbered title lines are the headings of text, RTF, slides and scans (loaders/plain_headings), so a file the older pass learned nothing from
+# ("none") is asked again. The thresholds that decide whether a file is studied are part of the version by value (see prestudy_version).
+_CODE_PASS_VERSION = "7"
 
 
 def prestudy_version() -> str:
-    """Identifies how a file is studied: the prompts, the response schemas, the number of votes and the code pass. A rulebook stored under another
-    version is not reused (precedent: leveling/study_store.study_version)."""
+    """Identifies how a file is studied: the prompts, the response schemas, the number of votes, the code pass and the thresholds that decide whether
+    a file is studied and a code confirmed. A rulebook stored under another version is not reused (precedent: leveling/study_store.study_version)."""
+    from app.leveling.document_grammar import MIN_CONFIRMED_UNITS
     from app.survey._response_schemas import file_rules_document_schema, file_rules_table_schema
 
     parts = [
@@ -1245,6 +1249,8 @@ def prestudy_version() -> str:
         json.dumps(file_rules_document_schema(), sort_keys=True),
         settings.prestudy_votes,
         _CODE_PASS_VERSION,
+        MIN_DOCUMENT_HEADINGS,
+        MIN_CONFIRMED_UNITS,
     ]
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 

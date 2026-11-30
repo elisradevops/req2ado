@@ -566,9 +566,25 @@ def test_the_breakdown_is_not_part_of_how_a_file_is_studied(hebrew_doc) -> None:
     from app.study import model_rules
 
     source = inspect.getsource(model_rules.prestudy_version)
-    # "4": the pre-study also learns front matter; "5": it also learns the document grammar; "6": it also learns the document profile
-    # (each a deliberate re-study of stored model rulebooks).
-    assert "details" not in source and model_rules._CODE_PASS_VERSION == "6"
+    # "4": the pre-study also learns front matter; "5": it also learns the document grammar; "6": it also learns the document profile;
+    # "7": text, RTF, slides and scans have headings (each a deliberate re-study of stored rulebooks).
+    assert "details" not in source and model_rules._CODE_PASS_VERSION == "7"
+
+
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [("app.study.model_rules", "MIN_DOCUMENT_HEADINGS"), ("app.leveling.document_grammar", "MIN_CONFIRMED_UNITS")],
+)
+def test_a_changed_study_threshold_asks_every_file_again(monkeypatch, module: str, name: str) -> None:
+    """A rulebook that learned nothing under the old threshold (a file then too small to study) must not be reused once the threshold lets it be studied."""
+    import importlib
+
+    from app.study import model_rules
+
+    before = model_rules.prestudy_version()
+    target = importlib.import_module(module)
+    monkeypatch.setattr(target, name, getattr(target, name) + 1)
+    assert model_rules.prestudy_version() != before
 
 
 def test_a_reading_for_a_job_names_the_step_on_the_jobs_live_screen(hebrew_doc) -> None:

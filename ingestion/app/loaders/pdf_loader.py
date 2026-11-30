@@ -33,6 +33,7 @@ from app.leveling.code_shape import CodeShape, learn_code_shape
 from app.leveling.customer_id import opens_a_requirement
 from app.leveling.numbering import numbering_depth, parse_numbering
 from app.loaders.figure_utils import append_figure, extract_figure_title
+from app.loaders.plain_headings import promote_numbered_headings
 
 logger = logging.getLogger(__name__)
 
@@ -2644,4 +2645,9 @@ def load_pdf(
             )
             block_id += 1
 
+    # A PDF whose bookmarks mark no heading (printed without them, its headings at body size) states its tree through its numbered title
+    # lines, as a text file or a scan does (app.loaders.plain_headings): left as paragraphs, every requirement and the back matter after them
+    # folded into the item open before them. With bookmarks, they alone are the headings (tier 0, authoritative).
+    if not outline_positions and not text_only:
+        blocks = promote_numbered_headings(blocks)
     return CanonicalDoc(document=document, blocks=blocks, tables=tables, figures=figures)

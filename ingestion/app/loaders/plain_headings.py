@@ -9,6 +9,8 @@ work-item tree is the output hierarchy, exactly** (owner, 2026-11-29): the headi
 
 from __future__ import annotations
 
+import re
+
 from app.canonical.model import Block, BlockKind
 from app.leveling.document_grammar import OBLIGATION
 from app.leveling.numbering import numbering_depth, parse_numbering
@@ -17,6 +19,8 @@ MAX_HEADING_WORDS = 12
 # OCR reads a speck after a heading as a full stop ("2.4.2 Safety and EMC."): in a scan, a name this short with one stop is still a title.
 MAX_SCANNED_WORDS_WITH_STOP = 6
 _SENTENCE_END = (".", ";", ":", ",", "?", "!")
+# A contents entry leads its title to its page number with a run of dots ("2.1 Input Power ........ 4"): it names a heading, it is not one.
+_LEADER = re.compile(r"(?:\.\s?){4,}|\u2026")
 
 
 def _without_stray_stop(name: str) -> str:
@@ -26,7 +30,7 @@ def _without_stray_stop(name: str) -> str:
 def heading_level(text: str, scanned: bool = False) -> int | None:
     """The heading level of a numbered title line, or None when the text is not one. `scanned`: the text was read by OCR, which may add a
     stop after a short title."""
-    if "\n" in text.strip():
+    if "\n" in text.strip() or _LEADER.search(text):
         return None
     label, name = parse_numbering(text)
     name = " ".join(name.split())
