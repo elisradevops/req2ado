@@ -50,6 +50,13 @@ def was_shortened(node: WorkItemNode) -> bool:
     return node.title.endswith(SHORTENED) and " ".join(statement_of(node).split()).startswith(node.title[: -len(SHORTENED)])
 
 
+def _is_sentence(title: str) -> bool:
+    """The title is still the requirement's sentence (it states the obligation), not a title the file gives it: a short title is written
+    for it even when the study found the file titles its requirements (title policy "extract"), since a title never carries the
+    obligation word (refusal())."""
+    return bool(_OBLIGATION.search(title))
+
+
 def statement_of(node: WorkItemNode) -> str:
     """The requirement's own text: its description without the trace (after the blank line)."""
     return node.description.split("\n\n", 1)[0]
@@ -108,12 +115,14 @@ def write_requirement_titles(
     concurrency: int = 1,
     grammar_requirements: bool = True,
 ) -> int:
-    """Writes a short title on every grammar-built Requirement (`verbatim`; unless `grammar_requirements` is False, the file giving each
-    requirement its own title) and on every item of any type whose title the build had to shorten to the Azure DevOps limit (R6: the model
+    """Writes a short title on every grammar-built Requirement (`verbatim`; when `grammar_requirements` is False, the file giving each
+    requirement its own title, only on one whose title is still its sentence) and on every item of any type whose title the build had to shorten to the Azure DevOps limit (R6: the model
     decides how to name it), when the model's answer grounds it; returns how many it wrote. Chunks are merged in their own order, so the result
     does not depend on which chunk answers first."""
     targets = [
-        n for n in nodes if grammar_requirements and n.verbatim and n.type == WorkItemType.REQUIREMENT or was_shortened(n)
+        n
+        for n in nodes
+        if n.verbatim and n.type == WorkItemType.REQUIREMENT and (grammar_requirements or _is_sentence(n.title)) or was_shortened(n)
     ]
     if not targets:
         return 0

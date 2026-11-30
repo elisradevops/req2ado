@@ -238,14 +238,27 @@ def test_the_wizards_preview_without_a_user_asks_no_model(tv_doc) -> None:
     assert nodes["tun_1"]["title"].startswith("The terrestrial tuner shall receive")
 
 
-def test_a_file_whose_requirements_carry_their_own_titles_keeps_them(tv_doc) -> None:
+def test_a_study_that_says_extract_still_gets_short_titles_for_requirements_that_are_only_a_sentence(tv_doc) -> None:
+    """Seen in two studies of the same content (2026-11-29): one answered "write", the other "extract", and the second job's requirements
+    kept their whole sentence as their title. The TV twin gives no requirement a title of its own: a title is never the sentence."""
     from app.study.rulebook import DocumentRules, FileRulebook, rulebook_to_json
 
     doc = tv_doc.model_copy(deep=True)
     doc.rulebook = rulebook_to_json(FileRulebook(document=DocumentRules(requirement_codes=("aud_1", "btn_2", "men_3"), title_policy="extract")))
     titles = _OneTitle()
     nodes = _level(doc, "user-1", titles)
-    assert not titles.users and nodes["tun_1"]["title"].startswith("The terrestrial tuner shall receive")
+    assert titles.users and nodes["tun_1"]["title"] == "Terrestrial tuner receives DVB-T2 broadcasts"
+
+
+def test_a_title_the_file_gives_is_kept_when_the_study_says_extract() -> None:
+    """Policy "extract" keeps a requirement's own title ("Tuner band"); only a title that is still the requirement's sentence (an obligation
+    word in it) is written, whatever the policy."""
+    nodes = _requirements()
+    nodes[1].title = "Remote weight"
+    client = _Titles({"r1": "Terrestrial tuner receives DVB-T2 broadcasts", "r2": "Remote weighs less than 120 g"})
+    assert write_requirement_titles(nodes, client, [], grammar_requirements=False) == 1
+    assert list(client.asked[0]) == ["r1"]
+    assert [n.title for n in nodes] == ["Terrestrial tuner receives DVB-T2 broadcasts", "Remote weight"]
 
 
 def test_an_answer_with_no_usable_title_keeps_the_extracted_titles_and_says_so() -> None:

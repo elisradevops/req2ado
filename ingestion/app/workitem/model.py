@@ -476,6 +476,14 @@ class WarningKind(StrEnum):
     # Requirements the document numbers with its own code (leveling/code_shape.py) that are in no Requirement item: computed by comparing
     # the tree with the document, never assumed (leveling/document_grammar.requirement_coverage).
     REQUIREMENTS_NOT_ITEMS = "requirements_not_items"
+    # Proof checks (leveling/tree_proof.py): the tree contradicts the document it was built from, computed by comparing each item's source
+    # blocks with the document, never assumed. A Requirement holds another of the document's coded requirements; an item runs over a
+    # heading that is not its own; body text is in no item and was not reported as left out; a Requirement is far longer than the
+    # document's others and states several obligations.
+    REQUIREMENT_HOLDS_OTHERS = "requirement_holds_others"
+    ITEM_CROSSES_HEADING = "item_crosses_heading"
+    TEXT_UNACCOUNTED = "text_unaccounted"
+    OVERSIZED_REQUIREMENT = "oversized_requirement"
     HEADING_ID_OFFSET_MISMATCH = "heading_id_offset_mismatch"
     UNSUPPORTED_CONTENT_NOTE = "unsupported_content_note"
     EMPTY_TABLE_CONTENT = "empty_table_content"
@@ -635,6 +643,10 @@ WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.TRACE_LINKS_PARTIAL: WarningSeverity.NEEDS_REVIEW,
     WarningKind.ITEMS_LOST: WarningSeverity.NEEDS_REVIEW,
     WarningKind.REQUIREMENTS_NOT_ITEMS: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.REQUIREMENT_HOLDS_OTHERS: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.ITEM_CROSSES_HEADING: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.TEXT_UNACCOUNTED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.OVERSIZED_REQUIREMENT: WarningSeverity.NEEDS_REVIEW,
     WarningKind.HEADING_ID_OFFSET_MISMATCH: WarningSeverity.NEEDS_REVIEW,
     WarningKind.UNSUPPORTED_CONTENT_NOTE: WarningSeverity.NEEDS_REVIEW,
     WarningKind.EMPTY_TABLE_CONTENT: WarningSeverity.NEEDS_REVIEW,

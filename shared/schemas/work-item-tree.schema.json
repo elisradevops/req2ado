@@ -66,7 +66,9 @@
             "page": { "type": ["integer", "null"] },
             "page_end": { "type": ["integer", "null"], "description": "Last page this node's folded content covers. Null means same as page, or unknown -- never set without page also being set." },
             "page_provenance": { "type": ["string", "null"], "description": "Null when page/page_end came from the file's own real pagination (PDF, OCR, pptx slide index). 'rendered' when derived by re-rendering the source through a different layout engine (e.g. docx converted to PDF for pagination purposes). 'interpolated' when bracketed between confidently-matched anchors rather than directly matched." },
-            "section_path": { "type": "array", "items": { "type": "string" }, "description": "Root-first heading/section labels for the section this ref was parsed from, e.g. [\"3 Power\", \"3.2 Backplane\"]. Empty when no heading ancestry applies." }
+            "section_path": { "type": "array", "items": { "type": "string" }, "description": "Root-first heading/section labels for the section this ref was parsed from, e.g. [\"3 Power\", \"3.2 Backplane\"]. Empty when no heading ancestry applies." },
+            "block_id": { "type": ["string", "null"], "description": "The id of the block this ref belongs to, set on every block of a CanonicalDoc. Null on a table's or figure's ref, and on a node made from no block. Never part of any hash." },
+            "last_block_id": { "type": ["string", "null"], "description": "The id of the last block folded into this node's text: the node holds the document's blocks from its own block to this one. Null when nothing was folded into it. Never part of any hash." }
           }
         },
         "fidelity_hash": {
@@ -250,6 +252,7 @@
             "scoring_failed", "scoring_missing", "scoring_inconsistent_categories", "scoring_single_vote",
             "enhancement_call_failed", "enhancement_response_incomplete", "document_study_incomplete", "dropped_row",
             "front_matter_folded", "front_matter_left_out", "informational_section_folded", "trace_link_inference_failed", "trace_links_partial", "items_lost", "requirements_not_items",
+            "requirement_holds_others", "item_crosses_heading", "text_unaccounted", "oversized_requirement",
             "heading_id_offset_mismatch",
             "unsupported_content_note", "empty_table_content",
             "vision_captioning_disabled", "invalid_mapping_target", "mapping_call_failed",

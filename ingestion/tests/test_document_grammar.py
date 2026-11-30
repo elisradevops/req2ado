@@ -270,3 +270,17 @@ def test_left_out_parts_from_the_pre_study_and_the_grammar_are_merged_in_documen
     front = FrontMatter(parts=[("COVER", 1, 1), ("1.3 REVISION HISTORY", 3, 3), ("1.5 ABBREVIATIONS", 3, 5)])
     merged = with_left_out_sections(front, [("1.4 REFERENCES", 3, 3), ("3 IDENTITIES", 28, 31)])
     assert [p[0] for p in merged.parts] == ["COVER", "1.3 REVISION HISTORY", "1.4 REFERENCES", "1.5 ABBREVIATIONS", "3 IDENTITIES"]
+
+
+def test_a_continuation_paragraph_is_in_its_requirement_once(tmp_path: Path) -> None:
+    """A requirement's blocks are its source, in order: a continuation paragraph is one block of it, not two."""
+    from app.leveling.document_grammar import _Builder, _sections
+
+    doc = _md(tmp_path, _spec(extra="\nThe log is kept for a year.\n\nIt covers every rail.\n"))
+    grammar = learn_grammar(doc)
+    assert grammar is not None
+    builder = _Builder(doc, grammar, "Spec", lambda *_: "", lambda *_: "")
+    units = [u for root in _sections(doc, [])[1] for section in root.subtree() for u in builder._units(section)[1]]
+    continued = [u for u in units if len(u.blocks) > 1]
+    assert continued, "the fixture has a requirement with a continuation paragraph"
+    assert all(len(u.blocks) == len({b.id for b in u.blocks}) for u in units)

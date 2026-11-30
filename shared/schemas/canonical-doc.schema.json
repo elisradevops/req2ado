@@ -68,7 +68,9 @@
         "page": { "type": ["integer", "null"] },
         "page_end": { "type": ["integer", "null"], "description": "Last page this ref's content covers. Null means same as page, or unknown." },
         "page_provenance": { "type": ["string", "null"], "description": "Null = real pagination from the file itself. 'rendered' = derived via a re-render (e.g. docx->PDF for pagination). 'interpolated' = bracketed between anchors, not directly matched." },
-        "section_path": { "type": "array", "items": { "type": "string" }, "description": "Root-first heading/section labels for the section this ref was parsed from. Empty when no heading ancestry applies." }
+        "section_path": { "type": "array", "items": { "type": "string" }, "description": "Root-first heading/section labels for the section this ref was parsed from. Empty when no heading ancestry applies." },
+        "block_id": { "type": ["string", "null"], "description": "The id of the block this ref belongs to, set on every block of a CanonicalDoc. Null on a table's or figure's ref, and on a node made from no block. Never part of any hash." },
+        "last_block_id": { "type": ["string", "null"], "description": "The id of the last block folded into this node's text: the node holds the document's blocks from its own block to this one. Null when nothing was folded into it. Never part of any hash." }
       }
     },
     "Block": {

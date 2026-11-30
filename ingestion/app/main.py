@@ -93,6 +93,7 @@ from app.leveling.study import (
 from app.leveling.study_store import StudyStore
 from app.leveling.suggestions import write_suggestions
 from app.leveling.tree_builder import build_baseline_tree, figure_id_by_block_id
+from app.leveling.tree_proof import proof_warnings
 from app.loaders.docx_pagination import annotate_docx_pages
 from app.logging_context import JobIdLogFilter, job_id_scope
 from app.quality.criteria_retrieval import CriteriaRetriever
@@ -2201,11 +2202,13 @@ def _append_vision_disabled_warning(
 
 def _check_requirement_coverage(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     """Adds a warning when requirements the document numbers with its own code are in no Requirement item, and says, on the missing
-    Customer ID warning, when the document does number its requirements (leveling/document_grammar.py)."""
+    Customer ID warning, when the document does number its requirements (leveling/document_grammar.py). Then the proof checks: a tree that
+    contradicts the document (leveling/tree_proof.py) is flagged, whatever built it."""
     rulebook = _rulebook_of(doc)
     warning = requirement_coverage(doc, tree.nodes, rulebook)
     if warning is not None:
         tree.warnings.append(warning)
+    tree.warnings.extend(proof_warnings(doc, tree, rulebook))
     shape = document_code_shape(doc, rulebook)
     if shape is not None:
         tree.warnings = [

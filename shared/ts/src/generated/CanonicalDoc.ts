@@ -65,6 +65,14 @@ export interface SourceRef {
    * Root-first heading/section labels for the section this ref was parsed from. Empty when no heading ancestry applies.
    */
   section_path?: string[];
+  /**
+   * The id of the block this ref belongs to, set on every block of a CanonicalDoc. Null on a table's or figure's ref, and on a node made from no block. Never part of any hash.
+   */
+  block_id?: string | null;
+  /**
+   * The id of the last block folded into this node's text: the node holds the document's blocks from its own block to this one. Null when nothing was folded into it. Never part of any hash.
+   */
+  last_block_id?: string | null;
 }
 export interface Table {
   id: string;
