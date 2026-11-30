@@ -28,6 +28,10 @@ export function describeModelFacts(detail: ModelDetail): string[] {
 /** One line on what a SURVEY estimate is based on, or null for BASELINE (a flat minute, not a projection). */
 export function describeEstimateBasis(estimate: EtaEstimate): string | null {
   if (estimate.mode !== 'survey') return null;
+  if (estimate.basis === 'near_size') {
+    const runs = estimate.nearSizeSampleCount ?? 0;
+    return `Based on ${runs} recent ${runs === 1 ? 'run' : 'runs'} of files this size on this model`;
+  }
   if (estimate.sampleCount === 0) return 'Rough guess: no completed jobs to learn from yet';
   const jobs = `${estimate.sampleCount} completed ${estimate.sampleCount === 1 ? 'job' : 'jobs'}`;
   const onModel = estimate.modelSampleCount > 0 ? `, ${estimate.modelSampleCount} on this model` : '';

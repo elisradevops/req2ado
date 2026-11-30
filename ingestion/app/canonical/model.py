@@ -63,6 +63,12 @@ class SourceRef(BaseModel):
     - page_end: the last page this node's folded content covers. None
       means "same as page, or unknown" -- never set without page also
       being set.
+    - block_id: the id of the block this ref belongs to, set on every block when its CanonicalDoc is made, so a node made from a block
+      names it exactly (a position does not: every line of a scan starts at offset 0). None on a table's or figure's ref, and on a node
+      made from no block. Like page_end, never part of any hash.
+    - last_block_id: the id of the last block folded into this node's text, so the node holds the document's blocks from its own
+      block to that one (app.leveling.tree_proof compares the tree with the document by it). None when nothing was folded into it
+      (it holds its own block only). Like page_end, never part of any hash.
     - page_provenance: None when page/page_end came from the file's own
       real pagination (PDF page boundaries, OCR page images, pptx slide
       index) -- the only sources that exist today. "rendered" when derived
@@ -83,6 +89,8 @@ class SourceRef(BaseModel):
     page_end: int | None = None
     page_provenance: str | None = None
     section_path: list[str] = Field(default_factory=list)
+    block_id: str | None = None
+    last_block_id: str | None = None
 
 
 class Document(BaseModel):
@@ -294,3 +302,11 @@ class CanonicalDoc(BaseModel):
     # The Study of this document (app.leveling.study, in its JSON form), set by the orchestrator when STUDY_PHASE is on: /level reads it instead
     # of starting its own background study. None: no Study (today's path).
     study: dict | None = None
+
+    @model_validator(mode="after")
+    def _refs_name_their_blocks(self) -> CanonicalDoc:
+        """Each block's ref names its block (SourceRef.block_id), whichever loader made it: a copy per block, never a shared ref changed."""
+        for block in self.blocks:
+            if block.source_ref.block_id != block.id:
+                block.source_ref = block.source_ref.model_copy(update={"block_id": block.id})
+        return self

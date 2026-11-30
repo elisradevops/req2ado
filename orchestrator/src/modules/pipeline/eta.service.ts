@@ -107,6 +107,19 @@ const ETA_MODEL_ADJUSTMENT_MAX = 2.0;
 const ETA_WINDOW_DAYS = 90;
 const ETA_WINDOW_MAX_SAMPLES = 50;
 
+// Runs of a similar size (half to double this document's blocks) on the same model needed before they, not the fit, give the estimate. A
+// straight line through every run is pulled by the largest files: one-page files that finished in about 2 minutes read as 8 to 21 (UX
+// review 2026-11-30). Below this count the fit and its shrinkage toward the bootstrap (the B6 brake) give the estimate, as before.
+export const NEAR_SIZE_MIN_RUNS = 3;
+
+/** The q-quantile of sorted values, by linear interpolation. */
+function quantile(sorted: number[], q: number): number {
+  const at = (sorted.length - 1) * q;
+  const low = Math.floor(at);
+  const high = Math.min(sorted.length - 1, low + 1);
+  return sorted[low] + (sorted[high] - sorted[low]) * (at - low);
+}
+
 const ETA_RANGE_LOWER = 0.75;
 const ETA_RANGE_UPPER = 1.25;
 
@@ -272,7 +285,8 @@ export interface EtaEstimate {
   estimateMinutes: number;
   lowerMinutes: number;
   upperMinutes: number;
-  basis: 'bootstrap' | 'blended';
+  // near_size: taken from at least NEAR_SIZE_MIN_RUNS recent runs of a similar size on the same model (UX review 2026-11-30).
+  basis: 'bootstrap' | 'blended' | 'near_size';
   sampleCount: number;
   /** Finished runs that fed the fit whose block count is within half to double this document's: 0 means the fit is extrapolating. */
   nearSizeSampleCount: number;
@@ -288,6 +302,8 @@ interface CachedFit {
   sampleCount: number;
   /** Block counts of the samples the fit used (empty when the fit degenerated), for the near-size count. */
   sampleBlockCounts: number[];
+  /** Every sample the window held (also when the fit degenerated), for the near-size estimate. */
+  samples: EtaSample[];
   // model -> { ratio (observed/estimated, averaged), count }
   perModel: Map<string, { ratio: number; count: number }>;
 }
@@ -444,6 +460,32 @@ export class EtaService {
     // (DESIGN.md §16.21): the whole point of this rewrite was that
     // underselling wait time is worse than overselling it.
     const estimateMinutes = Math.max(SURVEY_MIN_MINUTES, blended * modelAdjustment);
+    const nearSizeSampleCount = cached.sampleBlockCounts.filter((blocks) => blocks >= blockCount / 2 && blocks <= blockCount * 2).length;
+
+    // Enough runs of this size on this model: they say how long it takes. Leaning high, as the rest of this function does (DESIGN.md
+    // §16.21): the expected time is their upper quartile, the range runs from their median to their 90th percentile.
+    const near =
+      blockCount > 1
+        ? cached.samples
+            .filter((sample) => sample.model === model && sample.blockCount >= blockCount / 2 && sample.blockCount <= blockCount * 2)
+            .map((sample) => sample.minutes)
+            .sort((a, b) => a - b)
+        : [];
+    if (near.length >= NEAR_SIZE_MIN_RUNS) {
+      const expected = Math.max(SURVEY_MIN_MINUTES, quantile(near, 0.75));
+      return {
+        mode: 'survey',
+        estimateMinutes: expected,
+        lowerMinutes: Math.min(expected, quantile(near, 0.5)),
+        upperMinutes: Math.max(expected, quantile(near, 0.9)),
+        basis: 'near_size',
+        sampleCount: n,
+        nearSizeSampleCount: near.length, // the runs this estimate was taken from: this size, this model
+        modelSampleCount: modelStats?.count ?? 0,
+        modelAdjustment: 1,
+        windowDays: ETA_WINDOW_DAYS,
+      };
+    }
 
     return {
       mode: 'survey',
@@ -452,7 +494,7 @@ export class EtaService {
       upperMinutes: estimateMinutes * ETA_RANGE_UPPER,
       basis: n > 0 ? 'blended' : 'bootstrap',
       sampleCount: n,
-      nearSizeSampleCount: cached.sampleBlockCounts.filter((blocks) => blocks >= blockCount / 2 && blocks <= blockCount * 2).length,
+      nearSizeSampleCount,
       modelSampleCount: modelStats?.count ?? 0,
       modelAdjustment,
       windowDays: ETA_WINDOW_DAYS,
@@ -581,7 +623,7 @@ export class EtaService {
       }
     }
 
-    this.cachedFit = { expiresAt: Date.now() + ETA_FIT_CACHE_TTL_MS, fit3, fit2, sampleCount, sampleBlockCounts: sampleCount > 0 ? samples.map((sample) => sample.blockCount) : [], perModel };
+    this.cachedFit = { expiresAt: Date.now() + ETA_FIT_CACHE_TTL_MS, fit3, fit2, sampleCount, sampleBlockCounts: sampleCount > 0 ? samples.map((sample) => sample.blockCount) : [], samples, perModel };
     return this.cachedFit;
   }
 }

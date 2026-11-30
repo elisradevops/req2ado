@@ -945,7 +945,7 @@ def _detect_deterministic_subtrees(
                 # explicit user request), matching build_baseline_tree's
                 # identical fix.
                 current_target.source_ref = _widen_page_end(
-                    current_target.source_ref, block.source_ref
+                    current_target.source_ref, block.source_ref, block.id
                 )
                 if figure_id is not None:
                     current_target.figure_ids.append(figure_id)
@@ -960,7 +960,7 @@ def _detect_deterministic_subtrees(
                 current_target.description,
                 current_target.source_ref,
             )
-            current_target.source_ref = _widen_page_end(current_target.source_ref, block.source_ref)
+            current_target.source_ref = _widen_page_end(current_target.source_ref, block.source_ref, block.id)
 
         # Precomputed ONCE, not per table: each boundary's own upper bound is
         # just the NEXT entry in this already-document-ordered list -- a

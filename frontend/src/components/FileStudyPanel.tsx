@@ -16,6 +16,8 @@ const KIND_LABEL: Record<string, string> = {
   requirements_export: 'a requirements-tool export',
   requirements_spec: 'a requirements specification',
   prose_spec: 'a specification written as prose',
+  requirements_table: 'a requirements table',
+  spreadsheet: 'a spreadsheet',
 };
 
 export function kindLabel(kind: FileReading['kind']): string {

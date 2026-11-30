@@ -40,7 +40,12 @@ from typing import Literal
 from app.canonical.model import Block, BlockKind, CanonicalDoc, SourceRef, Table
 from app.distillation.description import assemble_description
 from app.distillation.title import extract_baseline_title
-from app.leveling.code_shape import CodeShape, confirmed_shape, learn_code_shape
+from app.leveling.code_shape import (
+    CodeShape,
+    codes_every_obligation,
+    confirmed_shape,
+    learn_code_shape,
+)
 from app.leveling.numbering import numbering_depth, parse_numbering
 from app.workitem.model import (
     IntegrityWarning,
@@ -159,7 +164,9 @@ def learn_grammar(doc: CanonicalDoc, rulebook: object | None = None) -> Document
     headings = [b for b in doc.blocks if b.kind == BlockKind.HEADING]
     numbered = sum(1 for b in headings if parse_numbering(b.text)[0] is not None)
     # The grammar nests sections by their numbers: a document whose headings are mostly unnumbered is built as before.
-    if units < (MIN_CONFIRMED_UNITS if source == "model" else MIN_UNITS) or numbered < MIN_SECTIONS or numbered < MIN_NUMBERED_SHARE * len(headings):
+    # A small file's few units count when its code opens every paragraph that states an obligation (code_shape.codes_every_obligation).
+    enough = MIN_CONFIRMED_UNITS if source == "model" or codes_every_obligation(code, _paragraphs(doc)) else MIN_UNITS
+    if units < enough or numbered < MIN_SECTIONS or numbered < MIN_NUMBERED_SHARE * len(headings):
         return None
     return DocumentGrammar(
         code=code,
@@ -323,9 +330,6 @@ class _Builder:
                 current.blocks.append(block)
                 if self._opens_part(text) or _is_code_list(text):
                     current.in_parts = True
-                current.blocks.append(block)
-                if self._opens_part(text) or _is_code_list(text):
-                    current.in_parts = True
         return intro, units
 
     def _sub_item(self, text: str, known: set[str]) -> tuple[str, str, str] | None:
@@ -395,7 +399,11 @@ class _Builder:
         first, last = blocks[0].source_ref, blocks[-1].source_ref
         page_end = last.page_end or last.page
         return first.model_copy(
-            update={"section_path": path, "page_end": page_end if page_end != first.page else first.page_end}
+            update={
+                "section_path": path,
+                "page_end": page_end if page_end != first.page else first.page_end,
+                "last_block_id": blocks[-1].id if len(blocks) > 1 else None,
+            }
         )
 
     def _tables_html(self, tables: list[Table]) -> list[str]:

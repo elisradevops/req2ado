@@ -333,3 +333,28 @@ describe('warningRecordText', () => {
     expect(warningRecordText(other)).toBe(other.raw);
   });
 });
+
+describe('proof checks: a tree that contradicts its document', () => {
+  it('blocks the write while an item holds other requirements, runs over a heading, or text is in no item', () => {
+    for (const kind of ['requirement_holds_others', 'item_crosses_heading', 'text_unaccounted']) {
+      expect(KIND_META[kind].group, kind).toBe('fix');
+      expect(KIND_META[kind].ackPolicy ?? 'per_item', kind).toBe('per_item');
+      expect(warningGroup(warning(kind, 'needs_review', ['a'])), kind).toBe('fix');
+    }
+  });
+
+  it('asks for a check of a requirement that is far longer than the others, without blocking the write', () => {
+    expect(KIND_META.oversized_requirement.group).toBe('review');
+  });
+
+  it('says what each one means in plain words', () => {
+    expect(KIND_META.requirement_holds_others.short).toMatch(/other requirements/i);
+    expect(KIND_META.item_crosses_heading.short).toMatch(/heading/i);
+    expect(KIND_META.text_unaccounted.short).toMatch(/in no item/i);
+    expect(KIND_META.oversized_requirement.short).toMatch(/longer/i);
+  });
+
+  it('counts unaccounted text by paragraphs, since it names no item', () => {
+    expect(KIND_META.text_unaccounted.unit).toEqual(['paragraph', 'paragraphs']);
+  });
+});

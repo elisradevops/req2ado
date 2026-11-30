@@ -93,6 +93,7 @@ from app.leveling.study import (
 from app.leveling.study_store import StudyStore
 from app.leveling.suggestions import write_suggestions
 from app.leveling.tree_builder import build_baseline_tree, figure_id_by_block_id
+from app.leveling.tree_proof import proof_warnings
 from app.loaders.docx_pagination import annotate_docx_pages
 from app.logging_context import JobIdLogFilter, job_id_scope
 from app.quality.criteria_retrieval import CriteriaRetriever
@@ -2201,11 +2202,13 @@ def _append_vision_disabled_warning(
 
 def _check_requirement_coverage(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     """Adds a warning when requirements the document numbers with its own code are in no Requirement item, and says, on the missing
-    Customer ID warning, when the document does number its requirements (leveling/document_grammar.py)."""
+    Customer ID warning, when the document does number its requirements (leveling/document_grammar.py). Then the proof checks: a tree that
+    contradicts the document (leveling/tree_proof.py) is flagged, whatever built it."""
     rulebook = _rulebook_of(doc)
     warning = requirement_coverage(doc, tree.nodes, rulebook)
     if warning is not None:
         tree.warnings.append(warning)
+    tree.warnings.extend(proof_warnings(doc, tree, rulebook))
     shape = document_code_shape(doc, rulebook)
     if shape is not None:
         tree.warnings = [
@@ -2523,7 +2526,14 @@ class PrestudyResponse(BaseModel):
     details: dict | None = None
 
 
-def _prestudy_response(doc: CanonicalDoc, rulebook: FileRulebook, source: str, warnings: list[IntegrityWarning]) -> PrestudyResponse:
+def _prestudy_response(
+    doc: CanonicalDoc,
+    rulebook: FileRulebook,
+    source: str,
+    warnings: list[IntegrityWarning],
+    sheet_client: object | None = None,
+    user_id: str | None = None,
+) -> PrestudyResponse:
     rules: list[str] = []
     tables: list[dict] = []
     by_table = study_tables(doc, rulebook)  # once: it reads every table of the file
@@ -2541,10 +2551,10 @@ def _prestudy_response(doc: CanonicalDoc, rulebook: FileRulebook, source: str, w
         rules += [f"Headings that begin with '{r.label}{r.separator}' are {r.type}s." for r in document.labels]
         rules += [f"Headings at depth {depth + 1} are {name}s." for depth, name in document.depth_types]
         document_part = document_details(doc, document)
-    reading = file_reading(doc, rulebook)  # the new-job page's verdict, decisions and outline (app.study.reading)
-    details = {"approximate": document_part is not None, "tables": tables, "document": document_part} if tables or document_part else None
-    if reading is not None:
-        details = {**(details or {"approximate": False, "tables": tables, "document": document_part}), "reading": reading}
+    # The new-job page's verdict, decisions and outline, for every file type (app.study.reading): a plain sheet is read with the job's own
+    # sheet study, so the page shows the tree the job builds.
+    reading = file_reading(doc, rulebook, sheet_client, user_id)
+    details = {"approximate": document_part is not None, "tables": tables, "document": document_part, "reading": reading}
     return PrestudyResponse(
         rulebook=rulebook_to_json(rulebook),
         hash=rulebook.hash,
@@ -2585,7 +2595,9 @@ async def prestudy_route(
         reason = check_rulebook(doc, rulebook)
         if reason is not None:
             raise HTTPException(status_code=422, detail=reason)
-        return _prestudy_response(doc, rulebook, "user", [])
+        # A plain sheet's reading uses the job's sheet study (no model is asked about the edit itself).
+        sheet_client = await _survey_client(body.model, user_id) if not doc.blocks and doc.tables else None
+        return await run_in_threadpool(_prestudy_response, doc, rulebook, "user", [], sheet_client, user_id)
     if job_id is not None:
         NarrationPublisher(_narration_redis, job_id).publish(
             LevelingProgress(phase="learn_layout", branch_index=None, branch_count=0, blocks_done=0, blocks_total=0, kb_grounded=False, kb_citations=[])
@@ -2607,7 +2619,9 @@ async def prestudy_route(
             raise HTTPException(
                 status_code=499, detail="the caller disconnected; the study was cancelled"
             )
-    return _prestudy_response(doc, rulebook, "none" if rulebook.is_empty() else "model", warnings)
+    return await run_in_threadpool(
+        _prestudy_response, doc, rulebook, "none" if rulebook.is_empty() else "model", warnings, client, user_id
+    )
 
 
 def _study_progress(job_id: str | None) -> Callable[[int, int], None] | None:

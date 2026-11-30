@@ -63,6 +63,43 @@ describe('FileStudyPanel', () => {
   });
 });
 
+describe('one page for every file type (UX review 2026-11-30)', () => {
+  const sheet: FileReading = {
+    ...reading,
+    kind: 'requirements_table',
+    coverTitle: null,
+    requirements: 1,
+    withIds: 1,
+    epics: 1,
+    features: 1,
+    outline: [
+      { id: 'sheet0_1', parent: null, type: 'Epic', title: 'Vireo Television Set (VTS)', headingId: null, requirements: 1 },
+      { id: 'sheet0_2', parent: 'sheet0_1', type: 'Feature', title: 'Product family', headingId: null, requirements: 1 },
+    ],
+    decisions: [],
+    fixes: [],
+    leftOut: [],
+    context: [],
+  };
+
+  it('reads a studied spreadsheet as a requirements table, with no structure changes to decide', () => {
+    render(<FileStudyPanel status="ready" reading={sheet} decisions={{}} onDecide={vi.fn()} onOpenAbout={vi.fn()} />);
+    expect(screen.getByText('Read as a requirements table')).toBeInTheDocument();
+    expect(screen.getByTestId('file-study-counts')).toHaveTextContent('1 requirement · 1 with IDs · 1 Epic · 1 Feature');
+    expect(screen.queryByText(/changes? to the file's structure/)).toBeNull();
+  });
+
+  it('reads a sheet the study could not read row by row as a spreadsheet, never as an export', () => {
+    render(<FileStudyPanel status="ready" reading={{ ...sheet, kind: 'spreadsheet' }} decisions={{}} onDecide={vi.fn()} onOpenAbout={vi.fn()} />);
+    expect(screen.getByText('Read as a spreadsheet')).toBeInTheDocument();
+  });
+
+  it('counts the build preview in singular and plural', () => {
+    render(<BuildPreview reading={sheet} decisions={{}} />);
+    expect(screen.getByTestId('build-preview')).toHaveTextContent('1 Epic · 1 Feature · 1 Requirement');
+  });
+});
+
 describe('BuildPreview', () => {
   it('draws each Epic and Feature with the project real Azure DevOps icon, as the review tree does, through its real type name', () => {
     const typeCatalog = {

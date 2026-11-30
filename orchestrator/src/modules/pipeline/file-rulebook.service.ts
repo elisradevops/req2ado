@@ -22,7 +22,7 @@ export interface RulebookView {
   reused: boolean;
   /** Why the study was skipped (no model connection for this user), or null. A skipped study is not a failure: the file is read by its recognised headings. */
   skipped: string | null;
-  /** What the rules make of the file (counts, examples, rows not imported); null when nothing is stored (a skipped or empty study, or a rulebook stored before it was kept). */
+  /** What the rules make of the file (counts, examples, rows not imported, the reading); null for a skipped study or a rulebook stored before it was kept. */
   details: Record<string, unknown> | null;
 }
 
@@ -199,8 +199,10 @@ export class FileRulebookService {
   }
 
   private async store(userId: string, fileSha256: string, model: string, result: PrestudyResult): Promise<RulebookView> {
+    // What a study that learned nothing reads off the file is still shown (one page for every file type); an unsettled one is not kept.
+    const details = (result.details as Record<string, unknown> | null | undefined) ?? null;
     if (result.source === 'none' && !settledReading(result)) {
-      return { id: null, source: 'none', hash: result.hash, rules: result.rules, warnings: result.warnings, rulebook: result.rulebook, reused: false, skipped: null, details: null };
+      return { id: null, source: 'none', hash: result.hash, rules: result.rules, warnings: result.warnings, rulebook: result.rulebook, reused: false, skipped: null, details };
     }
     const row = await this.prisma.fileRulebook.create({
       data: {
@@ -213,7 +215,7 @@ export class FileRulebookService {
         hash: result.hash,
         rules: result.rules as Prisma.InputJsonValue,
         warnings: result.warnings as Prisma.InputJsonValue,
-        ...(result.details && result.source !== 'none' ? { details: result.details as Prisma.InputJsonValue } : {}),
+        ...(details ? { details: details as Prisma.InputJsonValue } : {}),
       },
     });
     return viewOf(row, false);

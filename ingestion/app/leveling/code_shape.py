@@ -70,7 +70,10 @@ def _leading_token(text: str) -> tuple[str, str] | None:
 
 def _followed_by_text(rest: str) -> bool:
     words = rest.split()
-    return len(words) >= MIN_WORDS_AFTER and sum(1 for w in words[:6] if re.fullmatch(r"[^\W\d_]{2,}[,.;:]?", w)) >= 2
+    return (
+        len(words) >= MIN_WORDS_AFTER
+        and sum(1 for w in words[:6] if re.fullmatch(r"[^\W\d_]{2,}[,.;:]?", w)) >= 2
+    )
 
 
 @dataclass(frozen=True)
@@ -81,7 +84,9 @@ class CodeShape:
 
     def leading(self, text: str) -> tuple[str, str] | None:
         """(code, rest) when `text` opens with a code of this shape followed by text; None otherwise."""
-        match = re.match(r"\s*\[?(" + self.pattern + r")\]?" + _SEPARATOR + r"(\S.*)$", text, re.DOTALL)
+        match = re.match(
+            r"\s*\[?(" + self.pattern + r")\]?" + _SEPARATOR + r"(\S.*)$", text, re.DOTALL
+        )
         if match is None:
             return None
         return match.group(1), match.group(2)
@@ -131,7 +136,9 @@ def shape_candidates(texts: Iterable[str]) -> list[tuple[str, list[str]]]:
         if token is not None:
             by_shape[token_shape(token)].append(token)
     ranked = Counter({shape: len(tokens) for shape, tokens in by_shape.items()}).most_common()
-    return [(shape, by_shape[shape]) for shape, _count in sorted(ranked, key=lambda kv: (-kv[1], kv[0]))]
+    return [
+        (shape, by_shape[shape]) for shape, _count in sorted(ranked, key=lambda kv: (-kv[1], kv[0]))
+    ]
 
 
 def confirmed_shape(examples: Iterable[str], texts: Iterable[str]) -> CodeShape | None:
@@ -142,17 +149,38 @@ def confirmed_shape(examples: Iterable[str], texts: Iterable[str]) -> CodeShape 
     base = CodeShape.from_examples(examples)
     if base is None:
         return None
-    own = [token for shape, tokens in shape_candidates(texts) if shape == base.shape for token in tokens]
+    own = [
+        token
+        for shape, tokens in shape_candidates(texts)
+        if shape == base.shape
+        for token in tokens
+    ]
     return CodeShape.from_examples([*examples, *own]) or base
 
 
+# A paragraph that states an obligation: in a small file, a shape that opens every one of them is the file's own numbering of its requirements.
+_OBLIGATION = re.compile(r"\b(shall|must)\b", re.IGNORECASE)
+
+
+def codes_every_obligation(shape: CodeShape, texts: Iterable[str]) -> bool:
+    """Whether every paragraph that states an obligation opens with a code of `shape` (and there are at least MIN_DISTINCT of them): the
+    evidence that lets a small file's few codes count (UX review 2026-11-30, a one-page file built the wrong tree without the study)."""
+    obligations = [text for text in texts if _OBLIGATION.search(text)]
+    return len(obligations) >= MIN_DISTINCT and all(shape.opens(text) for text in obligations)
+
+
 def learn_code_shape(texts: Iterable[str]) -> CodeShape | None:
-    """The document's requirement-code shape, from the texts of its paragraphs in order; None when no shape clearly dominates."""
+    """The document's requirement-code shape, from the texts of its paragraphs in order; None when no shape clearly dominates. Fewer than
+    MIN_INSTANCES codes are enough when the shape opens every paragraph that states an obligation (codes_every_obligation)."""
+    texts = list(texts)
     ranked = shape_candidates(texts)
     if not ranked:
         return None
     _best, tokens = ranked[0]
     runner_up = len(ranked[1][1]) if len(ranked) > 1 else 0
-    if len(tokens) < MIN_INSTANCES or len(set(tokens)) < MIN_DISTINCT or len(tokens) < DOMINANCE * runner_up:
+    if len(set(tokens)) < MIN_DISTINCT or len(tokens) < DOMINANCE * runner_up:
         return None
-    return CodeShape.from_examples(tokens)
+    shape = CodeShape.from_examples(tokens)
+    if len(tokens) < MIN_INSTANCES and (shape is None or not codes_every_obligation(shape, texts)):
+        return None
+    return shape
