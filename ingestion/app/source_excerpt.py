@@ -177,6 +177,16 @@ def _section_text(doc: CanonicalDoc, anchor: Block) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
+def _own_blocks(doc: CanonicalDoc, block_id: str, last_block_id: str | None) -> list[Block]:
+    """The blocks an item records as its own, from `block_id` to `last_block_id` in document order (source blocks only); [] when the
+    re-parsed file does not have them (it was parsed another way): the caller then reads the span as before."""
+    index = {b.id: i for i, b in enumerate(doc.blocks)}
+    first, last = index.get(block_id), index.get(last_block_id or block_id)
+    if first is None or last is None or last < first:
+        return []
+    return [b for b in doc.blocks[first : last + 1] if _is_source_block(b)]
+
+
 def excerpt_for_span(
     doc: CanonicalDoc,
     start_offset: int,
@@ -184,9 +194,17 @@ def excerpt_for_span(
     page: int | None = None,
     extent: Literal["span", "section"] = "span",
     row_hint: str | None = None,
+    block_id: str | None = None,
+    last_block_id: str | None = None,
 ) -> SourceExcerpt:
+    """`block_id`/`last_block_id`: the item's own blocks (SourceRef). When the file has them, the excerpt is exactly those blocks,
+    whatever `extent` asks (production probe 2026-11-30: a section excerpt showed the next coded requirements too)."""
     if start_offset < 0 or end_offset <= start_offset:
         return _UNAVAILABLE
+    if block_id:
+        own = _own_blocks(doc, block_id, last_block_id)
+        if own:
+            return _result("\n\n".join(b.text.strip() for b in own), "text")
 
     for table in doc.tables:
         ref = table.source_ref

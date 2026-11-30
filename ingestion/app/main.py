@@ -2106,6 +2106,8 @@ async def source_excerpt(
     extent: Literal["span", "section"] = "span",
     row_hint: str | None = None,
     languages: str = "eng",
+    block_id: str | None = None,
+    last_block_id: str | None = None,
 ) -> SourceExcerpt:
     """The original wording a stored item's SourceRef points at (the review dialog's evidence strip). Re-parses the uploaded
     original with the pipeline's own loader path, since the offsets index extracted text, not file bytes. Read-only, no model
@@ -2132,7 +2134,7 @@ async def source_excerpt(
     # parse thread keeps running and must still have its file, so it finishes, fills the cache and the next open is instant.
     doc = await run_in_threadpool(parse_cached, cache_key, filename, tmp_path, languages, cleanup=True)
     return excerpt_for_span(
-        doc, start_offset, end_offset, page=page, extent=extent, row_hint=row_hint
+        doc, start_offset, end_offset, page=page, extent=extent, row_hint=row_hint, block_id=block_id, last_block_id=last_block_id
     )
 
 

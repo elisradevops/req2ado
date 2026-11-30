@@ -40,6 +40,14 @@ describe('EntrySourceReader', () => {
     expect(fetchExcerpt.mock.calls[0][2]).toMatchObject({ extent: 'section' });
   });
 
+  it("asks for exactly the item's own blocks when it records them, not the whole section (production probe 2026-11-30, F7)", async () => {
+    const { reader, fetchExcerpt } = makeReader();
+
+    await reader.read(job({ mode: 'survey', dryRunDiff: [entry({ sourceRef: { ...REF, blockId: 'b7', lastBlockId: 'b9' } })] }), 'n4');
+
+    expect(fetchExcerpt.mock.calls[0][2]).toMatchObject({ extent: 'span', blockId: 'b7', lastBlockId: 'b9' });
+  });
+
   it("passes the item's document id as the row hint, so a table row's excerpt is that row, not the whole table", async () => {
     const { reader, fetchExcerpt } = makeReader();
 

@@ -50,7 +50,7 @@ export function AiSummaryBlock({ aiSummary, onRewriteSummary }: { aiSummary: Pro
       {aiSummary.status === 'ready' && aiSummary.text && (
         <div className="flex flex-col gap-1">
           <p dir="auto" className="break-words text-sm text-ink-1">{aiSummary.text}</p>
-          <span className="text-xs text-ink-3">AI summary, written by a model from the document’s headings and opening text. Check it against the file.</span>
+          <span className="text-xs text-ink-3">AI summary, written by a model from the document’s headings, opening text and a few of its requirements. Check it against the file.</span>
         </div>
       )}
       {aiSummary.status === 'pending' && (

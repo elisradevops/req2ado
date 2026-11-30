@@ -235,9 +235,14 @@ class _Dispatch:
         if running:
             wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
 
-    def cancel_waiting(self) -> None:
+    def cancel_waiting(self) -> int:
+        """Cancels what has not started; returns how many calls were already under way (they end by themselves, unread)."""
+        running = sum(1 for future in self._futures.values() if not future.done())
         for future in self._futures.values():
             future.cancel()
+        under_way = running - sum(1 for future in self._futures.values() if future.cancelled())
+        self._futures.clear()
+        return under_way
 
 
 class StudyHandle:
@@ -295,6 +300,7 @@ class StudyHandle:
         self._done = threading.Event()
         self._outcome = StudyOutcome(None, (), "error")
         self._run: StudyRun | None = None  # the coordinator's alone
+        self._calls_cut = 0  # model calls under way when the run stopped: sent, never read (counted as failed in the log line)
         self._announced = False  # a start or milestone notice was sent: the finish notice must then replace that row (the coordinator's alone)
         self._windows_total = 0  # the coordinator's alone
 
@@ -430,19 +436,20 @@ class StudyHandle:
                 self._done.set()
 
     def _log_statistics(self, outcome: StudyOutcome) -> None:
-        """One line per run, only numbers, booleans and the stop reason: no user, scope, key, model or text. A run with no study has zeros."""
+        """One line per run, only numbers, booleans and the stop reason: no user, scope, key, model or text. `failed` includes the calls
+        under way when the run stopped (sent, never read); `windows_total` is the document's, also when nothing was read."""
         study = outcome.study
         stats = study.read_stats if study else StudyReadStats()
         logger.info(
             "Document study finished: stopped_by=%s windows_total=%d studied=%d cached=%d retried=%d split=%d failed=%d breaker_opened=%s "
             "budget_stopped=%s seconds=%.1f workers_final=%d",
             outcome.stopped_by,
-            study.windows_total if study else 0,
+            study.windows_total if study else self._windows_total,
             study.windows_studied if study else 0,
             stats.windows_cached,
             stats.windows_retried,
             stats.windows_split,
-            stats.windows_failed,
+            stats.windows_failed + self._calls_cut,
             stats.breaker_opened,
             stats.budget_stopped,
             self._clock() - self._started_at,
@@ -613,13 +620,13 @@ class StudyHandle:
                     raise JobCancelled("the run was cancelled: its caller is gone")
                 if reason is not None:  # stopped: only the store is consulted for the rest
                     child.cancel()
-                    dispatch.cancel_waiting()
+                    self._calls_cut += dispatch.cancel_waiting()
                     continue
                 outcome = dispatch.take(index).result()  # JobCancelled from a worker ends the run
                 if outcome.deadline_exceeded:
                     reason = "deadline"
                     child.cancel()
-                    dispatch.cancel_waiting()
+                    self._calls_cut += dispatch.cancel_waiting()
                     continue
                 read = outcome.read
                 retried += read.retries > 0
@@ -651,7 +658,7 @@ class StudyHandle:
                         )
                         reason = "breaker"
                         child.cancel()
-                        dispatch.cancel_waiting()
+                        self._calls_cut += dispatch.cancel_waiting()
                 else:
                     studied += 1
                     read_ok.add(index)
@@ -673,7 +680,7 @@ class StudyHandle:
                 executor.shutdown(wait=True)  # every window was consumed: nothing is running
         except BaseException:
             child.cancel()
-            dispatch.cancel_waiting()
+            self._calls_cut += dispatch.cancel_waiting()
             raise
         finally:
             executor.shutdown(

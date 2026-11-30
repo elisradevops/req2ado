@@ -398,12 +398,15 @@ class StudyTimings:
 _BUDGET_MARGIN = 1.5
 
 
-def study_budget(window_chars: list[int], seconds_per_kchar: float, concurrency: int, ceiling: float) -> float:
+def study_budget(
+    window_chars: list[int], seconds_per_kchar: float, concurrency: int, ceiling: float, min_seconds_per_window: float = 0.0
+) -> float:
     """Seconds to read windows of these lengths `concurrency` at a time (their characters x the seconds per 1,000 characters / the
-    concurrency, plus the longest window once more for the last slow call), with _BUDGET_MARGIN headroom, at most `ceiling`."""
+    concurrency, plus the longest window once more for the last slow call), with _BUDGET_MARGIN headroom, at most `ceiling`. Each window
+    counts at least `min_seconds_per_window`: one model call takes its time however short its window."""
     if not window_chars:
         return 0.0
-    per_window = [chars / 1000 * seconds_per_kchar for chars in window_chars]
+    per_window = [max(min_seconds_per_window, chars / 1000 * seconds_per_kchar) for chars in window_chars]
     return min(ceiling, _BUDGET_MARGIN * (sum(per_window) / max(concurrency, 1) + max(per_window)))
 
 
@@ -497,7 +500,11 @@ def build_study(
     seconds_per_window = seconds_per_kchar * STUDY_WINDOW_CHARS / 1000
     to_read = windows[: settings.survey_study_max_windows]
     budget = study_budget(
-        [len(w) for w in to_read], seconds_per_kchar, settings.survey_study_concurrency, settings.survey_study_hard_budget_seconds
+        [len(w) for w in to_read],
+        seconds_per_kchar,
+        settings.survey_study_concurrency,
+        settings.survey_study_hard_budget_seconds,
+        settings.study_min_seconds_per_window,
     )
 
     timed = _TimedClient(client, clock)
