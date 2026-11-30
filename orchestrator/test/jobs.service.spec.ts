@@ -8381,10 +8381,17 @@ describe('JobsService.getFileReading', () => {
     expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'u1', fileSha256: 'sha', hash: 'rh' } }));
   });
 
-  it('returns no reading for a job built without a rulebook, or when the stored row has none', async () => {
+  it('for a job built without a rulebook, returns the reading of the study that learned nothing from the same file (one page for every file type)', async () => {
+    const found = serviceWith({ userId: 'u1', sourceHash: 'sha', fileRulebookHash: null, fileRulebook: null }, { details: { reading } });
+    await expect(found.service.getFileReading('job-1')).resolves.toEqual({ reading, codes: [] });
+    expect(found.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: 'u1', fileSha256: 'sha', source: 'none' }, orderBy: { createdAt: 'desc' } }),
+    );
+  });
+
+  it('returns no reading when nothing was kept for the file, or when the stored row has none', async () => {
     const none = serviceWith({ userId: 'u1', sourceHash: 'sha', fileRulebookHash: null, fileRulebook: null }, null);
     await expect(none.service.getFileReading('job-1')).resolves.toEqual({ reading: null, codes: [] });
-    expect(none.findFirst).not.toHaveBeenCalled();
     const old = serviceWith({ userId: 'u1', sourceHash: 'sha', fileRulebookHash: 'rh', fileRulebook: {} }, { details: { approximate: false } });
     await expect(old.service.getFileReading('job-1')).resolves.toEqual({ reading: null, codes: [] });
   });

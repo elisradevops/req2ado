@@ -556,7 +556,10 @@ def test_a_file_the_rules_say_nothing_about_has_no_breakdown(hebrew_doc) -> None
         return FakeStudyClient(fail=RuntimeError("down"))
 
     with patch("app.main._survey_client", failing):
-        assert client.post("/prestudy", json={"doc": hebrew_doc.model_dump(mode="json")}).json()["details"] is None
+        details = client.post("/prestudy", json={"doc": hebrew_doc.model_dump(mode="json")}).json()["details"]
+    # No breakdown of rules, but the page still shows what the job will build (one reading for every file, UX review 2026-11-30).
+    assert details["tables"] == [] and details["document"] is None
+    assert details["reading"]["requirements"] >= 1
 
 
 def test_the_breakdown_is_not_part_of_how_a_file_is_studied(hebrew_doc) -> None:

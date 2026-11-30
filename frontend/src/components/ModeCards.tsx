@@ -142,11 +142,12 @@ export function ModeCards({
               )}
             >
               {selected && <span className="absolute inset-y-0 left-0 w-[3px] rounded-l-md bg-accent" />}
-              <div className="flex items-center gap-2">
+              {/* The name stays on one line; when the column is narrow, the estimate moves under it instead of squeezing it (UX review U9). */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span className={cn('grid h-3.5 w-3.5 flex-none place-items-center rounded-full border', selected ? 'border-accent' : 'border-hairline-strong')}>
                   {selected && <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
                 </span>
-                <span className="text-sm font-bold">{MODE_COPY[mode].title}</span>
+                <span className="whitespace-nowrap text-sm font-bold">{MODE_COPY[mode].title}</span>
                 {lastUsed === mode && <span className={cn('ml-2', LABEL_MICRO)}>Last used</span>}
                 <span className="ml-auto flex items-center gap-1.5">
                   <EstimateLine estimate={estimate} cached={mode === 'survey' && surveyCached} />

@@ -2036,16 +2036,20 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   /**
    * How the file was read for this job (the new-job page's verdict, decisions and fixes, ingestion's app.study.reading), from the stored
    * rulebook row the job was built from: same user, same file, same rulebook hash. The review shows it in "About this file", on each
-   * Epic/Feature's decision and as "Spelling fixed". Null for a job built without a rulebook or a row stored before readings were kept.
+   * Epic/Feature's decision and as "Spelling fixed". A job built without a rulebook (a spreadsheet, or a file the study learned nothing from) is
+   * built as that study's kept reading says, so that reading is returned: every file type gets the same review page. Null when nothing was kept,
+   * or for a row stored before readings were kept.
    */
   async getFileReading(id: string): Promise<{ reading: Record<string, unknown> | null; codes: string[] }> {
     const job = await this.prisma.job.findUnique({
       where: { id },
       select: { userId: true, sourceHash: true, fileRulebookHash: true, fileRulebook: true },
     });
-    if (!job?.fileRulebookHash || !job.userId) return { reading: null, codes: [] };
+    if (!job?.userId) return { reading: null, codes: [] };
     const row = await this.prisma.fileRulebook.findFirst({
-      where: { userId: job.userId, fileSha256: job.sourceHash, hash: job.fileRulebookHash },
+      where: job.fileRulebookHash
+        ? { userId: job.userId, fileSha256: job.sourceHash, hash: job.fileRulebookHash }
+        : { userId: job.userId, fileSha256: job.sourceHash, source: 'none' },
       orderBy: { createdAt: 'desc' },
       select: { details: true },
     });

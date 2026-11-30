@@ -49,15 +49,15 @@ export async function listJobs(): Promise<JobSummary[]> {
 
 // DESIGN.md §11.2.3.d -- computed server-side (orchestrator's EtaService),
 // from this deployment's own real completed-job durations. basis is
-// deliberately a two-value union: the shrinkage weight w=n/(n+8) capped at
-// 50 samples tops out at ~0.86, so a "fitted" state can never actually be
-// returned by the backend.
+// deliberately without a "fitted" state: the shrinkage weight w=n/(n+8) capped at
+// 50 samples tops out at ~0.86, so a pure fit is never returned. near_size: the
+// estimate comes from recent runs of files this size on this model.
 export interface EtaEstimate {
   mode: 'baseline' | 'survey';
   estimateMinutes: number;
   lowerMinutes: number;
   upperMinutes: number;
-  basis: 'bootstrap' | 'blended';
+  basis: 'bootstrap' | 'blended' | 'near_size';
   sampleCount: number;
   // Finished runs of about this document's size (half to double its blocks) behind the fit; 0 means the number is extrapolated. Absent on an older server.
   nearSizeSampleCount?: number;
@@ -258,7 +258,8 @@ export interface ReadingDecision {
 
 /** The verdict, the decisions, the fixes and the outline of a studied document. */
 export interface FileReading {
-  kind: 'requirements_export' | 'requirements_spec' | 'prose_spec' | 'other' | null;
+  // requirements_table: a spreadsheet the study read by its columns (it states no item types); spreadsheet: one it could not read row by row.
+  kind: 'requirements_export' | 'requirements_spec' | 'prose_spec' | 'requirements_table' | 'spreadsheet' | 'other' | null;
   coverTitle: string | null;
   requirements: number;
   withIds: number;

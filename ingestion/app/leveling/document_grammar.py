@@ -40,7 +40,12 @@ from typing import Literal
 from app.canonical.model import Block, BlockKind, CanonicalDoc, SourceRef, Table
 from app.distillation.description import assemble_description
 from app.distillation.title import extract_baseline_title
-from app.leveling.code_shape import CodeShape, confirmed_shape, learn_code_shape
+from app.leveling.code_shape import (
+    CodeShape,
+    codes_every_obligation,
+    confirmed_shape,
+    learn_code_shape,
+)
 from app.leveling.numbering import numbering_depth, parse_numbering
 from app.workitem.model import (
     IntegrityWarning,
@@ -159,7 +164,9 @@ def learn_grammar(doc: CanonicalDoc, rulebook: object | None = None) -> Document
     headings = [b for b in doc.blocks if b.kind == BlockKind.HEADING]
     numbered = sum(1 for b in headings if parse_numbering(b.text)[0] is not None)
     # The grammar nests sections by their numbers: a document whose headings are mostly unnumbered is built as before.
-    if units < (MIN_CONFIRMED_UNITS if source == "model" else MIN_UNITS) or numbered < MIN_SECTIONS or numbered < MIN_NUMBERED_SHARE * len(headings):
+    # A small file's few units count when its code opens every paragraph that states an obligation (code_shape.codes_every_obligation).
+    enough = MIN_CONFIRMED_UNITS if source == "model" or codes_every_obligation(code, _paragraphs(doc)) else MIN_UNITS
+    if units < enough or numbered < MIN_SECTIONS or numbered < MIN_NUMBERED_SHARE * len(headings):
         return None
     return DocumentGrammar(
         code=code,

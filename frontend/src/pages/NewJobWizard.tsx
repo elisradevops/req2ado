@@ -64,6 +64,7 @@ import { ARRIVE, useReplayOnChange } from '../ui/motion';
 import { Stepper, type StepState } from '../ui/Stepper';
 import { InfoTip } from '../ui/Tooltip';
 import { describeEstimateBasis } from '../utils/modelFacts';
+import { fileFacts } from '../utils/fileFacts';
 
 // The flow is genuinely two screens (upload, then configure+review) -- a
 // 4-label stepper (Source/Target/Options/Review) would claim stages that
@@ -296,7 +297,7 @@ function FileStrip({ file, preview, onChangeDocument }: { file: File | null; pre
         </span>
       )}
       <span className="font-mono text-meta text-ink-3">
-        {preview ? `${preview.blockCount} blocks · ${preview.sectionCount} sections · ${preview.figureCount} figures` : '--'}
+        {preview ? fileFacts(preview) : '--'}
       </span>
       <Button variant="outline" size="sm" className="ml-auto" onClick={onChangeDocument}>
         Change document

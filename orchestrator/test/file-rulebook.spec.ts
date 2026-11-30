@@ -371,9 +371,16 @@ describe('what the rules make of the file (the wizard\'s breakdown)', () => {
     expect(prisma.rows[0]).toMatchObject({ source: 'user', details: edited });
   });
 
-  it('has no breakdown for a study that learned nothing, or one that was skipped', async () => {
-    const none = setup({ prestudy: jest.fn().mockResolvedValue(learned({ source: 'none', details })) });
-    expect((await none.service.learn(input)).details).toBeNull();
+  it('keeps what a study that learned nothing reads off the file, so every file type gets the same page; a skipped study has none', async () => {
+    // UX review 2026-11-30 (U1-U3): a spreadsheet, or a document the study learned nothing from, still gets the reading of what its job builds.
+    const settled = { kind: 'prestudy_rejected', detail: { reason: 'the model found no type (0 of 3 answers usable)' } };
+    const none = setup({ prestudy: jest.fn().mockResolvedValue(learned({ source: 'none', warnings: [settled], details })) });
+    expect((await none.service.learn(input)).details).toEqual(details);
+    expect(none.prisma.rows[0]).toMatchObject({ source: 'none', details });
+    const transient = { kind: 'prestudy_rejected', detail: { reason: 'the model timed out (1 of 3 answers usable)', transient: true } };
+    const timedOut = setup({ prestudy: jest.fn().mockResolvedValue(learned({ source: 'none', warnings: [transient], details })) });
+    expect((await timedOut.service.learn(input)).details).toEqual(details); // shown, but not stored: the next visit asks again
+    expect(timedOut.prisma.rows).toHaveLength(0);
     const skipped = setup();
     (skipped.service as any).clients.getClientFor = jest.fn().mockRejectedValue(new Error('no connection'));
     expect((await skipped.service.learn(input)).details).toBeNull();
