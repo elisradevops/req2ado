@@ -56,6 +56,7 @@ export function CollapsibleWarnings({
   onFocusKind,
   focusedKind,
   reviewedIds,
+  leftOutIds,
   onAcknowledge,
   onRetryEnhancement,
   onCancelRetry,
@@ -78,6 +79,8 @@ export function CollapsibleWarnings({
   // localIds the reviewer has marked reviewed -- drives each kind's
   // progress ("28 of 80 reviewed") and its Done state.
   reviewedIds?: ReadonlySet<string>;
+  // Items left out of the write: what decides a confirmed conflict besides its acknowledgement (see kindProgress).
+  leftOutIds?: ReadonlySet<string>;
   // Marks a kind's warnings handled -- all its records, or only those whose
   // raw text is in `raws`. Omitted (job no longer awaiting review): no
   // marking controls are shown, progress stays visible.
@@ -131,7 +134,7 @@ export function CollapsibleWarnings({
   // counted, so the line agrees with the rows, the chips and the Write gate. Information kinds are never "open", so they all count.
   const summary = GROUP_ORDER.map((group) => ({
     group,
-    count: kindGroups.filter((entry) => entry.group === group && (group === 'info' || !kindProgress(entry, reviewedIds).complete)).length,
+    count: kindGroups.filter((entry) => entry.group === group && (group === 'info' || !kindProgress(entry, reviewedIds, leftOutIds).complete)).length,
   }))
     .filter(({ count }) => count > 0)
     .map(({ group, count }) =>
@@ -209,6 +212,7 @@ export function CollapsibleWarnings({
                     entry={entry}
                     focused={focusedKind === entry.kind}
                     reviewedIds={reviewedIds}
+                    leftOutIds={leftOutIds}
                     onAcknowledge={onAcknowledge}
                     onRetryEnhancement={onRetryEnhancement}
                     onCancelRetry={onCancelRetry}
@@ -235,6 +239,7 @@ function KindRow({
   entry,
   focused,
   reviewedIds,
+  leftOutIds,
   onAcknowledge,
   onRetryEnhancement,
   onCancelRetry,
@@ -250,6 +255,8 @@ function KindRow({
   entry: WarningKindGroup;
   focused: boolean;
   reviewedIds?: ReadonlySet<string>;
+  // Items left out of the write: what decides a confirmed conflict besides its acknowledgement (see kindProgress).
+  leftOutIds?: ReadonlySet<string>;
   onAcknowledge?: (kind: string, raws: string[] | undefined, acknowledged: boolean) => void;
   onRetryEnhancement?: (kind: string, batches: { pass: RetryablePass; localIds: string[] }[]) => void;
   onCancelRetry?: () => void;
@@ -266,7 +273,7 @@ function KindRow({
   const { count, label } = kindGroupCount(entry);
   const canFocus = !!onFocusKind && entry.nodeIds.length > 0;
   const actionLabel = readOnly ? 'Show in tree' : (meta.actionLabel ?? GROUP_META[entry.group].actionLabel);
-  const progress = kindProgress(entry, reviewedIds);
+  const progress = kindProgress(entry, reviewedIds, leftOutIds);
   const showProgress = !readOnly && progress.trackable && progress.total > 1 && !progress.complete;
   const retryBatches = onRetryEnhancement ? retryableEnhancementBatches(entry) : [];
   const retrying = retryProgress?.kind === entry.kind ? retryProgress : null;
@@ -360,6 +367,25 @@ function KindRow({
             </Button>
           )}
         </>
+      )}
+      {entry.group === 'fix' && meta.ackPolicy === 'acknowledge' && meta.countedAckLabel && progress.trackable && onAcknowledge && (
+        // A confirmed conflict is cleared on purpose: the reviewer acknowledges the open findings, counted, and both items are written as
+        // they are; or leaves one item out. Marking items reviewed does not clear it. On the audit trail; can be taken back.
+        <span className="col-span-2 justify-self-start sm:col-span-1">
+          {progress.allAcknowledged ? (
+            <Button size="sm" variant="ghost" onClick={() => onAcknowledge(entry.kind, undefined, false)}>
+              Undo acknowledgement
+            </Button>
+          ) : !progress.complete ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onAcknowledge(entry.kind, entry.records.filter((record) => record.acknowledged !== true).map((record) => record.raw), true)}
+            >
+              Acknowledge {(progress.total - progress.reviewed).toLocaleString()} {(progress.total - progress.reviewed) === 1 ? meta.unit[0] : meta.unit[1]}, {meta.countedAckLabel}
+            </Button>
+          ) : null}
+        </span>
       )}
       {entry.group === 'fix' && meta.ackPolicy === 'kind_counted' && meta.countedAckLabel && progress.trackable && onAcknowledge && (
         // The value is missing from the source (nothing to correct): one counted acknowledgement of the whole kind, never a per-item

@@ -39,6 +39,11 @@ export interface DryRunSourceRef {
 // standard is available. See orchestrator_llm_client.score_requirements_for_document.
 export type QualityCategoryScores = Record<string, number>;
 
+// Mirrors ingestion's QualityCategoryStatus (app.workitem.model): the categories of the fixed list assessed WITHOUT a score -- not
+// applicable to the item, or not judgeable from its text. Never in QualityCategoryScores and never part of qualityScore; shown beside the
+// breakdown so a reviewer sees what the score covers.
+export type QualityCategoryStatus = Record<string, 'not_applicable' | 'insufficient_evidence'>;
+
 // Mirrors ingestion's quality_category_checklist (app.workitem.model) --
 // per-category CITATION text backing a SUBSET of QualityCategoryScores'
 // keys: the org's own ingested checklist document's stated definition for
@@ -110,6 +115,7 @@ export interface DryRunTreeNode {
   // all-or-nothing tolerance as qualityScore itself).
   qualityCategoryScores?: QualityCategoryScores | null;
   qualityCategoryChecklist?: QualityCategoryChecklist | null;
+  qualityCategoryStatus?: QualityCategoryStatus | null;
   // SWEEP.md section 7: the scoring model's own abstain channel (see
   // ingestion's QualityConfidence docstring). Same nullability convention as
   // qualityScore -- absent for BASELINE, for a manually-added entry, and
@@ -197,6 +203,7 @@ export type DiffRevision = {
   qualityIssues?: string[];
   qualityCategoryScores?: QualityCategoryScores | null;
   qualityCategoryChecklist?: QualityCategoryChecklist | null;
+  qualityCategoryStatus?: QualityCategoryStatus | null;
   qualityConfidence?: 'high' | 'medium' | 'low' | null;
   qualityStale?: boolean;
   afterHash: string;
@@ -223,6 +230,12 @@ export interface DryRunDiffEntry {
   // `source` says what it was before the choice, so undo restores it: a skipped near-duplicate (absent) or an item flagged as changed
   // since it was written ('changed_since_written': a reuse whose text differs from the one in Azure DevOps).
   duplicateOf?: { existingAdoId: number; similarity: number | null; source?: 'changed_since_written' };
+  // A 'dedup_skip' is only a proposal until the reviewer approves it: an unapproved one blocks the write (write-gate.ts), so no item
+  // is left uncreated on a similarity guess alone. Cleared whenever the entry stops being a skip (create anyway, undo).
+  skipApproved?: boolean;
+  // The matched work item's text as the duplicate check stored it (its description), shown beside the proposed text so the reviewer
+  // can compare them before approving the skip. Null when the match has no stored text. Only on 'dedup_skip' entries.
+  matchedText?: string | null;
   // What the reviewer chose with it: whether the new item is linked into this job's tree (to its parent, and its children to it), and
   // whether it also gets a Related link to the item it matched (kept as a resolved trace link on the entry).
   duplicateOverride?: { linkTree: boolean; relateToExisting: boolean };
@@ -267,6 +280,7 @@ export interface DryRunDiffEntry {
   qualityIssues?: string[];
   qualityCategoryScores?: QualityCategoryScores | null;
   qualityCategoryChecklist?: QualityCategoryChecklist | null;
+  qualityCategoryStatus?: QualityCategoryStatus | null;
   // Carried from DryRunTreeNode at all THREE diffOneNode return branches --
   // see figureIds' own doc comment for the confirmed, shipped bug caused by
   // updating fewer than all three.
@@ -556,7 +570,7 @@ export class DryRunService {
     nodes: DryRunTreeNode[],
     idempotencyService: IdempotencyService,
     // localId: which item is being checked (the decision log keys on it); the first four are what is compared.
-    dedupCheck?: (text: string, title: string, areaPath: string, typeCategory: string, localId: string) => Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null }>,
+    dedupCheck?: (text: string, title: string, areaPath: string, typeCategory: string, localId: string) => Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null; matchedText?: string | null }>,
     // Optional -- previously this burst (confirmed live: ~543 calls on a
     // real job) published NO progress signal at all, so the UI showed
     // nothing for however long it took. `completed`/`total` (not a
@@ -672,7 +686,7 @@ export class DryRunService {
     node: DryRunTreeNode,
     match: (node: DryRunTreeNode) => IdentityMatch | null,
     // localId: which item is being checked (the decision log keys on it); the first four are what is compared.
-    dedupCheck?: (text: string, title: string, areaPath: string, typeCategory: string, localId: string) => Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null }>,
+    dedupCheck?: (text: string, title: string, areaPath: string, typeCategory: string, localId: string) => Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null; matchedText?: string | null }>,
   ): Promise<DryRunDiffEntry> {
     {
       const identity = { ...identityFieldsOf(node), ...fileReadFieldsOf(node) };
@@ -688,7 +702,7 @@ export class DryRunService {
           seCoverageRef: node.seCoverageRef,
           tags: node.tags, groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore,
           qualityIssues: node.qualityIssues, qualityCategoryScores: node.qualityCategoryScores,
-          qualityCategoryChecklist: node.qualityCategoryChecklist,
+          qualityCategoryChecklist: node.qualityCategoryChecklist, qualityCategoryStatus: node.qualityCategoryStatus,
           qualityConfidence: node.qualityConfidence,
           sourceRef: node.sourceRef, childType: node.childType,
           traceLinks: node.traceLinks, figureIds: node.figureIds,
@@ -733,10 +747,11 @@ export class DryRunService {
               ...identity,
               localId: node.localId, parentLocalId: node.parentLocalId, type: node.type,
               title: node.title, description: node.description, action: 'dedup_skip' as const,
-              existingAdoId: matchedAdoId, similarity: dedupResult.similarity,
+              existingAdoId: matchedAdoId, similarity: dedupResult.similarity, matchedText: dedupResult.matchedText ?? null,
               sourceHash: node.sourceHash, customerId: node.customerId, seCoverageRef: node.seCoverageRef, tags: node.tags,
               groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore, qualityIssues: node.qualityIssues,
               qualityCategoryScores: node.qualityCategoryScores, qualityCategoryChecklist: node.qualityCategoryChecklist,
+              qualityCategoryStatus: node.qualityCategoryStatus,
               qualityConfidence: node.qualityConfidence,
               sourceRef: node.sourceRef, childType: node.childType, traceLinks: node.traceLinks,
               figureIds: node.figureIds,
@@ -757,7 +772,7 @@ export class DryRunService {
         seCoverageRef: node.seCoverageRef,
         tags: node.tags, groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore,
         qualityIssues: node.qualityIssues, qualityCategoryScores: node.qualityCategoryScores,
-        qualityCategoryChecklist: node.qualityCategoryChecklist,
+        qualityCategoryChecklist: node.qualityCategoryChecklist, qualityCategoryStatus: node.qualityCategoryStatus,
         qualityConfidence: node.qualityConfidence,
         sourceRef: node.sourceRef, childType: node.childType,
         traceLinks: node.traceLinks, figureIds: node.figureIds,

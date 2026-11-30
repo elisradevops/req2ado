@@ -91,3 +91,108 @@ def test_the_ollama_embedder_says_what_went_wrong_instead_of_returning_a_short_l
     with pytest.raises(RuntimeError, match="404"):
         embed(["a"])
 
+
+
+def test_the_title_weight_is_a_measurement_choice_and_zero_is_the_text_alone() -> None:
+    # Same title, different text: the title's share is what makes them look alike.
+    pair = [row("a drop", "a volt", 0, title_a="usb", title_b="usb")]
+    text_only = score_pairs(pair, fake_embed, title_weight=0.0)[0]["score"]
+    quarter = score_pairs(pair, fake_embed, title_weight=0.25)[0]["score"]
+    half = score_pairs(pair, fake_embed, title_weight=0.5)[0]["score"]
+    assert text_only == pytest.approx(score_pairs([row("a drop", "a volt", 0)], fake_embed)[0]["score"])
+    assert text_only < quarter < half
+    assert half == pytest.approx(score_pairs(pair, fake_embed)[0]["score"])  # 0.5 stays the default, as in the real check
+
+
+@pytest.mark.parametrize("weight", [-0.1, 1.5])
+def test_a_title_weight_outside_zero_to_one_is_refused(weight: float) -> None:
+    with pytest.raises(ValueError):
+        score_pairs([row("a drop", "a drop", 1)], fake_embed, title_weight=weight)
+
+
+def test_the_script_reports_every_title_weight_from_one_embedding_pass(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("dedup_score_pairs", Path(__file__).resolve().parents[2] / "scripts" / "dedup_score_pairs.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    calls: list[list[str]] = []
+
+    def embedder(*_args, **_kwargs):
+        def embed(texts: list[str]) -> list[list[float]]:
+            calls.append(texts)
+            return fake_embed(texts)
+
+        return embed
+
+    monkeypatch.setattr(script, "ollama_embedder", embedder)
+    monkeypatch.setenv("EMBED_BASE_URL", "http://embed.invalid")
+    monkeypatch.setenv("EMBED_MODEL", "fake")
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.write_text(
+        "\n".join(json.dumps(r) for r in [row("a drop", "a drop", 1, title_a="usb", title_b="usb"), row("a drop", "a volt", 0, title_a="usb", title_b="usb")]),
+        encoding="utf-8",
+    )
+
+    assert script.main([str(pairs), "--title-weight", "0.5", "--title-weight", "0.25", "--title-weight", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "title weight 0.50" in out and "title weight 0.25" in out and "title weight 0.00 (text only)" in out
+    assert len(calls) == 1  # every weight is scored on the same vectors
+
+
+def test_the_synthetic_titled_pair_set_loads_and_has_both_labels() -> None:
+    from pathlib import Path
+
+    rows = load_text_pairs(Path(__file__).resolve().parents[2] / "scripts" / "samples" / "dedup_pairs_synthetic_titled.jsonl")
+    assert {r["label"] for r in rows} == {0, 1}
+    assert all("title_a" in r and "title_b" in r for r in rows)
+
+
+def test_the_script_can_embed_through_the_orchestrator_route_for_one_user(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("dedup_score_pairs_orch", Path(__file__).resolve().parents[2] / "scripts" / "dedup_score_pairs.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    seen: list[tuple[list[str], str | None]] = []
+
+    class FakeClient:
+        def __init__(self, base_url: str, bearer_token: str) -> None:
+            pass
+
+        def embed(self, texts: list[str], user_id: str | None = None) -> list[list[float]]:
+            seen.append((texts, user_id))
+            return fake_embed(texts)
+
+    monkeypatch.setattr(script, "OrchestratorEmbedClient", FakeClient)
+    monkeypatch.delenv("EMBED_BASE_URL", raising=False)
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.write_text("\n".join(json.dumps(r) for r in [row("a drop", "a drop", 1), row("a drop", "a volt", 0)]), encoding="utf-8")
+
+    assert script.main([str(pairs), "--via-orchestrator", "--user-id", "u1"]) == 0
+    assert seen and all(user == "u1" for _, user in seen)
+    assert script.main([str(pairs), "--via-orchestrator"]) == 2  # a user is required on that route
+
+
+def test_the_script_reports_an_unreachable_route_as_an_error_not_a_traceback(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("dedup_score_pairs_down", Path(__file__).resolve().parents[2] / "scripts" / "dedup_score_pairs.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    class Down:
+        def __init__(self, *args) -> None:
+            pass
+
+        def embed(self, texts, user_id=None):
+            raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(script, "OrchestratorEmbedClient", Down)
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.write_text(json.dumps(row("a drop", "a drop", 1)) + "\n" + json.dumps(row("a drop", "a volt", 0)), encoding="utf-8")
+    assert script.main([str(pairs), "--via-orchestrator", "--user-id", "u1"]) == 2
+    assert "error:" in capsys.readouterr().err

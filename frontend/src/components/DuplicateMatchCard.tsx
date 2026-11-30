@@ -6,6 +6,7 @@ import { Button } from '../ui/Button';
 import { Checkbox } from '../ui/Checkbox';
 import { Dialog } from '../ui/Dialog';
 import { Spinner } from '../ui/Spinner';
+import { ComparePair } from './liveRun/ComparePair';
 
 // The review's answer to "this item already exists": which work item it matches and how alike they are, and the one thing the reviewer can do
 // about it, which is to create it as a new item anyway. The existing item is never changed (editing it could lose the links and attachments it
@@ -26,6 +27,12 @@ interface EntryLike {
   changedSinceWritten?: boolean;
   duplicateOf?: { existingAdoId: number; similarity: number | null; source?: 'changed_since_written' };
   duplicateOverride?: DuplicateOverrideOptions;
+  // A proposed skip is only a proposal until the reviewer approves it (the write is blocked until then).
+  skipApproved?: boolean;
+  // The proposed item, and the matched item's stored text, for the side-by-side comparison (absent on older diffs).
+  title?: string;
+  description?: string;
+  matchedText?: string | null;
 }
 
 interface Props {
@@ -37,9 +44,18 @@ interface Props {
   canDecide: boolean;
   onOverride: (options: DuplicateOverrideOptions) => Promise<void>;
   onUndo: () => Promise<void>;
+  // Approves the skip (true) or takes the approval back (false). Absent: the card offers no approval (read-only views).
+  onApproveSkip?: (approved: boolean) => Promise<void>;
 }
 
-const percent = (similarity: number | null): string | null => (similarity === null ? null : `${Math.round(similarity * 100)}% similar`);
+// A meaning score from embeddings of the title and text together, never the share of identical words: said where the number is shown.
+const percent = (similarity: number | null): string | null => (similarity === null ? null : `${Math.round(similarity * 100)}% similar in meaning`);
+
+// The proposed description is stored as HTML; the comparison reads its text, as the duplicate check did.
+function textOf(html: string): string {
+  if (typeof DOMParser === 'undefined') return html;
+  return new DOMParser().parseFromString(html, 'text/html').body.textContent ?? '';
+}
 
 function ExistingLink({ id, orgUrl, project }: { id: number; orgUrl: string | null | undefined; project?: string | null }): React.ReactElement {
   if (!orgUrl) return <span className="font-mono">work item {id}</span>;
@@ -51,7 +67,7 @@ function ExistingLink({ id, orgUrl, project }: { id: number; orgUrl: string | nu
   );
 }
 
-export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverride, onUndo }: Props): React.ReactElement | null {
+export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverride, onUndo, onApproveSkip }: Props): React.ReactElement | null {
   const [open, setOpen] = useState(false);
   const [linkTree, setLinkTree] = useState(true);
   const [relate, setRelate] = useState(false);
@@ -64,6 +80,9 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
   if (!overridden && !skipped) return null;
 
   const matchId = overridden ? entry.duplicateOf!.existingAdoId : entry.existingAdoId!;
+  // A similarity skip (not an identity reuse that changed): it needs the reviewer's approval before it holds.
+  const proposedSkip = !overridden && !changed && entry.action === 'dedup_skip';
+  const approvedSkip = proposedSkip && entry.skipApproved === true;
   const alike = percent(overridden ? entry.duplicateOf!.similarity : entry.similarity);
 
   async function confirm(): Promise<void> {
@@ -75,6 +94,19 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
       setOpen(false);
     } catch {
       setError('Could not create it as a new item. Try again.');
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function setApproval(approved: boolean): Promise<void> {
+    if (working || !onApproveSkip) return;
+    setWorking(true);
+    setError(null);
+    try {
+      await onApproveSkip(approved);
+    } catch {
+      setError(approved ? 'The skip was not approved. Try again.' : 'The approval was not taken back. Try again.');
     } finally {
       setWorking(false);
     }
@@ -94,7 +126,13 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
     <div className="flex flex-col gap-2 rounded-md border border-hairline-strong bg-surface-alt p-3 text-sm">
       <p className="flex items-center gap-2 font-semibold text-ink-1">
         <Layers className="h-4 w-4 flex-none text-ink-2" aria-hidden="true" />
-        {overridden ? 'Will be created as a new item' : changed ? 'Already in Azure DevOps, with different text' : 'Already exists in Azure DevOps'}
+        {overridden
+          ? 'Will be created as a new item'
+          : changed
+            ? 'Already in Azure DevOps, with different text'
+            : approvedSkip
+              ? 'Skip approved: already exists in Azure DevOps'
+              : 'Proposed skip: already exists in Azure DevOps'}
       </p>
       <p className="text-ink-2">
         {overridden ? 'It matched ' : 'This matches '}
@@ -104,8 +142,25 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
           ? ' The existing item is not changed.'
           : changed
             ? ' What it says here differs from what was written there. It will not be created, and the existing item is not changed. If this is a different requirement, create it as a new item.'
-            : ' It will not be created, and the existing item is not changed.'}
+            : approvedSkip
+              ? ' You approved the skip: it will not be created, and the existing item is not changed.'
+              : ' If you approve the skip, it will not be created, and the existing item is not changed. Until you decide, Write is blocked.'}
       </p>
+      {alike && <p className="text-xs text-ink-3">Similarity in meaning compares the title and text together; it is not the share of identical words.</p>}
+
+      {proposedSkip && entry.matchedText != null && (
+        <ComparePair
+          compare={{
+            kind: 'duplicate',
+            similarity: entry.similarity ?? 0,
+            a: { ref: 'proposed', text: textOf(entry.description ?? ''), title: entry.title ?? null },
+            b: { ref: String(matchId), text: entry.matchedText, title: null },
+          }}
+        />
+      )}
+      {proposedSkip && entry.matchedText === null && (
+        <p className="text-xs text-ink-3">The existing item's text was not stored with the match, so it cannot be compared here. Open the work item to compare.</p>
+      )}
 
       {overridden && entry.duplicateOverride && (
         <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-3">
@@ -114,8 +169,15 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
         </ul>
       )}
 
+      {error && !open && <Alert severity="error">{error}</Alert>}
       {canDecide && (
-        <div>
+        <div className="flex flex-wrap gap-2">
+          {proposedSkip && onApproveSkip && (
+            <Button size="sm" variant={approvedSkip ? 'ghost' : 'primary'} onClick={() => void setApproval(!approvedSkip)} disabled={working}>
+              {working && <Spinner />}
+              {approvedSkip ? 'Take back approval' : 'Approve skip'}
+            </Button>
+          )}
           {overridden ? (
             <Button size="sm" variant="outline" onClick={() => void undo()} disabled={working}>
               {working ? <Spinner /> : <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />}

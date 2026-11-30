@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildKindGroups } from './warningKinds';
-import { computeWriteGate, openReviewRecordCount } from './writeGate';
+import { computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from './writeGate';
 import type { WarningRecord } from './warnings';
 
 function warning(overrides: Partial<WarningRecord> & Pick<WarningRecord, 'kind' | 'severity' | 'raw'>): WarningRecord {
@@ -123,5 +123,53 @@ describe('openReviewRecordCount', () => {
       warning({ kind: 'enhancement_call_failed', severity: 'info', raw: 'i', nodeIds: ['n2'] }),
     ]);
     expect(openReviewRecordCount(groups, none)).toBe(0);
+  });
+});
+
+describe('unapproved duplicate skips', () => {
+  const skip = (localId: string, extra: Partial<{ skipApproved: boolean; excluded: boolean }> = {}) => ({ localId, action: 'dedup_skip', ...extra });
+
+  it('blocks the write until each proposed skip is approved', () => {
+    const ids = unapprovedSkipIds([skip('a'), skip('b', { skipApproved: true }), { localId: 'c', action: 'create' }], () => false);
+    expect(ids).toEqual(['a']);
+    const gate = computeWriteGate([], new Set(), ids);
+    expect(gate.blocked).toBe(true);
+    expect(gate.remaining).toBe(1);
+    expect(gate.firstBlocker?.kind).toBe(UNAPPROVED_DUPLICATE_SKIP);
+    expect(gate.firstBlocker?.nodeIds).toEqual(['a']);
+  });
+
+  it('counts a skip left out of the write as decided, and a reviewed one as not', () => {
+    const entries = [skip('a', { excluded: true }), skip('b')];
+    expect(unapprovedSkipIds(entries, (entry) => !!entry.excluded)).toEqual(['b']);
+    // "Reviewed" is not an approval: handledIds does not decide a skip.
+    expect(computeWriteGate([], new Set(['b']), ['b']).blocked).toBe(true);
+  });
+
+  it('does not block when nothing waits for approval', () => {
+    expect(computeWriteGate([], new Set(), []).blocked).toBe(false);
+  });
+});
+
+describe('confirmed conflicts are cleared only on purpose', () => {
+  const conflict = (nodeIds: string[], acknowledged = false) =>
+    warning({ kind: 'near_duplicate_conflict', severity: 'needs_review', raw: `conflict ${nodeIds.join(',')}`, nodeIds, acknowledged });
+
+  it('blocks per open finding, and a generic reviewed mark does not clear one', () => {
+    const groups = buildKindGroups([conflict(['a', 'b']), conflict(['c', 'd'])]);
+    const gate = computeWriteGate(groups, new Set(['a', 'b', 'c', 'd']));
+    expect(gate.blocked).toBe(true);
+    expect(gate.firstBlocker).toMatchObject({ kind: 'near_duplicate_conflict', remaining: 2 });
+  });
+
+  it('clears an acknowledged finding, keeping both items', () => {
+    const gate = computeWriteGate(buildKindGroups([conflict(['a', 'b'], true), conflict(['c', 'd'])]), none);
+    expect(gate.remaining).toBe(1);
+    expect(gate.firstBlocker?.nodeIds).toEqual(['c', 'd']);
+  });
+
+  it('clears a finding when one of its items is left out of the write', () => {
+    const gate = computeWriteGate(buildKindGroups([conflict(['a', 'b'])]), none, [], new Set(['b']));
+    expect(gate.blocked).toBe(false);
   });
 });

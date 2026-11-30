@@ -102,7 +102,9 @@ def test_both_texts_are_scored_in_one_call_with_the_same_rubric_and_the_profile_
 
 
 def test_the_deterministic_warnings_come_with_the_comparison(monkeypatch) -> None:
-    _patch(monkeypatch, lambda r: _scores(_entry(Testable=3), _entry(Testable=2)))
+    # Every required category is answered (a required one left out withholds the score); only Testable differs, 3 -> 2.
+    clear = {"Clear and unambiguous": 4, KEY: 4}
+    _patch(monkeypatch, lambda r: _scores(_entry(**clear, Testable=3), _entry(**clear, Testable=2)))
     bad = {
         **BODY,
         "proposed_title": "Other title",
@@ -111,7 +113,7 @@ def test_the_deterministic_warnings_come_with_the_comparison(monkeypatch) -> Non
     body = client.post("/rewrite/compare", json=bad).json()
     codes = {w["code"] for w in body["warnings"]}
     assert {"title_changed", "dropped_numbers"} <= codes
-    assert body["delta"] == -25
+    assert body["delta"] == 75 - 88  # mean(100, 50) vs mean(100, 75), rounded half to even
 
 
 def test_when_the_model_cannot_score_both_texts_the_warnings_still_come_back_and_no_delta_is_made_up(
@@ -268,9 +270,10 @@ def test_a_prediction_that_takes_longer_than_the_cap_gives_the_warnings_and_no_s
 
 
 def test_a_prediction_within_the_cap_is_returned_as_before(monkeypatch) -> None:
-    _patch(monkeypatch, lambda r: _scores(_entry(Testable=2), _entry(Testable=3)))
+    clear = {"Clear and unambiguous": 4, KEY: 4}
+    _patch(monkeypatch, lambda r: _scores(_entry(**clear, Testable=2), _entry(**clear, Testable=3)))
     monkeypatch.setattr("app.main.REWRITE_PREDICTION_SECONDS", 5)
-    assert client.post("/rewrite/compare", json=BODY).json()["delta"] == 25
+    assert client.post("/rewrite/compare", json=BODY).json()["delta"] == 88 - 75
 
 
 def test_the_prediction_model_call_ends_with_the_cap_instead_of_running_on(monkeypatch) -> None:
@@ -305,3 +308,18 @@ def test_when_one_compared_text_is_borderline_every_vote_still_reads_both(monkey
     assert response.status_code == 200, response.text
     assert len(calls) == 2
     assert all(set(json.loads(block_text(c["messages"][1]["content"]))) >= {"before", "after"} for c in calls)
+
+
+def test_a_text_that_leaves_out_a_required_category_has_no_score_and_no_delta_is_made(monkeypatch) -> None:
+    # "Clear and unambiguous" is never answered: a score over part of the required list is not presented as the whole one.
+    _patch(monkeypatch, lambda r: _scores(_entry(Testable=2, **{KEY: 4}), _entry(Testable=3, **{KEY: 4})))
+    body = client.post("/rewrite/compare", json=BODY).json()
+    assert body["delta"] is None and body["before"]["score"] is None and body["after"]["score"] is None
+
+
+def test_a_category_found_not_applicable_is_shown_and_left_out_of_both_scores(monkeypatch) -> None:
+    na = {"Clear and unambiguous": -1, KEY: 4}
+    _patch(monkeypatch, lambda r: _scores(_entry(**na, Testable=2), _entry(**na, Testable=3)))
+    body = client.post("/rewrite/compare", json=BODY).json()
+    assert body["before"]["categoryStatus"] == {"Clear and unambiguous": "not_applicable"}
+    assert body["before"]["score"] == 50 and body["after"]["score"] == 75 and body["delta"] == 25

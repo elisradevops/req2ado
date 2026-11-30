@@ -16,6 +16,8 @@ import {
   setDiffEntryExcluded,
   overrideDuplicate,
   undoDuplicateOverride,
+  setDuplicateSkipApproval,
+  approveDuplicateSkips,
   setProposalAccepted,
   setDiffEntriesReviewed,
   setWarningsAcknowledged,
@@ -79,7 +81,8 @@ import { cn } from '../lib/cn';
 import { ARRIVE, MOTION, scrollBehavior } from '../ui/motion';
 import { describeJobKbCoverage, type KbCoverage } from '../utils/kbCoverage';
 import { getServerMessage } from '../lib/errorDetails';
-import { computeWriteGate, openReviewRecordCount } from '../utils/writeGate';
+import { computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from '../utils/writeGate';
+import { DuplicateSkipApprovals } from '../components/DuplicateSkipApprovals';
 import { QUEUED_COPY } from '../utils/labels';
 import { describeFailureCause, describeStoredFailure, failureAuditMessage } from '../utils/failureCause';
 import { REVIEW_GROUP_META } from '../components/reviewGroupMeta';
@@ -1851,6 +1854,13 @@ export function JobDetail(): React.ReactElement {
       const entry = warningKindGroups.find((group) => group.kind === blocker.kind);
       const count = writeGate.remaining.toLocaleString();
       const noun = writeGate.remaining === 1 ? 'item' : 'items';
+      if (blocker.kind === UNAPPROVED_DUPLICATE_SKIP) {
+        // Not a warning record: the skips are items of the diff, shown in the tree like any other blocker's items.
+        handleFocusKind(blocker.kind, blocker.nodeIds, blocker.title);
+        setQueueAnnouncement(`Write is blocked: ${count} ${noun} to fix before writing. Showing ${writeGate.remaining === 1 ? 'it' : 'them'}.`);
+        goAndFocus('proposed-tree');
+        return;
+      }
       if (!entry || entry.nodeIds.length === 0) {
         // A blocker with no items in the tree (a section that produced nothing, say): the warning is the place to go, not an empty tree.
         setQueueAnnouncement(`Write is blocked: ${count} ${noun} to fix before writing. Showing the warning.`);
@@ -2039,6 +2049,14 @@ export function JobDetail(): React.ReactElement {
 
   async function handleUndoDuplicateOverride(localId: string): Promise<void> {
     await changeDuplicateChoice(() => undoDuplicateOverride(id!, localId));
+  }
+
+  async function handleSetSkipApproval(localId: string, approved: boolean): Promise<void> {
+    await changeDuplicateChoice(() => setDuplicateSkipApproval(id!, localId, approved));
+  }
+
+  async function handleApproveAllSkips(localIds: string[]): Promise<void> {
+    await changeDuplicateChoice(() => approveDuplicateSkips(id!, localIds));
   }
 
   async function changeDuplicateChoice(call: () => Promise<{ dryRunDiff: unknown }>): Promise<void> {
@@ -2490,6 +2508,12 @@ export function JobDetail(): React.ReactElement {
   const reviewedIds = useMemo(() => new Set(diff.filter((entry) => entry.reviewed).map((entry) => entry.localId)), [diff]);
   // Items the reviewer has decided on: marked reviewed, or left out of the write (directly or through an excluded ancestor, which
   // confirm drops too). One set for the warning rows, the banner count and the write gate, so they cannot disagree.
+  // Items left out of the write (themselves or through an excluded parent): what decides a confirmed conflict besides its acknowledgement.
+  const leftOutIds = useMemo(() => {
+    const byId = new Map(diff.map((entry) => [entry.localId, entry]));
+    const cache = new Map<string, boolean>();
+    return new Set(diff.filter((entry) => isExcludedWithAncestors(entry, byId, cache)).map((entry) => entry.localId));
+  }, [diff]);
   const handledIds = useMemo(() => {
     const byId = new Map(diff.map((entry) => [entry.localId, entry]));
     const cache = new Map<string, boolean>();
@@ -2521,12 +2545,22 @@ export function JobDetail(): React.ReactElement {
   // and neither does one the reviewer has finished.
   const warningKindGroups = useMemo(() => buildKindGroups(mergedWarnings), [mergedWarnings]);
   const trackableKinds = useMemo(() => warningKindGroups.filter((entry) => entry.group !== 'info'), [warningKindGroups]);
-  const actionableWarningCount = trackableKinds.filter((entry) => !kindProgress(entry, handledIds).complete).length;
+  const actionableWarningCount = trackableKinds.filter((entry) => !kindProgress(entry, handledIds, leftOutIds).complete).length;
   // Hard block: Write is not available while a "Fix before writing" kind is open (only while the diff is still awaiting the write).
   // A "Fix before writing" kind is cleared item by item (or, where the source has nothing to correct, by its counted acknowledgement):
   // never by marking the whole list reviewed.
   const focusIsFixKind = !!focusWarning && warningKindGroups.some((group) => group.kind === focusWarning.kind && group.group === 'fix');
-  const writeGate = useMemo(() => computeWriteGate(status === 'diff_ready' ? warningKindGroups : [], handledIds), [status, warningKindGroups, handledIds]);
+  // Proposed duplicate skips the reviewer has not approved: they block the write like a "Fix before writing" kind (the server applies the
+  // same rule). Marking an item reviewed does not approve its skip; leaving it out of the write does decide it.
+  const skipsToApprove = useMemo(() => {
+    const byId = new Map(diff.map((entry) => [entry.localId, entry]));
+    const cache = new Map<string, boolean>();
+    return unapprovedSkipIds(diff, (entry) => isExcludedWithAncestors(entry, byId, cache));
+  }, [diff]);
+  const writeGate = useMemo(
+    () => computeWriteGate(status === 'diff_ready' ? warningKindGroups : [], handledIds, status === 'diff_ready' ? skipsToApprove : [], leftOutIds),
+    [status, warningKindGroups, handledIds, skipsToApprove, leftOutIds],
+  );
   // The blocking count comes from the gate (an item the reviewer decided on is not open, whatever its record says), so the dialog
   // and the Write button never disagree.
   const writeWarningCounts = useMemo(() => {
@@ -3034,6 +3068,16 @@ export function JobDetail(): React.ReactElement {
           jobId={id}
         />
       )}
+      {status === 'diff_ready' && (
+        <DuplicateSkipApprovals
+          localIds={skipsToApprove}
+          onShow={() => {
+            handleFocusKind(UNAPPROVED_DUPLICATE_SKIP, skipsToApprove, kindMeta(UNAPPROVED_DUPLICATE_SKIP).title);
+            goAndFocus('proposed-tree');
+          }}
+          onApproveAll={handleApproveAllSkips}
+        />
+      )}
       <div id="integrity-warnings" tabIndex={-1} className="outline-none">
         <CollapsibleWarnings
           warnings={mergedWarnings}
@@ -3043,6 +3087,7 @@ export function JobDetail(): React.ReactElement {
           readOnly={status !== null && status !== 'diff_ready'}
           focusedKind={focusWarning?.kind ?? null}
           reviewedIds={handledIds}
+          leftOutIds={leftOutIds}
           // Marking is advisory review state on a still-editable job; once
           // the job leaves diff_ready the server refuses it.
           onAcknowledge={status === 'diff_ready' ? handleAcknowledge : undefined}
@@ -3308,6 +3353,7 @@ export function JobDetail(): React.ReactElement {
                 onSetProposalAccepted={handleSetProposalAccepted}
                 onOverrideDuplicate={handleOverrideDuplicate}
                 onUndoDuplicateOverride={handleUndoDuplicateOverride}
+                onSetSkipApproval={status === 'diff_ready' ? handleSetSkipApproval : undefined}
                 orgUrl={orgUrl}
                 project={teamProject}
                 onAddDiscussion={handleAddDiscussion}

@@ -507,6 +507,8 @@ def test_dedup_check_emits_a_duplicate_comparison_for_a_job(tmp_path, monkeypatc
     assert frame["kind"] == "duplicate"
     assert frame["a_ref"] == "proposed" and frame["b_ref"] == "item-1"
     assert frame["a_text"] == frame["b_text"] == "The unit shall survive a drop."
+    # The proposed item's title is sent; the existing item's is not kept with the match, so it is sent as not recorded.
+    assert frame["a_title"] == "The unit shall survive a drop." and frame["b_title"] is None
 
 
 def test_dedup_check_response_carries_the_matched_text_so_the_caller_can_log_the_decision(tmp_path, monkeypatch) -> None:

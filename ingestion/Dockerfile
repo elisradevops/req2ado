@@ -37,6 +37,10 @@ COPY tests/fixtures/tv_twin/build_tv_twin_sheets.py tests/fixtures/tv_twin/tv_go
 # The structure counts for a real document (numbers only, never its text, no model call), so a production probe can run
 # `python scripts/pdf_structure_counts.py --json --no-name <file.pdf>` here without supplying the script from outside.
 COPY scripts/pdf_structure_counts.py ./scripts/pdf_structure_counts.py
+# The dedup title-weight and scoring-status probes (synthetic pairs and items only), runnable here against the production route.
+# Commands: docs/handoff-dedup-scoring-integrity-2026-11-30.md.
+COPY scripts/dedup_score_pairs.py scripts/scoring_status_probe.py ./scripts/
+COPY scripts/samples/dedup_pairs_synthetic_titled.jsonl ./scripts/samples/
 # The structure experiment (synthetic documents only, metrics-only output, no endpoint; nothing in app/ imports it), so the production
 # probe can run `python -m experiments.structure_eval.run ...` here. Commands: experiments/structure_eval/PROBE.md.
 COPY experiments ./experiments

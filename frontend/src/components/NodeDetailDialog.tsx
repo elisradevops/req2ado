@@ -119,6 +119,7 @@ export function NodeDetailDialog({
   onSetProposalAccepted,
   onOverrideDuplicate,
   onUndoDuplicateOverride,
+  onSetSkipApproval,
   orgUrl,
   project,
   onAddDiscussion,
@@ -193,6 +194,7 @@ export function NodeDetailDialog({
   // "Create as new item" on a skipped near-duplicate, and its undo. Absent = the card only shows what the item matched.
   onOverrideDuplicate?: (localId: string, options: DuplicateOverrideOptions) => Promise<void>;
   onUndoDuplicateOverride?: (localId: string) => Promise<void>;
+  onSetSkipApproval?: (localId: string, approved: boolean) => Promise<void>;
   // The org and the job's team project, for the link to the matched item.
   orgUrl?: string | null;
   project?: string | null;
@@ -485,6 +487,7 @@ export function NodeDetailDialog({
         canDecide={jobStatus === 'diff_ready' && !written && !!onOverrideDuplicate && !!onUndoDuplicateOverride}
         onOverride={(options) => onOverrideDuplicate?.(entry.localId, options) ?? Promise.resolve()}
         onUndo={() => onUndoDuplicateOverride?.(entry.localId) ?? Promise.resolve()}
+        onApproveSkip={onSetSkipApproval ? (approved) => onSetSkipApproval(entry.localId, approved) : undefined}
       />
     ) : undefined;
 

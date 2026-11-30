@@ -142,7 +142,7 @@ async def test_health_stays_responsive_during_score_item(monkeypatch) -> None:
 
     def _blocking_score(*args, **kwargs):
         time.sleep(BLOCK_SECONDS)
-        return 80, [], None, None
+        return 80, [], None, None, None
 
     monkeypatch.setattr(main_module, "retrieve_context", _blocking_retrieve)
     monkeypatch.setattr(main_module, "_resolve_caps", lambda *a, **k: _Caps())

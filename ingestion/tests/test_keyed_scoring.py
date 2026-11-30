@@ -422,15 +422,86 @@ def test_each_complete_vote_is_cached_raw_and_scored_after_the_cache(array_mode)
         return httpx.Response(200, json={"content": json.dumps(_levels(["n1"]))})
 
     cache = _Cache()
-    _client(partial, cache).score_requirements_for_document(DESCRIPTIONS)
+    _client(partial, cache).score_requirements_for_document(DESCRIPTIONS, user_id="user-a")
     assert cache.stored == {}
 
     handler, _ = _answering(lambda call, ids: _levels(ids, level=2))  # borderline: both votes are asked
-    first = _client(handler, cache).score_requirements_for_document(DESCRIPTIONS)
+    first = _client(handler, cache).score_requirements_for_document(DESCRIPTIONS, user_id="user-a")
     assert len(cache.stored) == 2
     assert all("categories" in entry for vote in cache.stored.values() for entry in vote.values())
 
     def unreachable(request: httpx.Request) -> httpx.Response:
         raise AssertionError("both votes are cached")
 
-    assert _client(unreachable, cache).score_requirements_for_document(DESCRIPTIONS) == first
+    assert _client(unreachable, cache).score_requirements_for_document(DESCRIPTIONS, user_id="user-a") == first
+
+
+def test_a_cached_vote_is_never_served_to_another_user(array_mode) -> None:
+    # The same request from another user must reach the model under that user's own credential and model access: a hit would hand
+    # them an answer (and the quotes in it) produced for someone else, by a model they may not be allowed to use.
+    cache = _Cache()
+    handler, _ = _answering(lambda call, ids: _levels(ids, level=2))
+    _client(handler, cache).score_requirements_for_document(DESCRIPTIONS, user_id="user-a")
+    assert len(cache.stored) == 2
+
+    calls: list[str] = []
+
+    def counting(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers.get("x-req2ado-user-id", ""))
+        return handler(request)
+
+    _client(counting, cache).score_requirements_for_document(DESCRIPTIONS, user_id="user-b")
+    assert len(calls) == 2  # both of user B's votes were asked, none was served from user A's answers
+    assert len(cache.stored) == 4  # each user's votes are kept apart
+
+
+def test_a_scoring_call_without_a_user_uses_no_cache(array_mode) -> None:
+    cache = _Cache()
+    handler, _ = _answering(lambda call, ids: _levels(ids, level=2))
+    _client(handler, cache).score_requirements_for_document(DESCRIPTIONS)
+    assert cache.stored == {}
+
+
+def test_every_scoring_cache_key_is_scoped_to_the_user(array_mode, monkeypatch) -> None:
+    # A key without the user's scope (the form used before) is never read again: such entries simply expire.
+    from app.request_identity import user_scope
+
+    scopes: list[tuple] = []
+    real_payload_key = client_module.payload_key
+
+    def recording(payload, *scope):
+        scopes.append(scope)
+        return real_payload_key(payload, *scope)
+
+    monkeypatch.setattr(client_module, "payload_key", recording)
+    handler, _ = _answering(lambda call, ids: _levels(ids, level=2))
+    _client(handler, _Cache()).score_requirements_for_document(DESCRIPTIONS, user_id="user-a")
+    assert scopes and all(scope[0] == user_scope("user-a") for scope in scopes)
+
+
+def test_an_answer_cached_under_the_old_unscoped_key_is_never_read(array_mode, monkeypatch) -> None:
+    # Entries written before the cache was scoped to the user (payload, "vote", n) stay in Redis until they expire; none is consulted.
+    payloads: list[dict] = []
+    real_payload_key = client_module.payload_key
+
+    def recording(payload, *scope):
+        payloads.append(payload)
+        return real_payload_key(payload, *scope)
+
+    monkeypatch.setattr(client_module, "payload_key", recording)
+    handler, _ = _answering(lambda call, ids: _levels(ids, level=2))
+    _client(handler, _Cache()).score_requirements_for_document(DESCRIPTIONS, user_id="user-a")
+    stale = _Cache()
+    poisoned = {node_id: {"categories": [], "findings": []} for node_id in DESCRIPTIONS}
+    for number, payload in enumerate(payloads):
+        stale.stored[real_payload_key(payload, "vote", number)] = poisoned
+
+    calls: list[int] = []
+
+    def counting(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return handler(request)
+
+    result = _client(counting, stale).score_requirements_for_document(DESCRIPTIONS, user_id="user-a")
+    assert calls  # the model was asked: no legacy entry was served
+    assert all(entry["categoryScores"] for entry in result.values())

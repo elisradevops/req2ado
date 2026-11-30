@@ -3,6 +3,7 @@ missing categories, instead of leaving those items with a smaller breakdown.
 
 In a prod run one answer left `Implementable` out for 21 of 428 requirements: a second key-set, flagged by the warning and not fixed."""
 
+from app.leveling.score_levels import overall_from_scores
 from app.leveling.scoring import _apply_quality_scores
 from app.workitem.model import WarningKind
 from tests.test_scoring import _requirement_node
@@ -89,7 +90,7 @@ def test_a_missing_category_is_asked_for_in_one_follow_up_and_completes_the_brea
     assert items[2].quality_category_scores == FULL
 
 
-def test_the_follow_up_never_changes_the_items_score_issues_or_existing_categories() -> None:
+def test_the_follow_up_never_changes_issues_or_existing_categories_and_the_score_follows_the_completed_breakdown() -> None:
     items = nodes("a")
     first = {
         "a": {
@@ -109,9 +110,10 @@ def test_the_follow_up_never_changes_the_items_score_issues_or_existing_categori
         },
     )
     apply(client, items)
-    assert items[0].quality_score == 70 and [i.value for i in items[0].quality_issues] == [
-        "vague_term"
-    ]
+    # The score is recomputed from the breakdown the repair completed (owner decision 2026-11-30): a score that left out a required
+    # category was never the one its breakdown shows. The follow-up's own score (5) and issues are still never taken.
+    assert items[0].quality_score == overall_from_scores(items[0].quality_category_scores) == 49
+    assert [i.value for i in items[0].quality_issues] == ["vague_term"]
     assert items[0].quality_category_scores == {
         "Clarity": 70,
         "Testable": 60,

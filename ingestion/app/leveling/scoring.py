@@ -15,6 +15,7 @@ from app.leveling.narration_publisher import (
     ProgressCallback,
     _sample_titles,
 )
+from app.leveling.score_levels import CATEGORY_STATUSES, overall_from_scores
 from app.quality.criteria_retrieval import CriteriaRetriever
 from app.survey.content_filter import kb_blocked_warning, without_kb_when_blocked
 from app.workitem.model import (
@@ -22,6 +23,7 @@ from app.workitem.model import (
     IntegrityWarning,
     KbCitation,
     QualityCategoryScores,
+    QualityCategoryStatus,
     QualityConfidence,
     RequirementQualityIssue,
     WarningKind,
@@ -552,12 +554,21 @@ def score_texts_together(
     category_checklist: list[str] | None,
     user_id: str | None = None,
 ) -> dict[
-    str, tuple[int | None, list[str], QualityCategoryScores | None, QualityConfidence | None] | None
+    str,
+    tuple[
+        int | None,
+        list[str],
+        QualityCategoryScores | None,
+        QualityConfidence | None,
+        QualityCategoryStatus | None,
+    ]
+    | None,
 ]:
     """Scores several texts in ONE model call, so they are judged in the same frame and against the same rubric (`None` for a
     text the model gave no usable entry for). Used for a single rescore (one text) and for before/after of a rewrite (two): the
     scores of the two are then comparable, which two separate calls never were. The criteria context is retrieved for the FIRST
-    text and shared by all of them. A fixed `category_checklist` is enforced on the answer like everywhere else."""
+    text and shared by all of them. A fixed `category_checklist` is enforced on the answer like everywhere else: the score is
+    computed from the categories kept, and a required category the answer left out withholds it (there is no repair here)."""
     criteria_context = None
     first = description_for_model(next(iter(texts.values()), ""))
     if criteria_retriever is not None and first.strip():
@@ -588,15 +599,19 @@ def score_texts_together(
         )
         issues = sorted({issue for issue in entry.get("issues", []) if issue in valid_issue_values})
         category_scores = _parse_category_scores(entry.get("categoryScores"))
+        category_status = _parse_category_status(entry.get("categoryStatus"))
+        left_out: list[str] = []
         if category_checklist:
-            category_scores, _left_out = _conform_category_scores(
-                category_scores, category_checklist
+            category_scores, category_status, left_out = _conform_assessment(
+                category_scores, category_status, category_checklist
             )
+        score = _score_from_breakdown(score, category_scores, left_out)
         out[text_id] = (
             score,
             issues,
             category_scores,
             _reconcile_confidence(_parse_confidence(entry.get("confidence")), issues),
+            category_status,
         )
     return out
 
@@ -608,7 +623,13 @@ def score_single_requirement_text(
     kb_context: str | None,
     category_checklist: list[str] | None,
     user_id: str | None = None,
-) -> tuple[int | None, list[str], QualityCategoryScores | None, QualityConfidence | None]:
+) -> tuple[
+    int | None,
+    list[str],
+    QualityCategoryScores | None,
+    QualityConfidence | None,
+    QualityCategoryStatus | None,
+]:
     """CR-7d rescore: the single ad-hoc-string counterpart to
     _apply_quality_scores below, for re-judging ONE already-formalized
     requirement's current title+description after a manual/AI-chat edit --
@@ -624,10 +645,11 @@ def score_single_requirement_text(
     falls back to that method's own kb_context-derived/fixed-5-dimension
     behavior, same as a first-time scoring pass would.
 
-    Returns (score, issues, category_scores, confidence) -- the 4th element
+    Returns (score, issues, category_scores, confidence, category_status) -- the 4th element
     is SWEEP.md section 7's abstain channel (see QualityConfidence,
     app.workitem.model), parsed with the same tolerance as everything else
-    here: a missing/malformed value is None, never a crash."""
+    here: a missing/malformed value is None, never a crash. The 5th is the
+    categories assessed without a score (QualityCategoryStatus), or None."""
     scored = score_texts_together(
         {"adhoc": description},
         scoring_client,
@@ -637,7 +659,7 @@ def score_single_requirement_text(
         user_id=user_id,
     )["adhoc"]
     if scored is None:
-        return None, [], None, None
+        return None, [], None, None, None
     return scored
 
 
@@ -667,6 +689,32 @@ def _parse_category_scores(raw: object) -> QualityCategoryScores | None:
     return values
 
 
+def _parse_category_status(raw: object) -> QualityCategoryStatus | None:
+    """The categories assessed without a score ({name: "not_applicable" | "insufficient_evidence"}), or None when there are none.
+    Same all-or-nothing tolerance as _parse_category_scores: one malformed value discards the map."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    status: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or value not in CATEGORY_STATUSES:
+            return None
+        status[key] = value
+    return status
+
+
+def _score_from_breakdown(
+    score: int | None, category_scores: QualityCategoryScores | None, left_out: list[str]
+) -> int | None:
+    """The score an item shows: computed from exactly the category scores its breakdown shows (app.leveling.score_levels.
+    overall_from_scores), so it can always be recomputed from what is on screen. None while a required category is not assessed at
+    all: a score over part of the required list would be presented as the whole. An answer with no breakdown keeps its own score."""
+    if left_out:
+        return None
+    if category_scores:
+        return overall_from_scores(category_scores)
+    return score
+
+
 _COMPLETENESS_KEY = "completeness_as_requirement"
 
 
@@ -676,19 +724,39 @@ def _conform_category_scores(
     """Holds one node's category scores to the fixed list. Names are matched without regard to case or surrounding spaces and
     returned in the list's own spelling and order; names outside the list (the built-in completeness check apart) are dropped;
     a category the model left out is reported, never invented. `(None, [])` when nothing was scored."""
+    kept, _status, left_out = _conform_assessment(scores, None, category_checklist)
+    return kept, left_out
+
+
+def _conform_assessment(
+    scores: dict[str, int] | None,
+    status: QualityCategoryStatus | None,
+    category_checklist: list[str],
+) -> tuple[dict[str, int] | None, QualityCategoryStatus | None, list[str]]:
+    """_conform_category_scores for the scores and the statuses together: both are held to the fixed list (in its spelling and
+    order, names outside it dropped, a score winning over a status for the same name), and a required category is left out only
+    when it is in neither. `(None, None, [])` when nothing was scored."""
     if scores is None:
-        return None, []
+        return None, None, []
     required = list(category_checklist)
     if not any(name.strip().casefold() == _COMPLETENESS_KEY for name in required):
         required.append(_COMPLETENESS_KEY)
     by_key = {name.strip().casefold(): name for name in required}
-    kept: dict[str, int] = {}
-    for key, value in scores.items():
-        canonical = by_key.get(key.strip().casefold())
-        if canonical is not None and canonical not in kept:
-            kept[canonical] = value
-    ordered = {name: kept[name] for name in required if name in kept}
-    return ordered, [name for name in required if name not in kept]
+
+    def held(values: dict[str, object] | None) -> dict:
+        kept: dict = {}
+        for key, value in (values or {}).items():
+            canonical = by_key.get(key.strip().casefold())
+            if canonical is not None and canonical not in kept:
+                kept[canonical] = value
+        return kept
+
+    kept_scores = held(scores)
+    kept_status = {name: value for name, value in held(status).items() if name not in kept_scores}
+    ordered = {name: kept_scores[name] for name in required if name in kept_scores}
+    ordered_status = {name: kept_status[name] for name in required if name in kept_status}
+    left_out = [name for name in required if name not in ordered and name not in ordered_status]
+    return ordered, ordered_status or None, left_out
 
 
 # Flags that say the candidate is not a well-formed requirement. A model that
@@ -841,8 +909,9 @@ def _repair_missing_categories(
 ) -> dict[str, list[str]]:
     """Completes the breakdowns that lack required categories with ONE small follow-up call per distinct set of missing names (at most
     _MAX_REPAIR_CALLS), asking only for those names, in the same frame (same context). Only the missing categories are taken from the
-    answer: the item's score, issues and the categories it already has are never touched, and a value that is not an integer 0-100 is
-    ignored. Returns what is still missing afterwards; a failing call leaves its items as they were."""
+    answer: the item's issues and the categories it already has are never touched, and a value that is not an integer 0-100 (or a
+    status, see QualityCategoryStatus) is ignored. The caller recomputes the score from the completed breakdown. Returns what is still
+    missing afterwards; a failing call leaves its items as they were."""
     required = list(category_checklist)
     if not any(name.strip().casefold() == _COMPLETENESS_KEY for name in required):
         required.append(_COMPLETENESS_KEY)
@@ -879,20 +948,34 @@ def _repair_missing_categories(
                 if isinstance(entry, dict)
                 else None
             )
-            if not parsed:
+            parsed_status = (
+                _parse_category_status(entry.get("categoryStatus"))
+                if isinstance(entry, dict)
+                else None
+            )
+            if not parsed and not parsed_status:
                 continue
             found = {
                 wanted[k.strip().casefold()]: v
-                for k, v in parsed.items()
+                for k, v in (parsed or {}).items()
                 if k.strip().casefold() in wanted
+            }
+            found_status = {
+                wanted[k.strip().casefold()]: v
+                for k, v in (parsed_status or {}).items()
+                if k.strip().casefold() in wanted and wanted[k.strip().casefold()] not in found
             }
             node = by_id[node_id]
             merged = {**(node.quality_category_scores or {}), **found}
             node.quality_category_scores = {
                 name: merged[name] for name in required if name in merged
             }
+            merged_status = {**(node.quality_category_status or {}), **found_status}
+            node.quality_category_status = {
+                name: merged_status[name] for name in required if name in merged_status and name not in merged
+            } or None
             still_missing[node_id] = [
-                name for name in missing_by_node[node_id] if name not in found
+                name for name in missing_by_node[node_id] if name not in found and name not in found_status
             ]
     return {node_id: names for node_id, names in still_missing.items() if names}
 
@@ -996,6 +1079,8 @@ def _apply_quality_scores(
         raw_score = entry.get("score")
         if isinstance(raw_score, int) and not isinstance(raw_score, bool) and 0 <= raw_score <= 100:
             node.quality_score = raw_score
+        else:
+            raw_score = None
         record_prompt(node, entry)
         node.quality_issues = sorted(
             {
@@ -1006,13 +1091,17 @@ def _apply_quality_scores(
             key=lambda i: i.value,
         )
         node.quality_category_scores = _parse_category_scores(entry.get("categoryScores"))
+        node.quality_category_status = _parse_category_status(entry.get("categoryStatus"))
         if category_checklist:
             # A fixed list is enforced in code: the prompt asks for it and the schema only checks the shape.
-            node.quality_category_scores, left_out = _conform_category_scores(
-                node.quality_category_scores, category_checklist
+            node.quality_category_scores, node.quality_category_status, left_out = _conform_assessment(
+                node.quality_category_scores, node.quality_category_status, category_checklist
             )
             if left_out:
                 nodes_missing_categories[node.local_id] = left_out
+        if raw_score is not None:
+            # The score is the one its breakdown gives; one still missing a required category is settled after the repair below.
+            node.quality_score = _score_from_breakdown(raw_score, node.quality_category_scores, [])
         node.quality_category_checklist = _match_category_checklist(
             node.quality_category_scores,
             category_checklist_definitions,
@@ -1079,6 +1168,7 @@ def _apply_quality_scores(
             )
 
     if nodes_missing_categories and category_checklist:
+        repaired_ids = set(nodes_missing_categories)
         nodes_missing_categories = _repair_missing_categories(
             nodes,
             nodes_missing_categories,
@@ -1088,14 +1178,25 @@ def _apply_quality_scores(
             category_checklist,
             user_id,
         )
+        # The score is recomputed from the completed breakdown; an item still missing a required category has none (below).
+        for node in nodes:
+            if node.local_id in repaired_ids and node.quality_score is not None:
+                node.quality_score = _score_from_breakdown(
+                    node.quality_score,
+                    node.quality_category_scores,
+                    nodes_missing_categories.get(node.local_id, []),
+                )
     if nodes_missing_categories:
         left_out_names = sorted(
             {name for names in nodes_missing_categories.values() for name in names}
         )
+        for node in nodes:
+            if node.local_id in nodes_missing_categories:
+                node.quality_score = None  # a score over part of the required list is never shown as the whole
         # Counts only: the names are the company's own material and stay in the warning's detail, not in the log or the narration.
         message = (
             f"Quality scoring left out {len(left_out_names)} required category(ies) for "
-            f"{len(nodes_missing_categories)} item(s); their breakdowns are incomplete."
+            f"{len(nodes_missing_categories)} item(s); their breakdowns are incomplete, so they have no quality score."
         )
         logger.warning(message)
         warnings.append(

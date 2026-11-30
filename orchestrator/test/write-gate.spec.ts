@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { COUNTED_ACK_KINDS, FIX_WARNING_KINDS, openFixItems } from '../src/modules/pipeline/write-gate';
+import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, FIX_WARNING_KINDS, openFixItems, UNAPPROVED_DUPLICATE_SKIP } from '../src/modules/pipeline/write-gate';
 
 type Warning = { kind: string; severity: string; nodeIds: string[]; detail: Record<string, unknown>; raw: string; acknowledged?: boolean };
 const warning = (kind: string, nodeIds: string[], extra: Partial<Warning> = {}): Warning => ({
@@ -108,5 +108,47 @@ describe('the fix-kind list matches the frontend', () => {
 
   it('has the same counted-acknowledgement kinds', () => {
     expect([...COUNTED_ACK_KINDS].sort()).toEqual([...countedKinds].sort());
+  });
+
+  it('has the same acknowledge-only kinds', () => {
+    const acknowledgeKinds = [...source.matchAll(/^ {2}([a-z_]+): \{\n(?:(?! {2}\},\n).*\n)*? {4}ackPolicy: 'acknowledge',/gm)].map((m) => m[1]);
+    expect(acknowledgeKinds.length).toBeGreaterThan(0);
+    expect([...ACKNOWLEDGE_ONLY_KINDS].sort()).toEqual([...acknowledgeKinds].sort());
+  });
+});
+
+
+describe('openFixItems: proposed duplicate skips and confirmed conflicts', () => {
+  it('blocks the write while a proposed skip is not approved', () => {
+    const result = openFixItems([], [entry('a', { action: 'dedup_skip' }), entry('b', { action: 'dedup_skip', skipApproved: true }), entry('c')]);
+    expect(result.blockers).toEqual([{ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: 1 }]);
+  });
+
+  it('does not take "reviewed" or a create-only selection as an approval, but does take leaving the skip out of the write', () => {
+    expect(openFixItems([], [entry('a', { action: 'dedup_skip', reviewed: true })]).remaining).toBe(1);
+    expect(openFixItems([], [entry('a', { action: 'dedup_skip' }), entry('b')], ['b']).remaining).toBe(1);
+    expect(openFixItems([], [entry('p', { excluded: true }), entry('a', { action: 'dedup_skip', parentLocalId: 'p' })]).remaining).toBe(0);
+  });
+
+  it('holds a job whose warnings predate the rule: the skips are read from the diff', () => {
+    expect(openFixItems(['an old plain-string warning'], [entry('a', { action: 'dedup_skip' })]).remaining).toBe(1);
+  });
+
+  it('blocks on each confirmed near-duplicate conflict until it is acknowledged, and never on an unsure one', () => {
+    const diff = [entry('a'), entry('b'), entry('c'), entry('d')];
+    const conflicts = [warning('near_duplicate_conflict', ['a', 'b']), warning('near_duplicate_conflict', ['c', 'd'])];
+    expect(openFixItems(conflicts, diff).blockers).toEqual([{ kind: 'near_duplicate_conflict', remaining: 2 }]);
+    expect(openFixItems([warning('near_duplicate_conflict', ['a', 'b'], { acknowledged: true }), conflicts[1]], diff).remaining).toBe(1);
+    expect(openFixItems([warning('conflict_judgment_skipped', ['a', 'b'])], diff).remaining).toBe(0);
+  });
+
+  it('never takes a generic "reviewed" mark on the items as acknowledging a conflict', () => {
+    const reviewed = [entry('a', { reviewed: true }), entry('b', { reviewed: true })];
+    expect(openFixItems([warning('near_duplicate_conflict', ['a', 'b'])], reviewed).remaining).toBe(1);
+  });
+
+  it('takes leaving one of the two items out of the write as resolving the conflict', () => {
+    expect(openFixItems([warning('near_duplicate_conflict', ['a', 'b'])], [entry('a'), entry('b', { excluded: true })]).remaining).toBe(0);
+    expect(openFixItems([warning('near_duplicate_conflict', ['a', 'b'])], [entry('a')]).remaining).toBe(0);
   });
 });

@@ -178,14 +178,16 @@ def test_a_rescore_after_an_edit_keeps_to_the_items_own_categories() -> None:
             }
         }
     )
-    score, _issues, categories, _confidence = score_single_requirement_text(
+    score, _issues, categories, _confidence, _status = score_single_requirement_text(
         "The system shall do A.",
         client,
         None,
         None,
         ["Clarity", "Testable"],
     )
-    assert score == 80 and categories == {"Clarity": 80, "Testable": 70, KEY: 60}
+    assert categories == {"Clarity": 80, "Testable": 70, KEY: 60}
+    # The score comes from exactly that breakdown: mean(80, 70) x 60/100 = 45. The made-up "invented" category (1) has no part in it.
+    assert score == 45
 
 
 def test_a_job_level_drift_is_reported_even_when_an_earlier_stage_already_warned_about_something_similar() -> (

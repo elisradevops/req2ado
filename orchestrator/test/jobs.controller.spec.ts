@@ -1741,3 +1741,47 @@ describe('JobsController.getFileReading', () => {
     expect(jobsService.getFileReading).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('JobsController duplicate skip approval', () => {
+  const USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const build = () => {
+    const jobsService = {
+      setDuplicateSkipApproval: jest.fn().mockResolvedValue({ dryRunDiff: [{ localId: 'n1', action: 'dedup_skip', skipApproved: true }], changed: 1 }),
+    };
+    const controller = new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    jest.spyOn(controller as any, 'ownedJob').mockResolvedValue({ writtenLocalIds: new Set<string>() });
+    return { controller, jobsService };
+  };
+
+  it('approves or takes back one skip', async () => {
+    const { controller, jobsService } = build();
+    await controller.setDuplicateSkipApproval('job-1', 'n1', USER, true);
+    await controller.setDuplicateSkipApproval('job-1', 'n1', USER, false);
+    expect(jobsService.setDuplicateSkipApproval).toHaveBeenNthCalledWith(1, 'job-1', ['n1'], true);
+    expect(jobsService.setDuplicateSkipApproval).toHaveBeenNthCalledWith(2, 'job-1', ['n1'], false);
+  });
+
+  it('refuses an approval that is not true or false', async () => {
+    const { controller, jobsService } = build();
+    await expect(controller.setDuplicateSkipApproval('job-1', 'n1', USER, undefined)).rejects.toThrow(/approved/);
+    expect(jobsService.setDuplicateSkipApproval).not.toHaveBeenCalled();
+  });
+
+  it('approves exactly the listed skips when the count the reviewer confirmed matches them', async () => {
+    const { controller, jobsService } = build();
+    const result = await controller.approveDuplicateSkips('job-1', USER, ['a', 'b'], 2);
+    expect(jobsService.setDuplicateSkipApproval).toHaveBeenCalledWith('job-1', ['a', 'b'], true);
+    expect(result.changed).toBe(1);
+  });
+
+  it.each([
+    ['a count that does not match the items sent', ['a', 'b'], 3],
+    ['a missing count', ['a'], undefined],
+    ['no items', [], 0],
+    ['a list that is not of item ids', [1, 2], 2],
+  ])('refuses %s, changing nothing', async (_label, localIds, expectedCount) => {
+    const { controller, jobsService } = build();
+    await expect(controller.approveDuplicateSkips('job-1', USER, localIds, expectedCount)).rejects.toThrow(BadRequestException);
+    expect(jobsService.setDuplicateSkipApproval).not.toHaveBeenCalled();
+  });
+});

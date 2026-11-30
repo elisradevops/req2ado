@@ -318,4 +318,23 @@ describe('QualityGauge', () => {
     expect(label.className).toContain('max-md:whitespace-normal');
     expect(label.className).toContain('max-md:min-w-0');
   });
+
+  it('shows a not-applicable criterion as outside the score, without calling the score partial', () => {
+    render(<QualityGauge score={100} categoryScores={{ Traceability: 100 }} categoryStatus={{ 'Safety hazard coverage': 'not_applicable' }} />);
+    expect(screen.getByTestId('quality-status')).toHaveTextContent('Not applicable to this item, so not part of the score');
+    expect(screen.queryByTestId('quality-partial')).not.toBeInTheDocument();
+  });
+
+  it('marks a score with insufficient evidence as a partial, not final, assessment with its coverage', () => {
+    render(
+      <QualityGauge
+        score={50}
+        categoryScores={{ Traceability: 50, completeness_as_requirement: 100 }}
+        categoryStatus={{ 'Safety hazard coverage': 'insufficient_evidence', Other: 'not_applicable' }}
+      />,
+    );
+    expect(screen.getByTestId('quality-partial')).toHaveTextContent('Partial assessment');
+    expect(screen.getByTestId('quality-coverage')).toHaveTextContent('Assessed 2 of 3 applicable criteria. This score is not final: 1 could not be judged');
+    expect(screen.getByTestId('quality-status')).toHaveTextContent('Not judged: the text says too little to assess it');
+  });
 });

@@ -1436,8 +1436,8 @@ def test_score_requirements_for_document_cache_miss_then_hit_skips_the_second_ll
     )
     client._transport = httpx.MockTransport(handler)
 
-    first = client.score_requirements_for_document({"n0": "The unit shall survive a drop."})
-    second = client.score_requirements_for_document({"n0": "The unit shall survive a drop."})
+    first = client.score_requirements_for_document({"n0": "The unit shall survive a drop."}, user_id="user-a")
+    second = client.score_requirements_for_document({"n0": "The unit shall survive a drop."}, user_id="user-a")
 
     assert call_count == 2  # one per vote, the first time only
     assert first["n0"]["score"] == 56
@@ -1621,8 +1621,8 @@ def test_author_content_cache_miss_then_hit_skips_the_second_llm_call() -> None:
     client = _author_content_cached_client(handler)
     skeleton = {"n0": {"type": "Requirement", "title": "T", "parent_id": None}}
 
-    first_result, first_truncated = client.author_content("Some section text.", skeleton)
-    second_result, second_truncated = client.author_content("Some section text.", skeleton)
+    first_result, first_truncated = client.author_content("Some section text.", skeleton, user_id="user-a")
+    second_result, second_truncated = client.author_content("Some section text.", skeleton, user_id="user-a")
 
     assert call_count == 1  # second call hit the cache, never reached the transport
     assert first_result == second_result and untagged(first_result) == content
@@ -1640,8 +1640,8 @@ def test_author_content_cache_never_stores_a_truncated_result() -> None:
     client = _author_content_cached_client(handler)
     skeleton = {"n0": {"type": "Requirement", "title": "T", "parent_id": None}}
 
-    client.author_content("Some section text.", skeleton)
-    client.author_content("Some section text.", skeleton)
+    client.author_content("Some section text.", skeleton, user_id="user-a")
+    client.author_content("Some section text.", skeleton, user_id="user-a")
 
     # A truncated answer is a known-incomplete one -- both calls must reach
     # the real transport rather than the second silently reusing it.
@@ -1671,10 +1671,10 @@ def test_author_content_cache_key_covers_the_skeleton_not_just_the_section_text(
     client = _author_content_cached_client(handler)
 
     first, _ = client.author_content(
-        "Same section text.", {"n0": {"type": "Requirement", "title": "First", "parent_id": None}}
+        "Same section text.", {"n0": {"type": "Requirement", "title": "First", "parent_id": None}}, user_id="user-a"
     )
     second, _ = client.author_content(
-        "Same section text.", {"n0": {"type": "Requirement", "title": "Second", "parent_id": None}}
+        "Same section text.", {"n0": {"type": "Requirement", "title": "Second", "parent_id": None}}, user_id="user-a"
     )
 
     assert untagged(first) == {"n0": {"description": "First", "tags": []}}
@@ -1694,13 +1694,69 @@ def test_author_content_cache_key_differs_by_kb_context() -> None:
     client = _author_content_cached_client(handler)
     skeleton = {"n0": {"type": "Requirement", "title": "T", "parent_id": None}}
 
-    ungrounded, _ = client.author_content("Same section text.", skeleton)
+    ungrounded, _ = client.author_content("Same section text.", skeleton, user_id="user-a")
     grounded, _ = client.author_content(
-        "Same section text.", skeleton, kb_context="Grounding material."
+        "Same section text.", skeleton, kb_context="Grounding material.", user_id="user-a"
     )
 
     assert ungrounded["n0"]["description"] == "False"
     assert grounded["n0"]["description"] == "True"
+
+
+def test_author_content_cache_is_never_shared_between_users() -> None:
+    content = {"n0": {"description": "The system shall do x.", "tags": []}}
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(200, json={"content": json.dumps(content)})
+
+    client = _author_content_cached_client(handler)
+    skeleton = {"n0": {"type": "Requirement", "title": "T", "parent_id": None}}
+
+    client.author_content("Some section text.", skeleton, user_id="user-a")
+    client.author_content("Some section text.", skeleton, user_id="user-b")
+    assert call_count == 2  # user B's identical request reached the model, not user A's cached answer
+    client.author_content("Some section text.", skeleton, user_id="user-a")
+    assert call_count == 2  # user A's own repeat is still a hit
+
+
+def test_author_content_never_reads_an_answer_cached_under_the_old_unscoped_key(monkeypatch) -> None:
+    import app.survey.orchestrator_llm_client as client_module
+
+    payloads: list[dict] = []
+    real_payload_key = client_module.payload_key
+    monkeypatch.setattr(client_module, "payload_key", lambda payload, *scope: payloads.append(payload) or real_payload_key(payload, *scope))
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(200, json={"content": json.dumps({"n0": {"description": "fresh", "tags": []}})})
+
+    skeleton = {"n0": {"type": "Requirement", "title": "T", "parent_id": None}}
+    first = _author_content_cached_client(handler)
+    first.author_content("Some section text.", skeleton, user_id="user-a")
+    second = _author_content_cached_client(handler)
+    second._cache.set(real_payload_key(payloads[0]), {"content": {"n0": {"description": "stale", "tags": []}}, "truncated": False})
+    result, _ = second.author_content("Some section text.", skeleton, user_id="user-a")
+    assert call_count == 2 and result["n0"]["description"] == "fresh"
+
+
+def test_author_content_without_a_user_uses_no_cache() -> None:
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(200, json={"content": json.dumps({"n0": {"description": "x", "tags": []}})})
+
+    client = _author_content_cached_client(handler)
+    skeleton = {"n0": {"type": "Requirement", "title": "T", "parent_id": None}}
+    client.author_content("Some section text.", skeleton)
+    client.author_content("Some section text.", skeleton)
+    assert call_count == 2
 
 
 # --- Characterization tests for the SectionAnalysisOptions refactor ---

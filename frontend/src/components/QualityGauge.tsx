@@ -294,9 +294,19 @@ function CategoryRow({
   );
 }
 
+// The categories assessed without a score (ingestion's QualityCategoryStatus): left out of the overall score, and shown so the reviewer
+// sees what the score covers.
+export type QualityCategoryStatus = Record<string, 'not_applicable' | 'insufficient_evidence'>;
+
+const STATUS_TEXT: Record<'not_applicable' | 'insufficient_evidence', string> = {
+  not_applicable: 'Not applicable to this item, so not part of the score',
+  insufficient_evidence: 'Not judged: the text says too little to assess it',
+};
+
 export function QualityGauge({
   score,
   categoryScores,
+  categoryStatus,
   categoryChecklist,
   qualityIssues,
   previousScore,
@@ -306,6 +316,8 @@ export function QualityGauge({
 }: {
   score: number;
   categoryScores?: QualityCategoryScores | null;
+  // Categories assessed without a score -- never part of `score`, see QualityCategoryStatus.
+  categoryStatus?: QualityCategoryStatus | null;
   // Per-category citation text backing a SUBSET of categoryScores' keys --
   // see ingestion's quality_category_checklist docstring (app.workitem.
   // model) and categoryDescription's own doc comment above for how/why
@@ -340,6 +352,11 @@ export function QualityGauge({
   const headlineCrossing =
     clampedPreviousScore !== undefined ? bandCrossingText(clamped, clampedPreviousScore) : null;
   const [expandedCategories, setExpandedCategories] = useState<Set<string>>(new Set());
+  const statusEntries = Object.entries(categoryStatus ?? {});
+  const insufficient = statusEntries.filter(([, status]) => status === 'insufficient_evidence').length;
+  const judged = Object.keys(categoryScores ?? {}).length;
+  // Applicable criteria are the judged ones plus those that could not be judged; a not-applicable one is outside the count.
+  const applicable = judged + insufficient;
 
   function toggleCategory(key: string): void {
     setExpandedCategories((current) => {
@@ -413,7 +430,20 @@ export function QualityGauge({
         <span className={cn('inline-flex items-center rounded-full border px-2 py-0.5 text-micro font-medium', bandChipClass[band.label])}>
           {band.label}
         </span>
+        {insufficient > 0 && (
+          <span
+            className="inline-flex items-center rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 text-micro font-medium text-warning-ink"
+            data-testid="quality-partial"
+          >
+            Partial assessment
+          </span>
+        )}
       </div>
+      {insufficient > 0 && (
+        <p className="text-xs text-ink-2" data-testid="quality-coverage">
+          Assessed {judged} of {applicable} applicable criteria. This score is not final: {insufficient} could not be judged from the text.
+        </p>
+      )}
       {headlineCrossing && <p className="text-xs text-ink-2">{headlineCrossing}</p>}
 
       {/* Per-dimension breakdown -- answers "why is this 40" with real
@@ -440,6 +470,16 @@ export function QualityGauge({
             />
           ))}
         </div>
+      )}
+      {statusEntries.length > 0 && (
+        <ul className="mt-1 flex flex-col gap-1 border-t border-hairline pt-2" aria-label="Criteria without a score" data-testid="quality-status">
+          {statusEntries.map(([key, status]) => (
+            <li key={key} className="flex flex-col text-xs">
+              <span className="font-medium text-ink-1">{categoryLabel(key)}</span>
+              <span className="text-ink-2">{STATUS_TEXT[status]}</span>
+            </li>
+          ))}
+        </ul>
       )}
       {/* Other flags -- issue codes that are real evidence something's
           wrong but aren't about a single wording dimension (whether this

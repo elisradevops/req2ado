@@ -75,6 +75,9 @@ class KbCoverage(BaseModel):
 # fallback when no KB standard is available -- see
 # score_requirements_for_document's own docstring.
 QualityCategoryScores = dict[str, int]
+# A category of the fixed list that was assessed without a score: "not_applicable" (it does not concern the item) or
+# "insufficient_evidence" (it does, but the text says too little to judge it). Never in QualityCategoryScores, never part of the score.
+QualityCategoryStatus = dict[str, str]
 
 
 class RequirementQualityIssue(StrEnum):
@@ -352,6 +355,9 @@ class WorkItemNode(BaseModel):
     # missing/malformed) -- same all-or-nothing tolerance as quality_score
     # itself, never partially populated.
     quality_category_scores: QualityCategoryScores | None = None
+    # The categories assessed without a score (see QualityCategoryStatus), shown beside the breakdown. None when there are none. A
+    # category in neither map was not assessed at all: a required one then withholds quality_score.
+    quality_category_status: QualityCategoryStatus | None = None
     # Per-category CITATION text backing quality_category_scores' keys --
     # maps a subset of those SAME keys to the org's own ingested checklist
     # document's stated definition for that category, when one exists (see

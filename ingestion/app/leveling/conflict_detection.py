@@ -354,13 +354,17 @@ def _detect_conflicting_duplicates(
         if live_emitter is not None:
             first, second, _ = conflicts[0]
             node_a, node_b = requirement_nodes[first], requirement_nodes[second]
+            # The texts the judge compared (the description as the model reads it, without markup), so the words underlined on
+            # screen are the words that were judged.
             live_emitter.compare(
                 kind="conflict",
                 a_ref=node_a.local_id,
-                a_text=node_a.description,
+                a_text=texts[first],
                 b_ref=node_b.local_id,
-                b_text=node_b.description,
+                b_text=texts[second],
                 similarity=float(similarity_matrix[first, second]),
+                a_title=node_a.title,
+                b_title=node_b.title,
             )
         conflicting_values = list(dict.fromkeys(v for *_, c in conflicts for v in c.differing))
         cluster_nodes = _nodes_of(requirement_nodes, [(i, j) for i, j, _ in conflicts])

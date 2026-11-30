@@ -21,9 +21,25 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'requirement_holds_others',
   'item_crosses_heading',
   'text_unaccounted',
+  // Confirmed conflicts only: two near-duplicate items the judge found state different values for the same parameter. Each item needs a
+  // decision (reviewed, edited or left out); nothing is resolved automatically. Similarity alone never raises it (an unsure judgment is
+  // conflict_judgment_skipped, a "Check" kind).
+  'near_duplicate_conflict',
+  // An unapproved near-duplicate skip (UNAPPROVED_DUPLICATE_SKIP below).
+  'duplicate_skip_unapproved',
 ]);
 
 export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference']);
+
+// Kinds decided record by record, only on purpose: a record is open until the reviewer acknowledges it (for a confirmed conflict: keep
+// both items as they are) or leaves one of its items out of the write. Marking an item reviewed is a general progress mark, not a
+// decision about this finding, so it never clears one. The browser's list is `ackPolicy: 'acknowledge'` in warningKinds.ts.
+export const ACKNOWLEDGE_ONLY_KINDS: ReadonlySet<string> = new Set(['near_duplicate_conflict']);
+
+// Not a warning record: a 'dedup_skip' entry the reviewer has not approved. A skip leaves a requirement uncreated on a similarity match, so
+// it needs an explicit decision -- approve the skip, create the item anyway, or leave it out -- and marking the item reviewed is not one.
+// Counted from the diff itself (openFixItems), so a job whose warnings predate this rule is held to it too.
+export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
 
 interface GateWarning {
   kind: string;
@@ -38,6 +54,8 @@ interface GateEntry {
   parentLocalId?: string | null;
   excluded?: boolean;
   reviewed?: boolean;
+  action?: string;
+  skipApproved?: boolean;
 }
 
 export interface OpenFixItems {
@@ -64,10 +82,15 @@ export function openFixItems(
     return result;
   };
   const selected = selectedLocalIds ? new Set(selectedLocalIds) : null;
-  const isDecided = (localId: string): boolean => {
+  // Left out of the write: not in the diff, excluded (itself or through an ancestor), or not in the caller's selection.
+  const isLeftOut = (localId: string): boolean => {
     const entry = byId.get(localId);
     if (!entry) return true;
-    return !!entry.reviewed || isExcluded(entry) || (selected !== null && !selected.has(localId));
+    return isExcluded(entry) || (selected !== null && !selected.has(localId));
+  };
+  const isDecided = (localId: string): boolean => {
+    const entry = byId.get(localId);
+    return isLeftOut(localId) || !!entry?.reviewed;
   };
 
   const recordsByKind = new Map<string, GateWarning[]>();
@@ -82,7 +105,9 @@ export function openFixItems(
   for (const [kind, records] of recordsByKind) {
     const nodeIds = [...new Set(records.flatMap((record) => record.nodeIds ?? []))];
     let remaining: number;
-    if (nodeIds.length > 0) {
+    if (ACKNOWLEDGE_ONLY_KINDS.has(kind)) {
+      remaining = records.filter((record) => record.acknowledged !== true && !(record.nodeIds ?? []).some(isLeftOut)).length;
+    } else if (nodeIds.length > 0) {
       const countedAndAccepted = COUNTED_ACK_KINDS.has(kind) && records.every((record) => record.acknowledged === true);
       remaining = countedAndAccepted ? 0 : nodeIds.filter((localId) => !isDecided(localId)).length;
     } else {
@@ -90,5 +115,9 @@ export function openFixItems(
     }
     if (remaining > 0) blockers.push({ kind, remaining });
   }
+  // The selection is not consulted: it lists the items to create, and a skip is never created, so leaving it out of a selection is no
+  // decision about it.
+  const unapprovedSkips = diff.filter((entry) => entry.action === 'dedup_skip' && entry.skipApproved !== true && !isExcluded(entry)).length;
+  if (unapprovedSkips > 0) blockers.push({ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: unapprovedSkips });
   return { remaining: blockers.reduce((sum, blocker) => sum + blocker.remaining, 0), blockers };
 }

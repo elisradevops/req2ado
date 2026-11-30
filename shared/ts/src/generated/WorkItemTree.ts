@@ -173,6 +173,12 @@ export interface WorkItemNode {
     [k: string]: number;
   } | null;
   /**
+   * The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item) or 'insufficient_evidence' (it does, but the text says too little to judge it). Never in quality_category_scores and never part of quality_score. Null when there are none.
+   */
+  quality_category_status?: {
+    [k: string]: 'not_applicable' | 'insufficient_evidence';
+  } | null;
+  /**
    * Per-category citation text backing a subset of quality_category_scores' keys -- maps a category key to the org's own ingested quality-checklist document's stated definition for it, when one was found (see KbVectorStore.get_quality_checklist_definitions). Not all-or-nothing like quality_category_scores: a category absent from this map is a real, expected case (no KB standard at all, or the org's document states no separate definition for that one category), not a parse failure. Null when nothing matched.
    */
   quality_category_checklist?: {
