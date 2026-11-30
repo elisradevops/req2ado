@@ -18,6 +18,9 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'trace_link_write_failed',
   'rulebook_mismatch',
   'requirements_not_items',
+  'requirement_holds_others',
+  'item_crosses_heading',
+  'text_unaccounted',
 ]);
 
 export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference']);

@@ -143,7 +143,7 @@ def _hash_identity_for_synthesized_node(discriminator: str, source_ref: SourceRe
     ).hexdigest()
 
 
-def _widen_page_end(open_ref: SourceRef, folded_ref: SourceRef) -> SourceRef:
+def _widen_page_end(open_ref: SourceRef, folded_ref: SourceRef, block_id: str | None = None) -> SourceRef:
     """Widens an already-open node's own page_end to also cover a block/
     table that just folded into its Description -- so a node's page range
     reflects the FULL span of everything folded into it (see
@@ -157,17 +157,17 @@ def _widen_page_end(open_ref: SourceRef, folded_ref: SourceRef) -> SourceRef:
     Folds always proceed in document order, so the folded content's own
     page is never EARLIER than the open node's own -- max() here can only
     ever hold or grow page_end, never lower it (asserted directly in this
-    module's and llm_leveling.py's own fold tests)."""
-    if open_ref.page is None:
-        return open_ref
-    existing_end = open_ref.page_end if open_ref.page_end is not None else open_ref.page
-    incoming_end = folded_ref.page_end if folded_ref.page_end is not None else folded_ref.page
-    if incoming_end is None:
-        return open_ref
-    widened = max(existing_end, incoming_end)
-    if widened == open_ref.page_end:
-        return open_ref
-    return open_ref.model_copy(update={"page_end": widened})
+    module's and llm_leveling.py's own fold tests).
+
+    `block_id`, the folded block's own id (None for a table), becomes the node's last_block_id: where its text ends in the document,
+    whether or not the document has pages."""
+    update: dict = {"last_block_id": block_id} if block_id is not None and block_id != open_ref.last_block_id else {}
+    if open_ref.page is not None:
+        existing_end = open_ref.page_end if open_ref.page_end is not None else open_ref.page
+        incoming_end = folded_ref.page_end if folded_ref.page_end is not None else folded_ref.page
+        if incoming_end is not None and max(existing_end, incoming_end) != open_ref.page_end:
+            update["page_end"] = max(existing_end, incoming_end)
+    return open_ref.model_copy(update=update) if update else open_ref
 
 
 def _derive_doc_title(doc: CanonicalDoc) -> str:
@@ -1438,7 +1438,7 @@ def _build_baseline_tree(doc: CanonicalDoc, rulebook: FileRulebook | None = None
                     if stack and figure_id is not None:
                         open_node = nodes_by_id[stack[-1][1]]
                         open_node.source_ref = _widen_page_end(
-                            open_node.source_ref, block.source_ref
+                            open_node.source_ref, block.source_ref, block.id
                         )
                         open_node.figure_ids.append(figure_id)
                     continue
@@ -1471,11 +1471,13 @@ def _build_baseline_tree(doc: CanonicalDoc, rulebook: FileRulebook | None = None
                     open_node.identity_hash = _hash_identity(
                         open_node.description, open_node.source_ref
                     )
-                    open_node.source_ref = _widen_page_end(open_node.source_ref, block.source_ref)
+                    open_node.source_ref = _widen_page_end(open_node.source_ref, block.source_ref, block.id)
                     folded_parts.setdefault(open_node.local_id, []).append((block, display_text))
                 else:
                     if orphan_source_ref is None:
                         orphan_source_ref = block.source_ref
+                    else:
+                        orphan_source_ref = _widen_page_end(orphan_source_ref, block.source_ref, block.id)
                     orphan_entries.append(display_text)
                     preview = display_text[:80].replace("\n", " ")
                     warnings.append(

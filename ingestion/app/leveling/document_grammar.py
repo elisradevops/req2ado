@@ -323,9 +323,6 @@ class _Builder:
                 current.blocks.append(block)
                 if self._opens_part(text) or _is_code_list(text):
                     current.in_parts = True
-                current.blocks.append(block)
-                if self._opens_part(text) or _is_code_list(text):
-                    current.in_parts = True
         return intro, units
 
     def _sub_item(self, text: str, known: set[str]) -> tuple[str, str, str] | None:
@@ -395,7 +392,11 @@ class _Builder:
         first, last = blocks[0].source_ref, blocks[-1].source_ref
         page_end = last.page_end or last.page
         return first.model_copy(
-            update={"section_path": path, "page_end": page_end if page_end != first.page else first.page_end}
+            update={
+                "section_path": path,
+                "page_end": page_end if page_end != first.page else first.page_end,
+                "last_block_id": blocks[-1].id if len(blocks) > 1 else None,
+            }
         )
 
     def _tables_html(self, tables: list[Table]) -> list[str]:

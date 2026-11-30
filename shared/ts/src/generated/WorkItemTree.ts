@@ -56,6 +56,14 @@ export interface WorkItemNode {
      * Root-first heading/section labels for the section this ref was parsed from, e.g. ["3 Power", "3.2 Backplane"]. Empty when no heading ancestry applies.
      */
     section_path?: string[];
+    /**
+     * The id of the block this ref belongs to, set on every block of a CanonicalDoc. Null on a table's or figure's ref, and on a node made from no block. Never part of any hash.
+     */
+    block_id?: string | null;
+    /**
+     * The id of the last block folded into this node's text: the node holds the document's blocks from its own block to this one. Null when nothing was folded into it. Never part of any hash.
+     */
+    last_block_id?: string | null;
   };
   /**
    * sha256 over the normalized verbatim source span. Required in BASELINE mode, null in SURVEY.
@@ -214,6 +222,10 @@ export interface IntegrityWarning {
     | 'trace_links_partial'
     | 'items_lost'
     | 'requirements_not_items'
+    | 'requirement_holds_others'
+    | 'item_crosses_heading'
+    | 'text_unaccounted'
+    | 'oversized_requirement'
     | 'heading_id_offset_mismatch'
     | 'unsupported_content_note'
     | 'empty_table_content'
