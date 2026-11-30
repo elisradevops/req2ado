@@ -350,7 +350,9 @@ describe('EtaService', () => {
     );
     const service = new EtaService(fakePrisma(rows), 'model-a');
 
-    const result = await service.estimate({ mode: 'survey', blockCount: 682, figureCount: 39 });
+    // A document with fewer than NEAR_SIZE_MIN_RUNS runs of its size: the fit and its brake decide (UX review 2026-11-30: with three or
+    // more runs of a similar size on the same model, those runs decide instead, also right after a pipeline change).
+    const result = await service.estimate({ mode: 'survey', blockCount: 1700, figureCount: 39 });
 
     expect(result.basis).toBe('blended');
     expect(result.sampleCount).toBe(blocks.length);
@@ -359,12 +361,12 @@ describe('EtaService', () => {
     // the pre-Part-B 0.10/block, blending toward it would land ON that
     // number and the estimate would undersell exactly the jobs Part B just
     // made slower.
-    const oldPrediction = oldArchitectureMinutes(682, 39);
+    const oldPrediction = oldArchitectureMinutes(1700, 39);
     expect(result.estimateMinutes).toBeGreaterThan(oldPrediction * 1.05);
     // ...and still below the pure post-Part-B bootstrap: real observed
     // durations, even stale ones, are allowed to pull the estimate down.
     // Shrinkage is a brake, not an override.
-    expect(result.estimateMinutes).toBeLessThan(bootstrapMinutes(682, 39));
+    expect(result.estimateMinutes).toBeLessThan(bootstrapMinutes(1700, 39));
   });
 
   it('an unseen model gets a neutral 1.0 adjustment, never a guess', async () => {
@@ -505,5 +507,31 @@ describe('EtaService.modelStats', () => {
 
   it('exposes the configured default model name', () => {
     expect(new EtaService(prismaWith([], []), 'the-default').getDefaultModel()).toBe('the-default');
+  });
+});
+
+describe('EtaService: estimates from runs of the same size (UX review 2026-11-30, U6)', () => {
+  const at = (minutes: number) => ({ startedAt: new Date('2026-08-01T00:00:00Z'), diffReadyAt: new Date(Date.parse('2026-08-01T00:00:00Z') + minutes * 60_000) });
+  // Small files finished in about 2 minutes; two large ones took 100. A straight line through all of them said 8 to 21 minutes for a page.
+  const small = [1.2, 1.5, 2.0, 2.2, 4.0].map((m, i) => row({ blockCount: 12 + i, figureCount: 0, ...at(m) }));
+  const large = [100, 110].map((m) => row({ blockCount: 680, figureCount: 30, ...at(m) }));
+
+  it('takes the estimate from at least three runs of a similar size on the same model, leaning high', async () => {
+    const service = new EtaService(fakePrisma([...small, ...large]), 'model-a');
+    const result = await service.estimate({ mode: 'survey', blockCount: 14, figureCount: 0 });
+    expect(result.basis).toBe('near_size');
+    expect(result.nearSizeSampleCount).toBe(5);
+    expect(result.estimateMinutes).toBeGreaterThanOrEqual(2.2); // the upper quartile of 1.2, 1.5, 2.0, 2.2, 4.0
+    expect(result.estimateMinutes).toBeLessThan(5);
+    expect(result.lowerMinutes).toBeCloseTo(2.0); // their median
+    expect(result.upperMinutes).toBeGreaterThanOrEqual(result.estimateMinutes);
+    expect(result.upperMinutes).toBeLessThanOrEqual(4.0);
+  });
+
+  it('keeps the fitted estimate when fewer than three similar runs exist, or they ran on another model', async () => {
+    const two = new EtaService(fakePrisma([...small.slice(0, 2), ...large, row({ blockCount: 300, figureCount: 5 })]), 'model-a');
+    expect((await two.estimate({ mode: 'survey', blockCount: 14, figureCount: 0 })).basis).not.toBe('near_size');
+    const other = new EtaService(fakePrisma([...small.map((r) => ({ ...r, model: 'model-b' })), ...large]), 'model-a');
+    expect((await other.estimate({ mode: 'survey', blockCount: 14, figureCount: 0 })).basis).not.toBe('near_size');
   });
 });

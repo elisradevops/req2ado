@@ -3,6 +3,7 @@ import { SectionCard } from '../ui/SectionCard';
 import type { FileReading, ProposalDecision } from '../api/jobs';
 import type { WorkItemTypeCatalogEntry } from '../api/ado';
 import { applyDecisions } from '../utils/buildPreview';
+import { plural } from '../utils/plural';
 
 // The new-job page's "What it will build" (the approved mockup, 2026-11-25): the Epics and Features the job will build, with their
 // requirement counts, with the study's proposals applied unless the user undid them (owner rule R4, 2026-11-26). The one place the tree is previewed ("About this file" has no copy).
@@ -45,7 +46,7 @@ export function BuildPreview({
         {reading.outlineMore > 0 && <p className="text-xs text-ink-3">and {reading.outlineMore} more</p>}
         <p className="border-t border-hairline pt-2 text-xs text-ink-3">
           <span className="font-mono">
-            {epics} Epics · {features} Features · {reading.requirements} Requirements
+            {plural(epics, 'Epic')} · {plural(features, 'Feature')} · {plural(reading.requirements, 'Requirement')}
           </span>
           <br />
           {removed.length > 0 && `Removed level: ${removed.join(', ')}. `}Numbers are requirements. Updates as you undo or apply a change.

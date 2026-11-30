@@ -70,6 +70,10 @@ describe('describeEstimateBasis', () => {
     expect(describeEstimateBasis(est({ sampleCount: 1 }))).toBe('Based on 1 completed job in the last 90 days');
   });
 
+  it('says when the estimate comes from runs of files this size on this model (UX review 2026-11-30)', () => {
+    expect(describeEstimateBasis(est({ basis: 'near_size', nearSizeSampleCount: 5 }))).toBe('Based on 5 recent runs of files this size on this model');
+  });
+
   it('admits a rough guess when there is no history', () => {
     expect(describeEstimateBasis(est({ basis: 'bootstrap', sampleCount: 0 }))).toBe('Rough guess: no completed jobs to learn from yet');
   });

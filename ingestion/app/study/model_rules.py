@@ -597,8 +597,9 @@ MAX_COVER_LINES = 25
 
 
 def cover_lines(doc: CanonicalDoc) -> list[dict]:
-    """The lines of the cover, numbered (`j`) for the model to name the title by: the first page's blocks, or, for a file without pages, the
-    blocks before its first numbered heading. The model picks the title's lines; code joins them (validate_profile)."""
+    """The lines of the cover, numbered (`j`) for the model to name the title by: the first page's blocks before its first numbered heading
+    (for a file without pages, the blocks before that heading). A first page that opens with chapter 1 has no cover. The model picks the
+    title's lines; code joins them (validate_profile)."""
     paged = any(b.source_ref.page for b in doc.blocks)
     lines: list[dict] = []
     for block in doc.blocks:
@@ -607,7 +608,9 @@ def cover_lines(doc: CanonicalDoc) -> list[dict]:
         numbered = block.kind == BlockKind.HEADING and (
             block.number_label or parse_numbering(block.text)[0]
         )
-        if not paged and numbered:
+        # On a page, only a number printed in the heading ends the cover: a PDF's outline numbers its cover title too ("1.1" for
+        # "[220.3] Vireo Television Set (VTS)"), and that title belongs to the cover.
+        if numbered if not paged else block.kind == BlockKind.HEADING and parse_numbering(block.text)[0] is not None:
             break
         text = " ".join(block.text.split())
         if text and block.kind in (BlockKind.HEADING, BlockKind.PARAGRAPH, BlockKind.NOTE):
