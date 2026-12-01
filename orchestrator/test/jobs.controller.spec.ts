@@ -8,6 +8,10 @@ import { BadRequestException } from '@nestjs/common';
 // a `kind` (BlockKind str-enum, e.g. "heading", "paragraph", ...). Section
 // count is therefore derived as the number of blocks whose kind is
 // "heading", not a separate sections array.
+// The explicit emergency rollback (STRUCTURE_ENGINE=legacy): submit tests about what both engines share (model freezing, the duplicate
+// check's scope, hidden models) run on it; the Candidate C rules have their own tests below.
+const legacyEngineIngestion = () => ({ structureStatus: jest.fn().mockResolvedValue({ engine: 'legacy', storageAuthorized: false, scope: [] }) });
+
 describe('JobsController.preview', () => {
   it('returns block/section counts, file type, and the document map from the ingestion client response', async () => {
     const ingestionClient = {
@@ -1132,7 +1136,7 @@ describe('JobsController hidden models (LLM_MODEL_HIDE_PATTERNS)', () => {
   const hidden = (name: string) => name.startsWith('contracts-ai-') || name === 'fai-checker';
   const factory = { isModelHidden: jest.fn(hidden) };
   const make = (jobsService: any) =>
-    new JobsController(jobsService, {} as any, factory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    new JobsController(jobsService, legacyEngineIngestion() as any, factory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
   const file = { buffer: Buffer.from('x'), originalname: 'a.docx', size: 1 } as any;
 
   it('refuses a submit that names a hidden model, before reading the file', async () => {
@@ -1507,7 +1511,7 @@ describe('JobsController.submit: the scope of the duplicate check', () => {
   const file = { buffer: Buffer.from('x'), originalname: 'req.docx', size: 4 } as Express.Multer.File;
   const build = () => {
     const jobsService = { submit: jest.fn().mockResolvedValue({ jobId: 'job-1' }) };
-    const controller = new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    const controller = new JobsController(jobsService as any, legacyEngineIngestion() as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
     return { controller, jobsService };
   };
 
@@ -1791,7 +1795,7 @@ describe('JobsController.submit: one model, frozen at submit, in both modes', ()
   const file = { buffer: Buffer.from('x'), originalname: 'req.docx', size: 4 } as Express.Multer.File;
   const build = (clientFactory: unknown) => {
     const jobsService = { submit: jest.fn().mockResolvedValue({ jobId: 'job-1' }) };
-    const controller = new JobsController(jobsService as any, {} as any, clientFactory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    const controller = new JobsController(jobsService as any, legacyEngineIngestion() as any, clientFactory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
     return { controller, jobsService };
   };
   const factory = { isModelHidden: () => false, getClientFor: jest.fn().mockResolvedValue({ chatModel: 'connection-model' }) };
@@ -1838,7 +1842,9 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
   });
   const submitWith = (controller: JobsController, sessionId?: string) =>
     controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, undefined, sessionId);
+  // Candidate C, the default engine, with reading storage authorised and no activation scope.
   const ingestionMocks = () => ({
+    structureStatus: jest.fn().mockResolvedValue({ engine: 'candidate_c', storageAuthorized: true, scope: [] }),
     claimReading: jest.fn().mockResolvedValue(reading),
     completeReading: jest.fn().mockResolvedValue(undefined),
     releaseReading: jest.fn().mockResolvedValue(undefined),
@@ -1901,11 +1907,117 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     expect(ingestion.readStructure).not.toHaveBeenCalled();
   });
 
-  it('leaves a submit without a reading exactly as before (the legacy flow)', async () => {
+  it('refuses a Candidate C submit without a reading: never a silent legacy job', async () => {
     const ingestion = ingestionMocks();
+    const { controller, jobsService } = build(ingestion);
+    await expect(submitWith(controller)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'structure_reading_required' }) });
+    expect(jobsService.submit).not.toHaveBeenCalled();
+  });
+
+  it('refuses every Candidate C submit while reading storage is not authorised, saying what to do', async () => {
+    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'candidate_c', storageAuthorized: false, scope: [] }) };
+    const { controller, jobsService } = build(ingestion);
+    const refused = submitWith(controller, 's-1');
+    await expect(refused).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'reading_storage_not_authorized' }) });
+    await expect(submitWith(controller, 's-1')).rejects.toThrow(/STRUCTURE_READING_STORAGE_AUTHORIZED/);
+    expect(ingestion.claimReading).not.toHaveBeenCalled();
+    expect(jobsService.submit).not.toHaveBeenCalled();
+  });
+
+  it('builds a job without a reading only on the explicit legacy rollback, exactly as before', async () => {
+    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'legacy', storageAuthorized: true, scope: [] }) };
     const { controller, jobsService } = build(ingestion);
     await submitWith(controller);
     expect(ingestion.claimReading).not.toHaveBeenCalled();
     expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('structureReading');
+    // ... and a reading is never taken into a legacy job.
+    await expect(submitWith(controller, 's-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_engine_disabled' }) });
+  });
+
+  it('applies Candidate C inside the activation scope only; outside it the job is built by the legacy engine, without the reading', async () => {
+    const scoped = { engine: 'candidate_c', storageAuthorized: true, scope: ['Project\\Test'] };
+    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue(scoped) };
+    const { controller, jobsService } = build(ingestion);
+    const submitTo = (area: string, sessionId?: string) =>
+      controller.submit(file, TEST_USER, area, 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, undefined, sessionId);
+    await expect(submitTo('Project\\Test\\Sub')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_reading_required' }) });
+    await submitTo('Project\\Test\\Sub', 's-1');
+    expect(jobsService.submit.mock.calls[0][0]).toMatchObject({ structureReading: reading });
+    await expect(submitTo('Project\\Other', 's-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'outside_activation_scope' }) });
+    await submitTo('Project\\Testing'); // a sibling that only starts with the same letters is outside
+    expect(jobsService.submit.mock.calls[1][0]).not.toHaveProperty('structureReading');
+  });
+
+  it('never takes the legacy pre-study rulebook into a Candidate C job', async () => {
+    const ingestion = ingestionMocks();
+    const { controller, jobsService } = build(ingestion);
+    await controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, 'rulebook-1', 's-1');
+    expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('fileRulebook');
+  });
+
+  it('refuses to create a job when the engine cannot be checked (fail closed)', async () => {
+    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockRejectedValue(new Error('ingestion down')) };
+    const { controller, jobsService } = build(ingestion);
+    await expect(submitWith(controller, 's-1')).rejects.toMatchObject({ status: 503 });
+    expect(jobsService.submit).not.toHaveBeenCalled();
+  });
+});
+
+describe('Candidate C as the default engine: resubmit, the wizard status line and the activation scope', () => {
+  const TEST_USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const status = (engine: 'candidate_c' | 'legacy', scope: string[] = []) => ({
+    structureStatus: jest.fn().mockResolvedValue({ engine, storageAuthorized: true, scope }),
+  });
+  const ownJob = (dryRunDiff: unknown[] = []) => ({ id: 'job-1', userId: 'user-1', areaPath: 'Project\\Area', dryRunDiff });
+  const make = (ingestion: unknown, job = ownJob()) => {
+    const jobsService = { getById: jest.fn().mockResolvedValue(job), modelOf: jest.fn().mockResolvedValue(null), resubmit: jest.fn().mockResolvedValue({ jobId: 'job-2' }) };
+    const factory = { isModelHidden: () => false };
+    return { controller: new JobsController(jobsService as any, ingestion as any, factory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024), jobsService };
+  };
+
+  it('refuses a resubmit where Candidate C applies: it reads the structure again in a new job', async () => {
+    const { controller, jobsService } = make(status('candidate_c'));
+    await expect(controller.resubmit('job-1', TEST_USER)).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_reading_required' }) });
+    expect(jobsService.resubmit).not.toHaveBeenCalled();
+  });
+
+  it('never rebuilds a Candidate C job through the legacy engine, even on the rollback', async () => {
+    const { controller, jobsService } = make(status('legacy'), ownJob([{ localId: 'r', statement: 'The unit shall do x.' }]));
+    await expect(controller.resubmit('job-1', TEST_USER)).rejects.toMatchObject({ response: expect.objectContaining({ code: 'canonical_job_not_rebuildable' }) });
+    expect(jobsService.resubmit).not.toHaveBeenCalled();
+  });
+
+  it('resubmits a legacy job on the rollback, as before', async () => {
+    const { controller } = make(status('legacy'), ownJob([{ localId: 'r' }]));
+    await expect(controller.resubmit('job-1', TEST_USER)).resolves.toEqual({ jobId: 'job-2' });
+  });
+
+  it('tells the wizard which engine the chosen area path gets, from the same rule as submit', async () => {
+    const { controller } = make(status('candidate_c', ['Project\\Test']));
+    await expect(controller.structureEngineStatus('Project\\Test\\Sub')).resolves.toEqual({ engine: 'candidate_c', reason: 'default', storageAuthorized: true });
+    await expect(controller.structureEngineStatus('Project\\Other')).resolves.toEqual({ engine: 'legacy', reason: 'outside_scope', storageAuthorized: true });
+    const { controller: rolledBack } = make(status('legacy'));
+    await expect(rolledBack.structureEngineStatus('Project\\Test')).resolves.toMatchObject({ engine: 'legacy', reason: 'rollback' });
+  });
+});
+
+describe('structure-engine: the activation scope is matched by area-path segments', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { engineFor, inActivationScope } = require('../src/modules/pipeline/structure-engine');
+
+  it.each([
+    ['Project\\Test', true],
+    ['project\\test\\Sub', true], // not case sensitive, and areas under it
+    ['Project\\Test\\', true],
+    ['Project\\Testing', false], // a sibling with the same letters is outside
+    ['Project', false], // the project above it is outside
+    ['Other\\Test', false],
+  ])('%s in scope ["Project\\Test"]: %s', (area, expected) => {
+    expect(inActivationScope(area, ['Project\\Test'])).toBe(expected);
+  });
+
+  it('applies Candidate C everywhere when no scope is set, and never when the legacy rollback is selected', () => {
+    expect(engineFor({ engine: 'candidate_c', storageAuthorized: false, scope: [] }, 'Any\\Area')).toEqual({ engine: 'candidate_c', reason: 'default', storageAuthorized: false });
+    expect(engineFor({ engine: 'legacy', storageAuthorized: true, scope: ['Any'] }, 'Any\\Area').engine).toBe('legacy');
   });
 });

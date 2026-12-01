@@ -64,6 +64,10 @@ describe('JobsController (e2e)', () => {
     process.env.EMBED_MODEL = 'test-embed-model';
     process.env.CREDENTIAL_ENC_KEY = 'test-credential-enc-key';
 
+    // Request handling of submit and resubmit, on the explicit legacy engine (no ingestion runs here); the Candidate C rules (a reading
+    // required, storage authorised, the activation scope) are tested in jobs.controller.spec.ts.
+    const { IngestionHttpClient } = await import('../src/modules/pipeline/ingestion-http.client');
+    jest.spyOn(IngestionHttpClient.prototype, 'structureStatus').mockResolvedValue({ engine: 'legacy', storageAuthorized: false, scope: [] });
     const { AppModule } = await import('../src/app.module');
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(JobsService)

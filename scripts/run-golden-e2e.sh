@@ -187,6 +187,10 @@ log "Starting ingestion service on :$INGESTION_PORT"
   # — otherwise job #1's items persist across script runs and can produce
   # spurious dedup_skip matches on what should be a clean-state job #1.
   export CHROMA_PERSIST_PATH="$LOG_DIR/vectors"
+  # The explicit emergency rollback (STRUCTURE_ENGINE=legacy): this script drives the legacy builders through the API with a mock ADO
+  # and no model, which cannot make a Candidate C reading. Candidate C, the default engine, is covered by tests/test_structure_integration.py
+  # (preview -> claim -> both modes) and the controller's submit tests; this run proves the rollback path end to end.
+  export STRUCTURE_ENGINE=legacy
   # shellcheck disable=SC1091
   source .venv/bin/activate
   exec uvicorn app.main:app --port "$INGESTION_PORT" --host 127.0.0.1

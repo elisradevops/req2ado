@@ -1079,3 +1079,20 @@ describe('IngestionHttpClient: model-backed item calls', () => {
     }
   });
 });
+
+describe('IngestionHttpClient.structureStatus (Candidate C as the default engine)', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  it('reads the engine, the storage switch and the scope, and reads anything but "legacy" as Candidate C', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'candidate_c', storage_authorized: true, scope: ['P\\T', 3] }) }) as any;
+    const client = new IngestionHttpClient('http://ingestion.internal');
+    await expect(client.structureStatus()).resolves.toEqual({ engine: 'candidate_c', storageAuthorized: true, scope: ['P\\T'] });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'something-new' }) }) as any;
+    await expect(client.structureStatus()).resolves.toEqual({ engine: 'candidate_c', storageAuthorized: false, scope: [] });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'legacy' }) }) as any;
+    expect((await client.structureStatus()).engine).toBe('legacy');
+  });
+});

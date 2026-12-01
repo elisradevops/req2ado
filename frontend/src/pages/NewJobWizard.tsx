@@ -27,6 +27,8 @@ import {
   previewRules,
   previewStructure,
   cancelStructure,
+  getStructureStatus,
+  type StructureEngineStatus,
   previewStudy,
   previewSummary,
   getCachedResult,
@@ -349,7 +351,7 @@ function RunFacts({
 }
 
 type StructureState =
-  | { status: 'off' | 'loading' | 'error' | 'expired' | 'not_offered' }
+  | { status: 'off' | 'loading' | 'error' | 'expired' | 'not_offered' | 'not_authorized' }
   | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number };
 
 // The server's code for a refused structure call (`code` in the response body), or null for a network failure or another answer.
@@ -504,7 +506,9 @@ export function NewJobWizard(): React.ReactElement {
             ? { status: 'off' }
             : code === 'model_not_offered'
               ? { status: 'not_offered' }
-              : { status: 'error' },
+              : code === 'reading_storage_not_authorized'
+                ? { status: 'not_authorized' }
+                : { status: 'error' },
         );
       });
     return () => {
@@ -673,6 +677,28 @@ export function NewJobWizard(): React.ReactElement {
   // job's model). The model is not part of what triggers it: once read, the same file keeps its rules until the user reads it again, and the card says
   // when the job will use another model. Start waits for it: the tree is built by what it learned (owner decision, 2026-11-25).
   const [rules, setRules] = useState<{ status: RulesStatus; view: RulebookView | null; error: string | null; model?: string; startedAt?: string }>({ status: 'idle', view: null, error: null });
+  // The structure engine for the deployment as a whole (no area path yet) and for the chosen area path (the server's rule at submit).
+  // Unknown (the check failed) reads as "not known": the wizard behaves as before and the server decides at submit.
+  const [deploymentEngine, setDeploymentEngine] = useState<StructureEngineStatus | null | 'loading'>('loading');
+  const [areaEngine, setAreaEngine] = useState<StructureEngineStatus | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.resolve().then(() => getStructureStatus('', controller.signal)).then((status) => setDeploymentEngine(status ?? null), () => {
+      if (!controller.signal.aborted) setDeploymentEngine(null);
+    });
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    if (!areaPath) {
+      setAreaEngine(null);
+      return;
+    }
+    const controller = new AbortController();
+    Promise.resolve().then(() => getStructureStatus(areaPath, controller.signal)).then((status) => setAreaEngine(status ?? null), () => {
+      if (!controller.signal.aborted) setAreaEngine(null);
+    });
+    return () => controller.abort();
+  }, [areaPath]);
   const rulesRequestSeq = useRef(0);
   const rulesAbort = useRef<AbortController | null>(null);
   // The file the study was asked for, so returning to step 3 does not ask again.
@@ -720,10 +746,17 @@ export function NewJobWizard(): React.ReactElement {
   useEffect(() => {
     if (!file || !hasPreview || rulesAskedFor.current === file) return;
     if (rulesHeld.current && step === 1) return;
+    // Wait until the engine is known: Candidate C everywhere never runs the legacy file pre-study (its rules drive only the legacy
+    // builders). With an activation scope the area path decides later, and the server leaves the rulebook out of a Candidate C job.
+    if (deploymentEngine === 'loading') return;
     rulesHeld.current = false;
     rulesAskedFor.current = file;
+    if (deploymentEngine?.engine === 'candidate_c') {
+      setRules({ status: 'cancelled', view: null, error: null });
+      return;
+    }
     void learnRules(file, false);
-  }, [step, file, fileHash, hasPreview, learnRules]);
+  }, [step, file, fileHash, hasPreview, learnRules, deploymentEngine]);
 
   async function handleSaveRulesEdit(edited: Record<string, unknown>): Promise<string | null> {
     if (!file) return 'There is no file.';
@@ -877,13 +910,15 @@ export function NewJobWizard(): React.ReactElement {
         model: model || undefined,
         // The rulebook shown in the card: the job is built from exactly it (only when the study learned something worth storing).
         rulebookId,
-        ...(structure.status === 'ready' ? { readingSessionId: structure.sessionId } : {}),
+        // The reading goes only into a Candidate C job; for an area path the legacy engine builds (rollback, outside the activation scope)
+        // it is not sent, and leaving the wizard deletes it.
+        ...(structure.status === 'ready' && areaEngine?.engine !== 'legacy' ? { readingSessionId: structure.sessionId } : {}),
         // The AI summary goes with the job only if it was ready: the start button never waits for it.
         documentOverview: mode === 'survey' ? (documentOverview && aiSummary.status === 'ready' && aiSummary.text ? { ...documentOverview, aiSummary: aiSummary.text } : documentOverview) : undefined,
       });
       // Remembered for the next one; then the next visit starts from those choices, not from this draft.
       rememberJobChoices(userId, { mode, project, areaPath });
-      structureSessionRef.current = null; // the job owns the reading now: leaving the wizard must not delete it
+      if (structure.status === 'ready' && areaEngine?.engine !== 'legacy') structureSessionRef.current = null; // the job owns the reading now
       useNewJobDraftStore.getState().reset();
       navigate(`/jobs/${jobId}`);
     } catch (err) {
@@ -896,6 +931,12 @@ export function NewJobWizard(): React.ReactElement {
           code === 'reading_claimed' ? 'This structure reading was already submitted.' : 'The structure reading expired or no longer fits. Read the file again.',
           err,
         );
+      } else if (code === 'reading_storage_not_authorized') {
+        showErrorToast('Candidate C cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator.', err);
+      } else if (code === 'structure_reading_required') {
+        showErrorToast('This job is built by Candidate C from the structure reading. Wait for it, or read the file again, then start.', err);
+      } else if (code === 'outside_activation_scope') {
+        showErrorToast('This area path is outside the Candidate C activation scope. Start again: the legacy engine builds it.', err);
       } else if (code === 'model_not_offered') {
         structureSessionRef.current = null;
         setStructure({ status: 'not_offered' });
@@ -1333,6 +1374,15 @@ export function NewJobWizard(): React.ReactElement {
               )}
             </div>
           </SectionCard>
+          {areaEngine && (
+            <p className="text-xs text-ink-2" data-testid="structure-engine">
+              {areaEngine.engine === 'candidate_c'
+                ? 'Structure engine: Candidate C.'
+                : areaEngine.reason === 'outside_scope'
+                  ? 'Structure engine: legacy. This area path is outside the Candidate C activation scope.'
+                  : 'Structure engine: legacy (emergency rollback selected by an administrator).'}
+            </p>
+          )}
           {structure.status !== 'off' && (
             <p className="text-xs text-ink-2" data-testid="structure-reading" role="status">
               {structure.status === 'loading' && 'Reading the structure…'}
@@ -1340,6 +1390,8 @@ export function NewJobWizard(): React.ReactElement {
                 `Structure read with ${structure.model}: ${structure.requirements} ${structure.requirements === 1 ? 'requirement' : 'requirements'} in ${structure.sections} ${structure.sections === 1 ? 'section' : 'sections'}. The job takes exactly this reading; it is kept until ${new Date(structure.expiresAt * 1000).toLocaleTimeString()}.`}
               {structure.status === 'error' && 'The structure could not be read. Nothing was kept.'}
               {structure.status === 'not_offered' && 'This model is not available to you, so the structure was not read. Choose another model.'}
+              {structure.status === 'not_authorized' &&
+                'Candidate C cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator; no job can be built by Candidate C until then.'}
               {structure.status === 'expired' && (
                 <>
                   The structure reading expired or no longer fits this file and model.{' '}

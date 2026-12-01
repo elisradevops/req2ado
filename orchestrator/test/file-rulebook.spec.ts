@@ -302,7 +302,10 @@ describe('the rulebook in a job', () => {
   const file = { buffer: FILE, originalname: 'sheet.xlsx', size: 4 } as Express.Multer.File;
   const make = (fileRulebooks: any) => {
     const jobsService = { submit: jest.fn().mockResolvedValue({ jobId: 'j1' }) };
-    const controller = new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024, undefined, undefined, undefined, undefined, undefined, fileRulebooks);
+    // The pre-study's rulebook drives the legacy builders only: these run on the explicit legacy engine (a Candidate C job never takes
+    // a rulebook, see jobs.controller.spec.ts).
+    const legacyEngine = { structureStatus: jest.fn().mockResolvedValue({ engine: 'legacy', storageAuthorized: false, scope: [] }) };
+    const controller = new JobsController(jobsService as any, legacyEngine as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024, undefined, undefined, undefined, undefined, undefined, fileRulebooks);
     return { controller, jobsService };
   };
 

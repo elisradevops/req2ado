@@ -30,6 +30,9 @@ beforeEach(() => {
   // By default the server does not read structure (Candidate C off): the legacy flow, as before.
   vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 409, data: { code: 'structure_engine_disabled' } } });
   vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
+  // These tests cover the flow both engines share and the legacy pre-study, on the explicit rollback; the Candidate C tests below
+  // switch to Candidate C (the default engine).
+  vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'legacy', reason: 'rollback', storageAuthorized: false });
   // Both modes load the model list now (one model choice for the reading and the job): by default it is empty, so "Default" is used.
   vi.spyOn(jobsApi, 'listModels').mockResolvedValue({ models: [], recommended: null, details: [] });
   vi.spyOn(kbApi, 'listIngestedDocuments').mockResolvedValue([]);
@@ -2115,6 +2118,9 @@ describe('NewJobWizard: reading and analyzing the document (the Study)', () => {
 
 describe('NewJobWizard: the structure reading (Candidate C)', () => {
   const reading = { readingSessionId: 'session-1', expiresAt: 1_900_000_000, model: 'claude-opus-5-5', contract: { sections: [{}], requirements: [{}, {}], findings: [] } };
+  beforeEach(() => {
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'candidate_c', reason: 'default', storageAuthorized: true });
+  });
 
   it('shows nothing while the server does not read structure (the legacy flow)', async () => {
     renderWizardForStructure();
@@ -2170,6 +2176,54 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ readingSessionId: 'session-1' })));
     unmount();
     expect(cancel).not.toHaveBeenCalled();
+  });
+
+  async function toFinalStepWith(area: string) {
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+    vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-99' });
+    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
+    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    await userEvent.click(screen.getByLabelText(/team project/i));
+    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
+    await userEvent.type(await screen.findByLabelText(/area path/i), area);
+  }
+
+  it('never runs the legacy file pre-study when Candidate C applies everywhere, and names the engine', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    const rules = vi.spyOn(jobsApi, 'previewRules');
+    await toFinalStepWith('Project');
+    expect(await screen.findByTestId('structure-engine')).toHaveTextContent('Structure engine: Candidate C.');
+    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
+    expect(rules).not.toHaveBeenCalled();
+  });
+
+  it('outside the activation scope says the legacy engine builds it and never sends the reading', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    vi.spyOn(jobsApi, 'previewRules').mockResolvedValue(null as any);
+    // A scope that does not include this area path (nor the deployment as a whole): the server keeps the reading out of the job
+    // (outside_activation_scope, tested in the controller); the wizard says which engine builds it.
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'legacy', reason: 'outside_scope', storageAuthorized: true });
+    await toFinalStepWith('Project');
+    expect(await screen.findByTestId('structure-engine')).toHaveTextContent('outside the Candidate C activation scope');
+  });
+
+  it('says clearly when reading storage is not authorised, instead of a generic failure', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 409, data: { code: 'reading_storage_not_authorized' } } });
+    await toFinalStepWith('Project');
+    expect(await screen.findByTestId('structure-reading')).toHaveTextContent('reading storage is not authorised on this deployment');
   });
 
   it('says the model is not available to the user when the server refuses it, instead of a generic failure', async () => {

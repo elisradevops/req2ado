@@ -242,9 +242,14 @@ class Settings(BaseSettings):
     # Requirement scoring from the user's KB profile (one fixed category list built from every KB document) instead of the
     # single best-matching document's checklist. "False" restores the earlier behaviour (KB_PROFILE_SCORING=false).
     kb_profile_scoring: bool = True
-    # Candidate C, the canonical structure engine (app.structure). "legacy" (the default) keeps today's structure builders; "candidate_c"
-    # builds a job from the reading its wizard preview approved. Off by default: activation is an operator change.
-    structure_engine: Literal["legacy", "candidate_c"] = "legacy"
+    # The structure engine (owner decision 2026-12-01: Candidate C replaces the legacy builders). "candidate_c" (the default) builds every
+    # new job from the reading its wizard preview approved; it needs structure_reading_storage_authorized, and without it a job is refused
+    # with a clear error, never built by the legacy engine instead. "legacy" is the explicit emergency rollback only.
+    structure_engine: Literal["legacy", "candidate_c"] = "candidate_c"
+    # Initial activation: the Azure DevOps area paths (prefixes, "Project\\Area", case-insensitive) where Candidate C applies. A job for
+    # any other area path is built by the legacy engine, and the wizard says so before it is submitted. Empty (the default): everywhere.
+    # Enforced by the orchestrator at submit (it reads this through GET /structure/status).
+    structure_engine_scope: list[str] = Field(default_factory=list)
     # A reading is kept between the preview and the job's submit (app.structure.reading_session): document text, per user, for at most
     # structure_reading_ttl_seconds. Off until the organisation authorises that storage; with it off, no reading is stored and the engine
     # cannot run, whatever structure_engine says.

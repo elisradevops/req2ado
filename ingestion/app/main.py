@@ -3455,11 +3455,30 @@ class StructureReadingRef(BaseModel):
     job_id: str | None = None
 
 
+_STORAGE_NOT_AUTHORIZED = (
+    "Candidate C needs reading storage, which is not authorised on this deployment. An administrator sets "
+    "STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback)."
+)
+
+
 def _structure_engine_available() -> None:
-    """The engine runs only when the operator turned it on AND the organisation authorised keeping a reading between preview and
-    submit: without the second, a reading could not be shared with the job, so none is made."""
-    if settings.structure_engine != "candidate_c" or not settings.structure_reading_storage_authorized:
-        raise HTTPException(status_code=409, detail={"code": "disabled", "message": "The structure engine is not enabled."})
+    """A reading is made only with Candidate C selected AND reading storage authorised: without the second, a reading could not be
+    shared with the job, so none is made, and the caller is told why (never a silent switch to the legacy engine)."""
+    if settings.structure_engine != "candidate_c":
+        raise HTTPException(status_code=409, detail={"code": "disabled", "message": "The legacy engine is selected (emergency rollback)."})
+    if not settings.structure_reading_storage_authorized:
+        raise HTTPException(status_code=409, detail={"code": "storage_not_authorized", "message": _STORAGE_NOT_AUTHORIZED})
+
+
+@app.get("/structure/status")
+def structure_status() -> dict:
+    """Which engine new jobs use, whether reading storage is authorised, and the activation scope (area-path prefixes; empty means
+    everywhere). The orchestrator decides each submit from this, so the engine has one source of truth."""
+    return {
+        "engine": settings.structure_engine,
+        "storage_authorized": settings.structure_reading_storage_authorized,
+        "scope": list(settings.structure_engine_scope),
+    }
 
 
 def _reading_error(exc: ReadingSessionError) -> HTTPException:
