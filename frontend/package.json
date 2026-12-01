@@ -1,7 +1,7 @@
 {
   "name": "@req2ado/frontend",
   "private": true,
-  "version": "0.3.35",
+  "version": "0.3.36",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
