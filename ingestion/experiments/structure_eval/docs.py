@@ -473,6 +473,58 @@ D7_TRACE = {
 }
 
 
+# --- D8: every heading followed by one coded requirement, top-level headings and no title (validation finding F-S1, 2026-12-01) --
+# The current engine merged each heading with its coded requirement on this shape. The two requirements state different values for
+# the same parameter, so the same file is the conflict detector's case too (F-K1).
+D8_MD = """# 1 Power
+
+PSU-001: The power supply shall deliver 28 V DC to the payload.
+
+# 2 Payload interface
+
+PAY-001: The power supply shall deliver 24 V DC to the payload.
+"""
+D8 = [
+    ("S", "Power", [], [("R", "PSU-001", "The power supply shall deliver 28 V DC to the payload.", [])]),
+    ("S", "Payload interface", [], [("R", "PAY-001", "The power supply shall deliver 24 V DC to the payload.", [])]),
+]
+
+# --- D9: one uncoded obligation right after a coded requirement's trace line (validation finding F-C3, 2026-12-01) ------------------
+# The TV twin's only uncoded requirement has this shape, and one model left it out once. Measured, never patched by a rule.
+D9_TITLE = "On-Screen Menu Requirements"
+D9_MD = f"""# {D9_TITLE}
+
+## 1 Menu
+
+MEN-1 The on-screen menu shall open within 1 s of a menu key press.
+
+Satisfies: SYS-10
+
+MEN-2 The on-screen menu shall close itself after 30 s without a key press.
+
+Satisfies: SYS-11 SYS-12
+
+The menu text shall keep a contrast ratio of at least 4.5 to 1 against its background.
+
+MEN-3 The on-screen menu shall show a help text for the selected setting.
+
+Satisfies: SYS-13
+"""
+D9 = [
+    (
+        "S",
+        "Menu",
+        [],
+        [
+            ("R", "MEN-1", "The on-screen menu shall open within 1 s of a menu key press.", []),
+            ("R", "MEN-2", "The on-screen menu shall close itself after 30 s without a key press.", []),
+            ("R", None, "The menu text shall keep a contrast ratio of at least 4.5 to 1 against its background.", []),
+            ("R", "MEN-3", "The on-screen menu shall show a help text for the selected setting.", []),
+        ],
+    )
+]
+
+
 TRUTH = {
     "d1_uncoded": D1,
     "d2_hierarchy": D2,
@@ -481,6 +533,8 @@ TRUTH = {
     "d5_multi": D5,
     "d6_file2_shape": D6,
     "d7_large_nested": D7,
+    "d8_heading_coded": D8,
+    "d9_uncoded_after_trace": D9,
 }
 FILES = {
     "d1_uncoded": "d1_uncoded.docx",
@@ -489,6 +543,8 @@ FILES = {
     "d4_hebrew": "d4_hebrew.docx",
     "d5_multi": "d5_multi.md",
     "d6_file2_shape": "d6_file2_shape.pdf",
+    "d8_heading_coded": "d8_heading_coded.md",
+    "d9_uncoded_after_trace": "d9_uncoded_after_trace.md",
 }
 # The larger document is read only when asked for (--large): it measures multi-window reading, not accuracy on its own.
 LARGE = {"d7_large_nested": "d7_large_nested.docx"}
@@ -577,6 +633,8 @@ def render(out: Path) -> dict[str, Path]:
     d.save(paths["d4_hebrew"])
 
     paths["d5_multi"].write_text(D5_MD, encoding="utf-8")
+    paths["d8_heading_coded"].write_text(D8_MD, encoding="utf-8")
+    paths["d9_uncoded_after_trace"].write_text(D9_MD, encoding="utf-8")
 
     c = canvas.Canvas(str(paths["d6_file2_shape"]), pagesize=(595, 842))
     y = 790

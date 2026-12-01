@@ -70,12 +70,12 @@ def _strip_code(text: str, code: str | None) -> str:
     return text[len(code) :].lstrip(" :.-–—|") if code and text.startswith(code) else text
 
 
-def candidate_c(doc_units, ask_fn, max_chars: int = 40000) -> Result:
+def candidate_c(doc_units, ask_fn, max_chars: int | None = None, answer_budget_tokens: int | None = None) -> Result:
     """Candidate C through the real engine (app.structure.engine): the same code that would run in production once activated."""
     from app.structure.engine import read_structure
 
     start = time.monotonic()
-    st = read_structure(doc_units, ask_fn, max_chars=max_chars)
+    st = read_structure(doc_units, ask_fn, max_chars=max_chars, answer_budget_tokens=answer_budget_tokens)
     by_unit = {u.id: u for u in doc_units}
     nodes: list[Node] = []
     index: dict[str, int] = {}

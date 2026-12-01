@@ -1,5 +1,5 @@
 import { Agent } from 'undici';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import OpenAI from 'openai';
 import { getEncoding, type Tiktoken } from 'js-tiktoken';
 import type { LlmChatOptions, LlmChatResult, LlmClient, LlmResponseSchema, LlmRouting, LlmStreamChunk, LlmUsage } from './llm-client.interface';
@@ -220,6 +220,9 @@ async function withRouting<T>(request: Promise<T>): Promise<Routed<T>> {
   const routing = routingOf(response.headers);
   return { data, ...(routing ? { routing } : {}) };
 }
+
+// The catalog's filter counts (see listSelectableModels).
+const modelCatalogLogger = new Logger('ModelCatalog');
 
 @Injectable()
 export class OpenWebUiClient implements LlmClient {
@@ -536,9 +539,15 @@ export class OpenWebUiClient implements LlmClient {
       throw new Error(`OpenWebUiClient.listSelectableModels failed: ${response.status}`);
     }
     const listing = modelsResponseSchema.parse(await response.json());
-    return listing.data
-      .filter((entry) => entry.preset !== true && !entry.info?.base_model_id && !this.isModelHidden(entry.id))
-      .map((entry) => ({ id: entry.id, name: entry.name ?? entry.id, vision: modelFactsFromEntry(entry).vision }));
+    // The preset and workspace-model rule (see above) and the deployment hide list are unchanged; only counted here, so an empty
+    // picker can be told apart from an empty catalog (counts only: never a token or a user).
+    const presets = listing.data.filter((entry) => entry.preset === true).length;
+    const workspace = listing.data.filter((entry) => entry.preset !== true && !!entry.info?.base_model_id).length;
+    const kept = listing.data.filter((entry) => entry.preset !== true && !entry.info?.base_model_id && !this.isModelHidden(entry.id));
+    const line = `model catalog: received=${listing.data.length} preset=${presets} workspace_model=${workspace} hidden_by_pattern=${listing.data.length - presets - workspace - kept.length} kept=${kept.length}`;
+    if (listing.data.length > 0 && kept.length === 0) modelCatalogLogger.warn(`${line}; nothing left to list`);
+    else modelCatalogLogger.log(line);
+    return kept.map((entry) => ({ id: entry.id, name: entry.name ?? entry.id, vision: modelFactsFromEntry(entry).vision }));
   }
 
   // Cheap reachability probe for the sidebar's connection-status LED --

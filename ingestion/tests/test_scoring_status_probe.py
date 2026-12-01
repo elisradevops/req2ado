@@ -21,7 +21,7 @@ class _Client:
         assert category_checklist == probe.CHECKLIST and user_id == "u1"
         out = {}
         for item, text in items.items():
-            hazard = 3 if item == "hazard" else self.hazard_level_for_na
+            hazard = 3 if item == "hazard" else -2 if item == "interlock_ref" else self.hazard_level_for_na
             out[item] = entry_from_votes([{"levels": [3, 3, hazard, 4]}], text, builtin=False, names=NAMES)
         return out
 
@@ -44,3 +44,27 @@ def test_the_probe_needs_a_user_and_a_model() -> None:
 
     with pytest.raises(SystemExit):
         probe.main(["--model", "m"])
+
+
+def test_insufficient_evidence_is_checked_apart_from_not_applicable() -> None:
+    report = probe.run_probe(_Client(hazard_level_for_na=-1), "u1", 3)
+    assert report["checks"]["interlock_ref: Safety hazard coverage insufficient evidence in most runs"] is True
+    interlock = report["runs"][0]["interlock_ref"]
+    assert interlock["categoryStatus"] == {"Safety hazard coverage": "insufficient_evidence"}
+    assert "Safety hazard coverage" not in interlock["categoryScores"]
+    assert interlock["score"] == probe.overall_from_scores(interlock["categoryScores"])
+
+
+def test_a_model_that_calls_the_insufficient_case_not_applicable_fails_that_check() -> None:
+    class _Mixed(_Client):
+        def score_requirements_for_document(self, items, category_checklist=None, user_id=None):
+            out = super().score_requirements_for_document(items, category_checklist, user_id)
+            out["interlock_ref"] = _entry(items["interlock_ref"], -1)
+            return out
+
+    report = probe.run_probe(_Mixed(hazard_level_for_na=-1), "u1", 3)
+    assert report["checks"]["interlock_ref: Safety hazard coverage insufficient evidence in most runs"] is False
+
+
+def _entry(text: str, hazard: int) -> dict:
+    return entry_from_votes([{"levels": [3, 3, hazard, 4]}], text, builtin=False, names=NAMES)

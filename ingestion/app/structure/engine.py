@@ -204,8 +204,14 @@ def window_text(
 Ask = Callable[[str, str, dict], tuple[dict, dict]]
 
 
-def client_ask(client, user_id: str | None, max_tokens: int = 16000) -> Ask:  # noqa: ANN001 -- an OrchestratorLlmClient
-    """One structured call through the existing orchestrator client (its model, capability table, negotiation and retries), unchanged."""
+def client_ask(client, user_id: str | None, max_tokens: int | None = None) -> Ask:  # noqa: ANN001 -- an OrchestratorLlmClient
+    """One structured call through the existing orchestrator client (its model, capability table, negotiation and retries), unchanged.
+    `max_tokens` defaults to the model's own answer budget (app.leveling.model_caps.output_token_budget): never above what the model
+    can write, so a long window is split (read_structure) instead of being cut off by a ceiling the request could not reach."""
+    if max_tokens is None:
+        from app.leveling.model_caps import output_token_budget
+
+        max_tokens = output_token_budget(getattr(client, "_model", None))
     from app.prompts.assembly import DataBlock, build_call
     from app.survey.orchestrator_llm_client import _parse_json_object, _strip_json_fence
 
@@ -261,6 +267,25 @@ class StructureReadFailed(Exception):
     def __init__(self, window: int, problems: list[str]) -> None:
         super().__init__(f"window {window}: {', '.join(problems[:5])}")
         self.window, self.problems = window, problems
+
+
+# A window of the source, in characters. 12,000 is the size both production models read without being cut off, the TV twin
+# (121 requirements) and the 400-requirement document included (validation of 2026-12-01; at 40,000 the twin's answer was cut off).
+DEFAULT_WINDOW_CHARS = 12_000
+# Answer tokens a window needs per source character, at most (measured: about 0.5 on the twin, about 0.9 on the dense nested
+# document). A window is never larger than the model's answer budget allows at this rate.
+OUTPUT_TOKENS_PER_CHAR = 1.0
+# A window whose answer was cut off by the length limit is split in half and its halves read in order, at most this many times
+# over (one window becomes at most 4). Bounded: a window still cut off after that stops the reading, as any invalid answer does.
+MAX_SPLIT_DEPTH = 2
+
+
+def window_chars_for(max_chars: int | None, answer_budget_tokens: int | None) -> int:
+    """The window size to read with: the requested size (default DEFAULT_WINDOW_CHARS), never more than the answer budget allows."""
+    chars = max_chars or DEFAULT_WINDOW_CHARS
+    if answer_budget_tokens:
+        chars = min(chars, int(answer_budget_tokens / OUTPUT_TOKENS_PER_CHAR))
+    return max(chars, 1)
 
 
 def windows(units: list[Unit], max_chars: int) -> list[list[Unit]]:
@@ -449,8 +474,14 @@ def _open_chains(
     return sections, requirements
 
 
-def read_structure(units: list[Unit], ask: Ask, max_chars: int = 40000) -> Structure:
-    """Reads the structure window by window; each window gets the active hierarchy (open sections and requirements) as parents."""
+def read_structure(
+    units: list[Unit], ask: Ask, max_chars: int | None = None, answer_budget_tokens: int | None = None
+) -> Structure:
+    """Reads the structure window by window; each window gets the active hierarchy (open sections and requirements) as parents.
+
+    Windows are `max_chars` (default DEFAULT_WINDOW_CHARS) at most, smaller when the model's answer budget needs it. An answer cut off
+    by the length limit is not asked again as it was: its window is split in half and the halves are read in order, each with the
+    hierarchy open at its start (MAX_SPLIT_DEPTH times at most). Any other invalid answer is asked once more, then stops the reading."""
     merged: dict[str, list] = {
         "sections": [],
         "requirements": [],
@@ -458,9 +489,14 @@ def read_structure(units: list[Unit], ask: Ask, max_chars: int = 40000) -> Struc
         "left_out": [],
     }
     by_id = {u.id: u for u in units}
-    parts = windows(units, max_chars)
+    queue: list[tuple[list[Unit], int]] = [
+        (part, 0) for part in windows(units, window_chars_for(max_chars, answer_budget_tokens))
+    ]
     calls = tokens_in = tokens_out = 0
-    for w, part in enumerate(parts):
+    w = -1
+    while queue:
+        part, depth = queue.pop(0)
+        w += 1
         open_sections, open_requirements = _open_chains(merged, by_id)
         known_sections, known_requirements = (
             {k for k, _ in open_sections},
@@ -472,11 +508,17 @@ def read_structure(units: list[Unit], ask: Ask, max_chars: int = 40000) -> Struc
             calls += 1
             tokens_in += int(usage.get("promptTokens") or 0)
             tokens_out += int(usage.get("completionTokens") or 0)
-            problems = (["cut_off"] if usage.get("finishReason") == "length" else []) + validate(
+            cut_off = usage.get("finishReason") == "length"
+            problems = (["cut_off"] if cut_off else []) + validate(
                 answer, part, known_sections, known_requirements
             )
-            if not problems:
+            if not problems or (cut_off and depth < MAX_SPLIT_DEPTH and len(part) > 1):
                 break
+        if problems and "cut_off" in problems and depth < MAX_SPLIT_DEPTH and len(part) > 1:
+            # Too much answer for one window: read it as two, in order, so the second half sees what the first opened.
+            half = len(part) // 2
+            queue[:0] = [(part[:half], depth + 1), (part[half:], depth + 1)]
+            continue
         if problems:
             raise StructureReadFailed(w, problems)
         carried = known_sections | known_requirements
@@ -498,7 +540,7 @@ def read_structure(units: list[Unit], ask: Ask, max_chars: int = 40000) -> Struc
         merged["left_out"] += answer["left_out"]
     structure = assemble(units, merged)
     structure.windows, structure.calls, structure.input_tokens, structure.output_tokens = (
-        len(parts),
+        w + 1,
         calls,
         tokens_in,
         tokens_out,

@@ -13,7 +13,7 @@ import { ProgressBar } from '../ui/ProgressBar';
 import { Spinner } from '../ui/Spinner';
 import { Chip } from '../ui/Chip';
 import { InfoTip } from '../ui/Tooltip';
-import { describeStepKbGrounding } from '../utils/kbCoverage';
+import { describeStepKbGrounding, distinctKbFiles } from '../utils/kbCoverage';
 import { LiveRunPanel } from './liveRun/LiveRunPanel';
 import type { CurrentPass } from './liveRun/WorkingOnCard';
 import { useLiveRunStore } from '../store/liveRunStore';
@@ -742,7 +742,7 @@ export function ProgressBanner({
               )}
               {showKbGroundingNote &&
                 (() => {
-                  const note = describeStepKbGrounding(latest!.kbFilesAvailable, latest!.kbCitations.length, latest!.kbGrounded);
+                  const note = describeStepKbGrounding(latest!.kbFilesAvailable, distinctKbFiles(latest!.kbCitations), latest!.kbGrounded);
                   return latest!.kbGrounded && latest!.kbCitations.length > 0 ? (
                     <>
                       <span className='text-xs text-ink-3'>{note ? `${note.text}:` : 'Used:'}</span>

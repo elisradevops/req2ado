@@ -26,7 +26,7 @@ def test_identical_meaning_scores_one_and_unrelated_scores_zero() -> None:
 def test_each_scored_row_keeps_its_label_language_and_source_for_the_evaluation() -> None:
     scored = score_pairs([row("a drop", "a drop", 1, lang="he", source="draft")], fake_embed)
 
-    assert scored[0] == {"score": pytest.approx(1.0), "label": 1, "lang": "he", "source": "draft"}
+    assert scored[0] == {"score": pytest.approx(1.0), "label": 1, "lang": "he", "source": "draft", "case": ""}
 
 
 def test_a_title_is_blended_with_the_text_like_the_real_check() -> None:
@@ -196,3 +196,42 @@ def test_the_script_reports_an_unreachable_route_as_an_error_not_a_traceback(tmp
     pairs.write_text(json.dumps(row("a drop", "a drop", 1)) + "\n" + json.dumps(row("a drop", "a volt", 0)), encoding="utf-8")
     assert script.main([str(pairs), "--via-orchestrator", "--user-id", "u1"]) == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_the_sweep_reports_every_threshold_per_language_and_the_conflict_cases_as_retrieval_only(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("dedup_score_pairs_sweep", Path(__file__).resolve().parents[2] / "scripts" / "dedup_score_pairs.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    monkeypatch.setattr(script, "ollama_embedder", lambda *a, **k: fake_embed)
+    monkeypatch.setenv("EMBED_BASE_URL", "http://embed.invalid")
+    monkeypatch.setenv("EMBED_MODEL", "fake")
+    pairs = tmp_path / "pairs.jsonl"
+    rows = [
+        row("a drop", "a drop", 1, lang="en", title_a="usb", title_b="usb"),
+        row("a drop", "a volt", 0, lang="he", title_a="usb", title_b="usb", case="numeric contradiction, same title (conflict case)"),
+    ]
+    pairs.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    assert script.main([str(pairs), "--sweep", "--title-weight", "0.5", "--title-weight", "0"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("candidate retrieval (embedding similarity only; the duplicate judge is not run)") == 2
+    for threshold in ("0.70", "0.75", "0.80", "0.85", "0.90", "0.95"):
+        assert f"at {threshold}:" in out
+    assert "en     average precision" in out and "he     no duplicate pairs" in out
+    assert "conflict case (numeric contradiction, same title (conflict case)): similarity" in out
+
+
+def test_the_synthetic_set_covers_the_approved_mix() -> None:
+    from collections import Counter
+    from pathlib import Path
+
+    rows = load_text_pairs(Path(__file__).resolve().parents[2] / "scripts" / "samples" / "dedup_pairs_synthetic_titled.jsonl")
+    assert len(rows) == 60
+    by = Counter((r["label"], r["lang"]) for r in rows)
+    assert all(by[(label, lang)] >= 4 for label in (0, 1) for lang in ("en", "he", "he-en"))
+    cases = " ".join(r["case"] for r in rows)
+    for kind in ("paraphrase", "same title, different obligation", "negation", "numeric contradiction", "different functional context", "conflict case"):
+        assert kind in cases

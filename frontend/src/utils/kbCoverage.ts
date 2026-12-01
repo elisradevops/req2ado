@@ -10,6 +10,12 @@ export interface KbCoverage {
 
 const plural = (n: number, one: string, many: string): string => (n === 1 ? one : many);
 
+// The KB files a step used: distinct files, not citations. A file can be cited twice in one step (always included, and also retrieved
+// as relevant), which used to read as "Used 5 of 3 KB files".
+export function distinctKbFiles(citations: ReadonlyArray<{ sourceFile: string }>): number {
+  return new Set(citations.map((citation) => citation.sourceFile)).size;
+}
+
 // Per-step note (live narration). Null when ingestion did not report how many
 // files were available (older backend, or no KB retrieval) -- callers then
 // keep their pre-coverage wording.

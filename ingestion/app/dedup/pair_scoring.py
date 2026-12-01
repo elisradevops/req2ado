@@ -107,7 +107,9 @@ def score_pairs(rows: list[dict], embed: Embed, title_weight: float = 0.5) -> li
     for index, row in enumerate(rows):
         title_a, text_a, title_b, text_b = vectors[index * 4 : index * 4 + 4]
         score = cosine(blend_embeddings(title_a, text_a, title_weight), blend_embeddings(title_b, text_b, title_weight))
-        scored.append({"score": score, "label": row["label"], "lang": row.get("lang", "unknown"), "source": row.get("source", "")})
+        scored.append(
+            {"score": score, "label": row["label"], "lang": row.get("lang", "unknown"), "source": row.get("source", ""), "case": row.get("case", "")}
+        )
     return scored
 
 

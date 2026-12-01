@@ -1579,6 +1579,26 @@ describe('OpenWebUiClient.listSelectableModels', () => {
     const client = new OpenWebUiClient(config);
     await expect(client.listSelectableModels()).rejects.toThrow(/listSelectableModels.*401/i);
   });
+  it('counts what the catalog filters took out (preset, workspace model, hide list) and warns when nothing is left', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [
+          { id: 'persona', name: 'persona', preset: true },
+          { id: 'claude-opus-5-5', name: 'claude-opus-5-5', info: { base_model_id: 'azure/claude-opus-5-5' } },
+          { id: 'azure_ai/mistral-document-ai', name: 'mistral-document-ai' },
+        ],
+      }),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const warn = jest.spyOn(require('@nestjs/common').Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const client = new OpenWebUiClient({ ...config, LLM_MODEL_HIDE_PATTERNS: 'azure_ai/mistral-document-ai' } as typeof config);
+
+    expect(await client.listSelectableModels()).toEqual([]);
+    expect(warn).toHaveBeenCalledWith('model catalog: received=3 preset=1 workspace_model=1 hidden_by_pattern=1 kept=0; nothing left to list');
+    warn.mockRestore();
+  });
+
 });
 
 describe('OpenWebUiClient.showModel', () => {

@@ -252,3 +252,75 @@ describe('model pickers use the health filter', () => {
     expect(modelHealth.filterVisible).toHaveBeenCalledWith('u1', expect.any(Array));
   });
 });
+
+describe('probe failure classes (validation finding F-M1, 2026-12-01)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const health = require('../src/modules/llm/model-health') as typeof import('../src/modules/llm/model-health');
+
+  it.each([
+    ['timeout', 'transport'],
+    ['error', 'transport'],
+    ['status_503', 'transport'],
+    ['status_429', 'rate_limit'],
+    ['truncated', 'truncation'],
+    ['status_401', 'authorization'],
+    ['status_403', 'authorization'],
+    ['status_404', 'incompatible'],
+    ['status_400', 'incompatible'],
+    ['ignored_instruction', 'incompatible'],
+    ['structured_output_failed', 'incompatible'],
+  ])('classifies %s as %s, and hides a model only for an incompatibility', (reason, expected) => {
+    expect(health.reasonClass(reason)).toBe(expected);
+    expect(health.isTransientReason(reason)).toBe(expected !== 'incompatible');
+  });
+
+  it('never marks a model failed because its answer ran out of the output budget', async () => {
+    const cut: ProbeClient = { async chat() { return { content: '', finishReason: 'length' }; } };
+    const outcome = await probeModel(cut, 'some-model', { sleep: noSleep });
+    expect(outcome).toMatchObject({ status: 'inconclusive', reason: 'truncated' });
+  });
+
+  it('never marks a model failed for one user\'s missing access (verdicts are deployment-wide)', async () => {
+    const refused = clientWith(() => Object.assign(new Error('forbidden'), { status: 403 }));
+    expect(await probeModel(refused, 'some-model', { sleep: noSleep })).toMatchObject({ status: 'inconclusive', reason: 'status_403' });
+  });
+
+  it('still marks a model that answers without following the instruction as failed', async () => {
+    const persona: ProbeClient = { async chat() { return { content: 'Hello! How can I help?', finishReason: 'stop' }; } };
+    expect(await probeModel(persona, 'some-model', { sleep: noSleep })).toMatchObject({ status: 'failed', reason: 'ignored_instruction' });
+  });
+
+  it('gives a reasoning family room to think before it answers, from the capability table', async () => {
+    const sent: number[] = [];
+    const recording: ProbeClient = {
+      async chat(_messages, opts) {
+        sent.push(opts?.maxTokens ?? 0);
+        return { content: sent.length === 1 ? 'QX7' : rowsAnswer };
+      },
+    };
+    await probeModel(recording, 'OpenAI/gpt-5.4', { sleep: noSleep });
+    expect(sent).toEqual([2_000, 4_000]);
+    expect(health.probeBudget('claude-opus-5-5')).toEqual({ plain: 200, structured: 400 });
+  });
+});
+
+describe('model health diagnostics', () => {
+  const store = (raws: Record<string, string>): VerdictStore => ({
+    mget: async (...keys: string[]) => keys.map((key) => raws[key] ?? null),
+    set: async () => 'OK',
+  });
+
+  it('logs what the health filter hid and why, and warns when it hid everything', async () => {
+    const warn = jest.spyOn(require('@nestjs/common').Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const service = new ModelHealthService({
+      enabled: true,
+      store: store({ 'model-health:a': JSON.stringify({ status: 'failed', checkedAt: Date.now(), reason: 'ignored_instruction' }) }),
+      queue: { add: async () => undefined },
+      clients: { getClientFor: async () => clientWith(healthy) },
+    });
+    expect(await service.filterVisible('u1', [{ id: 'a' }])).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('catalog=1 listed=0 unrated=0 hidden=1 [a:incompatible/ignored_instruction]'));
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('u1');
+    warn.mockRestore();
+  });
+});

@@ -7,6 +7,8 @@ ingestion service's own settings (the same client and prompts a job uses; no cac
 the categories assessed without a score, and checks:
   - the inapplicable category comes back not_applicable for the items it cannot concern, in most runs;
   - completeness is never given a status;
+  - the "interlock_ref" item, where hazard coverage applies but the text defers its content to another document, gets
+    insufficient_evidence (not not_applicable) for it in most runs, and its score leaves that category out (a partial assessment);
   - an item the category does concern gets a level for it;
   - every score equals the one its breakdown gives (overall_from_scores).
 Exit 0 when every check holds, 1 when one does not, 2 on a usage or call error. Writes no document text anywhere but the report.
@@ -24,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.config import settings  # noqa: E402
 from app.leveling.score_levels import (  # noqa: E402
     COMPLETENESS,
+    INSUFFICIENT_EVIDENCE,
     NOT_APPLICABLE,
     overall_from_scores,
 )
@@ -39,6 +42,8 @@ ITEMS = {
     "hazard": "The system shall remove high voltage from the output within 100 ms of an interlock opening.",
     "vague": "The system shall be fast and user-friendly.",
     "complete": "The receiver shall acquire lock within 5 ms at an input level of -90 dBm.",
+    # Hazard coverage applies (an interlock is a safety function), but what happens is defined elsewhere: the text says too little.
+    "interlock_ref": "The system shall respond to an interlock event as defined in the safety plan.",
 }
 
 
@@ -54,6 +59,15 @@ def run_probe(client, user_id: str, runs: int) -> dict:
         checks[f"{item}: {INAPPLICABLE} not applicable in most runs"] = hits * 2 > runs
     checks["completeness is never given a status"] = all(
         COMPLETENESS not in ((entry or {}).get("categoryStatus") or {}) for run in results for entry in run.values()
+    )
+    insufficient = sum(
+        1 for run in results if ((run.get("interlock_ref") or {}).get("categoryStatus") or {}).get(INAPPLICABLE) == INSUFFICIENT_EVIDENCE
+    )
+    checks[f"interlock_ref: {INAPPLICABLE} insufficient evidence in most runs"] = insufficient * 2 > runs
+    checks["interlock_ref: a category without sufficient evidence is never in its breakdown or score"] = all(
+        INAPPLICABLE not in ((run.get("interlock_ref") or {}).get("categoryScores") or {})
+        for run in results
+        if ((run.get("interlock_ref") or {}).get("categoryStatus") or {}).get(INAPPLICABLE) == INSUFFICIENT_EVIDENCE
     )
     checks[f"hazard: {INAPPLICABLE} gets a level in most runs"] = (
         sum(1 for run in results if INAPPLICABLE in ((run.get("hazard") or {}).get("categoryScores") or {})) * 2 > runs

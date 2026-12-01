@@ -244,16 +244,19 @@ def clean_units(name: str) -> list[Unit]:
                     ("paragraph", f"{code} {text}", None),
                     ("paragraph", f"FDF Requirements: {trace}", None),
                 ]
-    elif name == "d5_multi":
-        for line in D.D5_MD.split("\n\n"):
+    elif name in ("d5_multi", "d8_heading_coded", "d9_uncoded_after_trace"):
+        text = {"d5_multi": D.D5_MD, "d8_heading_coded": D.D8_MD, "d9_uncoded_after_trace": D.D9_MD}[name]
+        titled = name != "d8_heading_coded"  # D8's top-level "#" lines are headings: it has no title
+        for line in text.split("\n\n"):
             line = line.strip()
             if line.startswith("#"):
                 hashes = len(line) - len(line.lstrip("#"))
+                level = hashes - 1 if titled else hashes
                 rows.append(
                     (
-                        "title" if hashes == 1 else "heading",
+                        "title" if titled and hashes == 1 else "heading",
                         line.lstrip("# "),
-                        None if hashes == 1 else hashes - 1,
+                        None if titled and hashes == 1 else level,
                     )
                 )
             elif line:
@@ -304,7 +307,7 @@ def client_from_env(model: str | None):
     )
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", required=True)
     ap.add_argument("--candidates", default="A,C")
@@ -323,7 +326,7 @@ def main() -> None:
         action="store_true",
         help="C reads the content model directly, bypassing the file reader",
     )
-    ap.add_argument("--window-chars", type=int, default=40000)
+    ap.add_argument("--window-chars", type=int, default=None, help="window size in characters (default: the engine's, 12000)")
     ap.add_argument(
         "--large",
         action="store_true",
@@ -341,12 +344,18 @@ def main() -> None:
     if a.only:
         names = [n for n in names if n in a.only.split(",")]
     client = client_from_env(a.model) if a.client == "orchestrator" else None
+    # The model's own answer budget caps the window size, as in the engine's production use (None for the oracle).
+    answer_budget = None
+    if client is not None:
+        from app.leveling.model_caps import output_token_budget
+
+        answer_budget = output_token_budget(a.model)
     report: dict = {
         "client": a.client,
         "model": a.model,
         "runs": a.runs,
         "input": "clean content model" if a.clean else "reader",
-        "window_chars": a.window_chars,
+        "window_chars": a.window_chars or "engine default",
         "note": "A is the existing engine with no model and no rulebook (a no-model baseline), not the AI-assisted production path",
         "independent_documents": {},
         "regression_tv_twin": {},
@@ -376,7 +385,7 @@ def main() -> None:
                             if a.client == "oracle"
                             else client_ask(client, a.user_id)
                         )
-                        result = candidate_c(units, ask, a.window_chars)
+                        result = candidate_c(units, ask, a.window_chars, answer_budget)
                 except Exception as exc:  # noqa: BLE001 -- classified and reported, never hidden; never the message (it may quote the document)
                     runs_out.append(
                         {
@@ -402,6 +411,18 @@ def main() -> None:
         print(name, json.dumps(entry, ensure_ascii=False), flush=True)
     if a.out:
         Path(a.out).write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    # A failed call is a failed probe: the exit code says so, whatever the metrics of the runs that did finish.
+    failed = sum(
+        candidate.get("failed_calls", 0)
+        for group in ("independent_documents", "regression_tv_twin")
+        for entry in report[group].values()
+        for candidate in entry.values()
+        if isinstance(candidate, dict)
+    )
+    if failed:
+        print(f"{failed} failed call(s): see failed_calls in the report", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

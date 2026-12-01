@@ -38,7 +38,7 @@ def test_the_oracle_answers_score_perfectly(oracle_lines: dict[str, dict]) -> No
     """Answers derived from the truth, read by the engine, must score 1.0 on every document: the engine can express every expected
     structure, and the scoring agrees with the truth, including statements inside table cells (d3) and notes in a statement's own
     paragraph (d5)."""
-    assert len(oracle_lines) == 7
+    assert len(oracle_lines) == 9  # 8 independent documents (D8, D9 added 2026-12-01) + the TV twin
     for name, entry in oracle_lines.items():
         run = entry["C"]["runs"][0]
         assert (run["recall"], run["precision"], run["parent_accuracy"], run["section_recall"]) == (
@@ -83,3 +83,40 @@ def test_the_application_never_imports_the_experiment() -> None:
         or "import experiments" in p.read_text(encoding="utf-8")
     ]
     assert offenders == []
+
+
+def test_the_harness_exits_non_zero_when_a_call_failed(monkeypatch, capsys) -> None:
+    import experiments.structure_eval.run as run
+
+    def failing(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise RuntimeError("upstream refused")
+
+    monkeypatch.setattr(run, "candidate_c", failing)
+    monkeypatch.setattr(sys, "argv", ["run", "--docs", str(DATA), "--only", "d1_uncoded", "--candidates", "C", "--client", "oracle"])
+    assert run.main() == 1
+    assert "failed call" in capsys.readouterr().err
+
+
+def test_the_harness_exits_zero_when_every_call_finished(monkeypatch) -> None:
+    import experiments.structure_eval.run as run
+
+    monkeypatch.setattr(sys, "argv", ["run", "--docs", str(DATA), "--only", "d1_uncoded", "--candidates", "C", "--client", "oracle"])
+    assert run.main() == 0
+
+
+def test_candidate_c_reads_the_heading_and_coded_requirement_shape_exactly(oracle_lines: dict[str, dict]) -> None:
+    # Validation finding F-S1 (2026-12-01): top-level headings, each followed by one coded requirement, no title.
+    run = oracle_lines["d8_heading_coded"]["C"]["runs"][0]
+    assert (run["recall"], run["precision"], run["statement_exact"], run["section_recall"]) == (1.0, 1.0, 1.0, 1.0)
+
+
+@pytest.mark.xfail(strict=True, reason="F-S1: the current engine merges each heading with its coded requirement; not repaired (Candidate C replaces it)")
+def test_the_current_engine_reads_the_heading_and_coded_requirement_shape(oracle_lines: dict[str, dict]) -> None:
+    run = oracle_lines["d8_heading_coded"]["A_no_model_baseline"]["runs"][0]
+    assert (run["statement_exact"], run["section_recall"]) == (1.0, 1.0)
+
+
+def test_candidate_c_keeps_an_uncoded_obligation_that_follows_a_trace_line(oracle_lines: dict[str, dict]) -> None:
+    # Validation finding F-C3: the TV twin's only uncoded requirement sits right after a coded requirement's trace line.
+    run = oracle_lines["d9_uncoded_after_trace"]["C"]["runs"][0]
+    assert run["recall"] == 1.0 and run["missed"] == [] and run["statement_exact"] == 1.0

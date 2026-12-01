@@ -4,7 +4,7 @@ import { cn } from '../lib/cn';
 import { WorkItemTypeBadge } from './WorkItemTypeBadge';
 import { QualityGauge } from './QualityGauge';
 import { Chip } from '../ui/Chip';
-import { describeStepKbGrounding } from '../utils/kbCoverage';
+import { describeStepKbGrounding, distinctKbFiles } from '../utils/kbCoverage';
 
 export interface SectionResultNode {
   type: string;
@@ -95,7 +95,7 @@ function SectionResultRow({ item }: { item: SectionResultEntry }): React.ReactEl
       {expanded && (
         <div className="flex flex-col gap-3 border-t border-hairline/60 px-2.5 py-2.5">
           {(() => {
-            const note = describeStepKbGrounding(item.kbFilesAvailable, item.kbCitations.length, item.kbGrounded);
+            const note = describeStepKbGrounding(item.kbFilesAvailable, distinctKbFiles(item.kbCitations), item.kbGrounded);
             return item.kbGrounded && item.kbCitations.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-ink-3">{note ? `${note.text}:` : 'Used:'}</span>
