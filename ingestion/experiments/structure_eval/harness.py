@@ -28,6 +28,7 @@ class Node:
     code: str | None = None
     parent: int | None = None  # index into the node list
     trace: str = ""  # a requirement's trace references (truth: the referenced codes; prediction: its trace units' text)
+    notes: str = ""  # a requirement's notes (predictions only): kept apart from trace, so a note is never compared as a trace reference
     unit: int | None = None  # where it starts (predictions only), for diagnostics
 
 
@@ -85,7 +86,8 @@ def candidate_c(doc_units, ask_fn, max_chars: int | None = None, answer_budget_t
     for req in st.requirements:
         index[req.key] = len(nodes)
         trace = " ".join(st.text(span) for span in req.trace)
-        nodes.append(Node("requirement", req.statement, req.code, None, trace=trace, unit=req.unit))
+        notes = " ".join(st.text(span) for span in req.notes)
+        nodes.append(Node("requirement", req.statement, req.code, None, trace=trace, notes=notes, unit=req.unit))
     for entry in [*st.sections, *st.requirements]:
         if entry.parent in index:
             nodes[index[entry.key]].parent = index[entry.parent]
@@ -232,6 +234,9 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         if _norm(_strip_code(pred.nodes[p].text, pred.nodes[p].code))[:60] not in src
     )
     with_trace = [t for t in pairs if truth[t].trace]
+    # A trace given where the source has none (a table's Verification cell read as a trace reference, say): reported, never scored as
+    # a trace that was found.
+    trace_where_source_has_none = sum(1 for t in pairs if not truth[t].trace and pred.nodes[pairs[t]].trace.strip())
     trace_ok = sum(
         1
         for t in with_trace
@@ -255,6 +260,7 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         "precision": round(found / len(p_reqs), 3) if p_reqs else 0.0,
         "statement_exact": round(exact / len(t_reqs), 3) if t_reqs else None,
         "trace_attached": round(trace_ok / len(with_trace), 3) if with_trace else None,
+        "trace_where_source_has_none": trace_where_source_has_none,
         "parent_accuracy": round(parent_correct / found, 3) if found else None,
         "code_fidelity": round(code_ok / len(with_code), 3) if with_code else None,
         "invented_codes": invented_codes,
@@ -302,6 +308,17 @@ def run_view(result: Result) -> dict:
             for i, n in enumerate(nodes)
             if n.kind == "requirement"
         },
+        "notes": {
+            _identity(nodes, i): _norm(n.notes)
+            for i, n in enumerate(nodes)
+            if n.kind == "requirement"
+        },
+        # Keyed by the statement's first words (not by the code, which is what is compared): a Customer ID read differently.
+        "customer_ids": {
+            " ".join(_norm(_strip_code(n.text, n.code)).split()[:8]): n.code or ""
+            for n in nodes
+            if n.kind == "requirement"
+        },
     }
 
 
@@ -323,10 +340,23 @@ def run_differences(views: list[dict]) -> dict:
                 "statement_bounds": sum(
                     1 for k in common if first["statements"][k] != v["statements"][k]
                 ),
+                "customer_ids": sum(
+                    1
+                    for k in set(first["customer_ids"]) & set(v["customer_ids"])
+                    if first["customer_ids"][k] != v["customer_ids"][k]
+                ),
+                "notes": sum(1 for k in common if first["notes"][k] != v["notes"][k]),
                 "trace": sum(1 for k in common if first["trace"][k] != v["trace"][k]),
             }
         )
     return {"vs_first_run": out}
+
+
+def output_signature(result: Result) -> str:
+    """Everything a run decided (structure, statements, Customer IDs, notes, trace): equal only when the outputs are the same, unlike
+    `signature`, which compares the structure alone."""
+    v = run_view(result)
+    return hashlib.sha256(json.dumps(v, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 def signature(result: Result) -> str:

@@ -1,5 +1,7 @@
 import tempfile
 
+import pytest
+
 from app.dedup.check_for_duplicates import check_for_duplicates
 from app.dedup.vector_store import ChromaVectorStore
 
@@ -315,7 +317,7 @@ class RecordingJudgeClient:
         self.calls: list[tuple[str, str]] = []
 
     def judge_duplicate_pair(
-        self, candidate_text: str, matched_text: str, user_id: str | None = None
+        self, candidate_text: str, matched_text: str, user_id: str | None = None, context: dict | None = None
     ) -> dict:
         self.calls.append((candidate_text, matched_text))
         return {"verdict": self.verdict}
@@ -479,7 +481,7 @@ def test_judge_client_exception_does_not_skip_the_requirement_and_is_marked_unve
     # requirement (confirm() skips 'create' for a dedup_skip match).
     class RaisingJudgeClient:
         def judge_duplicate_pair(
-            self, candidate_text: str, matched_text: str, user_id: str | None = None
+            self, candidate_text: str, matched_text: str, user_id: str | None = None, context: dict | None = None
         ) -> dict:
             raise RuntimeError("LLM unreachable")
 
@@ -569,7 +571,7 @@ class ScriptedJudge:
         self.verdicts = verdicts
         self.calls: list[str] = []
 
-    def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None) -> dict:
+    def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None, context: dict | None = None) -> dict:
         self.calls.append(matched_text)
         verdict = self.verdicts[matched_text]
         if isinstance(verdict, Exception):
@@ -626,7 +628,13 @@ def test_when_the_nearest_match_is_vetoed_the_next_one_is_still_considered() -> 
         store.upsert("nearest", [1.0, 0.0], "Proj\\A", document="shall do the thing within 5 s", type_category="Requirement")
         store.upsert("second", _vec(0.97), "Proj\\A", document="shall do the thing", type_category="Requirement")
 
-        # the candidate has no number: the nearest one ("5 s") differs by a number and is vetoed, the second is a plain restatement
+        # The candidate states no value, the nearest one states "5 s": the values cannot be compared (one side has none), so the judge
+        # decides (C5: only values of the same kind that differ are settled by code). It finds the nearest only related; the second is
+        # a plain restatement.
+        class ByText:
+            def judge_duplicate_pair(self, candidate_text, matched_text, user_id=None, context=None):  # noqa: ANN001, ANN201
+                return {"verdict": "related" if "5 s" in matched_text else "equivalent"}
+
         embed = FakeEmbedClient({"shall do the thing": [1.0, 0.0]})
         result = check_for_duplicates(
             text="shall do the thing",
@@ -636,6 +644,7 @@ def test_when_the_nearest_match_is_vetoed_the_next_one_is_still_considered() -> 
             embed_client=embed,
             vector_store=store,
             type_category="Requirement",
+            judge_client=ByText(),
         )
 
         assert result.is_duplicate is True
@@ -711,3 +720,135 @@ def test_candidates_under_the_threshold_are_never_judged_or_skipped() -> None:
 
         assert judge.calls == []
         assert result.is_duplicate is False
+
+
+# -- C4 / C5 (2026-12-01): canonical statement, quantity comparison, judge context, Customer IDs -------------------------------------
+
+
+class _Judge:
+    def __init__(self, verdict: str) -> None:
+        self.verdict = verdict
+        self.calls: list[dict] = []
+
+    def judge_duplicate_pair(self, candidate_text, matched_text, user_id=None, context=None):  # noqa: ANN001, ANN201
+        self.calls.append({"candidate": candidate_text, "existing": matched_text, "context": context})
+        return {"verdict": self.verdict}
+
+
+def _store_with(tmp: str, document: str, metadata: dict | None = None) -> ChromaVectorStore:
+    store = ChromaVectorStore(persist_path=tmp)
+    store.upsert_many([("41", [1.0, 0.0], document)], "Proj\\A", type_categories=["Requirement"], item_metadata=[metadata])
+    return store
+
+
+def _c4_check(store, judge, **kwargs):  # noqa: ANN001, ANN003, ANN202
+    defaults = {"text": "The PSU shall deliver 28 V DC.", "title": "Supply voltage", "item_id": "c", "area_path": "Proj\\A",
+                "embed_client": FakeEmbedClient({"The PSU shall deliver 28 V DC.": [1.0, 0.0], "Supply voltage": [1.0, 0.0]}),
+                "vector_store": store, "type_category": "Requirement", "judge_client": judge}  # fmt: skip
+    return check_for_duplicates(**{**defaults, **kwargs})
+
+
+def test_values_of_the_same_kind_that_differ_are_a_contradiction_never_a_skip_and_the_judge_is_not_asked() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        judge = _Judge("equivalent")
+        result = _c4_check(_store_with(tmp, "The PSU shall deliver 24 V DC."), judge)
+    assert (result.is_duplicate, result.judge_verdict, result.numeric_comparison) == (False, "contradictory", "differ")
+    assert judge.calls == []
+
+
+def test_values_that_agree_after_unit_conversion_go_to_the_judge() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        judge = _Judge("equivalent")
+        result = _c4_check(_store_with(tmp, "The power supply shall output 28000 mV DC."), judge)
+    assert result.numeric_comparison == "agree" and len(judge.calls) == 1 and result.is_duplicate is True
+
+
+def test_the_canonical_statement_is_compared_so_a_trace_line_never_reaches_the_comparison() -> None:
+    # The legacy text carries the trace line's numbers; the canonical statement does not, so it is what is compared and judged.
+    with tempfile.TemporaryDirectory() as tmp:
+        judge = _Judge("equivalent")
+        result = _c4_check(
+            _store_with(tmp, "The PSU shall deliver 28 V DC."),
+            judge,
+            text="The PSU shall deliver 28 V DC. Satisfies: SYS-12 rev 3",
+            statement="The PSU shall deliver 28 V DC.",
+        )
+    assert judge.calls[0]["candidate"] == "The PSU shall deliver 28 V DC." and result.is_duplicate is True
+
+
+def test_the_judge_gets_titles_customer_ids_and_section_paths_with_unknown_for_what_was_not_recorded() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        judge = _Judge("related")
+        _c4_check(_store_with(tmp, "The PSU shall deliver 28 V DC."), judge, customer_id="PSU-001", parent_path=["Power", "Supply"])
+    assert judge.calls[0]["context"] == {
+        "candidate": {"title": "Supply voltage", "customer_id": "PSU-001", "section_path": "Power > Supply"},
+        "existing": {"title": "unknown", "customer_id": "unknown", "section_path": "unknown"},  # indexed before metadata was kept
+    }
+
+
+def test_an_index_entry_keeps_its_title_customer_id_and_section_path_for_the_judge() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        judge = _Judge("related")
+        store = _store_with(tmp, "The PSU shall deliver 28 V DC.", {"title": "Payload supply", "customer_id": "PSU-001", "parent_path": ["Power"]})
+        _c4_check(store, judge, customer_id="PSU-001")
+    assert judge.calls[0]["context"]["existing"] == {"title": "Payload supply", "customer_id": "PSU-001", "section_path": "Power"}
+
+
+def test_different_known_customer_ids_never_allow_an_automatic_skip_but_the_match_is_reported() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _c4_check(
+            _store_with(tmp, "The PSU shall deliver 28 V DC.", {"customer_id": "PSU-002"}), _Judge("equivalent"), customer_id="PSU-001"
+        )
+    assert result.is_duplicate is False and result.different_customer_ids is True
+    assert result.matched_item_id == "41" and result.judge_verdict == "equivalent"
+
+
+@pytest.mark.parametrize("verdict", ["related", "contradictory", "distinct"])
+def test_only_an_equivalent_verdict_makes_a_duplicate(verdict: str) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _c4_check(_store_with(tmp, "The PSU shall deliver 28 V DC."), _Judge(verdict))
+    assert result.is_duplicate is False and result.judge_verdict == verdict
+
+
+# -- content identity for a re-upload by another engine (2026-12-01): exact text, never a similarity score --------------------------
+
+
+class _SameVector(FakeEmbedClient):
+    def __init__(self) -> None:
+        super().__init__({})
+
+    def embed(self, texts: list[str], user_id: str | None = None) -> list[list[float]]:
+        return [[1.0, 0.0] for _ in texts]
+
+
+@pytest.mark.parametrize(
+    ("stored", "relation"),
+    [
+        ("The PSU shall deliver 28 V DC.", "same"),
+        ("The PSU shall deliver 28 V DC. The PSU shall be fused at 5 A.", "contained"),  # the old engine merged two requirements
+    ],
+)
+def test_a_statement_whose_text_is_already_stored_is_reported_as_a_content_match(stored: str, relation: str) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _c4_check(_store_with(tmp, stored), _Judge("distinct"), statement="The PSU shall deliver 28 V DC.", embed_client=_SameVector())
+    assert (result.content_match_item_id, result.content_relation) == ("41", relation)
+
+
+def test_a_stored_part_of_a_longer_statement_is_a_split_match() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _c4_check(
+            _store_with(tmp, "The PSU shall deliver 28 V DC to the payload."),
+            _Judge("distinct"),
+            statement="The PSU shall deliver 28 V DC to the payload. The PSU shall be fused at 5 A.",
+            embed_client=_SameVector(),
+        )
+    assert result.content_relation == "contains"
+
+
+def test_similar_but_different_text_is_never_a_content_match_and_the_legacy_path_never_checks() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store_with(tmp, "The PSU shall deliver 24 V DC to the payload.")
+        canonical = _c4_check(store, _Judge("distinct"), statement="The PSU shall deliver 28 V DC to the payload.", embed_client=_SameVector())
+        legacy = _c4_check(store, _Judge("distinct"), text="The PSU shall deliver 24 V DC to the payload.", embed_client=_SameVector())
+    assert canonical.content_match_item_id is None
+    assert legacy.content_match_item_id is None  # no statement: the legacy check is unchanged

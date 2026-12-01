@@ -13,7 +13,20 @@ const plural = (n: number, one: string, many: string): string => (n === 1 ? one 
 // The KB files a step used: distinct files, not citations. A file can be cited twice in one step (always included, and also retrieved
 // as relevant), which used to read as "Used 5 of 3 KB files".
 export function distinctKbFiles(citations: ReadonlyArray<{ sourceFile: string }>): number {
-  return new Set(citations.map((citation) => citation.sourceFile)).size;
+  return kbCitationsByFile(citations).length;
+}
+
+// One entry per KB file (its name is the file's identity, as ingestion keys it), in first-cited order, with every citation of it: a file
+// that is both always included and retrieved as relevant is listed once, and keeps both reasons.
+export function kbCitationsByFile<T extends { sourceFile: string }>(citations: ReadonlyArray<T>): { sourceFile: string; citations: T[] }[] {
+  const byFile = new Map<string, T[]>();
+  for (const citation of citations) byFile.set(citation.sourceFile, [...(byFile.get(citation.sourceFile) ?? []), citation]);
+  return [...byFile].map(([sourceFile, list]) => ({ sourceFile, citations: list }));
+}
+
+// "62%", or "62%, 100%" for a file cited more than once in one step (highest first).
+export function similaritiesText(citations: ReadonlyArray<{ similarity: number }>): string {
+  return [...new Set(citations.map((c) => c.similarity).filter(Number.isFinite).sort((a, b) => b - a).map((s) => `${Math.round(s * 100)}%`))].join(', ');
 }
 
 // Per-step note (live narration). Null when ingestion did not report how many

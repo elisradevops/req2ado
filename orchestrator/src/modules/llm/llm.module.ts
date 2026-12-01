@@ -42,6 +42,7 @@ import { AuthModule } from '../auth/auth.module';
           LLM_PROMPT_CACHE: config.get<string>('LLM_PROMPT_CACHE') === 'true',
           LLM_SEND_REASONING_EFFORT: config.get<string>('LLM_SEND_REASONING_EFFORT') === 'true',
           LLM_MODEL_HIDE_PATTERNS: config.get<string>('LLM_MODEL_HIDE_PATTERNS'),
+          LLM_MODEL_PRESET_ALLOW: config.get<string>('LLM_MODEL_PRESET_ALLOW'),
           LLM_VISION_TEMPERATURE: config.get<number | undefined>('LLM_VISION_TEMPERATURE'),
           LLM_TRUSTED_LOCAL: config.get<boolean>('LLM_TRUSTED_LOCAL')!,
           EMBED_TRANSPORT: config.get<'ollama' | 'openai'>('EMBED_TRANSPORT')!,

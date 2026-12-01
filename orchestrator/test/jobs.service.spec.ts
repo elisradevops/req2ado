@@ -143,7 +143,8 @@ describe('JobsService.confirm', () => {
     expect(upsertDedupEntriesBatch).toHaveBeenCalledWith(
       [
         { itemId: '100', text: 'd0', title: 'Parent', areaPath: 'Project\\Area1', typeCategory: 'Feature' },
-        { itemId: '101', text: 'd1', title: 'Child', areaPath: 'Project\\Area1', typeCategory: 'Requirement' },
+        // Its section path (the Feature above it) is kept with the entry for the duplicate judge (C4).
+        { itemId: '101', text: 'd1', title: 'Child', areaPath: 'Project\\Area1', typeCategory: 'Requirement', parentPath: ['Parent'] },
       ],
       'user-1',
     );
@@ -8498,5 +8499,26 @@ describe('JobsService conflict acknowledgement audit', () => {
     const next = await service.setWarningsAcknowledged('job-1', { kind: 'near_duplicate_conflict', raws: ['c1'], acknowledged: true });
     expect(next[0]).toMatchObject({ acknowledged: true });
     expect(auditCreate).toHaveBeenCalledWith({ data: { jobId: 'job-1', message: 'Acknowledged 1 conflict: both items of each are kept as they are.' } });
+  });
+});
+
+describe('JobsService approval of a changed identity match', () => {
+  const build = (entries: Record<string, unknown>[]) => {
+    const prisma = {
+      createdItemMapping: { findUnique: jest.fn().mockResolvedValue(null) },
+      job: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 0, dryRunDiff: entries }) },
+      dedupDecisionLog: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    };
+    return new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused');
+  };
+  const reuse = (extra: Record<string, unknown>) => ({ localId: 'a', parentLocalId: null, type: 'Requirement', title: 'T', description: 'd', action: 'reuse', existingAdoId: 41, similarity: null, sourceHash: 'h', customerId: null, ...extra });
+
+  it('approves keeping the existing item for a reuse whose text changed', async () => {
+    const { dryRunDiff } = await build([reuse({ changedSinceWritten: true, statement: 'd' })]).setDuplicateSkipApproval('job-1', ['a'], true);
+    expect(dryRunDiff[0]).toMatchObject({ action: 'reuse', skipApproved: true });
+  });
+
+  it('refuses an unchanged reuse: there is nothing to approve', async () => {
+    await expect(build([reuse({})]).setDuplicateSkipApproval('job-1', ['a'], true)).rejects.toThrow(BadRequestException);
   });
 });

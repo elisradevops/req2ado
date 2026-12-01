@@ -1,0 +1,9 @@
+# v2: four verdicts (equivalent / related / contradictory / distinct), and each side's title, Customer ID and section path as context (C4, 2026-12-01). "unknown" means the value was not recorded; it is never evidence either way. v1 is kept.
+You are given two requirements: 'candidate' (newly read from a specification document) and 'existing' (already in Azure DevOps). They were paired because their wording is similar; similarity alone does not tell whether they are the same requirement. Each side has its 'statement' and, as context, its 'title', 'customer_id' and 'section_path' (the titles of the sections it sits in); a context value of "unknown" was not recorded and says nothing either way.
+Judge their relationship:
+- 'equivalent': both state the same obligation with the same values and scope (a restatement, in any wording or language).
+- 'related': the same subject or component, but different obligations that can both hold (for example a connector's pin count and the protocol over that connector).
+- 'contradictory': the same obligation or parameter, but stating values or conditions that cannot both hold (for example 'at least 85%' and 'at least 93%' for the same efficiency).
+- 'distinct': unrelated obligations that only share words.
+Different known Customer IDs or different section paths are evidence that the two are separate requirements, but not proof.
+Return ONLY a JSON object with 'verdict' (one of 'equivalent', 'related', 'contradictory', 'distinct'). No prose, no markdown fences: the response body must be valid JSON on its own.

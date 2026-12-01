@@ -327,6 +327,27 @@ describe('runPipelineJob', () => {
     expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [] });
   });
 
+  it('carries the claimed structure reading to /level on the document, so the job builds from exactly it (Candidate C)', async () => {
+    fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+    fakeIngestionClient.level.mockResolvedValue({ nodes: [] });
+    fakeDryRunService.diff.mockResolvedValue([]);
+    const deps = {
+      ingestionClient: fakeIngestionClient as any,
+      dryRunService: fakeDryRunService as any,
+      idempotencyService: fakeIdempotencyService as any,
+      prisma: fakePrisma as any,
+      jobEventsPublisher: fakeJobEventsPublisher as any,
+      mcpClient: fakeMcpClient as any,
+      backfillService: fakeBackfillService as any,
+      adoCredentialResolver: fakeAdoCredentialResolver as any,
+      defaultLlmModel: 'gemma4:12b',
+    };
+    const reading = { session_id: 's-1', model: 'claude-opus-5-5', contract: { requirements: [] } };
+    const job = { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline' as const, fileBuffer: Buffer.from(''), filename: 'x.txt' };
+    await runPipelineJob({ ...job, structureReading: reading }, deps);
+    expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [], structure_reading: reading });
+  });
+
   describe('the pre-study runs for every job that the wizard gave no rulebook', () => {
     const baseDeps = () => ({
       ingestionClient: fakeIngestionClient as any,
@@ -1077,6 +1098,32 @@ describe('runPipelineJob', () => {
     });
   });
 
+  it('keeps the stored bytes of a canonical reading\'s figures no item contains (assets_unattached): listed for review, never pruned', async () => {
+    fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+    fakeIngestionClient.level.mockResolvedValue({
+      nodes: [{ local_id: 'n0', fidelity_hash: 'hashA', customer_id: 'CUST-1', figure_ids: ['f0'] }],
+      warnings: [{ kind: 'assets_unattached', severity: 'needs_review', node_ids: [], detail: { figure_ids: ['f7'], table_ids: [] }, raw: 'x' }],
+    });
+    fakeDryRunService.diff.mockResolvedValue([]);
+
+    await runPipelineJob(
+      { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'survey', fileBuffer: Buffer.from(''), filename: 'x.txt' },
+      {
+        ingestionClient: fakeIngestionClient as any,
+        dryRunService: fakeDryRunService as any,
+        idempotencyService: fakeIdempotencyService as any,
+        prisma: fakePrisma as any,
+        jobEventsPublisher: fakeJobEventsPublisher as any,
+        mcpClient: fakeMcpClient as any,
+        backfillService: fakeBackfillService as any,
+        adoCredentialResolver: fakeAdoCredentialResolver as any,
+        defaultLlmModel: 'gemma4:12b',
+      },
+    );
+
+    expect(fakePrisma.jobFigureFile.deleteMany).toHaveBeenCalledWith({ where: { jobId: 'job-1', figureId: { notIn: ['f0', 'f7'] } } });
+  });
+
   it('a JobFigureFile prune failure never fails the job -- best-effort cleanup only', async () => {
     fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
     fakeIngestionClient.level.mockResolvedValue({
@@ -1487,7 +1534,7 @@ describe('runPipelineJob', () => {
     // 4th arg (dedupThreshold) is undefined here since deps has no
     // settingsService -- see the dedicated Settings-threshold tests below.
     // 5th arg (userId) is undefined since this job's userId is null.
-    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', undefined, undefined, undefined, { typeCategory: undefined, scope: 'area_path' });
+    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', undefined, undefined, undefined, expect.objectContaining({ typeCategory: undefined, scope: 'area_path' }));
   });
 
   it('holds a generated acceptance-criteria section apart from the description (P9d): the diff sees the clean text, the entry carries the proposal unaccepted', async () => {
@@ -1553,7 +1600,7 @@ describe('runPipelineJob', () => {
 
     const dedupCheckArg = fakeDryRunService.diff.mock.calls[0][2];
     await dedupCheckArg('Desc 0', 'Title 0', 'Project\\Area1');
-    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', undefined, 'user-1', undefined, { typeCategory: undefined, scope: 'area_path' });
+    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', undefined, 'user-1', undefined, expect.objectContaining({ typeCategory: undefined, scope: 'area_path' }));
   });
 
   it('fetches the live dedup threshold from settingsService once per job and forwards it to checkDuplicate', async () => {
@@ -1584,7 +1631,7 @@ describe('runPipelineJob', () => {
     expect(fakeSettingsService.get).toHaveBeenCalledTimes(1);
     const dedupCheckArg = fakeDryRunService.diff.mock.calls[0][2];
     await dedupCheckArg('Desc 0', 'Title 0', 'Project\\Area1');
-    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', 0.75, undefined, undefined, { typeCategory: undefined, scope: 'area_path' });
+    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', 0.75, undefined, undefined, expect.objectContaining({ typeCategory: undefined, scope: 'area_path' }));
   });
 
   it('fails open (no dedup threshold override, no job failure) when settingsService.get() rejects', async () => {
@@ -1614,7 +1661,7 @@ describe('runPipelineJob', () => {
 
     const dedupCheckArg = fakeDryRunService.diff.mock.calls[0][2];
     await dedupCheckArg('Desc 0', 'Title 0', 'Project\\Area1');
-    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', undefined, undefined, undefined, { typeCategory: undefined, scope: 'area_path' });
+    expect(fakeIngestionClient.checkDuplicate).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', undefined, undefined, undefined, expect.objectContaining({ typeCategory: undefined, scope: 'area_path' }));
   });
 
   it('always supplies the dedupCheck callback -- deciding whether a work item already exists is a required step, not opt-in (WID 300567: the followUp flag itself was removed as dead)', async () => {
@@ -2335,6 +2382,41 @@ describe('runPipelineJob', () => {
       fakeIngestionClient.ingest.mockResolvedValue({ blocks: [{ id: 'b0' }], figures: [] });
       fakeIngestionClient.level.mockResolvedValue({ nodes: [{ local_id: 'n0', source_ref: {}, fidelity_hash: 'h', customer_id: null }], warnings: [] });
       fakeDryRunService.diff.mockResolvedValue([{ localId: 'n0', action: 'create', existingAdoId: null }]);
+    });
+
+    it('a job built from a claimed structure reading never reads or stores the result cache (Candidate C)', async () => {
+      const cache = new JobResultCache(cacheStore(), 'code-1');
+      const reading = { structureReading: { session_id: 's', model: 'claude-opus-4-8', contract: { requirements: [] } } };
+      await runPipelineJob(survey('job-1'), deps(cache)); // a legacy result of the same file is stored
+      fakeIngestionClient.level.mockClear();
+      await runPipelineJob({ ...survey('job-2'), ...reading }, deps(cache));
+      await runPipelineJob({ ...survey('job-3'), ...reading }, deps(cache));
+      expect(fakeIngestionClient.level).toHaveBeenCalledTimes(2); // neither the legacy result nor its own is served
+    });
+
+    it('a canonical job over a file imported before holds its uncoded unmatched items as identity_unreconciled; a legacy job never does', async () => {
+      const reading = { structureReading: { session_id: 's', model: 'claude-opus-4-8', contract: { requirements: [] } } };
+      const diff = [
+        { localId: 'old', action: 'reuse', existingAdoId: 9, customerId: null, statement: 'Written before.' },
+        { localId: 'new', action: 'create', existingAdoId: null, customerId: null, statement: 'Not matched.' },
+      ];
+      fakeDryRunService.diff.mockResolvedValue(diff);
+      // A canonical tree: its requirements carry their statement.
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [{ local_id: 'new', source_ref: {}, fidelity_hash: 'h', customer_id: null, statement: 'Not matched.' }], warnings: [] });
+      fakeMcpClient.getWorkItemsBatch.mockResolvedValue([{ id: 9, fields: {} }]); // the reused item still exists
+      const savedWarnings = () => fakePrisma.job.update.mock.calls.map(([arg]: any[]) => arg?.data?.warnings).filter(Boolean).flat();
+
+      const canonicalDeps = deps(new JobResultCache(cacheStore(), 'code-1'));
+      canonicalDeps.mcpClient = { ...fakeMcpClient, discoverWorkItemTypeCategories: jest.fn().mockResolvedValue([]) } as any;
+      await runPipelineJob({ ...survey('job-c'), ...reading }, canonicalDeps);
+      expect(savedWarnings()).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'identity_unreconciled', nodeIds: ['new'] })]));
+
+      fakePrisma.job.update.mockClear();
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [{ local_id: 'new', source_ref: {}, fidelity_hash: 'h', customer_id: null }], warnings: [] });
+      fakeDryRunService.diff.mockResolvedValue(diff.map((e) => ({ ...e, statement: undefined })));
+      await runPipelineJob(survey('job-l'), deps(new JobResultCache(cacheStore(), 'code-1')));
+      expect(savedWarnings().some((w: any) => w.kind === 'identity_unreconciled')).toBe(false);
+      fakeMcpClient.getWorkItemsBatch.mockResolvedValue([]);
     });
 
     it('a second identical job reuses the stored document and tree and calls neither ingest nor level', async () => {
@@ -4048,10 +4130,10 @@ describe('runPipelineJob progress service wiring (job transparency B4)', () => {
     const progressService = { track: jest.fn().mockResolvedValue(stop), record: jest.fn(), finish: jest.fn() };
 
     await runPipelineJob(job, { ...baseDeps(), progressService: progressService as any });
-    expect(ingestion.checkDuplicate).toHaveBeenLastCalledWith('Desc', 'Title', 'Project\\Area1', undefined, undefined, 'job-1', { typeCategory: undefined, scope: 'area_path' });
+    expect(ingestion.checkDuplicate).toHaveBeenLastCalledWith('Desc', 'Title', 'Project\\Area1', undefined, undefined, 'job-1', expect.objectContaining({ typeCategory: undefined, scope: 'area_path' }));
 
     await runPipelineJob(job, baseDeps());
-    expect(ingestion.checkDuplicate).toHaveBeenLastCalledWith('Desc', 'Title', 'Project\\Area1', undefined, undefined, undefined, { typeCategory: undefined, scope: 'area_path' });
+    expect(ingestion.checkDuplicate).toHaveBeenLastCalledWith('Desc', 'Title', 'Project\\Area1', undefined, undefined, undefined, expect.objectContaining({ typeCategory: undefined, scope: 'area_path' }));
   });
 
   it('stops tracking even when the leveling call fails', async () => {
@@ -4115,7 +4197,7 @@ describe('runPipelineJob: what the duplicate check compares against', () => {
 
     await dryRun.diff.mock.calls[0][2]('text', 'title', 'Project\\Area1', 'Feature');
 
-    expect(ingestion.checkDuplicate).toHaveBeenCalledWith('text', 'title', 'Project\\Area1', undefined, 'user-1', undefined, { typeCategory: 'Feature', scope: 'area_path' });
+    expect(ingestion.checkDuplicate).toHaveBeenCalledWith('text', 'title', 'Project\\Area1', undefined, 'user-1', undefined, expect.objectContaining({ typeCategory: 'Feature', scope: 'area_path' }));
   });
 
   it('searches the whole project when the job was submitted that way', async () => {
@@ -4124,7 +4206,7 @@ describe('runPipelineJob: what the duplicate check compares against', () => {
 
     await dryRun.diff.mock.calls[0][2]('text', 'title', 'Project\\Area1', 'Requirement');
 
-    expect(ingestion.checkDuplicate).toHaveBeenCalledWith('text', 'title', 'Project\\Area1', undefined, 'user-1', undefined, { typeCategory: 'Requirement', scope: 'project' });
+    expect(ingestion.checkDuplicate).toHaveBeenCalledWith('text', 'title', 'Project\\Area1', undefined, 'user-1', undefined, expect.objectContaining({ typeCategory: 'Requirement', scope: 'project' }));
   });
 
   it('says on the job that the duplicate check could not run, instead of quietly creating everything', async () => {

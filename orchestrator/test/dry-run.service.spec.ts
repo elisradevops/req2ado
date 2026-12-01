@@ -1,5 +1,9 @@
+import { openFixItems } from '../src/modules/pipeline/write-gate';
 import {
   DryRunService,
+  holdUnreconciledIdentities,
+  parentPathsOf,
+  reconcileByCustomerId,
   resolveCrossJobTraceLinks,
   verifyExistingAdoIdsStillExist,
   changedSinceWrittenWarning,
@@ -381,7 +385,7 @@ describe('DryRunService', () => {
       },
     ]);
     // The item's own id goes along (the decision log keys on it), after what was compared.
-    expect(dedupCheck).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', 'Requirement', 'n0');
+    expect(dedupCheck).toHaveBeenCalledWith('Desc 0', 'Title 0', 'Project\\Area1', 'Requirement', 'n0', { customerId: null });
   });
 
   it('falls through to "create" (not a NaN existingAdoId) when dedupCheck returns a non-numeric matchedItemId', async () => {
@@ -464,7 +468,7 @@ describe('DryRunService', () => {
     // from the SAME markup, standing in for what a real ADO-side
     // equivalent item's stripped description looks like -- both sides of
     // the comparison must land on this identical plain-text string.
-    expect(dedupCheck).toHaveBeenCalledWith('Intro. Slot Qty A 2', 'Title 0', 'Project\\Area1', 'Requirement', 'n0');
+    expect(dedupCheck).toHaveBeenCalledWith('Intro. Slot Qty A 2', 'Title 0', 'Project\\Area1', 'Requirement', 'n0', { customerId: null });
   });
 
   it('marks a node as "create" when no exact-hash match exists and dedupCheck finds no duplicate', async () => {
@@ -1504,5 +1508,141 @@ describe('DryRunService: the matched text of a proposed skip', () => {
     const [entry] = await service.diff([node] as any, idempotency, dedupCheck);
     expect(entry).toMatchObject({ action: 'dedup_skip', existingAdoId: 55, matchedText: 'The unit shall log every fault.' });
     expect(entry.skipApproved).toBeUndefined();
+  });
+});
+
+describe('DryRunService: the canonical context the duplicate check gets (C4)', () => {
+  it('passes the canonical statement, Customer ID and section path, and keeps the canonical fields on the entry', async () => {
+    const service = new DryRunService();
+    const idempotency = { lookupMany: jest.fn().mockResolvedValue(new Map()) } as any;
+    const base = { sourceHash: 'h', customerId: null, areaPath: 'P\\A', groundingScore: null, qualityScore: null, qualityIssues: [], sourceRef: null, tags: [] };
+    const nodes = [
+      { ...base, localId: 'e', parentLocalId: null, type: 'Epic', title: 'Power', description: 'Power', sourceHash: 'he' },
+      { ...base, localId: 'f', parentLocalId: 'e', type: 'Feature', title: 'Supply', description: 'Supply', sourceHash: 'hf' },
+      {
+        ...base, localId: 'r', parentLocalId: 'f', type: 'Requirement', title: 'PSU-001', description: '<p>The PSU shall deliver 28 V DC.</p>',
+        customerId: 'PSU-001', statement: 'The PSU shall deliver 28 V DC.', statementNotes: [], traceRefs: ['Satisfies: SYS-12'],
+      },
+    ];
+    const dedupCheck = jest.fn().mockResolvedValue({ isDuplicate: false, matchedItemId: null, similarity: null });
+    const entries = await service.diff(nodes as any, idempotency, dedupCheck);
+    expect(dedupCheck).toHaveBeenCalledWith('The PSU shall deliver 28 V DC.', 'PSU-001', 'P\\A', 'Requirement', 'r', {
+      statement: 'The PSU shall deliver 28 V DC.',
+      customerId: 'PSU-001',
+      parentPath: ['Power', 'Supply'],
+    });
+    expect(entries[2]).toMatchObject({ statement: 'The PSU shall deliver 28 V DC.', traceRefs: ['Satisfies: SYS-12'] });
+    expect(entries[0]).not.toHaveProperty('statement'); // the legacy path's entries are unchanged
+  });
+
+  it('builds each section path from the Epic and Feature titles above the item, outermost first', () => {
+    const paths = parentPathsOf([
+      { localId: 'e', parentLocalId: null, type: 'Epic', title: 'Power' },
+      { localId: 'f', parentLocalId: 'e', type: 'Feature', title: 'Supply' },
+      { localId: 'r', parentLocalId: 'f', type: 'Requirement', title: 'R' },
+      { localId: 'c', parentLocalId: 'r', type: 'Requirement', title: 'Child' },
+    ]);
+    expect(paths.get('c')).toEqual(['Power', 'Supply']);
+    expect(paths.get('e')).toEqual([]);
+  });
+});
+
+describe('reconcileByCustomerId: re-upload safety for a canonical reading (Candidate C)', () => {
+  const canonical = (overrides: Record<string, unknown> = {}) => ({
+    localId: 'r1', parentLocalId: 'f1', type: 'Requirement', title: 'PSU-001', description: 'The PSU shall deliver 28 V DC.', action: 'create',
+    existingAdoId: null, similarity: null, sourceHash: 'h-new', customerId: 'PSU-001', statement: 'The PSU shall deliver 28 V DC.', ...overrides,
+  }) as any;
+
+  it.each([
+    ['its section path changed', { sourceHash: 'h-path-changed' }],
+    ['its boundary changed (a note now belongs to it)', { description: 'The PSU shall deliver 28 V DC. Note: at the connector.', statement: 'The PSU shall deliver 28 V DC. Note: at the connector.' }],
+    ['it was split from a larger item', { localId: 'r1b', sourceHash: 'h-split' }],
+    ['its parent changed', { parentLocalId: 'f-other' }],
+  ])('holds an unmatched item whose Customer ID is already in Azure DevOps when %s', async (_label, overrides) => {
+    const [entry] = await reconcileByCustomerId([canonical(overrides)], async () => [4711]);
+    expect(entry).toMatchObject({ action: 'dedup_skip', existingAdoId: 4711, matchedBy: 'customer_id', matchedCandidates: 1 });
+    // The write gate holds it until the reviewer approves the skip or creates the item as new.
+    expect(openFixItems([], [entry]).blockers).toEqual([{ kind: 'duplicate_skip_unapproved', remaining: 1 }]);
+  });
+
+  it('holds the item when the lookup cannot run: never a silent create', async () => {
+    const [entry] = await reconcileByCustomerId([canonical()], async () => {
+      throw new Error('no Customer ID field');
+    });
+    expect(entry).toMatchObject({ action: 'create', matchedBy: 'lookup_failed' });
+  });
+
+  it('creates an item whose Customer ID is not in Azure DevOps, and never touches the legacy path or matched items', async () => {
+    const query = jest.fn().mockResolvedValue([]);
+    const legacy = canonical({ statement: undefined });
+    const reused = canonical({ action: 'reuse', existingAdoId: 9 });
+    const result = await reconcileByCustomerId([canonical(), legacy, reused], query);
+    expect(result.map((e) => e.action)).toEqual(['create', 'create', 'reuse']);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports every item that carries the Customer ID', async () => {
+    const [entry] = await reconcileByCustomerId([canonical()], async () => [10, 11]);
+    expect(entry.matchedCandidates).toBe(2);
+  });
+});
+
+describe('Uncoded identity for a canonical reading over a document imported before (no Customer ID)', () => {
+  const service = new DryRunService();
+  const base = { sourceHash: 'h', customerId: null, areaPath: 'P\\A', groundingScore: null, qualityScore: null, qualityIssues: [], sourceRef: null, tags: [] };
+  const requirement = (localId: string, statement: string) => ({
+    ...base, localId, parentLocalId: null, type: 'Requirement', title: statement.slice(0, 20), description: `<p>${statement}</p>`, statement,
+    sourceHash: `h-${localId}`,
+  });
+
+  it.each([
+    ['same', 'the same text, read by another engine or model'],
+    ['contained', 'a merge: the written item holds this text with others'],
+    ['contains', 'a split: the written item is part of this text'],
+  ])('holds an item whose exact text is already written (%s: %s) as a proposed skip that needs approval', async (relation) => {
+    const idempotency = { lookupMany: jest.fn().mockResolvedValue(new Map()) } as any;
+    const dedupCheck = jest.fn().mockResolvedValue({ isDuplicate: false, matchedItemId: '77', similarity: 0.62, contentMatchItemId: '41', contentRelation: relation });
+    const [entry] = await service.diff([requirement('r', 'The PSU shall be fused at 5 A on the input.')] as any, idempotency, dedupCheck);
+    expect(entry).toMatchObject({ action: 'dedup_skip', existingAdoId: 41, matchedBy: 'content', contentRelation: relation });
+    expect(openFixItems([], [entry]).blockers).toEqual([{ kind: 'duplicate_skip_unapproved', remaining: 1 }]);
+  });
+
+  it('never uses a content match on the legacy path (no statement)', async () => {
+    const idempotency = { lookupMany: jest.fn().mockResolvedValue(new Map()) } as any;
+    const dedupCheck = jest.fn().mockResolvedValue({ isDuplicate: false, matchedItemId: '41', similarity: 0.6, contentMatchItemId: '41', contentRelation: 'same' });
+    const legacy = { ...requirement('r', 'The PSU shall be fused at 5 A on the input.'), statement: undefined };
+    const [entry] = await service.diff([legacy] as any, idempotency, dedupCheck);
+    expect(entry.action).toBe('create');
+  });
+
+  it.each([
+    ['a reused item (exact identity)', { action: 'reuse', existingAdoId: 9 }],
+    ['an item matched by its Customer ID', { action: 'dedup_skip', existingAdoId: 9, matchedBy: 'customer_id', customerId: 'PSU-1' }],
+    ['an item matched by its exact text', { action: 'dedup_skip', existingAdoId: 9, matchedBy: 'content' }],
+  ])('once %s shows the file was imported before, holds every uncoded item still to be created', (_label, prior) => {
+    const diff = [
+      _entry({ localId: 'old', ...(prior as Partial<DryRunDiffEntry>) }),
+      _entry({ localId: 'new', action: 'create', customerId: null }),
+      _entry({ localId: 'coded', action: 'create', customerId: 'PSU-9' }), // looked up by its Customer ID already: genuinely new
+    ];
+    const held = holdUnreconciledIdentities(diff);
+    expect(held.find((e) => e.localId === 'new')).toMatchObject({ action: 'create', matchedBy: 'unreconciled', needsIdentityDecision: true });
+    expect(held.find((e) => e.localId === 'coded')?.matchedBy).toBeUndefined();
+    expect(held.find((e) => e.localId === 'old')).toEqual(diff[0]); // never moved, changed or deleted
+    // Fix before writing until the reviewer marks it reviewed or leaves it out.
+    const warning = { kind: 'identity_unreconciled', severity: 'needs_review', nodeIds: ['new'] };
+    const identityBlockers = (entries: DryRunDiffEntry[]) => openFixItems([warning], entries).blockers.filter((b) => b.kind === 'identity_unreconciled');
+    expect(identityBlockers(held)).toEqual([{ kind: 'identity_unreconciled', remaining: 1 }]);
+    expect(identityBlockers(held.map((e) => (e.localId === 'new' ? { ...e, reviewed: true } : e)))).toEqual([]);
+  });
+
+  it('creates every item of a first import: nothing matched, nothing held', () => {
+    const diff = [_entry({ localId: 'a', action: 'create' }), _entry({ localId: 'b', action: 'create' })];
+    expect(holdUnreconciledIdentities(diff)).toBe(diff);
+  });
+
+  it('a repeated upload of the same reading reuses every item by identity and holds nothing', () => {
+    const diff = [_entry({ localId: 'a', action: 'reuse', existingAdoId: 1 }), _entry({ localId: 'b', action: 'reuse', existingAdoId: 2 })];
+    expect(holdUnreconciledIdentities(diff).every((e) => e.matchedBy === undefined)).toBe(true);
   });
 });

@@ -16,6 +16,19 @@ export function parseModelHidePatterns(raw: string | undefined): RegExp[] {
     });
 }
 
+// Gateway presets the deployment has approved by exact id (LLM_MODEL_PRESET_ALLOW, comma-separated, case-insensitive): listed like a base
+// model. Exact ids only, never patterns, so no setting can let every preset in. It does not override the hide list, the model-health
+// verdicts (an approved preset that ignores the request contract is still hidden as incompatible) or the user's own access.
+export function parsePresetAllowList(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((id) => id.trim().toLowerCase())
+      .filter((id) => id.length > 0),
+  );
+}
+
 export function isModelHidden(model: string, patterns: readonly RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(model));
 }

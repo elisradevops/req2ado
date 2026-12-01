@@ -187,6 +187,10 @@ export interface ComparePayload {
 export interface CompareSide {
   ref: string;
   text: string;
+  /**
+   * The item's title. null: not recorded (an existing work item's title is not kept with a duplicate match). Absent: not sent.
+   */
+  title?: string | null;
 }
 /**
  * Sent every 15 seconds on an open event stream while live progress is on. SSE event name: heartbeat. Its arrival proves the server and the event bus are reachable; idleSeconds says how long nothing has been published for the job, so a screen can tell 'still working on a long model call' from 'lost contact'. Never stored.

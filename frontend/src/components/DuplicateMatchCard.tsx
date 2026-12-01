@@ -25,6 +25,8 @@ interface EntryLike {
   similarity: number | null;
   // A reuse whose text differs from the item it matched (W1): offered the same way, because it may be a different requirement.
   changedSinceWritten?: boolean;
+  // A canonical reading's item carries its statement: only then does a changed identity match need approval.
+  statement?: string | null;
   duplicateOf?: { existingAdoId: number; similarity: number | null; source?: 'changed_since_written' };
   duplicateOverride?: DuplicateOverrideOptions;
   // A proposed skip is only a proposal until the reviewer approves it (the write is blocked until then).
@@ -33,6 +35,10 @@ interface EntryLike {
   title?: string;
   description?: string;
   matchedText?: string | null;
+  // A canonical reading's item held because an item with its Customer ID already exists (re-upload safety), with how many carry it.
+  matchedBy?: 'customer_id' | 'lookup_failed' | 'content' | 'unreconciled';
+  contentRelation?: 'same' | 'contained' | 'contains';
+  matchedCandidates?: number;
 }
 
 interface Props {
@@ -82,7 +88,10 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
   const matchId = overridden ? entry.duplicateOf!.existingAdoId : entry.existingAdoId!;
   // A similarity skip (not an identity reuse that changed): it needs the reviewer's approval before it holds.
   const proposedSkip = !overridden && !changed && entry.action === 'dedup_skip';
-  const approvedSkip = proposedSkip && entry.skipApproved === true;
+  // A similarity skip, and a canonical reading's changed identity match, leave the item uncreated only once approved. A changed match on
+  // the legacy path is a Check notice only (W1): it stays as it was.
+  const needsApproval = proposedSkip || (changed && !!entry.statement);
+  const approvedSkip = needsApproval && entry.skipApproved === true;
   const alike = percent(overridden ? entry.duplicateOf!.similarity : entry.similarity);
 
   async function confirm(): Promise<void> {
@@ -141,12 +150,32 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
         {overridden
           ? ' The existing item is not changed.'
           : changed
-            ? ' What it says here differs from what was written there. It will not be created, and the existing item is not changed. If this is a different requirement, create it as a new item.'
+            ? !needsApproval
+              ? ' What it says here differs from what was written there. It will not be created, and the existing item is not changed. If this is a different requirement, create it as a new item.'
+              : approvedSkip
+              ? ' What it says here differs from what was written there. You approved keeping the existing item: it will not be created, and the existing item is not changed.'
+              : ' What it says here differs from what was written there. If you approve keeping the existing item, it will not be created and the existing item is not changed; if this is a different requirement, create it as a new item. Until you decide, Write is blocked.'
             : approvedSkip
               ? ' You approved the skip: it will not be created, and the existing item is not changed.'
               : ' If you approve the skip, it will not be created, and the existing item is not changed. Until you decide, Write is blocked.'}
       </p>
       {alike && <p className="text-xs text-ink-3">Similarity in meaning compares the title and text together; it is not the share of identical words.</p>}
+      {entry.matchedBy === 'customer_id' && (
+        <p className="text-xs text-ink-2" data-testid="matched-by-customer-id">
+          Matched by its Customer ID: {entry.matchedCandidates && entry.matchedCandidates > 1 ? `${entry.matchedCandidates} items in Azure DevOps carry it.` : 'an item in Azure DevOps carries it.'}{' '}
+          The document was read differently from when that item was written, so its identity could not be matched another way.
+        </p>
+      )}
+      {entry.matchedBy === 'content' && (
+        <p className="text-xs text-ink-2" data-testid="matched-by-content">
+          {entry.contentRelation === 'contained'
+            ? 'Matched by its exact text: the existing item contains this text together with other text, so it may have been written as part of a larger item.'
+            : entry.contentRelation === 'contains'
+              ? 'Matched by its exact text: the existing item is part of this text, so this item may combine it with others.'
+              : 'Matched by its exact text: the existing item says exactly this.'}{' '}
+          The document was read differently from when that item was written, so its identity could not be matched another way.
+        </p>
+      )}
 
       {proposedSkip && entry.matchedText != null && (
         <ComparePair
@@ -172,7 +201,7 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
       {error && !open && <Alert severity="error">{error}</Alert>}
       {canDecide && (
         <div className="flex flex-wrap gap-2">
-          {proposedSkip && onApproveSkip && (
+          {needsApproval && onApproveSkip && (
             <Button size="sm" variant={approvedSkip ? 'ghost' : 'primary'} onClick={() => void setApproval(!approvedSkip)} disabled={working}>
               {working && <Spinner />}
               {approvedSkip ? 'Take back approval' : 'Approve skip'}

@@ -407,6 +407,31 @@ export interface SubmitJobParams {
   documentOverview?: DocumentOverview | null;
   // The stored rulebook the wizard showed (RulebookView.id): the job is built from exactly it. Unset: the file is not studied for this job.
   rulebookId?: string;
+  // Candidate C: the structure reading the preview made (previewStructure). The job takes exactly that reading.
+  readingSessionId?: string;
+}
+
+// Candidate C (inactive unless the server enables it): the structure preview. The server reads the file's structure once with the chosen model
+// and keeps the reading for this user for a short time, for the job to take at submit. A 409 with code 'structure_engine_disabled' means the
+// legacy flow applies.
+export interface StructurePreview {
+  readingSessionId: string;
+  expiresAt: number;
+  model: string;
+  contract: { sections: unknown[]; requirements: unknown[]; findings: unknown[] };
+}
+
+export async function previewStructure(file: File, model: string | undefined, signal?: AbortSignal): Promise<StructurePreview> {
+  const form = new FormData();
+  form.append('file', file);
+  if (model) form.append('model', model);
+  const response = await httpClient.post('/jobs/preview/structure', form, { signal });
+  return response.data;
+}
+
+// The reviewer left the wizard or changed the file or model: the temporary reading is deleted now instead of expiring.
+export async function cancelStructure(readingSessionId: string): Promise<void> {
+  await httpClient.post('/jobs/preview/structure/cancel', { readingSessionId });
 }
 
 export async function submitJob(params: SubmitJobParams): Promise<{ jobId: string }> {
@@ -421,6 +446,7 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.model) form.append('model', params.model);
   if (params.documentOverview) form.append('documentOverview', JSON.stringify(params.documentOverview));
   if (params.rulebookId) form.append('rulebookId', params.rulebookId);
+  if (params.readingSessionId) form.append('readingSessionId', params.readingSessionId);
   const response = await httpClient.post('/jobs', form);
   return response.data;
 }

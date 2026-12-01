@@ -1553,3 +1553,38 @@ describe('NodeDetailPanel: an Epic with empty file tags and marks', () => {
     expect(zeros).toHaveLength(0);
   });
 });
+
+describe('NodeDetailPanel: the original statement and the proposed rewrite are scored apart (C10)', () => {
+  const entry: DryRunDiffEntry = {
+    localId: 'r1', parentLocalId: null, type: 'Requirement', title: 'PSU-001', description: '<p>The power supply unit shall provide 28 V DC.</p>',
+    action: 'create', customerId: 'PSU-001', qualityScore: 67, qualityCategoryScores: { clarity: 50 },
+    statement: 'The PSU shall deliver 28 V DC.', proposedQualityScore: 100,
+  };
+
+  it('shows the original statement scored by the gauge, and the rewrite with its own score, never in its place', () => {
+    renderPanel(<NodeDetailPanel entry={entry} jobStatus="diff_ready" />);
+    expect(screen.getByText('67')).toBeInTheDocument(); // the gauge: the original's score
+    const note = screen.getByTestId('proposal-score');
+    expect(note).toHaveTextContent('Original statement (scored above): The PSU shall deliver 28 V DC.');
+    expect(note).toHaveTextContent('Proposed rewrite scores 100 / 100');
+  });
+
+  it('shows nothing extra on the legacy path', () => {
+    renderPanel(<NodeDetailPanel entry={{ ...entry, statement: undefined, proposedQualityScore: undefined }} jobStatus="diff_ready" />);
+    expect(screen.queryByTestId('proposal-score')).toBeNull();
+  });
+});
+
+describe('NodeDetailPanel: a node the Azure DevOps projection generated', () => {
+  const feature: DryRunDiffEntry = { localId: 'synth_feature_c_s0', parentLocalId: 'c_s0', type: 'Feature', title: 'Power', description: '', action: 'create', customerId: null, mappingArtifact: true };
+
+  it('says it is generated for the hierarchy, never a section of the document', () => {
+    renderPanel(<NodeDetailPanel entry={feature} jobStatus="diff_ready" />);
+    expect(screen.getByTestId('mapping-artifact')).toHaveTextContent('Generated for the Azure DevOps hierarchy: not a section of the document.');
+  });
+
+  it('says where a moved requirement sits in the document', () => {
+    renderPanel(<NodeDetailPanel entry={{ ...feature, type: 'Requirement', mappingArtifact: undefined, canonicalParentLocalId: 'c_s0' }} jobStatus="diff_ready" />);
+    expect(screen.getByTestId('mapping-artifact')).toHaveTextContent('in the document it sits directly under its section');
+  });
+});

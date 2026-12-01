@@ -525,6 +525,49 @@ D9 = [
 ]
 
 
+# --- D10: the same shape inside a long, dense run (validation finding F-C3, 2026-12-01 re-validation) -------------------------------
+# D9 did not reproduce the TV-twin miss. What D9 lacks and the twin has: the uncoded obligation sits in the middle of a later 12k
+# window, inside a long uniform run of coded requirements, each followed by its trace line, some trace lines split over two paragraphs
+# ("Satisfies:" alone, then the codes). Two such obligations here. Generated text, no real content; measured, never patched by a rule.
+D10_TITLE = "Display Unit Requirements"
+_D10_SECTIONS = ["Picture", "Sound", "Menu", "Remote control", "Power", "Inputs", "Network", "Service"]
+_D10_ACTIONS = [
+    "shall report its state within {n} ms of a change",
+    "shall keep its setting after {n} power cycles",
+    "shall accept a command at least every {n} ms",
+    "shall show a warning when the value stays above {n} for 5 s",
+    "shall recover within {n} s after a supply interruption",
+    "shall log every change with a time stamp to {n} ms",
+]
+
+
+def _d10() -> tuple[list, str]:
+    tree: list = []
+    lines = [f"# {D10_TITLE}", ""]
+    count = 0
+    for s, section in enumerate(_D10_SECTIONS, start=1):
+        prefix = section.split()[0][:3].upper()
+        reqs: list = []
+        lines += [f"## {s} {section}", ""]
+        for r in range(1, 18):
+            count += 1
+            code = f"{prefix}-{r}"
+            text = f"The {section.lower()} function {_D10_ACTIONS[(s + r) % len(_D10_ACTIONS)].format(n=10 * r + s)}."
+            reqs.append(("R", code, text, []))
+            lines += [f"{code} {text}", ""]
+            trace = f"SYS-{s}.{r} MRD-{100 * s + r}"
+            lines += (["Satisfies:", "", trace, ""] if r % 4 == 0 else [f"Satisfies: {trace}", ""])
+            if (s, r) in {(5, 7), (6, 12)}:  # after a one-line trace, and after a trace split over two paragraphs
+                uncoded = f"The {section.lower()} indicator shall keep a contrast ratio of at least {3 + s / 2} to 1 against its background."
+                reqs.append(("R", None, uncoded, []))
+                lines += [uncoded, ""]
+        tree.append(("S", section, [], reqs))
+    return tree, "\n".join(lines)
+
+
+D10, D10_MD = _d10()
+
+
 TRUTH = {
     "d1_uncoded": D1,
     "d2_hierarchy": D2,
@@ -535,6 +578,7 @@ TRUTH = {
     "d7_large_nested": D7,
     "d8_heading_coded": D8,
     "d9_uncoded_after_trace": D9,
+    "d10_uncoded_in_dense_trace": D10,
 }
 FILES = {
     "d1_uncoded": "d1_uncoded.docx",
@@ -545,6 +589,7 @@ FILES = {
     "d6_file2_shape": "d6_file2_shape.pdf",
     "d8_heading_coded": "d8_heading_coded.md",
     "d9_uncoded_after_trace": "d9_uncoded_after_trace.md",
+    "d10_uncoded_in_dense_trace": "d10_uncoded_in_dense_trace.md",
 }
 # The larger document is read only when asked for (--large): it measures multi-window reading, not accuracy on its own.
 LARGE = {"d7_large_nested": "d7_large_nested.docx"}
@@ -635,6 +680,7 @@ def render(out: Path) -> dict[str, Path]:
     paths["d5_multi"].write_text(D5_MD, encoding="utf-8")
     paths["d8_heading_coded"].write_text(D8_MD, encoding="utf-8")
     paths["d9_uncoded_after_trace"].write_text(D9_MD, encoding="utf-8")
+    paths["d10_uncoded_in_dense_trace"].write_text(D10_MD, encoding="utf-8")
 
     c = canvas.Canvas(str(paths["d6_file2_shape"]), pagesize=(595, 842))
     y = 790

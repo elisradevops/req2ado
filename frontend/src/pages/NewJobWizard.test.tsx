@@ -27,6 +27,11 @@ async function startBaselineJob(): Promise<void> {
 beforeEach(() => {
   localStorage.clear();
   useNewJobDraftStore.getState().reset();
+  // By default the server does not read structure (Candidate C off): the legacy flow, as before.
+  vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 409, data: { code: 'structure_engine_disabled' } } });
+  vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
+  // Both modes load the model list now (one model choice for the reading and the job): by default it is empty, so "Default" is used.
+  vi.spyOn(jobsApi, 'listModels').mockResolvedValue({ models: [], recommended: null, details: [] });
   vi.spyOn(kbApi, 'listIngestedDocuments').mockResolvedValue([]);
   vi.spyOn(kbApi, 'getSharePointStatus').mockResolvedValue({ status: 'valid', expiresInSeconds: 3600 });
   // By default the project's type catalog is empty, so "What it will build" keeps its built-in icons.
@@ -2106,3 +2111,99 @@ describe('NewJobWizard: reading and analyzing the document (the Study)', () => {
     expect(screen.queryByTestId('document-study-card')).not.toBeInTheDocument();
   });
 });
+
+
+describe('NewJobWizard: the structure reading (Candidate C)', () => {
+  const reading = { readingSessionId: 'session-1', expiresAt: 1_900_000_000, model: 'claude-opus-5-5', contract: { sections: [{}], requirements: [{}, {}], findings: [] } };
+
+  it('shows nothing while the server does not read structure (the legacy flow)', async () => {
+    renderWizardForStructure();
+    await waitForPreviewCall();
+    expect(screen.queryByTestId('structure-reading')).toBeNull();
+  });
+
+  it('reads the structure once for the uploaded file, with the model chosen ("Default": the server freezes the connection\'s)', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    renderWizardForStructure();
+    await waitForPreviewCall();
+    expect(jobsApi.previewStructure).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(jobsApi.previewStructure).mock.calls[0][1]).toBeUndefined();
+  });
+
+  it('deletes the reading when the wizard is left before submit', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
+    const { unmount } = renderWizardForStructure();
+    await waitForPreviewCall();
+    await waitFor(() => expect(vi.mocked(jobsApi.previewStructure).mock.results[0]?.type).toBe('return'));
+    await Promise.resolve();
+    unmount();
+    expect(cancel).toHaveBeenCalledWith('session-1');
+  });
+
+  it('submits the job with the reading it showed, and keeps the reading for the job (no cancel after submit)', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+    vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-99' });
+    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
+    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+    const { unmount } = render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    expect(await screen.findByTestId('structure-reading')).toHaveTextContent('Structure read with claude-opus-5-5: 2 requirements in 1 section.');
+    await userEvent.click(screen.getByLabelText(/team project/i));
+    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
+    await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
+    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ readingSessionId: 'session-1' })));
+    unmount();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('says the model is not available to the user when the server refuses it, instead of a generic failure', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 403, data: { code: 'model_not_offered' } } });
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    expect(await screen.findByTestId('structure-reading')).toHaveTextContent('This model is not available to you');
+  });
+});
+
+function renderWizardForStructure() {
+  vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({
+    blockCount: 4, sectionCount: 1, figureCount: 0, depth: 1, fileType: 'md', tableCount: 0, openTbdCount: 0, documentMap: [],
+  } as any);
+  const rendered = render(
+    <ToastProvider>
+      <MemoryRouter>
+        <NewJobWizard />
+      </MemoryRouter>
+    </ToastProvider>,
+  );
+  void userEvent.upload(screen.getByLabelText(/upload/i) as HTMLInputElement, new File(['# T'], 'synthetic.md'));
+  return rendered;
+}
+
+async function waitForPreviewCall() {
+  await waitFor(() => expect(jobsApi.previewStructure).toHaveBeenCalled());
+}

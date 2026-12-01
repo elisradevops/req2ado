@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { itemIssues } from './itemIssues';
+import { itemIssues, structureFindingsFor } from './itemIssues';
+import { buildKindGroups } from './warningKinds';
 import { missingValuesOf } from './proposal';
 
 describe('itemIssues', () => {
@@ -98,5 +99,30 @@ describe('structure findings in the item issues', () => {
       ['structure-requirement_holds_others', 'fix', 'Structure: Item holds other requirements.'],
       ['structure-conflict_judgment_skipped', 'review', 'Structure: Near-duplicates not checked for conflicts.'],
     ]);
+  });
+});
+
+describe('structureFindingsFor: a decided finding is shown as resolved, never as still to do (R2)', () => {
+  const groups = buildKindGroups([
+    { kind: 'missing_source_reference', severity: 'needs_review', raw: 'm', nodeIds: ['a'], detail: {}, acknowledged: true },
+    { kind: 'near_duplicate_conflict', severity: 'needs_review', raw: 'c', nodeIds: ['a', 'b'], detail: {} },
+    { kind: 'requirement_holds_others', severity: 'needs_review', raw: 'h', nodeIds: ['a'], detail: {} },
+  ]);
+
+  it('marks an accepted kind and a reviewed item resolved, but not a conflict the item was only reviewed for', () => {
+    const findings = structureFindingsFor(groups, new Set(['a']), new Set()).get('a')!;
+    expect(Object.fromEntries(findings.map((f) => [f.kind, f.resolved]))).toEqual({
+      missing_source_reference: true,
+      near_duplicate_conflict: false,
+      requirement_holds_others: true,
+    });
+    const issues = itemIssues({ type: 'Requirement', structureFindings: findings });
+    expect(issues.find((i) => i.id === 'structure-missing_source_reference')).toMatchObject({ severity: 'info', text: expect.stringMatching(/Resolved\.$/) });
+    expect(issues.find((i) => i.id === 'structure-near_duplicate_conflict')?.severity).toBe('fix');
+  });
+
+  it('resolves the conflict for both items once one of them is left out', () => {
+    const findings = structureFindingsFor(groups, new Set(), new Set(['b']));
+    expect(findings.get('a')!.find((f) => f.kind === 'near_duplicate_conflict')?.resolved).toBe(true);
   });
 });

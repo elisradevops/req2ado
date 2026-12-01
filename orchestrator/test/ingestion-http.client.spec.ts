@@ -412,7 +412,7 @@ describe('IngestionHttpClient', () => {
     const client = new IngestionHttpClient('http://ingestion.internal');
     const result = await client.checkDuplicate('a description', 'a title', 'Proj\\Area');
 
-    expect(result).toEqual({ isDuplicate: true, matchedItemId: '649', similarity: 0.92, judgeVerdict: null, matchedText: null });
+    expect(result).toEqual({ isDuplicate: true, matchedItemId: '649', similarity: 0.92, judgeVerdict: null, matchedText: null, numericComparison: null, differentCustomerIds: false, contentMatchItemId: null, contentRelation: null });
     const [url, options] = (global.fetch as jest.Mock).mock.calls[0];
     expect(url).toBe('http://ingestion.internal/dedup/check');
     expect(JSON.parse(options.body)).toEqual({ text: 'a description', title: 'a title', area_path: 'Proj\\Area' });
@@ -427,7 +427,7 @@ describe('IngestionHttpClient', () => {
 
     const result = await client.checkDuplicate('a description', 'a title', 'Proj\\Area');
 
-    expect(result).toEqual({ isDuplicate: false, matchedItemId: '649', similarity: 0.93, judgeVerdict: 'distinct', matchedText: 'The existing requirement.' });
+    expect(result).toEqual({ isDuplicate: false, matchedItemId: '649', similarity: 0.93, judgeVerdict: 'distinct', matchedText: 'The existing requirement.', numericComparison: null, differentCustomerIds: false, contentMatchItemId: null, contentRelation: null });
   });
 
   it('checkDuplicate says what kind of item it is and how wide to search, and leaves both out when not given', async () => {

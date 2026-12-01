@@ -1,6 +1,7 @@
 import { Check, X, type LucideIcon } from 'lucide-react';
 import { Chip } from '../ui/Chip';
 import { Tooltip } from '../ui/Tooltip';
+import { kbCitationsByFile } from '../utils/kbCoverage';
 
 export interface KbCitation {
   sourceFile: string;
@@ -63,7 +64,11 @@ const RELEVANCE_PRESENTATION: Record<KbCitation['relevance'], RelevancePresentat
 export function KbCitationChips({ citations }: { citations: KbCitation[] | undefined }): React.ReactElement {
   return (
     <div className="flex flex-wrap gap-1">
-      {(citations ?? []).map((citation) => {
+      {kbCitationsByFile(citations ?? []).map(({ sourceFile, citations: cited }) => {
+        // One chip per file: its retrieval (the relevance verdict) when it was retrieved, the always-included reason kept beside it.
+        const retrieved = cited.filter((c) => c.inclusion !== 'always').sort((a, b) => b.similarity - a.similarity);
+        const alsoAlways = retrieved.length > 0 && cited.some((c) => c.inclusion === 'always');
+        const citation = retrieved[0] ?? cited[0];
         const presentation = RELEVANCE_PRESENTATION[citation.relevance];
         const Icon = presentation.Icon;
         // A malformed/missing similarity value must not render a literal
@@ -74,12 +79,12 @@ export function KbCitationChips({ citations }: { citations: KbCitation[] | undef
         // gets its own label and no score -- showing its placeholder
         // similarity would read as a (meaningless) relevance percentage.
         const always = citation.inclusion === 'always';
-        const chipLabel = always ? 'Always included' : presentation.chipLabel;
+        const chipLabel = always ? 'Always included' : alsoAlways ? `${presentation.chipLabel}, always included` : presentation.chipLabel;
         const tooltip = always
           ? 'Included in full in every survey (Full Context mode); not scored against this section.'
-          : `${presentation.tooltipLabel} — closest-passage match: ${similarityPercent}`;
+          : `${presentation.tooltipLabel} — closest-passage match: ${similarityPercent}${alsoAlways ? '. Also included in full in every survey (Full Context mode).' : ''}`;
         return (
-          <Tooltip key={citation.sourceFile} content={tooltip}>
+          <Tooltip key={sourceFile} content={tooltip}>
             <Chip bg={presentation.bg} color={presentation.color} className="border" style={{ borderColor: presentation.border }}>
               {Icon && <Icon className="h-3 w-3" />}
               <bdi>

@@ -5,7 +5,7 @@ import { getEncoding, type Tiktoken } from 'js-tiktoken';
 import type { LlmChatOptions, LlmChatResult, LlmClient, LlmResponseSchema, LlmRouting, LlmStreamChunk, LlmUsage } from './llm-client.interface';
 import { usageOf, type RawUsage } from './token-usage';
 import { redactMessages, redactText, type ChatMessage } from './redactor';
-import { isModelHidden, parseModelHidePatterns } from './model-visibility';
+import { isModelHidden, parseModelHidePatterns, parsePresetAllowList } from './model-visibility';
 import { chatCompletionResponseSchema, errorMessageFromBody, modelsResponseSchema } from './openwebui-api';
 import { seedConstraints } from './model-capabilities';
 import { modelFactsFromEntry } from './openwebui-model-entry';
@@ -168,6 +168,8 @@ export interface OpenWebUiClientConfig {
   LLM_SEND_REASONING_EFFORT: boolean;
   /** Comma-separated glob patterns of model names to hide from pickers and refuse (see model-visibility.ts). */
   LLM_MODEL_HIDE_PATTERNS?: string;
+  /** Comma-separated exact ids of gateway presets the deployment approved (see model-visibility.ts parsePresetAllowList). */
+  LLM_MODEL_PRESET_ALLOW?: string;
   /** Temperature for vision() calls. When undefined (default), no temperature
    * is sent and the backend model applies its own default or constraint.
    * Set to 0 for deterministic extraction on permissive models; set to 1
@@ -541,10 +543,16 @@ export class OpenWebUiClient implements LlmClient {
     const listing = modelsResponseSchema.parse(await response.json());
     // The preset and workspace-model rule (see above) and the deployment hide list are unchanged; only counted here, so an empty
     // picker can be told apart from an empty catalog (counts only: never a token or a user).
-    const presets = listing.data.filter((entry) => entry.preset === true).length;
+    // A preset the deployment approved by exact id (LLM_MODEL_PRESET_ALLOW) is listed like a base model; the hide list still wins, and the
+    // health filter and the user's own access apply to it as to any model. A workspace model is never let in this way.
+    const allowedPresets = parsePresetAllowList(this.config.LLM_MODEL_PRESET_ALLOW);
+    const approvedPreset = (entry: (typeof listing.data)[number]): boolean => entry.preset === true && allowedPresets.has(entry.id.toLowerCase());
+    const presets = listing.data.filter((entry) => entry.preset === true && !approvedPreset(entry)).length;
+    const presetAllowed = listing.data.filter(approvedPreset).length;
     const workspace = listing.data.filter((entry) => entry.preset !== true && !!entry.info?.base_model_id).length;
-    const kept = listing.data.filter((entry) => entry.preset !== true && !entry.info?.base_model_id && !this.isModelHidden(entry.id));
-    const line = `model catalog: received=${listing.data.length} preset=${presets} workspace_model=${workspace} hidden_by_pattern=${listing.data.length - presets - workspace - kept.length} kept=${kept.length}`;
+    const candidates = listing.data.filter((entry) => approvedPreset(entry) || (entry.preset !== true && !entry.info?.base_model_id));
+    const kept = candidates.filter((entry) => !this.isModelHidden(entry.id));
+    const line = `model catalog: received=${listing.data.length} preset=${presets} workspace_model=${workspace} hidden_by_pattern=${candidates.length - kept.length} kept=${kept.length}${allowedPresets.size > 0 ? ` preset_allowed=${presetAllowed}` : ''}`;
     if (listing.data.length > 0 && kept.length === 0) modelCatalogLogger.warn(`${line}; nothing left to list`);
     else modelCatalogLogger.log(line);
     return kept.map((entry) => ({ id: entry.id, name: entry.name ?? entry.id, vision: modelFactsFromEntry(entry).vision }));

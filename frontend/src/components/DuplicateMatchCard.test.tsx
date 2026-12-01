@@ -214,3 +214,50 @@ describe('DuplicateMatchCard: a proposed skip needs the reviewer\'s approval', (
     expect(screen.getByText(/not the share of identical words/i)).toBeInTheDocument();
   });
 });
+
+describe('DuplicateMatchCard: a changed identity match needs approval too', () => {
+  const changedReuse = { action: 'reuse' as const, existingAdoId: 41, similarity: null, changedSinceWritten: true, statement: 'The unit shall do a.' };
+
+  it('on the legacy path (no statement) only offers to create it as new, as before: no approval, Write not blocked', () => {
+    renderCard({ ...changedReuse, statement: undefined }, { onApproveSkip: vi.fn() });
+    expect(screen.queryByText(/until you decide, write is blocked/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approve skip' })).toBeNull();
+  });
+
+  it('offers to approve keeping the existing item, and says Write waits until then', async () => {
+    const onApproveSkip = vi.fn().mockResolvedValue(undefined);
+    renderCard(changedReuse, { onApproveSkip });
+    expect(screen.getByText(/until you decide, write is blocked/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Approve skip' }));
+    expect(onApproveSkip).toHaveBeenCalledWith(true);
+  });
+
+  it('says the approval was given', () => {
+    renderCard({ ...changedReuse, skipApproved: true }, { onApproveSkip: vi.fn() });
+    expect(screen.getByText(/you approved keeping the existing item/i)).toBeInTheDocument();
+  });
+});
+
+describe('DuplicateMatchCard: an item held because its Customer ID is already in Azure DevOps (re-upload safety)', () => {
+  it('says it was matched by its Customer ID, and needs the same approval', async () => {
+    const onApproveSkip = vi.fn().mockResolvedValue(undefined);
+    renderCard({ ...skipped, similarity: null, matchedBy: 'customer_id', matchedCandidates: 2 }, { onApproveSkip });
+    expect(screen.getByTestId('matched-by-customer-id')).toHaveTextContent('Matched by its Customer ID: 2 items in Azure DevOps carry it.');
+    await userEvent.click(screen.getByRole('button', { name: 'Approve skip' }));
+    expect(onApproveSkip).toHaveBeenCalledWith(true);
+  });
+});
+
+describe('DuplicateMatchCard: an item held because its exact text is already in Azure DevOps (re-upload by another engine or model)', () => {
+  it.each([
+    ['same', 'the existing item says exactly this'],
+    ['contained', 'may have been written as part of a larger item'],
+    ['contains', 'this item may combine it with others'],
+  ] as const)('says how the text matched (%s), and needs the same approval', async (relation, text) => {
+    const onApproveSkip = vi.fn().mockResolvedValue(undefined);
+    renderCard({ ...skipped, matchedBy: 'content', contentRelation: relation }, { onApproveSkip });
+    expect(screen.getByTestId('matched-by-content')).toHaveTextContent(new RegExp(text, 'i'));
+    await userEvent.click(screen.getByRole('button', { name: 'Approve skip' }));
+    expect(onApproveSkip).toHaveBeenCalledWith(true);
+  });
+});

@@ -1246,20 +1246,30 @@ def _build_survey_tree(
     # is completely unaware this detection ever happened for a document
     # that doesn't use any of these conventions -- `llm_doc is doc` in that
     # case (a true no-op, not a copy).
-    det_nodes, det_warnings, llm_doc = _detect_deterministic_subtrees(
-        doc,
-        title_tag_client,
-        synthesis_client,
-        parent_summary_client,
-        model,
-        progress_callback=progress_callback,
-        figure_id_by_block_id=figure_id_by_block_id,
-        chunk_concurrency=chunk_concurrency,
-        user_id=user_id,
-        sheet_study_client=analysis_client if hasattr(analysis_client, "study_spreadsheet") else None,
-        rulebook=rulebook,
-        hierarchy_client=hierarchy_client,
-    )
+    from app.structure.integration import canonical_tree, uses_canonical_reading
+    from app.workitem.model import WorkItemMode
+
+    if uses_canonical_reading(doc):
+        # Candidate C: the claimed reading is the whole structure (the same nodes as Standard); the detectors and the residual builder do
+        # not run, and every later pass works on these nodes. finalize_canonical (below) puts back anything they may not change.
+        canonical = canonical_tree(doc, WorkItemMode.SURVEY)
+        det_nodes, det_warnings = canonical.nodes, canonical.warnings
+        llm_doc = doc.model_copy(update={"blocks": [], "tables": [], "figures": []})
+    else:
+        det_nodes, det_warnings, llm_doc = _detect_deterministic_subtrees(
+            doc,
+            title_tag_client,
+            synthesis_client,
+            parent_summary_client,
+            model,
+            progress_callback=progress_callback,
+            figure_id_by_block_id=figure_id_by_block_id,
+            chunk_concurrency=chunk_concurrency,
+            user_id=user_id,
+            sheet_study_client=analysis_client if hasattr(analysis_client, "study_spreadsheet") else None,
+            rulebook=rulebook,
+            hierarchy_client=hierarchy_client,
+        )
 
     residual_nodes: list[WorkItemNode] = []
     if llm_doc.blocks or llm_doc.tables or llm_doc.figures:
@@ -1619,6 +1629,10 @@ def build_survey_tree(
                 doc, tree, {t: r for t, r in study_tables(doc, rulebook).items() if t in rulebook.tables}
             )
         )
+    from app.structure.integration import finalize_canonical, uses_canonical_reading
+
+    if uses_canonical_reading(doc):
+        tree = finalize_canonical(tree, doc)
     return assign_identity_v2(tree, doc)
 
 

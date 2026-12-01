@@ -47,6 +47,22 @@ def _registry_collection_name(embed_model: str) -> str:
     return f"req2ado_areapaths_{hashlib.sha256(embed_model.encode()).hexdigest()[:32]}"
 
 
+# What an index entry keeps about the item beyond its text, for the duplicate judge. Chroma metadata values are scalars, so the parent
+# path is stored joined. Only these keys, and only when known: an unknown value is left out, never stored as a guess.
+_ITEM_METADATA_KEYS = ("title", "customer_id", "parent_path")
+
+
+def _scalar_metadata(extra: dict | None) -> dict:
+    out: dict = {}
+    for key in _ITEM_METADATA_KEYS:
+        value = (extra or {}).get(key)
+        if isinstance(value, list):
+            value = " > ".join(str(v) for v in value)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()
+    return out
+
+
 def _normalized(area_path: str) -> str:
     # Azure DevOps area paths are not case sensitive, and a path may be typed with trailing separators.
     return area_path.strip().strip("\\").lower()
@@ -70,6 +86,9 @@ class Match(NamedTuple):
     document: str | None
     # The area path the item is filed under (the original spelling).
     area_path: str
+    # What the index entry stored about the item beyond its text (title, customer_id, parent_path); empty for an entry indexed before
+    # these were kept, which the judge reads as "unknown", never guessed.
+    metadata: dict | None = None
 
 
 class ChromaVectorStore:
@@ -183,6 +202,7 @@ class ChromaVectorStore:
         items: list[tuple[str, list[float], str | None]],
         area_path: str,
         type_categories: list[str | None] | None = None,
+        item_metadata: list[dict | None] | None = None,
     ) -> None:
         """Batched upsert for N items sharing the same area_path -- one
         Chroma round trip instead of N. `items` is (item_id, embedding,
@@ -200,11 +220,13 @@ class ChromaVectorStore:
         embeddings = [embedding for _, embedding, _ in items]
         documents = [document for _, _, document in items]
         kinds = type_categories if type_categories is not None else [None] * len(items)
+        # `item_metadata`, when given, has one entry per item: title, customer_id, parent_path, kept only when known (see _scalar_metadata).
+        extras = item_metadata if item_metadata is not None else [None] * len(items)
         collection.upsert(
             ids=ids,
             embeddings=embeddings,
             documents=documents if all(documents) else None,
-            metadatas=[{"type_category": kind or UNKNOWN_TYPE} for kind in kinds],
+            metadatas=[{"type_category": kind or UNKNOWN_TYPE, **_scalar_metadata(extra)} for kind, extra in zip(kinds, extras, strict=True)],
         )
         self._register_area_path(area_path)
         self._count_cache.pop(area_path, None)
@@ -322,12 +344,13 @@ class ChromaVectorStore:
                 query_embeddings=[embedding],
                 n_results=min(top_k, count),
                 where=where,
-                include=["distances", "documents"],
+                include=["distances", "documents", "metadatas"],
             )
             ids = (result.get("ids") or [[]])[0]
             distances = (result.get("distances") or [[]])[0]
             documents = (result.get("documents") or [[]])[0] if result.get("documents") else [None] * len(ids)
-            for item_id, distance, document in zip(ids, distances, documents):
-                matches.append(Match(item_id, 1.0 - distance, document, path))
+            metadatas = (result.get("metadatas") or [[]])[0] if result.get("metadatas") else [None] * len(ids)
+            for item_id, distance, document, metadata in zip(ids, distances, documents, metadatas):
+                matches.append(Match(item_id, 1.0 - distance, document, path, dict(metadata or {})))
         matches.sort(key=lambda match: match.similarity, reverse=True)
         return matches[:top_k]

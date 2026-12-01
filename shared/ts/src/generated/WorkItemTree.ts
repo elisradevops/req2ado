@@ -39,6 +39,18 @@ export interface WorkItemNode {
    * Manually-entered forward reference to a Systems Engineering requirements-layer artifact this Requirement is a basis for coverage of. Requirement-only, like customer_id. NEVER auto-populated/inferred by ingestion -- always null out of ingestion, reviewer-supplied only before confirm. No matching/linking logic exists for this field; it is a hook to hold a future reference, not a resolved relation.
    */
   se_coverage_ref?: string | null;
+  /**
+   * The canonical reading's verbatim requirement statement (structure engine, Candidate C). Null on every other path. Never changed by enrichment; description may become a proposed rewrite.
+   */
+  statement?: string | null;
+  /**
+   * Notes, conditions and explanations belonging to the requirement, verbatim, kept apart from its statement (canonical reading only).
+   */
+  statement_notes?: string[];
+  /**
+   * The requirement's trace references (e.g. 'Satisfies: ...'), verbatim, kept apart from its statement and never compared or scored (canonical reading only).
+   */
+  trace_refs?: string[];
   source_ref: {
     document_path: string;
     start_offset: number;
@@ -177,6 +189,24 @@ export interface WorkItemNode {
    */
   quality_category_status?: {
     [k: string]: 'not_applicable' | 'insufficient_evidence';
+  } | null;
+  /**
+   * The Azure DevOps projection of a canonical reading added this node because the configured hierarchy needed it (a bridge Feature); it is not a section of the document. False everywhere else.
+   */
+  mapping_artifact?: boolean;
+  /**
+   * On a node the projection moved under a mapping artifact: its parent in the canonical reading.
+   */
+  canonical_parent_local_id?: string | null;
+  /**
+   * C10: the quality of the rewrite enrichment proposed for a canonical-reading requirement, judged in the same call as its original statement. quality_score always belongs to the original statement; this never replaces it. Null without a rewrite or on the legacy path.
+   */
+  proposed_quality_score?: number | null;
+  /**
+   * The proposed rewrite's per-category breakdown (see proposed_quality_score).
+   */
+  proposed_quality_category_scores?: {
+    [k: string]: number;
   } | null;
   /**
    * Per-category citation text backing a subset of quality_category_scores' keys -- maps a category key to the org's own ingested quality-checklist document's stated definition for it, when one was found (see KbVectorStore.get_quality_checklist_definitions). Not all-or-nothing like quality_category_scores: a category absent from this map is a real, expected case (no KB standard at all, or the org's document states no separate definition for that one category), not a parse failure. Null when nothing matched.

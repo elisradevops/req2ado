@@ -717,6 +717,18 @@ def _score_from_breakdown(
 
 _COMPLETENESS_KEY = "completeness_as_requirement"
 
+# C10: the id a proposed rewrite is scored under, beside its node's own id, in the same scoring call.
+_PROPOSAL_SUFFIX = "::proposed"
+
+
+def proposal_id(local_id: str) -> str:
+    return f"{local_id}{_PROPOSAL_SUFFIX}"
+
+
+def _is_rewrite(statement: str, description: str) -> bool:
+    """Whether enrichment changed the wording (whitespace and markup aside): only then is there a proposal to score."""
+    return " ".join(description_for_model(statement).split()) != " ".join(description_for_model(description).split())
+
 
 def _conform_category_scores(
     scores: dict[str, int] | None, category_checklist: list[str]
@@ -928,7 +940,8 @@ def _repair_missing_categories(
         try:
             answer = scoring_client.score_requirements_for_document(
                 {
-                    node_id: description_for_model(by_id[node_id].description)
+                    # The same text the item was scored on: its original statement when it has one (C10).
+                    node_id: description_for_model(by_id[node_id].statement or by_id[node_id].description)
                     for node_id in node_ids
                 },
                 criteria_context,
@@ -1031,9 +1044,17 @@ def _apply_quality_scores(
     behavior) -- see that setting's own comment in config.py for why an
     operator kill switch exists."""
     # What the model reads is the text form of a description (tables as CSV), not the HTML it is stored as.
+    # C10: a node of the canonical reading is scored on its original statement; when enrichment rewrote its description, the rewrite is
+    # judged in the same call as a separate entry, so the proposal's score sits beside the original's and never replaces it.
     descriptions_by_node_id = {
-        node.local_id: description_for_model(node.description) for node in nodes
+        node.local_id: description_for_model(node.statement or node.description) for node in nodes
     }
+    proposals = {
+        node.local_id: description_for_model(node.description)
+        for node in nodes
+        if node.statement and _is_rewrite(node.statement, node.description)
+    }
+    descriptions_by_node_id.update({proposal_id(local_id): text for local_id, text in proposals.items()})
     # §7 canary: injected here (the one place the real batch is built) and
     # popped on the very next line after the call, so nothing else in this
     # function -- and no caller -- can observe it. Skipped when the
@@ -1071,6 +1092,16 @@ def _apply_quality_scores(
         _check_scoring_canary(scores_by_node_id.pop(_CANARY_NODE_ID, None))
     valid_issue_values = {i.value for i in RequirementQualityIssue}
     nodes_missing_categories: dict[str, list[str]] = {}
+    for node in nodes:
+        proposal = scores_by_node_id.pop(proposal_id(node.local_id), None)
+        if node.local_id in proposals and isinstance(proposal, dict):
+            node.proposed_quality_category_scores = _parse_category_scores(proposal.get("categoryScores"))
+            raw = proposal.get("score")
+            node.proposed_quality_score = _score_from_breakdown(
+                raw if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 100 else None,
+                node.proposed_quality_category_scores,
+                [],
+            )
 
     for node in nodes:
         entry = scores_by_node_id.get(node.local_id)

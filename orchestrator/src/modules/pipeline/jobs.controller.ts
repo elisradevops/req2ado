@@ -1,5 +1,10 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  ServiceUnavailableException,
+  GoneException,
+  UnprocessableEntityException,
   HttpCode,
   Controller,
   Delete,
@@ -27,7 +32,7 @@ import { Body } from '@nestjs/common';
 import type { Response } from 'express';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
 import { decorateStoredDiff, JobsService, JobSummary, type JobDetail } from './jobs.service';
-import { IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+import { IngestionHttpClient, StructureReadingError, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { WorkItemTypeCatalogService, type WorkItemTypeCatalogEntry } from './work-item-type-catalog.service';
 import { jobFigureFileUploadSchema } from './job-figure-file.dto';
 import { etaEstimateQuerySchema } from './eta-estimate.dto';
@@ -42,7 +47,7 @@ import { fileHashOf, type ResultCacheProbe } from './result-cache';
 import { EntrySourceReader, type EntrySourceAnswer } from './source-excerpt';
 import type { WritePreview } from './write-plan';
 import type { DocumentProfile } from './document-profile';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { OpenWebUiClientFactory } from '../llm/openwebui-client.factory';
 import { ModelHealthService } from '../llm/model-health.service';
 import { LlmProxyBearerGuard } from '../llm/llm-proxy-bearer.guard';
@@ -232,12 +237,39 @@ export class JobsController {
   // this fix's scope.
   // A model hidden by LLM_MODEL_HIDE_PATTERNS (unusable entries, persona agents, retired aliases) is also refused
   // here, so an API caller or an old job that names one fails fast and clearly instead of breaking mid-run.
+  // The user's own connection chat model, or undefined when it cannot be resolved now (no connection, or it vanished): the job then
+  // resolves it when it starts, as before. Never another user's or a deployment-wide model.
+  private async connectionModelOf(userId: string): Promise<string | undefined> {
+    try {
+      return (await this.clientFactory.getClientFor(userId)).chatModel || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async assertModelAllowed(model: string | null | undefined): Promise<void> {
     if (!model) return;
     if (this.clientFactory.isModelHidden(model) || (await this.modelHealth?.isFailed(model))) {
       throw new BadRequestException(
         `Model "${model}" is not available for requirement extraction. Choose another model.`,
       );
+    }
+  }
+
+  // A structure reading is made, and later taken by a job, only with a model this user is offered right now: the same list the picker
+  // shows (the user's own connection, hidden patterns and model health). Checked at the preview and again at the claim, so access revoked
+  // in between refuses the submit. Fail closed: when the list cannot be read, no reading is made or taken.
+  private async assertReadingModelOffered(userId: string, model: string): Promise<void> {
+    await this.assertModelAllowed(model);
+    let offered: string[];
+    try {
+      const models = await (await this.clientFactory.getClientFor(userId)).listSelectableModels();
+      offered = ((await this.modelHealth?.filterVisible(userId, models)) ?? models).map((m) => m.id);
+    } catch {
+      throw new ServiceUnavailableException({ code: 'model_access_unchecked', message: 'Your model access could not be checked. Try again.' });
+    }
+    if (!offered.includes(model)) {
+      throw new ForbiddenException({ code: 'model_not_offered', message: `Model "${model}" is not available to you. Choose another model and read the file again.` });
     }
   }
 
@@ -295,6 +327,8 @@ export class JobsController {
     @Body('dedupScope') dedupScope?: string,
     // The rulebook the wizard stored for this very file (POST preview/rules): the job is built from exactly it. Refused when it is not this user's or this file's.
     @Body('rulebookId') rulebookId?: string,
+    // Candidate C: the reading session the wizard's structure preview made. The job takes exactly that reading, or none.
+    @Body('readingSessionId') readingSessionId?: string,
   ): Promise<{ jobId: string }> {
     await this.assertModelAllowed(model);
     if (!file) {
@@ -338,7 +372,22 @@ export class JobsController {
       if (!row) throw new BadRequestException('rulebookId does not name a rulebook stored for this file');
       storedRulebook = { rulebook: row.rulebook as Record<string, unknown>, hash: row.hash };
     }
-    return this.jobsService.submit({
+    // The job's model is decided here, once, in both modes: the reviewer's choice, or else the user's own connection model as it is now.
+    // A later change of the Settings model then never changes a job already submitted (the reading and the job run on the same model).
+    const effectiveModel = model || (await this.connectionModelOf(user.userId));
+    // Candidate C: claim the previewed reading for this job's id before the job exists, create the job with it, then delete the temporary
+    // copy. A failed creation releases the claim (the reviewer can submit again); a repeated submit of the same reading is refused.
+    const jobId = readingSessionId ? randomUUID() : undefined;
+    let structureReading: Record<string, unknown> | undefined;
+    if (readingSessionId) {
+      if (!effectiveModel) throw new BadRequestException('A structure reading needs a model; choose one and read the file again.');
+      await this.assertReadingModelOffered(user.userId, effectiveModel);
+      structureReading = await this.claimReading(readingSessionId, user.userId, sourceHash, effectiveModel, jobId!);
+    }
+    let submitted: { jobId: string };
+    try {
+      submitted = await this.jobsService.submit({
+        ...(jobId ? { jobId, structureReading } : {}),
       areaPath,
       adoProject: adoProject ?? null,
       // The submitting user's stable ADO identity (see Job.userId's own doc
@@ -353,11 +402,75 @@ export class JobsController {
       sourceHash,
       state,
       iterationPath: iterationPath ?? null,
-      model,
+      model: effectiveModel,
       documentOverview,
       ...(dedupScope ? { dedupScope } : {}),
       ...(storedRulebook ? { fileRulebook: storedRulebook.rulebook, fileRulebookHash: storedRulebook.hash } : {}),
-    });
+      });
+    } catch (err) {
+      if (readingSessionId) await this.ingestionClient.releaseReading(readingSessionId, user.userId, jobId!).catch(() => undefined);
+      throw err;
+    }
+    if (readingSessionId) {
+      // The job owns the reading now. A failure here leaves only the temporary copy, which expires; its claim keeps any other job off it.
+      await this.ingestionClient.completeReading(readingSessionId, user.userId, jobId!).catch((err: Error) =>
+        this.logger.warn(`structure reading not deleted after transfer; it expires on its own: ${err.name}`),
+      );
+    }
+    return submitted;
+  }
+
+  private async claimReading(sessionId: string, userId: string, fileSha256: string, model: string, jobId: string): Promise<Record<string, unknown>> {
+    try {
+      return await this.ingestionClient.claimReading(sessionId, userId, fileSha256, model, jobId);
+    } catch (err) {
+      if (err instanceof StructureReadingError) {
+        if (err.code === 'expired') throw new GoneException({ code: 'reading_expired', message: 'The structure reading has expired. Read the file again.' });
+        if (err.code === 'mismatch') {
+          throw new ConflictException({ code: 'reading_mismatch', field: err.field, message: 'The structure was read for another file or model. Read the file again.' });
+        }
+        if (err.code === 'claimed') throw new ConflictException({ code: 'reading_claimed', jobId: err.jobId, message: 'This reading was already submitted.' });
+        if (err.code === 'disabled') throw new ConflictException({ code: 'structure_engine_disabled', message: 'The structure engine is not enabled.' });
+      }
+      throw err;
+    }
+  }
+
+  // Candidate C: the structure preview. The model is resolved and authorised first (the same rule as submit), the file is parsed, and
+  // ingestion reads its structure once and keeps the reading for this user for a short time.
+  @Post('preview/structure')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  async previewStructure(
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @CurrentUser() user: SessionUser,
+    @Body('model') model: string | undefined,
+  ): Promise<{ readingSessionId: string; expiresAt: number; model: string; contract: Record<string, unknown> }> {
+    const upload = this.checkedUpload(file);
+    const effectiveModel = model || (await this.connectionModelOf(user.userId));
+    if (!effectiveModel) throw new BadRequestException('Choose a model to read the structure with.');
+    await this.assertReadingModelOffered(user.userId, effectiveModel);
+    const doc = await this.ingestionClient.ingest(upload.buffer, upload.originalname, true, 'baseline', undefined, undefined, undefined, user.userId);
+    const fileSha256 = createHash('sha256').update(upload.buffer).digest('hex');
+    try {
+      const reading = await this.ingestionClient.readStructure(doc, fileSha256, effectiveModel, user.userId);
+      return { readingSessionId: reading.sessionId, expiresAt: reading.expiresAt, model: reading.model, contract: reading.contract };
+    } catch (err) {
+      if (err instanceof StructureReadingError && err.code === 'disabled') {
+        throw new ConflictException({ code: 'structure_engine_disabled', message: 'The structure engine is not enabled.' });
+      }
+      if (err instanceof StructureReadingError && err.code === 'read_failed') {
+        throw new UnprocessableEntityException({ code: 'structure_read_failed', message: 'The model could not read the structure. Nothing was kept.' });
+      }
+      throw err;
+    }
+  }
+
+  // The reviewer left the wizard: the temporary reading is deleted now instead of expiring.
+  @Post('preview/structure/cancel')
+  async cancelStructure(@CurrentUser() user: SessionUser, @Body('readingSessionId') readingSessionId: string | undefined): Promise<{ cancelled: true }> {
+    if (typeof readingSessionId !== 'string' || !readingSessionId) throw new BadRequestException('readingSessionId is required');
+    await this.ingestionClient.cancelReading(readingSessionId, user.userId);
+    return { cancelled: true };
   }
 
   @Post('preview')

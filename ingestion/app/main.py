@@ -105,6 +105,7 @@ from app.request_identity import (
     resolve_user_id,
 )
 from app.source_excerpt import SourceExcerpt, excerpt_for_span, parse_cached
+from app.structure.reading_session import ReadingSessionError, ReadingSessionStore
 from app.study.file_rules import study_tables, table_details
 from app.study.model_rules import check_rulebook, document_details, prestudy, prestudy_version
 from app.study.reading import file_reading
@@ -431,6 +432,8 @@ _study_limiter = LeaseLimiter(
 )
 # The Study's whole results (per user and document) and the model's measured seconds per window (its time budget); same client, fail-open.
 _study_result_cache = StudyResultCache(_study_redis, settings.survey_study_cache_ttl_seconds)
+# Candidate C: the reading between the wizard's preview and the job (app.structure.reading_session), on the same user-scoped Redis.
+_reading_sessions = ReadingSessionStore(_study_redis, settings.structure_reading_ttl_seconds)
 _study_timings = StudyTimings(_study_redis, settings.study_timing_samples, settings.survey_study_cache_ttl_seconds)
 
 
@@ -1431,6 +1434,14 @@ class DedupCheckRequest(BaseModel):
     # area path and the ones under it ("area_path", the default) or anywhere in the project ("project").
     type_category: str | None = None
     scope: Literal["area_path", "project"] = "area_path"
+    # The canonical reading (structure engine), when the item has one: its verbatim statement (compared instead of `text`; trace
+    # references are kept apart, so they never reach the comparison), its printed Customer ID and its section path. Omitted on the
+    # legacy path, which compares `text` exactly as before.
+    statement: str | None = None
+    customer_id: str | None = None
+    parent_path: list[str] | None = None
+    # The job's own model, for the duplicate judge (omitted: the user's connection model, as before).
+    model: str | None = None
     # The submitting user's identity, forwarded to judge_duplicate_pair's
     # own per-call user_id param (see OrchestratorLlmClient's own
     # X-Req2Ado-User-Id threading) so this route's LLM tie-break judge call
@@ -1448,6 +1459,10 @@ class DedupUpsertRequest(BaseModel):
     area_path: str
     # The kind of work item (Epic / Feature / Requirement), stored so a check can compare like with like. Omitted = not known.
     type_category: str | None = None
+    # Kept with the index entry for the duplicate judge, when known: the item's printed Customer ID and its section path (titles). The
+    # title is kept too. An item indexed without them is read as "unknown".
+    customer_id: str | None = None
+    parent_path: list[str] | None = None
     # See DedupCheckRequest.user_id's own doc comment -- same purpose, this
     # route's own /llm/embed call needs it to resolve a per-user connection.
     user_id: str | None = None
@@ -3415,6 +3430,99 @@ async def enhance_items(body: EnhanceItemsRequest) -> EnhanceItemsResponse:
 _SLOW_DEDUP_CHECK_MS = 500
 
 
+def _dedup_judge_for(model: str | None) -> OrchestratorLlmClient:
+    """The duplicate judge on the job's own model when the caller names one (no fallback to another model); the shared client, on the
+    user's connection model, otherwise."""
+    if not model:
+        return _dedup_judge_client
+    return OrchestratorLlmClient(
+        settings.orchestrator_url, settings.llm_proxy_bearer, model=model, top_k=_SURVEY_TOP_K, min_p=_SURVEY_MIN_P
+    )
+
+
+class StructureReadingRequest(BaseModel):
+    doc: CanonicalDoc
+    file_sha256: str
+    model: str
+    user_id: str
+
+
+class StructureReadingRef(BaseModel):
+    session_id: str
+    user_id: str
+    file_sha256: str | None = None
+    model: str | None = None
+    job_id: str | None = None
+
+
+def _structure_engine_available() -> None:
+    """The engine runs only when the operator turned it on AND the organisation authorised keeping a reading between preview and
+    submit: without the second, a reading could not be shared with the job, so none is made."""
+    if settings.structure_engine != "candidate_c" or not settings.structure_reading_storage_authorized:
+        raise HTTPException(status_code=409, detail={"code": "disabled", "message": "The structure engine is not enabled."})
+
+
+def _reading_error(exc: ReadingSessionError) -> HTTPException:
+    status = {"expired": 410, "mismatch": 409, "claimed": 409}.get(exc.code, 400)
+    return HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc), "field": exc.field, "jobId": exc.job_id})
+
+
+@app.post("/structure/reading")
+def structure_reading(body: StructureReadingRequest) -> dict:
+    """The wizard's preview: read the file's structure once, with the job's model, and keep the reading for the job (a session)."""
+    _structure_engine_available()
+    from app.structure import engine as structure_engine
+
+    client = OrchestratorLlmClient(settings.orchestrator_url, settings.llm_proxy_bearer, model=body.model)
+    try:
+        structure = structure_engine.read_structure(structure_engine.units_of(body.doc), structure_engine.client_ask(client, body.user_id))
+    except structure_engine.StructureReadFailed as exc:
+        # An invalid reading has no structure, so nothing can be previewed or written; never a fallback to another model or engine.
+        raise HTTPException(status_code=422, detail={"code": "read_failed", "problems": exc.problems[:10]}) from exc
+    contract = structure.contract()
+    session_id, expires_at = _reading_sessions.create(body.user_id, body.file_sha256, body.model, contract)
+    logger.info(
+        "structure reading: %d requirement(s), %d section(s), %d finding(s), %d window(s)",
+        len(contract["requirements"]), len(contract["sections"]), len(contract["findings"]), structure.windows,
+    )  # counts only, never text
+    return {"session_id": session_id, "expires_at": expires_at, "model": body.model, "contract": contract}
+
+
+@app.post("/structure/reading/claim")
+def structure_reading_claim(body: StructureReadingRef) -> dict:
+    _structure_engine_available()
+    if not (body.file_sha256 and body.model and body.job_id):
+        raise HTTPException(status_code=422, detail="file_sha256, model and job_id are required")
+    try:
+        return _reading_sessions.claim(body.session_id, body.user_id, body.file_sha256, body.model, body.job_id).as_doc_field()
+    except ReadingSessionError as exc:
+        raise _reading_error(exc) from exc
+
+
+@app.post("/structure/reading/release")
+def structure_reading_release(body: StructureReadingRef) -> dict[str, bool]:
+    try:
+        _reading_sessions.release(body.session_id, body.user_id, body.job_id or "")
+    except ReadingSessionError as exc:
+        raise _reading_error(exc) from exc
+    return {"released": True}
+
+
+@app.post("/structure/reading/complete")
+def structure_reading_complete(body: StructureReadingRef) -> dict[str, bool]:
+    try:
+        _reading_sessions.complete(body.session_id, body.user_id, body.job_id or "")
+    except ReadingSessionError as exc:
+        raise _reading_error(exc) from exc
+    return {"completed": True}
+
+
+@app.post("/structure/reading/cancel")
+def structure_reading_cancel(body: StructureReadingRef) -> dict[str, bool]:
+    _reading_sessions.cancel(body.session_id, body.user_id)
+    return {"cancelled": True}
+
+
 @app.post("/dedup/check", response_model=DuplicateCheckResult)
 def dedup_check(body: DedupCheckRequest) -> DuplicateCheckResult:
     # body.threshold is None when the caller didn't override it (the
@@ -3433,11 +3541,14 @@ def dedup_check(body: DedupCheckRequest) -> DuplicateCheckResult:
             area_path=body.area_path,
             embed_client=_embed_client,
             vector_store=_vector_store,
-            judge_client=_dedup_judge_client,
+            judge_client=_dedup_judge_for(body.model),
             user_id=body.user_id,
             timings=timings,
             type_category=body.type_category,
             scope=body.scope,
+            statement=body.statement,
+            customer_id=body.customer_id,
+            parent_path=body.parent_path,
             **kwargs,
         )
     )
@@ -3570,15 +3681,24 @@ def dedup_upsert_batch(body: DedupUpsertBatchRequest) -> dict[str, bool]:
         # stays correct even if that ever stops holding.
         items_by_area_path: dict[str, list[tuple[str, list[float], str]]] = {}
         kinds_by_area_path: dict[str, list[str | None]] = {}
+        meta_by_area_path: dict[str, list[dict]] = {}
         for item, embedding in zip(chunk_items, blended_embeddings):
             items_by_area_path.setdefault(item.area_path, []).append(
                 (item.item_id, embedding, item.text)
             )
             kinds_by_area_path.setdefault(item.area_path, []).append(item.type_category)
+            meta_by_area_path.setdefault(item.area_path, []).append(
+                {"title": item.title, "customer_id": item.customer_id, "parent_path": item.parent_path}
+            )
 
         try:
             for area_path, items in items_by_area_path.items():
-                _vector_store.upsert_many(items, area_path, type_categories=kinds_by_area_path[area_path])
+                _vector_store.upsert_many(
+                    items,
+                    area_path,
+                    type_categories=kinds_by_area_path[area_path],
+                    item_metadata=meta_by_area_path[area_path],
+                )
         except Exception as exc:
             logger.exception(
                 "dedup upsert-batch: vector store write failed after %d of %d items", start, n

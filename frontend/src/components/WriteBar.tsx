@@ -9,6 +9,8 @@ import { AnimatedNumber } from '../ui/AnimatedNumber';
 // signal-yellow control on the page. A blocked Write stays focusable (`softDisabled`) and takes the reviewer to the first blocker.
 export function WriteBar({
   blockedCount,
+  blockedConflicts = 0,
+  blockedConflictItems = 0,
   onWrite,
   onReject,
   busy,
@@ -22,6 +24,9 @@ export function WriteBar({
 }: {
   // Items still to decide before Write is available; 0 when the gate is open.
   blockedCount: number;
+  // Confirmed conflicts still to acknowledge (one per conflict), and the items they cover: counted apart from the items above.
+  blockedConflicts?: number;
+  blockedConflictItems?: number;
   onWrite: () => void;
   onReject: () => void;
   // A job-level mutation is in flight: both decisions wait for it.
@@ -40,7 +45,11 @@ export function WriteBar({
   reviewedCount?: number;
   reviewableCount?: number;
 }): React.ReactElement {
-  const blocked = blockedCount > 0;
+  const blocked = blockedCount + blockedConflicts > 0;
+  const itemsText = blockedCount > 0 ? `${blockedCount.toLocaleString()} ${blockedCount === 1 ? 'item' : 'items'}` : '';
+  const conflictsText =
+    blockedConflicts > 0 ? `${blockedConflicts.toLocaleString()} ${blockedConflicts === 1 ? 'conflict' : 'conflicts'}` : '';
+  const buttonText = blockedCount > 0 ? `Fix ${[itemsText, conflictsText].filter(Boolean).join(', ')}` : `Acknowledge ${conflictsText}`;
   const showNothingToWrite = nothingToWrite && !blocked && canWriteToAdo;
   const describedBy =
     [blocked ? 'write-blocked-reason' : null, !canWriteToAdo ? 'write-ado-reason' : null, showNothingToWrite ? 'write-nothing-reason' : null]
@@ -57,7 +66,7 @@ export function WriteBar({
   const writeButton = blocked ? (
     <span className="max-md:flex-1">
       <Button variant="primary" onClick={onWrite} aria-describedby={describedBy} disabled={busy} className="max-md:min-h-11 max-md:w-full">
-        Fix {blockedCount.toLocaleString()} {blockedCount === 1 ? 'item' : 'items'}
+        {buttonText}
       </Button>
     </span>
   ) : (
@@ -105,7 +114,19 @@ export function WriteBar({
             // The count ticks to its new value as items are decided (research #2); the sentence is the text equivalent, and number-flow
             // snaps under reduced motion.
             <p id="write-blocked-reason" className="text-xs text-danger">
-              <AnimatedNumber value={blockedCount} /> {blockedCount === 1 ? 'item' : 'items'} to fix before writing
+              {blockedCount > 0 && (
+                <>
+                  <AnimatedNumber value={blockedCount} /> {blockedCount === 1 ? 'item' : 'items'} to fix
+                </>
+              )}
+              {blockedCount > 0 && blockedConflicts > 0 && ' and '}
+              {blockedConflicts > 0 && (
+                <>
+                  <AnimatedNumber value={blockedConflicts} /> {blockedConflicts === 1 ? 'conflict' : 'conflicts'} to acknowledge
+                  {blockedConflictItems > 0 && ` (${blockedConflictItems.toLocaleString()} ${blockedConflictItems === 1 ? 'item' : 'items'})`}
+                </>
+              )}{' '}
+              before writing
             </p>
           )}
           {!canWriteToAdo && (

@@ -31,6 +31,7 @@ from experiments.structure_eval.harness import (
     _title,
     candidate_a,
     candidate_c,
+    output_signature,
     run_differences,
     run_view,
     score,
@@ -244,8 +245,13 @@ def clean_units(name: str) -> list[Unit]:
                     ("paragraph", f"{code} {text}", None),
                     ("paragraph", f"FDF Requirements: {trace}", None),
                 ]
-    elif name in ("d5_multi", "d8_heading_coded", "d9_uncoded_after_trace"):
-        text = {"d5_multi": D.D5_MD, "d8_heading_coded": D.D8_MD, "d9_uncoded_after_trace": D.D9_MD}[name]
+    elif name in ("d5_multi", "d8_heading_coded", "d9_uncoded_after_trace", "d10_uncoded_in_dense_trace"):
+        text = {
+            "d5_multi": D.D5_MD,
+            "d8_heading_coded": D.D8_MD,
+            "d9_uncoded_after_trace": D.D9_MD,
+            "d10_uncoded_in_dense_trace": D.D10_MD,
+        }[name]
         titled = name != "d8_heading_coded"  # D8's top-level "#" lines are headings: it has no title
         for line in text.split("\n\n"):
             line = line.strip()
@@ -374,7 +380,7 @@ def main() -> int:
         for cand in a.candidates.split(","):
             if cand == "A" and a.clean:
                 continue  # A has its own reader: a clean-input run does not apply
-            runs_out, sigs, views = [], [], []
+            runs_out, sigs, outputs, views = [], [], [], []
             for _ in range(a.runs if cand != "A" else 1):
                 try:
                     if cand == "A":
@@ -398,6 +404,7 @@ def main() -> int:
                 metrics["issues"] = sorted({w.split(":")[0] for w in result.warnings})
                 runs_out.append(metrics)
                 sigs.append(signature(result))
+                outputs.append(output_signature(result))
                 views.append(run_view(result))
             entry["A_no_model_baseline" if cand == "A" else cand] = {
                 "runs": runs_out,
@@ -405,6 +412,8 @@ def main() -> int:
                 "structure_identical_across_runs": f"{sigs.count(sigs[0])}/{len(sigs)}"
                 if sigs
                 else "0/0",
+                # Identical structure is not identical output: this one also compares statements, Customer IDs, notes and trace.
+                "output_identical_across_runs": f"{outputs.count(outputs[0])}/{len(outputs)}" if outputs else "0/0",
                 **(run_differences(views) if len(views) > 1 else {}),
             }
         report["regression_tv_twin" if name == "tv_twin" else "independent_documents"][name] = entry

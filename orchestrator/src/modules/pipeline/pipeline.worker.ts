@@ -8,7 +8,14 @@ import type { PrismaClient } from '@prisma/client';
 import type { IngestionHttpClient } from './ingestion-http.client';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
 import type { OpenWebUiClientFactory } from '../llm/openwebui-client.factory';
-import { changedSinceWrittenWarning, resolveCrossJobTraceLinks, verifyExistingAdoIdsStillExist, type WarningRecord } from '../writeback/dry-run.service';
+import {
+  changedSinceWrittenWarning,
+  holdUnreconciledIdentities,
+  reconcileByCustomerId,
+  resolveCrossJobTraceLinks,
+  verifyExistingAdoIdsStillExist,
+  type WarningRecord,
+} from '../writeback/dry-run.service';
 import type { DryRunService, DryRunTreeNode } from '../writeback/dry-run.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
 import type { BackfillService } from '../writeback/backfill.service';
@@ -124,6 +131,9 @@ export interface PipelineJobInput {
   // builds from exactly this: it rides on the document to /level, and its hash is part of the result-cache key.
   fileRulebook?: Record<string, unknown> | null;
   fileRulebookHash?: string | null;
+  // Candidate C: the reading the wizard preview approved, claimed at submit. /level builds from exactly it (CanonicalDoc.structure_reading)
+  // and never reads the file's structure again. Absent: the legacy builders.
+  structureReading?: Record<string, unknown> | null;
 }
 
 // The primer's cache is the narrow Redis shape primer.step.ts declares (get/set only), not the full ioredis type.
@@ -378,6 +388,17 @@ interface LeveledNode {
   identity_hash_v2?: string | null;
   content_hash?: string | null;
   customer_id: string | null;
+  // The canonical reading (structure engine): the verbatim statement, its notes and trace references. Absent on the legacy path.
+  statement?: string | null;
+  statement_notes?: string[];
+  trace_refs?: string[];
+  // C10: the proposed rewrite's own score, beside the original statement's quality_score (never replacing it).
+  proposed_quality_score?: number | null;
+  proposed_quality_category_scores?: Record<string, number> | null;
+  // The Azure DevOps projection of a canonical reading: a node the hierarchy needed that the document does not have, and a moved node's
+  // canonical parent.
+  mapping_artifact?: boolean;
+  canonical_parent_local_id?: string | null;
   // Optional, same backward-compat reason as the scoring fields below --
   // an older/mocked ingestion response predating this field must not crash
   // the mapping. See ingestion's WorkItemNode.se_coverage_ref's own
@@ -779,7 +800,8 @@ export async function runPipelineJob(
             studyPhase,
           })
         : null;
-    if (deps.resultCache && job.mode === 'survey' && job.userId) {
+    // A job built from a claimed reading never reads or stores the result cache: a cached tree of another engine or reading must not stand in.
+    if (deps.resultCache && job.mode === 'survey' && job.userId && !job.structureReading) {
       cacheKbVersion = await kbVersionFor(deps.prisma as never, job.userId);
       cacheScope = (await deps.ingestionClient.cacheScope?.(job.userId)) ?? null; // not readable: nothing is cached on a guess
       cacheKey = keyFor(cacheScope?.profile ?? null);
@@ -1032,7 +1054,12 @@ export async function runPipelineJob(
         console.info(`Job ${job.id}: /level started`);
         // The rulebook stored for this file rides on the document to /level (CanonicalDoc.rulebook), so the job builds from exactly what the wizard showed.
         // The Study rides the same way (CanonicalDoc.study): /level then reads it instead of studying the document again.
-        const levelDoc = { ...doc, ...(fileRulebook ? { rulebook: fileRulebook } : {}), ...(study ? { study } : {}) };
+        const levelDoc = {
+          ...doc,
+          ...(fileRulebook ? { rulebook: fileRulebook } : {}),
+          ...(study ? { study } : {}),
+          ...(job.structureReading ? { structure_reading: job.structureReading } : {}),
+        };
         // Watched like the parse: a cancel aborts the call, which closes the connection, and ingestion then stops the run and the model
         // call it has open, instead of scoring to the end for a job nobody is waiting for.
         levelResult = await withCancelWatch(deps.prisma, job.id, deps.cancelPollMs ?? CANCEL_POLL_MS, (levelSignal) =>
@@ -1126,6 +1153,12 @@ export async function runPipelineJob(
         identityHashV2: node.identity_hash_v2 ?? undefined,
         contentHash: node.identity_hash_v2 ? (node.content_hash ?? null) : undefined,
         customerId: node.customer_id,
+        ...(node.statement ? { statement: node.statement, statementNotes: node.statement_notes ?? [], traceRefs: node.trace_refs ?? [] } : {}),
+        ...(node.mapping_artifact ? { mappingArtifact: true } : {}),
+        ...(node.canonical_parent_local_id ? { canonicalParentLocalId: node.canonical_parent_local_id } : {}),
+        ...(node.proposed_quality_score != null
+          ? { proposedQualityScore: node.proposed_quality_score, proposedQualityCategoryScores: node.proposed_quality_category_scores ?? null }
+          : {}),
         // Always null coming out of ingestion (see WorkItemNode.
         // se_coverage_ref's own docstring) -- carried through purely so a
         // reviewer's later edit (editDiffEntry) has somewhere to persist
@@ -1203,6 +1236,10 @@ export async function runPipelineJob(
         ...new Set([
           ...diffInputs.flatMap((node) => [...(node.figureIds ?? []), ...(node.uncaptionedFigureIds ?? [])]),
           ...captionedFigureIds,
+          // A canonical reading's figures no item contains (assets_unattached) are kept for the reviewer, never pruned.
+          ...(tree.warnings ?? [])
+            .filter((w) => w.kind === 'assets_unattached')
+            .flatMap((w) => (Array.isArray(w.detail?.figure_ids) ? (w.detail.figure_ids as string[]) : [])),
         ]),
       ];
       // Real, confirmed bug: Prisma's `notIn: []` matches EVERY row, not
@@ -1248,7 +1285,9 @@ export async function runPipelineJob(
     // uses at write time.
     // Same vaulted credential as discoverLinkTypes above.
     let resolvedCustomerIdField: string | null = null;
-    if ((tree.trace_links ?? []).some((l) => l.target_kind === 'crossJob')) {
+    // A canonical reading's items are also looked up by Customer ID (reconcileByCustomerId), so the field is resolved for them too.
+    const canonicalReading = tree.nodes.some((n) => !!n.statement);
+    if ((tree.trace_links ?? []).some((l) => l.target_kind === 'crossJob') || canonicalReading) {
       const realRequirementType = await deps.mcpClient
         .discoverWorkItemTypeCategories(project, credential)
         .then((categories) => categories.Requirement)
@@ -1300,12 +1339,15 @@ export async function runPipelineJob(
     const diff = await deps.dryRunService.diff(
       diffInputs,
       deps.idempotencyService,
-      async (text, title, areaPath, typeCategory, localId) => {
+      async (text, title, areaPath, typeCategory, localId, canonical) => {
         const startedAt = Date.now();
         try {
           const checked = await deps.ingestionClient.checkDuplicate(text, title, areaPath, dedupThreshold, job.userId ?? undefined, liveJobId, {
             typeCategory,
             scope: dedupScope,
+            // C4: the canonical statement, Customer ID and section path, and the job's own model for the judge (never another model).
+            ...canonical,
+            model,
           });
           // What each check found, for the decision log below (which keeps only the ones that reached the threshold).
           dedupObservations.push({
@@ -1376,7 +1418,7 @@ export async function runPipelineJob(
         raw: `${dedupChecksFailed} of ${dedupDurations.length} duplicate checks could not run`,
       });
     }
-    const verifiedDiff = await verifyExistingAdoIdsStillExist(
+    const identityVerifiedDiff = await verifyExistingAdoIdsStillExist(
       diff,
       (ids) => deps.mcpClient.getWorkItemsBatch(ids, credential),
       (message) => {
@@ -1387,6 +1429,41 @@ export async function runPipelineJob(
       // W1: an old mapping has no content hash, so the text in ADO is compared instead -- only for verbatim BASELINE text.
       { compareText: job.mode === 'baseline' },
     );
+    // Candidate C re-upload safety: an item of the reading no identity matched, whose Customer ID is already in Azure DevOps, is held as a
+    // proposed skip for the reviewer; a failed lookup holds it as a fix-before-writing finding. The legacy path is untouched.
+    const verifiedDiff = canonicalReading
+      ? holdUnreconciledIdentities(
+          await reconcileByCustomerId(identityVerifiedDiff, async (customerId) => {
+            if (resolvedCustomerIdField === null) throw new Error('no Customer ID field');
+            return deps.mcpClient.queryIds({ [resolvedCustomerIdField]: customerId }, project, credential);
+          }),
+        )
+      : identityVerifiedDiff;
+    const identityUnchecked = verifiedDiff.filter((entry) => entry.matchedBy === 'lookup_failed').map((entry) => entry.localId);
+    if (identityUnchecked.length > 0) {
+      verificationWarnings.push({
+        kind: 'identity_check_failed',
+        severity: 'needs_review',
+        nodeIds: identityUnchecked,
+        detail: {},
+        raw: `${identityUnchecked.length} item(s) could not be checked against Azure DevOps by Customer ID; check each one before writing.`,
+      });
+    }
+    // Canonical reading over a document imported before: every uncoded item no identity, Customer ID or exact text matched (see
+    // holdUnreconciledIdentities), decided per item before writing.
+    const identityUnreconciled = verifiedDiff.filter((entry) => entry.matchedBy === 'unreconciled').map((entry) => entry.localId);
+    if (identityUnreconciled.length > 0) {
+      verificationWarnings.push({
+        kind: 'identity_unreconciled',
+        severity: 'needs_review',
+        nodeIds: identityUnreconciled,
+        detail: { count: identityUnreconciled.length },
+        raw:
+          identityUnreconciled.length === 1
+            ? 'This file was imported before, and 1 item without a Customer ID matched nothing already written. Check it before writing.'
+            : `This file was imported before, and ${identityUnreconciled.length} items without a Customer ID matched nothing already written. Check each one before writing.`,
+      });
+    }
     // W1: one Check notice listing every reused item whose content changed since it was written (nothing is updated in ADO, D-W1b).
     const changedWarning = changedSinceWrittenWarning(verifiedDiff);
     if (changedWarning) verificationWarnings.push(changedWarning);

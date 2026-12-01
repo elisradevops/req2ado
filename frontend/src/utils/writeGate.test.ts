@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildKindGroups } from './warningKinds';
-import { computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from './writeGate';
+import { blockedSummary, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from './writeGate';
 import type { WarningRecord } from './warnings';
 
 function warning(overrides: Partial<WarningRecord> & Pick<WarningRecord, 'kind' | 'severity' | 'raw'>): WarningRecord {
@@ -171,5 +171,43 @@ describe('confirmed conflicts are cleared only on purpose', () => {
   it('clears a finding when one of its items is left out of the write', () => {
     const gate = computeWriteGate(buildKindGroups([conflict(['a', 'b'])]), none, [], new Set(['b']));
     expect(gate.blocked).toBe(false);
+  });
+});
+
+describe('a canonical reading\'s changed identity matches need the same approval as a duplicate skip', () => {
+  it('counts a canonical reuse whose text changed, and never an unchanged reuse', () => {
+    const ids = unapprovedSkipIds(
+      [
+        { localId: 'a', action: 'reuse', changedSinceWritten: true, statement: 'The unit shall do a.' },
+        { localId: 'b', action: 'reuse', statement: 'The unit shall do b.' },
+        { localId: 'c', action: 'reuse', changedSinceWritten: true, skipApproved: true, statement: 'The unit shall do c.' },
+      ],
+      () => false,
+    );
+    expect(ids).toEqual(['a']);
+  });
+
+  it('leaves a changed match on the legacy path a Check notice, never a Write blocker (W1)', () => {
+    expect(unapprovedSkipIds([{ localId: 'a', action: 'reuse', changedSinceWritten: true }], () => false)).toEqual([]);
+  });
+});
+
+describe('computeWriteGate: one counting rule for the footer, its button and the announcements (R2)', () => {
+  it('counts a confirmed conflict once, apart from items, with the items it covers, and an item listed twice once', () => {
+    const groups = buildKindGroups([
+      warning({ kind: 'near_duplicate_conflict', severity: 'needs_review', raw: 'c', nodeIds: ['a', 'b'] }),
+      warning({ kind: 'missing_source_reference', severity: 'needs_review', raw: 'm', nodeIds: ['a', 'c'] }),
+      warning({ kind: 'requirement_holds_others', severity: 'needs_review', raw: 'h', nodeIds: ['c'] }),
+    ]);
+    const gate = computeWriteGate(groups, none);
+    expect([gate.openItems, gate.openConflicts, gate.openConflictItems]).toEqual([2, 1, 2]);
+    expect(blockedSummary(gate)).toBe('2 items to fix and 1 conflict to acknowledge');
+  });
+
+  it('drops to the conflict alone once the items are decided, and to nothing once it is acknowledged', () => {
+    const open = [warning({ kind: 'near_duplicate_conflict', severity: 'needs_review', raw: 'c', nodeIds: ['a', 'b'] })];
+    expect(blockedSummary(computeWriteGate(buildKindGroups(open), new Set(['a', 'b'])))).toBe('1 conflict to acknowledge'); // reviewed is not acknowledged
+    const acknowledged = computeWriteGate(buildKindGroups([{ ...open[0], acknowledged: true }]), none);
+    expect([acknowledged.blocked, acknowledged.openItems, acknowledged.openConflicts]).toEqual([false, 0, 0]);
   });
 });

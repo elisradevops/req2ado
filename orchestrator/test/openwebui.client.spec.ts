@@ -1599,6 +1599,44 @@ describe('OpenWebUiClient.listSelectableModels', () => {
     warn.mockRestore();
   });
 
+  describe('LLM_MODEL_PRESET_ALLOW: gateway presets approved by exact id', () => {
+    const catalog = {
+      data: [
+        { id: 'OpenAI/approved-preset', name: 'approved', preset: true },
+        { id: 'OpenAI/approved-preset-2', name: 'similar name, not approved', preset: true },
+        { id: 'persona-bot', name: 'persona', preset: true },
+        { id: 'hidden-preset', name: 'hidden', preset: true },
+        { id: 'workspace-wrap', name: 'workspace', info: { base_model_id: 'OpenAI/approved-preset' } },
+        { id: 'base-model', name: 'base' },
+      ],
+    };
+    beforeEach(() => (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => catalog }));
+
+    it('lists an approved preset like a base model, by exact id only, never a workspace model or another preset', async () => {
+      const client = new OpenWebUiClient({ ...config, LLM_MODEL_PRESET_ALLOW: 'openai/APPROVED-PRESET' } as typeof config);
+      expect((await client.listSelectableModels()).map((m) => m.id)).toEqual(['OpenAI/approved-preset', 'base-model']);
+    });
+
+    it('never overrides the hide list', async () => {
+      const client = new OpenWebUiClient({ ...config, LLM_MODEL_PRESET_ALLOW: 'hidden-preset', LLM_MODEL_HIDE_PATTERNS: 'hidden-*' } as typeof config);
+      expect((await client.listSelectableModels()).map((m) => m.id)).toEqual(['base-model']);
+    });
+
+    it('lists no preset at all when unset (the default), and a pattern is not a wildcard', async () => {
+      expect((await new OpenWebUiClient(config).listSelectableModels()).map((m) => m.id)).toEqual(['base-model']);
+      const star = new OpenWebUiClient({ ...config, LLM_MODEL_PRESET_ALLOW: '*' } as typeof config);
+      expect((await star.listSelectableModels()).map((m) => m.id)).toEqual(['base-model']);
+    });
+
+    it('counts the approved presets in the catalog line', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const log = jest.spyOn(require('@nestjs/common').Logger.prototype, 'log').mockImplementation(() => undefined);
+      await new OpenWebUiClient({ ...config, LLM_MODEL_PRESET_ALLOW: 'OpenAI/approved-preset' } as typeof config).listSelectableModels();
+      expect(log).toHaveBeenCalledWith('model catalog: received=6 preset=3 workspace_model=1 hidden_by_pattern=0 kept=2 preset_allowed=1');
+      log.mockRestore();
+    });
+  });
+
 });
 
 describe('OpenWebUiClient.showModel', () => {

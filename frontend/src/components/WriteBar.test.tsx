@@ -114,3 +114,16 @@ describe('WriteBar', () => {
     expect(screen.getByRole('button', { name: 'Write 155 of 156 items to Azure DevOps' })).toBeInTheDocument();
   });
 });
+
+describe('WriteBar: conflicts are counted apart from items (R2)', () => {
+  it('names items and conflicts separately, with the items a conflict covers', () => {
+    renderBar({ blockedCount: 1, blockedConflicts: 1, blockedConflictItems: 2 });
+    expect(screen.getByRole('button', { name: /fix 1 item, 1 conflict/i })).toBeInTheDocument();
+    expect(screen.getByText(/to acknowledge/)).toHaveTextContent('1 item to fix and 1 conflict to acknowledge (2 items) before writing');
+  });
+
+  it('asks only for the acknowledgement when no item is left', () => {
+    renderBar({ blockedCount: 0, blockedConflicts: 1, blockedConflictItems: 2 });
+    expect(screen.getByRole('button', { name: /acknowledge 1 conflict/i })).toBeInTheDocument();
+  });
+});
