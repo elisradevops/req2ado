@@ -17,6 +17,7 @@ import { ChatPanel } from './ChatPanel';
 import { ProposalReview } from './ProposalReview';
 import { useProposalReview } from '../hooks/useProposalReview';
 import { MoveToPicker, type MoveToPickerCandidate } from './MoveToPicker';
+import type { StructureFinding } from '../utils/itemIssues';
 import { DuplicateMatchCard, type DuplicateOverrideOptions } from './DuplicateMatchCard';
 import { cn } from '../lib/cn';
 import { canBeRoot, canNest } from '../lib/canNest';
@@ -120,6 +121,7 @@ export function NodeDetailDialog({
   onOverrideDuplicate,
   onUndoDuplicateOverride,
   onSetSkipApproval,
+  structureFindings,
   orgUrl,
   project,
   onAddDiscussion,
@@ -195,6 +197,8 @@ export function NodeDetailDialog({
   onOverrideDuplicate?: (localId: string, options: DuplicateOverrideOptions) => Promise<void>;
   onUndoDuplicateOverride?: (localId: string) => Promise<void>;
   onSetSkipApproval?: (localId: string, approved: boolean) => Promise<void>;
+  // The integrity findings that list the open item, shown in its issues apart from quality (see NodeDetailPanel).
+  structureFindings?: StructureFinding[];
   // The org and the job's team project, for the link to the matched item.
   orgUrl?: string | null;
   project?: string | null;
@@ -605,6 +609,7 @@ export function NodeDetailDialog({
       {appliedBar}
     <NodeDetailPanel
       jobId={jobId}
+      structureFindings={structureFindings}
       // The chat's own summary card carries a suggestion on screen, so the issue that points at it would say it twice.
       entry={storedSuggestion && (dismissedSuggestions.includes(storedSuggestion.id) || (assistantOpen && hasProposal)) ? { ...entry, suggestion: null } : entry}
       jobMode={jobMode}

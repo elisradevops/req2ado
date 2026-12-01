@@ -1,6 +1,6 @@
 # Structure engine: production probe (for the authorised operator)
 
-What it does: reads 7 synthetic documents from `data/` (no real content) and asks a production model for their structure through the
+What it does: reads 9 synthetic documents from `data/` (no real content) and asks a production model for their structure through the
 new engine (`app.structure.engine`, isolated and inactive), over the normal ingestion → orchestrator → gateway route. It scores
 each run against the expected structure and prints **metrics only**: numbers, failure classes, HTTP status codes, and the
 identifiers of missed or extra synthetic requirements. It never prints document text.
@@ -16,11 +16,11 @@ identifiers of missed or extra synthetic requirements. It never prints document 
 `<user id>` is your app user id: the **bare** id, without any `user:` prefix. Your model connection is used. The id is sent as a
 header only and is never printed.
 
-    # 1. scored runs: 6 independent documents + the TV twin (reported separately), 3 fresh runs each
+    # 1. scored runs: 8 independent documents + the TV twin (reported separately), 3 fresh runs each
     python -m experiments.structure_eval.run --docs experiments/structure_eval/data --twin \
         --client orchestrator --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_reader.json
 
-    # 2. diagnostic: the 6 documents written directly from their content model, bypassing the file reader
+    # 2. diagnostic: the 8 documents written directly from their content model, bypassing the file reader
     python -m experiments.structure_eval.run --docs experiments/structure_eval/data --clean --candidates C \
         --client orchestrator --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_clean.json
 
@@ -35,8 +35,8 @@ itself is part of the image.
 
 ## Size and time per model
 - **Calls:**
-  - command 1: 21 (7 documents × 3 runs);
-  - command 2: 18 (6 × 3);
+  - command 1: 27 (9 documents × 3 runs);
+  - command 2: 24 (8 × 3);
   - command 3: 3 windows (twin) + 6 windows (larger document).
 
   An invalid answer is asked once more, so a window can take 2 calls.
@@ -45,6 +45,15 @@ itself is part of the image.
   - the TV twin in one window: about 11–16k input and 8–12k output;
   - the larger document: about 46k characters (601 units), read in 6 windows of up to 12k characters.
 - **Time:** about 10–15 minutes per model, longer on a model with an 8k output-tokens-per-minute quota.
+
+## Since 2026-12-01
+- Windows are 12,000 characters by default (the size both production models read without being cut off), and never larger than the
+  model's answer budget allows. A window whose answer is cut off is read as two halves, in order, at most twice over; one still cut off
+  stops the reading. `--window-chars` still sets the size for a validation run.
+- Two documents were added: `d8_heading_coded` (top-level headings, each followed by one coded requirement, no title: the shape the
+  current engine merges) and `d9_uncoded_after_trace` (an uncoded obligation right after a coded requirement's trace line: the TV
+  twin's one uncoded requirement).
+- The run exits 1 when any call failed (`failed_calls > 0`), 0 otherwise. Report the exit code with the results.
 
 ## Reading the output
 - A failed run shows `"failed": "transport"` with an HTTP status, or `"failed": "schema:<problems>"` when the model's answer stayed

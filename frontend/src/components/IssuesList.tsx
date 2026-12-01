@@ -16,7 +16,7 @@ export function IssuesList({ issues, onAsk, onReview, showWhenClean = false }: {
     return showWhenClean ? (
       <p data-testid="issues-clean" className="flex items-center gap-2 px-2.5 py-1.5 text-sm text-ink-3">
         <Check aria-hidden="true" className="h-3.5 w-3.5 flex-none" />
-        No issues flagged.
+        No quality or structure issues flagged.
       </p>
     ) : null;
   }

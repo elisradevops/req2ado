@@ -83,3 +83,20 @@ describe('itemIssues: a suggestion kept with the item', () => {
   });
 });
 
+
+describe('structure findings in the item issues', () => {
+  it('lists the integrity findings that name the item, marked as structure, apart from quality', () => {
+    const issues = itemIssues({
+      type: 'Requirement',
+      qualityScore: 95,
+      structureFindings: [
+        { kind: 'requirement_holds_others', title: 'Item holds other requirements', group: 'fix' },
+        { kind: 'conflict_judgment_skipped', title: 'Near-duplicates not checked for conflicts', group: 'review' },
+      ],
+    });
+    expect(issues.map((issue) => [issue.id, issue.severity, issue.text])).toEqual([
+      ['structure-requirement_holds_others', 'fix', 'Structure: Item holds other requirements.'],
+      ['structure-conflict_judgment_skipped', 'review', 'Structure: Near-duplicates not checked for conflicts.'],
+    ]);
+  });
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeJobKbCoverage, describeStepKbGrounding } from './kbCoverage';
+import { describeJobKbCoverage, describeStepKbGrounding, distinctKbFiles } from './kbCoverage';
 
 describe('describeStepKbGrounding', () => {
   it('returns null when the number of available files is unknown', () => {
@@ -71,5 +71,14 @@ describe('describeJobKbCoverage', () => {
     expect(describeJobKbCoverage({ filesAvailable: 1, filesCited: 1 })?.text).toBe(
       '1 of 1 knowledge-base file was surfaced for this job.',
     );
+  });
+});
+
+describe('distinctKbFiles', () => {
+  it('counts each file once, however many times one step cited it', () => {
+    // Validation finding F9: a file always included and also retrieved as relevant read as "Used 5 of 3 KB files".
+    const citations = [{ sourceFile: 'a' }, { sourceFile: 'a' }, { sourceFile: 'b' }, { sourceFile: 'c' }, { sourceFile: 'b' }];
+    expect(distinctKbFiles(citations)).toBe(3);
+    expect(describeStepKbGrounding(3, distinctKbFiles(citations), true)?.text).toBe('Used 3 of 3 KB files');
   });
 });

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
-import { isListed, needsProbe, parseVerdict, probeModel, type ModelVerdict, type ProbeClient } from './model-health';
+import { isListed, needsProbe, parseVerdict, probeModel, reasonClass, type ModelVerdict, type ProbeClient } from './model-health';
 import { closeWhenReady } from '../../common/queue-errors';
 
 const logger = new Logger('ModelHealth');
@@ -100,7 +100,16 @@ export class ModelHealthService implements OnModuleInit, OnModuleDestroy {
               .catch((err: Error) => logger.warn(`could not queue a health probe for ${m.id}: ${err.message}`)),
           ),
       );
-      return catalog.filter((m) => isListed(verdicts.get(m.id)));
+      const listed = catalog.filter((m) => isListed(verdicts.get(m.id)));
+      // Diagnostics (model ids and reason codes only, never a user): what the health filter took out of this listing, and why.
+      const hidden = catalog
+        .filter((m) => !isListed(verdicts.get(m.id)))
+        .map((m) => `${m.id}:${reasonClass(verdicts.get(m.id)?.reason)}/${verdicts.get(m.id)?.reason ?? '-'}`);
+      const unrated = catalog.filter((m) => !verdicts.get(m.id) || verdicts.get(m.id)?.status === 'unknown').length;
+      const line = `model health filter: catalog=${catalog.length} listed=${listed.length} unrated=${unrated} hidden=${hidden.length}${hidden.length ? ` [${hidden.join(', ')}]` : ''}`;
+      if (catalog.length > 0 && listed.length === 0) logger.warn(`${line}; every model is hidden by its health verdict`);
+      else logger.log(line);
+      return listed;
     } catch (err) {
       logger.warn(`model health unavailable, listing every model: ${(err as Error).message}`);
       return catalog;
@@ -137,7 +146,7 @@ export class ModelHealthService implements OnModuleInit, OnModuleDestroy {
     if (outcome.status === 'inconclusive') {
       // Rate limit, overload or timeout says nothing about the model: keep what is known. A model that had no verdict
       // stays listed; one that had a verdict keeps it, with a fresh time so it is probed again after its normal wait.
-      logger.warn(`model health: model=${data.model} probe inconclusive reason=${outcome.reason}; verdict unchanged`);
+      logger.warn(`model health: model=${data.model} probe inconclusive class=${reasonClass(outcome.reason)} reason=${outcome.reason}; verdict unchanged`);
       const kept: ModelVerdict = previous
         ? { ...previous, checkedAt: outcome.checkedAt }
         : { status: 'unknown', checkedAt: outcome.checkedAt, reason: outcome.reason };
@@ -148,6 +157,9 @@ export class ModelHealthService implements OnModuleInit, OnModuleDestroy {
     await this.deps.store.set(this.key(data.model), JSON.stringify(verdict), 'EX', STORE_RETENTION_SECONDS);
     if (previous?.status !== verdict.status) {
       logger.log(`model health: model=${data.model} ${previous?.status ?? 'unknown'} -> ${verdict.status}${verdict.reason ? ` reason=${verdict.reason}` : ''}`);
+    } else if (verdict.status === 'failed') {
+      // A model that keeps failing stays hidden: say so on every re-check, not only when the verdict changes.
+      logger.warn(`model health: model=${data.model} still failed class=${reasonClass(verdict.reason)} reason=${verdict.reason ?? '-'}; hidden`);
     }
     return verdict;
   }

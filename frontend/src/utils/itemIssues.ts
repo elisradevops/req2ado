@@ -30,6 +30,14 @@ export interface IssueEntry {
   duplicateOf?: { existingAdoId?: number | null } | null;
   // The assistant's suggestion kept with the item: one nobody decided on is an issue until it is accepted, rejected or parked.
   suggestion?: { decision: string; origin?: string } | null;
+  // The structural integrity findings (warning kinds) that list this item, apart from its quality: one line each, marked "Structure".
+  structureFindings?: StructureFinding[];
+}
+
+export interface StructureFinding {
+  kind: string;
+  title: string;
+  group: IssueSeverity;
 }
 
 const MAX_NAME_CHARS = 48;
@@ -81,6 +89,10 @@ export function itemIssues(entry: IssueEntry): ItemIssue[] {
     if (entry.groundingScore != null && entry.groundingScore < LOW_GROUNDING_THRESHOLD) {
       issues.push({ id: 'far-from-source', severity: 'review', askable: true, text: 'The wording is far from the source text. Check it against the source.' });
     }
+  }
+
+  for (const finding of entry.structureFindings ?? []) {
+    issues.push({ id: `structure-${finding.kind}`, severity: finding.group, text: `Structure: ${finding.title}.` });
   }
 
   return issues.sort((a, b) => ORDER[a.severity] - ORDER[b.severity]);

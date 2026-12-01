@@ -20,7 +20,7 @@ import { Button } from '../ui/Button';
 import { ProposalCard } from './ProposalCard';
 import { Chip } from '../ui/Chip';
 import { IssuesList } from './IssuesList';
-import { itemIssues } from '../utils/itemIssues';
+import { itemIssues, type StructureFinding } from '../utils/itemIssues';
 import { missingValuesOf } from '../utils/proposal';
 import { Tooltip } from '../ui/Tooltip';
 import { DescriptionMarkdown, Markdown } from '../ui/Markdown';
@@ -98,6 +98,7 @@ const NO_DESCRIPTION_TOOLTIP =
 export function NodeDetailPanel({
   jobId,
   entry,
+  structureFindings,
   jobMode,
   jobStatus,
   written,
@@ -138,6 +139,8 @@ export function NodeDetailPanel({
   // reason to touch figures keeps working unchanged.
   jobId?: string;
   entry: DryRunDiffEntry | null;
+  // The integrity findings that list this item ("Fix before writing", "Check"), shown in its issues apart from quality.
+  structureFindings?: StructureFinding[];
   jobMode?: 'baseline' | 'survey' | null;
   jobStatus?: string | null;
   // Already written to Azure DevOps by an earlier attempt: locked like the other read-only reasons.
@@ -423,7 +426,7 @@ export function NodeDetailPanel({
   // that score, are never a reason to review it; loose wording against the source still is.
   const isParentEntry = entry.type === 'Epic' || entry.type === 'Feature';
   // The suggestion being reviewed right here is not "waiting" any more.
-  const issues = itemIssues(entry).filter((issue) => !(issue.id === 'suggestion-waiting' && reviewSlot));
+  const issues = itemIssues({ ...entry, structureFindings }).filter((issue) => !(issue.id === 'suggestion-waiting' && reviewSlot));
   // The values the source left open are marked in the text, so the "Missing value" issue points at words.
   const missingTokens = entry.proposal?.kind === 'needs-input' ? missingValuesOf(entry.proposal.html) : [];
   // A note can be parked for a new item that is still being reviewed (the server accepts discussion on creates only).

@@ -302,3 +302,76 @@ def test_the_application_does_not_use_the_engine_yet() -> None:
         )
     ]
     assert importers == []
+
+
+# -- window size and bounded splitting on a cut-off answer (validation of 2026-12-01) -------------------------------------------
+
+
+def test_the_default_window_is_12000_characters_and_never_more_than_the_answer_budget_allows() -> None:
+    assert E.DEFAULT_WINDOW_CHARS == 12_000
+    assert E.window_chars_for(None, None) == 12_000
+    assert E.window_chars_for(None, 8_000) == 8_000  # a model that can write 8k tokens reads 8k-character windows
+    assert E.window_chars_for(30_000, 20_000) == 20_000  # a validation run may ask for more, never past the budget
+    assert E.window_chars_for(5_000, 20_000) == 5_000
+
+
+def test_a_cut_off_window_is_split_and_its_halves_read_in_order_keeping_the_hierarchy(units) -> None:
+    name = "d7_large_nested"
+    good = oracle_ask(units[name], truth_of(name))
+    seen: list[int] = []
+
+    def cuts_large_windows(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        size = user.count("\n[")
+        seen.append(size)
+        if size > 60:  # the answer ran out of room: a truncated, unusable answer (the oracle, which keeps state, is not asked)
+            return {}, {"finishReason": "length"}
+        return good(system, user, schema)
+
+    whole = read(units, name, window=12_000)
+    split = E.read_structure(units[name], cuts_large_windows, max_chars=12_000)
+    assert split.windows > whole.windows  # some windows were read as halves
+    # Same requirements under the same parents (keys are window-scoped labels, so parents are compared by what they name).
+    assert [(r.code, _label(split, r.parent) if r.parent else None) for r in split.requirements] == [
+        (r.code, _label(whole, r.parent) if r.parent else None) for r in whole.requirements
+    ]
+    assert len(split.requirements) == 400
+
+
+def test_splitting_is_bounded_and_a_window_still_cut_off_stops_the_reading(units) -> None:
+    calls: list[int] = []
+
+    def always_cut(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        calls.append(1)
+        return {}, {"finishReason": "length"}
+
+    with pytest.raises(E.StructureReadFailed) as failed:
+        E.read_structure(units["d5_multi"], always_cut)
+    assert "cut_off" in failed.value.problems
+    # 1 window -> 2 halves -> the first half's 2 quarters; the first quarter, still cut, is asked once more and stops it.
+    assert len(calls) <= 1 + 2 + 2
+
+
+def test_the_answer_budget_is_the_models_own(monkeypatch) -> None:
+    import app.leveling.model_caps as caps
+
+    sent: list[int] = []
+
+    class Client:
+        _model = "some-model"
+
+        def _params(self, schema=None, max_tokens=None):  # noqa: ANN001, ANN202
+            sent.append(max_tokens)
+            return {}
+
+        def _post_chat(self, call, params, user_id):  # noqa: ANN001, ANN202
+            class R:
+                def raise_for_status(self) -> None: ...
+
+                def json(self) -> dict:
+                    return {"content": "{}", "finishReason": "stop"}
+
+            return R()
+
+    monkeypatch.setattr(caps, "output_token_budget", lambda model: 8_192 if model == "some-model" else 20_000)
+    E.client_ask(Client(), "u1")("s", "u", {})
+    assert sent == [8_192]

@@ -5,6 +5,9 @@
     .venv/bin/python scripts/dedup_score_pairs.py scripts/samples/dedup_pairs_synthetic_titled.jsonl --env-file ../.env \
         --title-weight 0.5 --title-weight 0.25 --title-weight 0
 
+--sweep reports every threshold from 0.70 to 0.95 in steps of 0.05 for each weight, on the same vectors. Every figure here is candidate
+retrieval only (similarity at or above the threshold); the duplicate judge, which makes the final decision on a candidate, is not run.
+
 --title-weight (repeatable) is the title's share of the blended vector: 0.5 is what the real check uses, 0 is the text alone. The texts are
 embedded once and every weight is reported on the same vectors. It changes only this measurement, never the check.
 
@@ -27,7 +30,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import settings  # noqa: E402
-from app.dedup.evaluation import LabelledPair, evaluate  # noqa: E402
+from app.dedup.evaluation import LabelledPair, _row, average_precision, evaluate  # noqa: E402
 from app.dedup.orchestrator_embed_client import OrchestratorEmbedClient  # noqa: E402
 from app.dedup.pair_scoring import load_text_pairs, ollama_embedder, score_pairs  # noqa: E402
 
@@ -53,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         help="embed through the orchestrator's /llm/embed (inside the ingestion container), as the real check does",
     )
     parser.add_argument("--user-id", help="with --via-orchestrator: the user whose model connection embeds (required there)")
+    parser.add_argument("--sweep", action="store_true", help="also report thresholds 0.70 to 0.95 in steps of 0.05, per weight")
     parser.add_argument(
         "--title-weight",
         type=float,
@@ -95,7 +99,36 @@ def main(argv: list[str] | None = None) -> int:
     model = settings.embed_model if args.via_orchestrator else env["EMBED_MODEL"]
     for weight, scored, report in runs:
         print_report(model, weight, scored, report)
+        if args.sweep:
+            print_sweep(scored)
     return 0
+
+
+SWEEP_THRESHOLDS = [round(0.70 + 0.05 * step, 2) for step in range(6)]
+# The within-job conflict detector selects a pair for its judge at this blended similarity (app.leveling.conflict_detection).
+CONFLICT_GATE = 0.85
+
+
+def print_sweep(scored: list[dict]) -> None:
+    """Candidate retrieval at each threshold: overall, then per language; then the score of each conflict case against the conflict
+    detector's own selection gate. Retrieval only: the judges are not run."""
+    pairs = [LabelledPair(s["score"], s["label"], s["lang"], s["source"]) for s in scored]
+    print("  candidate retrieval (embedding similarity only; the duplicate judge is not run)")
+    for threshold in SWEEP_THRESHOLDS:
+        row = _row(pairs, threshold)
+        print(
+            f"  at {threshold:.2f}: precision {row.precision:.3f}  recall {row.recall:.3f}  F0.5 {row.f_half:.3f}  "
+            f"(non-duplicates selected {row.false_positive}, duplicates not selected {row.false_negative})"
+        )
+    for lang in sorted({p.lang for p in pairs}):
+        subset = [p for p in pairs if p.lang == lang]
+        ranked = f"average precision {average_precision(subset):.3f}" if any(p.label == 1 for p in subset) else "no duplicate pairs"
+        recalls = "  ".join(f"{t:.2f}:{_row(subset, t).recall:.2f}" for t in SWEEP_THRESHOLDS)
+        print(f"  {lang:<6} {ranked}; recall by threshold {recalls}")
+    for s in scored:
+        if "conflict case" in s.get("case", ""):
+            selected = "selected" if s["score"] >= CONFLICT_GATE else "not selected"
+            print(f"  conflict case ({s['case']}): similarity {s['score']:.3f}, {selected} for the conflict judge (gate {CONFLICT_GATE})")
 
 
 def orchestrator_embedder(user_id: str):

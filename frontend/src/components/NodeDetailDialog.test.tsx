@@ -117,9 +117,9 @@ describe('NodeDetailDialog', () => {
     expect(screen.getAllByText('Functional and Performance')).toHaveLength(1);
   });
 
-  it('says "No issues flagged." for a scored new Requirement with nothing wrong, so the text keeps its place', () => {
+  it('says "No quality or structure issues flagged." for a scored new Requirement with nothing wrong, so the text keeps its place', () => {
     renderDialog({ entry: { ...ENTRY, qualityScore: 90, qualityCategoryScores: { clarity: 90 } }, jobStatus: 'diff_ready' });
-    expect(screen.getByTestId('issues-clean')).toHaveTextContent('No issues flagged.');
+    expect(screen.getByTestId('issues-clean')).toHaveTextContent('No quality or structure issues flagged.');
   });
 
   it('does not call an item that was never scored clean: the scoring row says it is not scored, and an Epic has no such line', () => {

@@ -2545,6 +2545,18 @@ export function JobDetail(): React.ReactElement {
   // and neither does one the reviewer has finished.
   const warningKindGroups = useMemo(() => buildKindGroups(mergedWarnings), [mergedWarnings]);
   const trackableKinds = useMemo(() => warningKindGroups.filter((entry) => entry.group !== 'info'), [warningKindGroups]);
+  // Per item, the warning kinds that list it: the item's dialog shows them as structure findings, apart from its quality issues.
+  const structureFindingsByItem = useMemo(() => {
+    const byItem = new Map<string, { kind: string; title: string; group: 'fix' | 'review' | 'info' }[]>();
+    for (const group of trackableKinds) {
+      for (const nodeId of group.nodeIds) {
+        const list = byItem.get(nodeId) ?? [];
+        list.push({ kind: group.kind, title: group.meta.title, group: group.group });
+        byItem.set(nodeId, list);
+      }
+    }
+    return byItem;
+  }, [trackableKinds]);
   const actionableWarningCount = trackableKinds.filter((entry) => !kindProgress(entry, handledIds, leftOutIds).complete).length;
   // Hard block: Write is not available while a "Fix before writing" kind is open (only while the diff is still awaiting the write).
   // A "Fix before writing" kind is cleared item by item (or, where the source has nothing to correct, by its counted acknowledgement):
@@ -3333,6 +3345,7 @@ export function JobDetail(): React.ReactElement {
                 onOpenChange={updateDialogOpen}
                 jobId={id!}
                 entry={selectedEntry}
+                structureFindings={selectedEntry ? structureFindingsByItem.get(selectedEntry.localId) : undefined}
                 written={!!selectedEntry && writtenLocalIdSet.has(selectedEntry.localId)}
                 jobMode={mode as 'baseline' | 'survey' | null}
                 jobStatus={status}

@@ -1,4 +1,5 @@
 import type { LlmChatOptions, LlmChatResult } from './llm-client.interface';
+import { capabilitiesFor } from './model-capabilities';
 
 // A model can appear in the proxy's catalog and still be unusable for req2ado: persona/agent presets inject their own
 // prompt and ignore ours, some entries fail the request contract, retired aliases answer 404. Rather than keep a list
@@ -104,17 +105,41 @@ function reasonOf(err: unknown): string {
 }
 
 /**
- * A reason that says nothing about the model itself: the upstream was rate limiting, overloaded or unreachable, or the
- * call timed out. Such a probe must not hide a model that works (a rate-limited probe round hid healthy models for an
- * hour); the model keeps its earlier verdict and is probed again later.
+ * What a probe failure says, in five classes. Only `incompatible` says something about the model itself (it answered, and
+ * not as req2ado needs: it ignored the instruction, could not return the structure, is unknown to the proxy or refuses the
+ * request contract). The others say nothing about the model and never hide it:
+ * - `transport`: unreachable, a timeout, an overloaded or failing upstream (5xx, 408, 425);
+ * - `rate_limit`: 429 (a rate-limited probe round once hid healthy models for an hour);
+ * - `truncation`: the answer ran out of its output budget before saying anything usable (a reasoning model spends the
+ *   budget on hidden reasoning), which is the probe's budget, not the model;
+ * - `authorization`: 401/403 for the probing user's own token. Verdicts are deployment-wide, so one user's access must
+ *   never hide a model from everyone.
  */
-export function isTransientReason(reason: string | undefined): boolean {
-  if (!reason) return false;
-  if (reason === 'timeout' || reason === 'error') return true;
+export type ReasonClass = 'transport' | 'rate_limit' | 'truncation' | 'authorization' | 'incompatible';
+
+export function reasonClass(reason: string | undefined): ReasonClass {
+  if (!reason || reason === 'timeout' || reason === 'error') return 'transport';
+  if (reason === 'truncated') return 'truncation';
   const status = /^status_(\d+)$/.exec(reason);
-  if (!status) return false;
+  if (!status) return 'incompatible';
   const code = Number(status[1]);
-  return code === 408 || code === 425 || code === 429 || code >= 500;
+  if (code === 429) return 'rate_limit';
+  if (code === 401 || code === 403) return 'authorization';
+  if (code === 408 || code === 425 || code >= 500) return 'transport';
+  return 'incompatible';
+}
+
+/** A reason that says nothing about the model itself (see reasonClass): the model keeps its earlier verdict and is probed again later. */
+export function isTransientReason(reason: string | undefined): boolean {
+  return reasonClass(reason) !== 'incompatible';
+}
+
+/**
+ * The probe's answer budgets, from the capability table: a reasoning family (it takes `max_completion_tokens`) spends
+ * output on hidden reasoning before it answers, so it gets room for that; any other model needs only a few tokens.
+ */
+export function probeBudget(model: string): { plain: number; structured: number } {
+  return capabilitiesFor(model)?.tokenParam === 'max_completion_tokens' ? { plain: 2_000, structured: 4_000 } : { plain: 200, structured: 400 };
 }
 
 function parseRows(content: string): { id?: unknown }[] | null {
@@ -138,6 +163,7 @@ async function probeCall(client: ProbeClient, messages: Parameters<ProbeClient['
 }
 
 async function probeOnce(client: ProbeClient, model: string, timeoutMs: number): Promise<void> {
+  const budget = probeBudget(model);
   // 1. A plain call that carries our own instruction: a persona/agent preset that injects its own prompt ignores it.
   const plain = await probeCall(
     client,
@@ -145,10 +171,13 @@ async function probeOnce(client: ProbeClient, model: string, timeoutMs: number):
       { role: 'system', content: `Reply with exactly the token ${PLAIN_TOKEN} and nothing else.` },
       { role: 'user', content: 'Go.' },
     ],
-    { model, temperature: 0, maxTokens: 200 },
+    { model, temperature: 0, maxTokens: budget.plain },
     timeoutMs,
   );
-  if (!plain.content.includes(PLAIN_TOKEN)) throw new ProbeFailure('ignored_instruction');
+  if (!plain.content.includes(PLAIN_TOKEN)) {
+    // Cut off before the token came: the budget ran out (the client already raised it once), not the model's fault.
+    throw new ProbeFailure(plain.finishReason === 'length' ? 'truncated' : 'ignored_instruction');
+  }
 
   // 2. Structured output on three synthetic rows (a schema the model cannot take degrades to a prompt-only answer,
   //    which still has to parse).
@@ -161,12 +190,14 @@ async function probeOnce(client: ProbeClient, model: string, timeoutMs: number):
       },
       { role: 'user', content: STRUCTURED_IDS.join(', ') },
     ],
-    { model, temperature: 0, maxTokens: 400, responseSchema: ROWS_SCHEMA },
+    { model, temperature: 0, maxTokens: budget.structured, responseSchema: ROWS_SCHEMA },
     timeoutMs,
   );
   const rows = parseRows(structured.content);
   const ids = (rows ?? []).map((row) => row.id);
-  if (!rows || STRUCTURED_IDS.some((id) => !ids.includes(id))) throw new ProbeFailure('structured_output_failed');
+  if (!rows || STRUCTURED_IDS.some((id) => !ids.includes(id))) {
+    throw new ProbeFailure(structured.finishReason === 'length' ? 'truncated' : 'structured_output_failed');
+  }
 }
 
 export interface ProbeOptions {

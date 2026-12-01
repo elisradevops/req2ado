@@ -122,3 +122,48 @@ def test_a_hebrew_pair_is_compared_by_value() -> None:
     texts = ["מתח הכניסה של היחידה יהיה 28 וולט.", "היחידה תפעל במתח כניסה של 24 וולט."]
     nodes, warnings = _run(texts, _Judge("yes"))
     assert [w.detail for w in warnings] == [{"conflictingValues": ["28 וולט", "24 וולט"]}]
+
+
+# -- validation finding F-K1 (2026-12-01): 28 V vs 24 V for the same parameter, separate requirements ------------------------------
+# Candidate selection (the blended title+text similarity gate, 0.85) is checked apart from the judge, so a missing finding can be
+# told apart: never selected (retrieval) or selected and judged not a conflict (judge).
+
+_A = "The power supply shall deliver 28 V DC to the payload."
+_B = "The power supply shall deliver 24 V DC to the payload."
+
+
+def _titled(local_id: str, title: str, text: str) -> WorkItemNode:
+    node = _req(local_id, text)
+    node.title = title
+    return node
+
+
+def _detect(titles: tuple[str, str], title_vectors: tuple[list[float], list[float]], judge: _Judge):
+    nodes = [_titled("n0", titles[0], _A), _titled("n1", titles[1], _B)]
+    vectors = {titles[0]: title_vectors[0], titles[1]: title_vectors[1], _A: [0.0, 0.0, 1.0], _B: [0.0, 0.0, 1.0]}
+    warnings: list[IntegrityWarning] = []
+    _detect_conflicting_duplicates(nodes, _Embed(vectors), judge, warnings)
+    return nodes, warnings
+
+
+def test_conflicting_values_under_the_same_title_are_selected_judged_and_reported_keeping_both() -> None:
+    judge = _Judge("yes")
+    nodes, warnings = _detect(("Payload supply voltage", "Payload supply voltage"), ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), judge)
+    assert len(judge.calls) == 1  # selected: the pair reached the judge
+    assert [w.kind for w in warnings] == [WarningKind.NEAR_DUPLICATE_CONFLICT]
+    assert len(nodes) == 2 and all(RequirementQualityIssue.CONFLICTING_VALUE in n.quality_issues for n in nodes)
+
+
+def test_different_titles_can_keep_the_pair_from_ever_reaching_the_judge() -> None:
+    # Same text, unrelated titles: the 50/50 blend scores 0.5, under the 0.85 gate. A retrieval miss, not a judge decision.
+    judge = _Judge("yes")
+    nodes, warnings = _detect(("1 Power", "2 Payload interface"), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), judge)
+    assert judge.calls == [] and warnings == []
+    assert all(n.quality_issues == [] for n in nodes)
+
+
+def test_a_selected_pair_the_judge_finds_unrelated_is_not_reported_and_nothing_is_removed() -> None:
+    judge = _Judge("no")
+    nodes, warnings = _detect(("Payload supply voltage", "Payload supply voltage"), ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), judge)
+    assert len(judge.calls) == 1 and warnings == []  # a judge decision: selected, then judged not the same parameter
+    assert len(nodes) == 2
