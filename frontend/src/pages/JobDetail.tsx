@@ -81,7 +81,8 @@ import { cn } from '../lib/cn';
 import { ARRIVE, MOTION, scrollBehavior } from '../ui/motion';
 import { describeJobKbCoverage, type KbCoverage } from '../utils/kbCoverage';
 import { getServerMessage } from '../lib/errorDetails';
-import { computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from '../utils/writeGate';
+import { blockedSummary, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from '../utils/writeGate';
+import { structureFindingsFor } from '../utils/itemIssues';
 import { DuplicateSkipApprovals } from '../components/DuplicateSkipApprovals';
 import { QUEUED_COPY } from '../utils/labels';
 import { describeFailureCause, describeStoredFailure, failureAuditMessage } from '../utils/failureCause';
@@ -1852,24 +1853,24 @@ export function JobDetail(): React.ReactElement {
     const blocker = writeGate.firstBlocker;
     if (blocker) {
       const entry = warningKindGroups.find((group) => group.kind === blocker.kind);
-      const count = writeGate.remaining.toLocaleString();
-      const noun = writeGate.remaining === 1 ? 'item' : 'items';
+      const waiting = blockedSummary(writeGate);
+      const pronoun = writeGate.openItems + writeGate.openConflicts === 1 ? 'it' : 'them';
       if (blocker.kind === UNAPPROVED_DUPLICATE_SKIP) {
         // Not a warning record: the skips are items of the diff, shown in the tree like any other blocker's items.
         handleFocusKind(blocker.kind, blocker.nodeIds, blocker.title);
-        setQueueAnnouncement(`Write is blocked: ${count} ${noun} to fix before writing. Showing ${writeGate.remaining === 1 ? 'it' : 'them'}.`);
+        setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing ${pronoun}.`);
         goAndFocus('proposed-tree');
         return;
       }
       if (!entry || entry.nodeIds.length === 0) {
         // A blocker with no items in the tree (a section that produced nothing, say): the warning is the place to go, not an empty tree.
-        setQueueAnnouncement(`Write is blocked: ${count} ${noun} to fix before writing. Showing the warning.`);
+        setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing the warning.`);
         goAndFocus('integrity-warnings');
         return;
       }
       handleFocusKind(blocker.kind, blocker.nodeIds.length > 0 ? blocker.nodeIds : entry.nodeIds, blocker.title);
       // Said and shown: the jump scrolls the page away from Write, so the live region says why, and focus follows the reviewer to the tree.
-      setQueueAnnouncement(`Write is blocked: ${count} ${noun} to fix before writing. Showing ${writeGate.remaining === 1 ? 'it' : 'them'}.`);
+      setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing ${pronoun}.`);
       goAndFocus('proposed-tree');
       return;
     }
@@ -2546,17 +2547,10 @@ export function JobDetail(): React.ReactElement {
   const warningKindGroups = useMemo(() => buildKindGroups(mergedWarnings), [mergedWarnings]);
   const trackableKinds = useMemo(() => warningKindGroups.filter((entry) => entry.group !== 'info'), [warningKindGroups]);
   // Per item, the warning kinds that list it: the item's dialog shows them as structure findings, apart from its quality issues.
-  const structureFindingsByItem = useMemo(() => {
-    const byItem = new Map<string, { kind: string; title: string; group: 'fix' | 'review' | 'info' }[]>();
-    for (const group of trackableKinds) {
-      for (const nodeId of group.nodeIds) {
-        const list = byItem.get(nodeId) ?? [];
-        list.push({ kind: group.kind, title: group.meta.title, group: group.group });
-        byItem.set(nodeId, list);
-      }
-    }
-    return byItem;
-  }, [trackableKinds]);
+  const structureFindingsByItem = useMemo(
+    () => structureFindingsFor(trackableKinds, handledIds, leftOutIds),
+    [trackableKinds, handledIds, leftOutIds],
+  );
   const actionableWarningCount = trackableKinds.filter((entry) => !kindProgress(entry, handledIds, leftOutIds).complete).length;
   // Hard block: Write is not available while a "Fix before writing" kind is open (only while the diff is still awaiting the write).
   // A "Fix before writing" kind is cleared item by item (or, where the source has nothing to correct, by its counted acknowledgement):
@@ -3523,7 +3517,9 @@ export function JobDetail(): React.ReactElement {
   const writeBar =
     status === 'diff_ready' ? (
       <WriteBar
-        blockedCount={writeGate.blocked ? writeGate.remaining : 0}
+        blockedCount={writeGate.blocked ? writeGate.openItems : 0}
+        blockedConflicts={writeGate.blocked ? writeGate.openConflicts : 0}
+        blockedConflictItems={writeGate.blocked ? writeGate.openConflictItems : 0}
         onWrite={handleWriteClick}
         onReject={() => setRejectDialogOpen(true)}
         busy={isMutating}

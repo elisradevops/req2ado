@@ -13,7 +13,7 @@ import { ProgressBar } from '../ui/ProgressBar';
 import { Spinner } from '../ui/Spinner';
 import { Chip } from '../ui/Chip';
 import { InfoTip } from '../ui/Tooltip';
-import { describeStepKbGrounding, distinctKbFiles } from '../utils/kbCoverage';
+import { describeStepKbGrounding, distinctKbFiles, kbCitationsByFile, similaritiesText } from '../utils/kbCoverage';
 import { LiveRunPanel } from './liveRun/LiveRunPanel';
 import type { CurrentPass } from './liveRun/WorkingOnCard';
 import { useLiveRunStore } from '../store/liveRunStore';
@@ -746,14 +746,14 @@ export function ProgressBanner({
                   return latest!.kbGrounded && latest!.kbCitations.length > 0 ? (
                     <>
                       <span className='text-xs text-ink-3'>{note ? `${note.text}:` : 'Used:'}</span>
-                      {latest!.kbCitations.map((citation) => (
+                      {kbCitationsByFile(latest!.kbCitations).map((file) => (
                         <Chip
-                          key={citation.sourceFile}
+                          key={file.sourceFile}
                           bg='var(--color-surface)'
                           color='var(--color-ink-2)'
                           className='border border-hairline-strong font-mono text-meta font-normal tabular-nums'
                         >
-                          {citation.sourceFile} · {Math.round(citation.similarity * 100)}%
+                          {file.sourceFile} · {similaritiesText(file.citations)}
                         </Chip>
                       ))}
                     </>

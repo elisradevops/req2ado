@@ -1105,6 +1105,11 @@ def build_baseline_tree(
     caller that already left it out (SURVEY's residual, adopt_baseline_structure). `sheet_study_client` reads a spreadsheet that states no types
     (a plain sheet) the way With AI review does, both modes using AI to read the file (owner decision 11): one study call per sheet, then code
     builds the sheet's own tree from its answer (_tree_from_sheet_studies); without one, a spreadsheet is built as before."""
+    from app.structure.integration import canonical_tree, finalize_canonical, uses_canonical_reading
+
+    if uses_canonical_reading(doc):
+        # Candidate C: the job is built from the reading its preview approved, exactly; the legacy builders and rules do not run.
+        return assign_identity_v2(finalize_canonical(canonical_tree(doc, WorkItemMode.BASELINE), doc), doc)
     front = find_front_matter(doc, learned_front_matter(rulebook)) if leave_out_front_matter else None
     body = without_front_matter(doc, front) if front else doc
     # A document that states its own grammar (a requirement-code shape, numbered sections) is built by it (app.leveling.document_grammar).

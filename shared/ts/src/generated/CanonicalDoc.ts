@@ -25,6 +25,10 @@ export interface CanonicalDoc {
    */
   vision_active?: boolean;
   /**
+   * The canonical reading (structure engine, Candidate C) the job's wizard preview approved, claimed from its reading session: the contract and what it is bound to (file hash, model, engine and schema versions). Null: the legacy structure builders.
+   */
+  structure_reading?: {} | null;
+  /**
    * What the pre-study learned about this file's conventions (the rulebook's JSON form: tables, document, hash), set by the orchestrator from the rulebook it stored for the file and carried to /level in this same body. Null: not studied. An empty object: studied, nothing to learn.
    */
   rulebook?: {} | null;

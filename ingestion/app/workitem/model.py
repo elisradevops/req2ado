@@ -231,6 +231,12 @@ class WorkItemNode(BaseModel):
     # concept: unrelated to the orchestrator's own idempotency key
     # (sourceHash, areaPath), which this field is never part of.
     customer_id: str | None = None
+    # The canonical reading (app.structure, Candidate C): the requirement's own statement, verbatim, its notes and its trace references,
+    # each kept apart. Set only by the structure adapter (app.structure.adapter); None/empty on every other path. Protected: enrichment
+    # may rewrite `description` (a proposal) but never `statement` (app.structure.adapter.restore_canonical).
+    statement: str | None = None
+    statement_notes: list[str] = Field(default_factory=list)
+    trace_refs: list[str] = Field(default_factory=list)
     # Per-Requirement, like customer_id -- but NEVER auto-populated from the
     # document by ingestion, under any circumstance. A manually-entered
     # forward reference to a Systems Engineering requirements-layer
@@ -358,6 +364,17 @@ class WorkItemNode(BaseModel):
     # The categories assessed without a score (see QualityCategoryStatus), shown beside the breakdown. None when there are none. A
     # category in neither map was not assessed at all: a required one then withholds quality_score.
     quality_category_status: QualityCategoryStatus | None = None
+    # C10: on a node of the canonical reading whose description enrichment rewrote, the quality of that proposed rewrite, judged in the
+    # same call as the original statement (so the two are comparable). quality_score always belongs to the original statement; these
+    # never replace it. None when there is no rewrite (the description is still the statement) or on the legacy path.
+    proposed_quality_score: int | None = None
+    # The Azure DevOps projection of a canonical reading (app.structure.integration.project_for_ado): True on a node the configured
+    # work-item hierarchy needed that the document does not have (a bridge Feature). It is a generated mapping artifact, never a source
+    # section, shown as such in the dry-run. False everywhere else.
+    mapping_artifact: bool = False
+    # On a node the projection moved under such an artifact: its parent in the canonical reading (the document's own hierarchy).
+    canonical_parent_local_id: str | None = None
+    proposed_quality_category_scores: QualityCategoryScores | None = None
     # Per-category CITATION text backing quality_category_scores' keys --
     # maps a subset of those SAME keys to the org's own ingested checklist
     # document's stated definition for that category, when one exists (see
@@ -416,6 +433,17 @@ class WarningKind(StrEnum):
     REPARENTED_TO_FEATURE = "reparented_to_feature"
     GROUP_REPARENTED = "group_reparented"
     BRIDGE_FEATURE_SYNTHESIZED = "bridge_feature_synthesized"
+    # Candidate C (app.structure.integration): the reading was made by a model not yet qualified for structure (write waits for a
+    # person's confirmation of the structure), and enrichment tried to change the canonical reading (put back, reported).
+    STRUCTURE_MODEL_UNQUALIFIED = "structure_model_unqualified"
+    CANONICAL_CHANGE_REVERTED = "canonical_change_reverted"
+    # A canonical reading's figure or table that no requirement's or section's own spans contain (document-level text, left-out
+    # material, or an image with no text): kept and listed for the reviewer, never attached by nearness (app.structure.integration).
+    ASSETS_UNATTACHED = "assets_unattached"
+    # The job's model ran a feature it has not passed this deployment's probe for (settings.qualified_for): its output stays, marked as not
+    # validated. One notice per feature, no items, never blocking. detail: {"model", "feature"}.
+    SCORING_MODEL_UNQUALIFIED = "scoring_model_unqualified"
+    JUDGE_MODEL_UNQUALIFIED = "judge_model_unqualified"
     ROOTS_REGROUPED = "roots_regrouped"
     CATCHALL_EPIC_WRAP = "catchall_epic_wrap"
     # Items the build left without a parent, placed by the model under the parent it chose among the ones code offered
@@ -608,6 +636,11 @@ class WarningKind(StrEnum):
 WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.REPARENTED_TO_FEATURE: WarningSeverity.AUTO_FIXED,
     WarningKind.GROUP_REPARENTED: WarningSeverity.AUTO_FIXED,
+    WarningKind.STRUCTURE_MODEL_UNQUALIFIED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.CANONICAL_CHANGE_REVERTED: WarningSeverity.AUTO_FIXED,
+    WarningKind.ASSETS_UNATTACHED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.SCORING_MODEL_UNQUALIFIED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.JUDGE_MODEL_UNQUALIFIED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.BRIDGE_FEATURE_SYNTHESIZED: WarningSeverity.AUTO_FIXED,
     WarningKind.ROOTS_REGROUPED: WarningSeverity.AUTO_FIXED,
     WarningKind.CATCHALL_EPIC_WRAP: WarningSeverity.AUTO_FIXED,

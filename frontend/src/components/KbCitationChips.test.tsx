@@ -78,3 +78,18 @@ describe('KbCitationChips', () => {
     expect(screen.getByText('Relevant · doc-a.docx')).toBeInTheDocument();
   });
 });
+
+describe('KbCitationChips: one chip per file (F9)', () => {
+  it('shows a file that is both always included and retrieved once, keeping both reasons', () => {
+    render(
+      <KbCitationChips
+        citations={[
+          { sourceFile: 'rules.md', similarity: 1, relevance: 'unknown', inclusion: 'always' },
+          { sourceFile: 'rules.md', similarity: 0.8, relevance: 'relevant', inclusion: 'retrieved' },
+        ]}
+      />,
+    );
+    expect(screen.getAllByText(/rules\.md/)).toHaveLength(1);
+    expect(screen.getByText(/always included/i)).toBeInTheDocument();
+  });
+});

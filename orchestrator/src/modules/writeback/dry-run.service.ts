@@ -65,6 +65,54 @@ export interface TraceLink {
   resolutionStatus: 'resolved' | 'unresolved' | 'pending';
 }
 
+// The canonical fields an entry keeps from its node (only when the node has them: the legacy path's entries are unchanged).
+function canonicalFieldsOf(
+  node: DryRunTreeNode,
+): Pick<
+  DryRunTreeNode,
+  'statement' | 'statementNotes' | 'traceRefs' | 'proposedQualityScore' | 'proposedQualityCategoryScores' | 'mappingArtifact' | 'canonicalParentLocalId'
+> {
+  const mapping = {
+    ...(node.mappingArtifact ? { mappingArtifact: true } : {}),
+    ...(node.canonicalParentLocalId ? { canonicalParentLocalId: node.canonicalParentLocalId } : {}),
+  };
+  if (!node.statement) return mapping;
+  return {
+    ...mapping,
+    statement: node.statement,
+    statementNotes: node.statementNotes ?? [],
+    traceRefs: node.traceRefs ?? [],
+    ...(node.proposedQualityScore != null
+      ? { proposedQualityScore: node.proposedQualityScore, proposedQualityCategoryScores: node.proposedQualityCategoryScores ?? null }
+      : {}),
+  };
+}
+
+// Each node's section path: the titles of its Epic and Feature ancestors, outermost first. For the duplicate judge's context.
+export function parentPathsOf(nodes: ReadonlyArray<Pick<DryRunTreeNode, 'localId' | 'parentLocalId' | 'type' | 'title'>>): Map<string, string[]> {
+  const byId = new Map(nodes.map((node) => [node.localId, node]));
+  const paths = new Map<string, string[]>();
+  for (const node of nodes) {
+    const path: string[] = [];
+    const seen = new Set<string>();
+    let parent = node.parentLocalId ? byId.get(node.parentLocalId) : undefined;
+    while (parent && !seen.has(parent.localId)) {
+      seen.add(parent.localId);
+      if (parent.type === 'Epic' || parent.type === 'Feature') path.unshift(parent.title);
+      parent = parent.parentLocalId ? byId.get(parent.parentLocalId) : undefined;
+    }
+    paths.set(node.localId, path);
+  }
+  return paths;
+}
+
+// What the duplicate check gets beyond the text and title (C4). Unknown values are left out, never guessed.
+export interface DedupCanonicalContext {
+  statement?: string;
+  customerId?: string | null;
+  parentPath?: string[];
+}
+
 export interface DryRunTreeNode {
   localId: string;
   parentLocalId: string | null;
@@ -87,6 +135,19 @@ export interface DryRunTreeNode {
   identityHashV2?: string | null;
   contentHash?: string | null;
   customerId: string | null;
+  // The canonical reading (ingestion's structure engine, inactive by default): the verbatim statement, its notes and trace references
+  // kept apart. Absent on the legacy path. The statement is what the duplicate check and the original score read; `description` may
+  // become a proposed rewrite, the statement never changes.
+  statement?: string | null;
+  statementNotes?: string[];
+  traceRefs?: string[];
+  // C10: the proposed rewrite's score (its description), beside qualityScore, which always belongs to the original statement.
+  proposedQualityScore?: number | null;
+  proposedQualityCategoryScores?: QualityCategoryScores | null;
+  // A node the Azure DevOps projection added for the configured hierarchy (a bridge Feature): generated, not a section of the document.
+  mappingArtifact?: boolean;
+  // On a node the projection moved under such an artifact: its parent in the document's own reading.
+  canonicalParentLocalId?: string | null;
   // Per-Requirement, like customerId -- but NEVER auto-populated by
   // ingestion (always null coming from there). A manually-entered forward
   // reference to a Systems Engineering requirements-layer artifact this
@@ -267,6 +328,28 @@ export interface DryRunDiffEntry {
   backfillIdentityV2?: boolean;
   contentCheckPending?: boolean;
   customerId: string | null;
+  // From the node's canonical reading (see DryRunTreeNode.statement); absent on the legacy path.
+  statement?: string | null;
+  statementNotes?: string[];
+  traceRefs?: string[];
+  // C10: the proposed rewrite's score (its description), beside qualityScore, which always belongs to the original statement.
+  proposedQualityScore?: number | null;
+  proposedQualityCategoryScores?: QualityCategoryScores | null;
+  // A node the Azure DevOps projection added for the configured hierarchy (a bridge Feature): generated, not a section of the document.
+  mappingArtifact?: boolean;
+  // On a node the projection moved under such an artifact: its parent in the document's own reading.
+  canonicalParentLocalId?: string | null;
+  // A canonical reading's item that no identity matched, held as a proposed skip because an item with its Customer ID already exists
+  // (reconcileByCustomerId): 'customer_id', with how many items carry that ID. 'lookup_failed': the check could not run, so it is held too.
+  // 'content': held as a proposed skip because an item already stored has exactly this statement's text, or contains it, or is part of it
+  // (contentRelation 'same' | 'contained' | 'contains'): a re-upload read by another engine or model, a merge or a split.
+  // 'unreconciled': this job's items already match written ones, so the document was imported before, and nothing matched this one.
+  matchedBy?: 'customer_id' | 'lookup_failed' | 'content' | 'unreconciled';
+  matchedCandidates?: number;
+  contentRelation?: 'same' | 'contained' | 'contains';
+  // The identity check could not run for this item ('lookup_failed'), or its identity is uncertain ('unreconciled'): the write waits for
+  // the reviewer's decision.
+  needsIdentityDecision?: boolean;
   seCoverageRef: string | null;
   tags: string[];
   // The file's own tags (written to System.Tags) and Requirement Type (written to the Requirement Type field, winning over a model's),
@@ -490,6 +573,54 @@ function normaliseText(text: string): string {
  * W1: the job's one changed_since_written warning (a Check notice, never in the write gate's Fix list), listing every item that matches
  * one already in ADO whose content differs. Null when nothing changed.
  */
+/**
+ * Re-upload safety for a canonical reading (Candidate C). Its items' identities come from another reading of the document (another engine,
+ * model, section path, boundary or split), so an identity hash that does not match proves nothing: the item may already be in Azure DevOps.
+ * An item of the reading that no identity matched and that carries a Customer ID is looked up by that ID; if an item with it exists, the
+ * entry becomes a proposed skip of that item (matchedBy 'customer_id'), which the write gate holds until the reviewer approves the skip or
+ * creates the item as new (needsSkipApproval). A failed lookup holds the entry the same way ('lookup_failed'): never a silent create. The
+ * legacy path's entries (no statement) are untouched.
+ */
+export async function reconcileByCustomerId(
+  diff: DryRunDiffEntry[],
+  queryIds: (customerId: string) => Promise<number[]>,
+): Promise<DryRunDiffEntry[]> {
+  return Promise.all(
+    diff.map(async (entry) => {
+      if (!entry.statement || !entry.customerId || entry.action !== 'create' || entry.duplicateOf) return entry;
+      let ids: number[];
+      try {
+        ids = await queryIds(entry.customerId);
+      } catch {
+        return { ...entry, matchedBy: 'lookup_failed' as const, needsIdentityDecision: true };
+      }
+      if (ids.length === 0) return entry;
+      return { ...entry, action: 'dedup_skip' as const, existingAdoId: ids[0], similarity: null, matchedBy: 'customer_id' as const, matchedCandidates: ids.length };
+    }),
+  );
+}
+
+function contentRelationOf(relation: string | null | undefined): 'same' | 'contained' | 'contains' {
+  return relation === 'contained' || relation === 'contains' ? relation : 'same';
+}
+
+/**
+ * Uncoded re-upload safety for a canonical reading. Its identities never match another engine's or model's (another section path, boundary,
+ * split or merge), so a create can be a requirement already in Azure DevOps under a different identity. When the job shows the document
+ * was imported before -- one of its items reused, matched by Customer ID or by exact text -- every item still to be created that has no
+ * Customer ID is held ('unreconciled') until the reviewer decides it: never a silent create. Nothing is matched, moved or deleted by
+ * similarity. Coded items were already looked up by their Customer ID (reconcileByCustomerId) and are not held again.
+ */
+export function holdUnreconciledIdentities(diff: DryRunDiffEntry[]): DryRunDiffEntry[] {
+  const importedBefore = diff.some((entry) => entry.action === 'reuse' || entry.matchedBy === 'customer_id' || entry.matchedBy === 'content');
+  if (!importedBefore) return diff;
+  return diff.map((entry) =>
+    entry.action === 'create' && !entry.customerId && !entry.needsIdentityDecision
+      ? { ...entry, matchedBy: 'unreconciled' as const, needsIdentityDecision: true }
+      : entry,
+  );
+}
+
 export function changedSinceWrittenWarning(diff: DryRunDiffEntry[]): WarningRecord | null {
   const nodeIds = diff.filter((entry) => entry.changedSinceWritten === true).map((entry) => entry.localId);
   if (nodeIds.length === 0) return null;
@@ -570,7 +701,22 @@ export class DryRunService {
     nodes: DryRunTreeNode[],
     idempotencyService: IdempotencyService,
     // localId: which item is being checked (the decision log keys on it); the first four are what is compared.
-    dedupCheck?: (text: string, title: string, areaPath: string, typeCategory: string, localId: string) => Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null; matchedText?: string | null }>,
+    dedupCheck?: (
+      text: string,
+      title: string,
+      areaPath: string,
+      typeCategory: string,
+      localId: string,
+      // What the canonical reading gives the duplicate judge (C4): the statement, the printed Customer ID and the section path.
+      canonical?: DedupCanonicalContext,
+    ) => Promise<{
+      isDuplicate: boolean;
+      matchedItemId: string | null;
+      similarity: number | null;
+      matchedText?: string | null;
+      contentMatchItemId?: string | null;
+      contentRelation?: string | null;
+    }>,
     // Optional -- previously this burst (confirmed live: ~543 calls on a
     // real job) published NO progress signal at all, so the UI showed
     // nothing for however long it took. `completed`/`total` (not a
@@ -614,10 +760,11 @@ export class DryRunService {
       };
     }
 
+    const parentPaths = parentPathsOf(nodes);
     let completedCount = 0;
     const settled = await mapWithConcurrency(nodes, this.concurrency, async (node) => {
       try {
-        return await this.diffOneNode(node, match, dedupCheck);
+        return await this.diffOneNode(node, match, dedupCheck, parentPaths.get(node.localId));
       } finally {
         completedCount += 1;
         onProgress?.(completedCount, nodes.length, node.title);
@@ -686,7 +833,24 @@ export class DryRunService {
     node: DryRunTreeNode,
     match: (node: DryRunTreeNode) => IdentityMatch | null,
     // localId: which item is being checked (the decision log keys on it); the first four are what is compared.
-    dedupCheck?: (text: string, title: string, areaPath: string, typeCategory: string, localId: string) => Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null; matchedText?: string | null }>,
+    dedupCheck?: (
+      text: string,
+      title: string,
+      areaPath: string,
+      typeCategory: string,
+      localId: string,
+      // What the canonical reading gives the duplicate judge (C4): the statement, the printed Customer ID and the section path.
+      canonical?: DedupCanonicalContext,
+    ) => Promise<{
+      isDuplicate: boolean;
+      matchedItemId: string | null;
+      similarity: number | null;
+      matchedText?: string | null;
+      contentMatchItemId?: string | null;
+      contentRelation?: string | null;
+    }>,
+    // The titles of the node's Epic/Feature ancestors, outermost first (see parentPathsOf).
+    parentPath?: string[],
   ): Promise<DryRunDiffEntry> {
     {
       const identity = { ...identityFieldsOf(node), ...fileReadFieldsOf(node) };
@@ -698,7 +862,7 @@ export class DryRunService {
           ...matched.fields,
           localId: node.localId, parentLocalId: node.parentLocalId, type: node.type,
           title: node.title, description: node.description, action: 'reuse' as const,
-          existingAdoId, similarity: null, sourceHash: node.sourceHash, customerId: node.customerId,
+          existingAdoId, similarity: null, sourceHash: node.sourceHash, customerId: node.customerId, ...canonicalFieldsOf(node),
           seCoverageRef: node.seCoverageRef,
           tags: node.tags, groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore,
           qualityIssues: node.qualityIssues, qualityCategoryScores: node.qualityCategoryScores,
@@ -734,21 +898,30 @@ export class DryRunService {
           // ever did, so the same asymmetry left unfixed here would widen
           // sharply and risk real duplicate ADO item creation for exactly
           // the requirements this feature touches.
-          const dedupResult = await dedupCheck(stripHtmlTags(node.description), node.title, node.areaPath, node.type, node.localId);
-          const matchedAdoId = dedupResult.matchedItemId !== null ? Number(dedupResult.matchedItemId) : null;
+          const dedupResult = await dedupCheck(stripHtmlTags(node.description), node.title, node.areaPath, node.type, node.localId, {
+            ...(node.statement ? { statement: node.statement } : {}),
+            customerId: node.customerId,
+            ...(parentPath && parentPath.length > 0 ? { parentPath } : {}),
+          });
+          // A canonical statement whose text is already stored is held as a proposed skip of that item even below the similarity threshold:
+          // exact text is identity evidence for a re-upload read by another engine or model, and the reviewer decides (needsSkipApproval).
+          const byContent = !dedupResult.isDuplicate && !!node.statement && !!dedupResult.contentMatchItemId;
+          const matchedItemId = byContent ? (dedupResult.contentMatchItemId as string) : dedupResult.matchedItemId;
+          const matchedAdoId = matchedItemId !== null ? Number(matchedItemId) : null;
           // A bad dedup-store record (matchedItemId not a real numeric ADO
           // id) must fall through to 'create' below, same "creating a
           // possible duplicate is always safer" philosophy as this whole
           // block -- Number.isFinite guards against Number(...) silently
           // producing NaN here and propagating into a PATCH .../workItems/NaN
           // call (confirm()'s adoIdByLocalId map) and a NaN audit-table write.
-          if (dedupResult.isDuplicate && matchedAdoId !== null && Number.isFinite(matchedAdoId)) {
+          if ((dedupResult.isDuplicate || byContent) && matchedAdoId !== null && Number.isFinite(matchedAdoId)) {
             return {
               ...identity,
+              ...(byContent ? { matchedBy: 'content' as const, contentRelation: contentRelationOf(dedupResult.contentRelation) } : {}),
               localId: node.localId, parentLocalId: node.parentLocalId, type: node.type,
               title: node.title, description: node.description, action: 'dedup_skip' as const,
               existingAdoId: matchedAdoId, similarity: dedupResult.similarity, matchedText: dedupResult.matchedText ?? null,
-              sourceHash: node.sourceHash, customerId: node.customerId, seCoverageRef: node.seCoverageRef, tags: node.tags,
+              sourceHash: node.sourceHash, customerId: node.customerId, ...canonicalFieldsOf(node), seCoverageRef: node.seCoverageRef, tags: node.tags,
               groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore, qualityIssues: node.qualityIssues,
               qualityCategoryScores: node.qualityCategoryScores, qualityCategoryChecklist: node.qualityCategoryChecklist,
               qualityCategoryStatus: node.qualityCategoryStatus,
@@ -768,7 +941,7 @@ export class DryRunService {
         ...identity,
         localId: node.localId, parentLocalId: node.parentLocalId, type: node.type,
         title: node.title, description: node.description, action: 'create' as const,
-        existingAdoId: null, similarity: null, sourceHash: node.sourceHash, customerId: node.customerId,
+        existingAdoId: null, similarity: null, sourceHash: node.sourceHash, customerId: node.customerId, ...canonicalFieldsOf(node),
         seCoverageRef: node.seCoverageRef,
         tags: node.tags, groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore,
         qualityIssues: node.qualityIssues, qualityCategoryScores: node.qualityCategoryScores,

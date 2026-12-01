@@ -55,6 +55,20 @@
           "type": ["string", "null"],
           "description": "Manually-entered forward reference to a Systems Engineering requirements-layer artifact this Requirement is a basis for coverage of. Requirement-only, like customer_id. NEVER auto-populated/inferred by ingestion -- always null out of ingestion, reviewer-supplied only before confirm. No matching/linking logic exists for this field; it is a hook to hold a future reference, not a resolved relation."
         },
+        "statement": {
+          "type": ["string", "null"],
+          "description": "The canonical reading's verbatim requirement statement (structure engine, Candidate C). Null on every other path. Never changed by enrichment; description may become a proposed rewrite."
+        },
+        "statement_notes": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Notes, conditions and explanations belonging to the requirement, verbatim, kept apart from its statement (canonical reading only)."
+        },
+        "trace_refs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "The requirement's trace references (e.g. 'Satisfies: ...'), verbatim, kept apart from its statement and never compared or scored (canonical reading only)."
+        },
         "source_ref": {
           "type": "object",
           "additionalProperties": false,
@@ -189,6 +203,23 @@
           "type": ["object", "null"],
           "additionalProperties": { "type": "string", "enum": ["not_applicable", "insufficient_evidence"] },
           "description": "The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item) or 'insufficient_evidence' (it does, but the text says too little to judge it). Never in quality_category_scores and never part of quality_score. Null when there are none."
+        },
+        "mapping_artifact": {
+          "type": "boolean",
+          "description": "The Azure DevOps projection of a canonical reading added this node because the configured hierarchy needed it (a bridge Feature); it is not a section of the document. False everywhere else."
+        },
+        "canonical_parent_local_id": {
+          "type": ["string", "null"],
+          "description": "On a node the projection moved under a mapping artifact: its parent in the canonical reading."
+        },
+        "proposed_quality_score": {
+          "type": ["integer", "null"], "minimum": 0, "maximum": 100,
+          "description": "C10: the quality of the rewrite enrichment proposed for a canonical-reading requirement, judged in the same call as its original statement. quality_score always belongs to the original statement; this never replaces it. Null without a rewrite or on the legacy path."
+        },
+        "proposed_quality_category_scores": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "description": "The proposed rewrite's per-category breakdown (see proposed_quality_score)."
         },
         "quality_category_checklist": {
           "type": ["object", "null"],

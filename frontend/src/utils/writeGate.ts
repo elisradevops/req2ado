@@ -15,8 +15,14 @@ export interface WriteBlocker {
 
 export interface WriteGate {
   blocked: boolean;
-  // Sum of `remaining` over the blockers: the number shown next to Write.
+  // Sum of `remaining` over the blockers (what the server counts).
   remaining: number;
+  // What Write waits for, counted one way everywhere (the footer, its button and the announcements): distinct items still to decide
+  // (an item listed by two kinds counts once; a kind without items counts its records), and confirmed conflicts still to acknowledge
+  // (one per conflict, however many items it covers), with the items those conflicts cover.
+  openItems: number;
+  openConflicts: number;
+  openConflictItems: number;
   blockers: WriteBlocker[];
   firstBlocker: WriteBlocker | null;
 }
@@ -70,7 +76,37 @@ export function computeWriteGate(
     });
     remaining += unapprovedSkipIds.length;
   }
-  return { blocked: blockers.length > 0, remaining, blockers, firstBlocker: blockers[0] ?? null };
+  const items = new Set<string>();
+  let itemlessRecords = 0;
+  let openConflicts = 0;
+  const conflictItems = new Set<string>();
+  for (const blocker of blockers) {
+    if (blocker.ackPolicy === 'acknowledge') {
+      openConflicts += blocker.remaining;
+      for (const nodeId of blocker.nodeIds) conflictItems.add(nodeId);
+    } else if (blocker.nodeIds.length > 0) {
+      for (const nodeId of blocker.nodeIds) items.add(nodeId);
+    } else {
+      itemlessRecords += blocker.remaining;
+    }
+  }
+  return {
+    blocked: blockers.length > 0,
+    remaining,
+    openItems: items.size + itemlessRecords,
+    openConflicts,
+    openConflictItems: conflictItems.size,
+    blockers,
+    firstBlocker: blockers[0] ?? null,
+  };
+}
+
+// "1 item to fix and 1 conflict to acknowledge": what Write waits for, in the gate's own counts.
+export function blockedSummary(gate: Pick<WriteGate, 'openItems' | 'openConflicts'>): string {
+  const parts: string[] = [];
+  if (gate.openItems > 0) parts.push(`${gate.openItems.toLocaleString()} ${gate.openItems === 1 ? 'item' : 'items'} to fix`);
+  if (gate.openConflicts > 0) parts.push(`${gate.openConflicts.toLocaleString()} ${gate.openConflicts === 1 ? 'conflict' : 'conflicts'} to acknowledge`);
+  return parts.join(' and ');
 }
 
 export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
@@ -79,12 +115,18 @@ interface SkipEntry {
   localId: string;
   action: string;
   skipApproved?: boolean;
+  changedSinceWritten?: boolean;
+  statement?: string | null;
 }
 
 // The proposed duplicate skips still waiting for the reviewer's approval: a skip that is left out of the write (itself or under an excluded
 // parent, `isLeftOut`) is decided. Same rule as the server's write gate (orchestrator write-gate.ts).
 export function unapprovedSkipIds<T extends SkipEntry>(diff: ReadonlyArray<T>, isLeftOut: (entry: T) => boolean): string[] {
-  return diff.filter((entry) => entry.action === 'dedup_skip' && entry.skipApproved !== true && !isLeftOut(entry)).map((entry) => entry.localId);
+  // A near-duplicate skip, or a canonical reading's identity match whose text changed since it was written (server: needsSkipApproval in
+  // write-gate.ts). On the legacy path a changed match is a Check notice only.
+  const needsApproval = (entry: T): boolean =>
+    entry.action === 'dedup_skip' || (entry.action === 'reuse' && entry.changedSinceWritten === true && !!entry.statement);
+  return diff.filter((entry) => needsApproval(entry) && entry.skipApproved !== true && !isLeftOut(entry)).map((entry) => entry.localId);
 }
 
 // Records of "Check" kinds the reviewer has not finished: the dialog's "N to check", read from the same progress the page banner uses, so

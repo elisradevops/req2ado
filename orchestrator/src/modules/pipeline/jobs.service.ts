@@ -19,12 +19,13 @@ import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
 import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, SuggestionDecision, TraceLink, WarningRecord } from '../writeback/dry-run.service';
+import { parentPathsOf } from '../writeback/dry-run.service';
 import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
 import { buildExclusionChecker, filterExcludedDiffEntries, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
 import { attachableFigureIds, buildWritePreview, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
-import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, openFixItems } from './write-gate';
+import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, needsSkipApproval, openFixItems } from './write-gate';
 import { DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES } from '../../config/customer-id-fields';
 import {
   DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
@@ -97,6 +98,10 @@ export interface SubmitJobInput {
   // from exactly this. Absent: the file was not studied for this job (SURVEY then asks the model itself; BASELINE reads only the conventions it recognises).
   fileRulebook?: Record<string, unknown> | null;
   fileRulebookHash?: string | null;
+  // Candidate C: the job's id, chosen by the caller so the reading session can be claimed for it before the job exists, and the reading
+  // it claimed (contract and bindings). The reading rides to the worker in the queue data only, never in another store.
+  jobId?: string;
+  structureReading?: Record<string, unknown> | null;
 }
 
 export interface JobSummary {
@@ -224,18 +229,34 @@ export interface JobDetail {
   documentOverview: DocumentOverview | null;
 }
 
-type DedupUpsertItem = { itemId: string; text: string; title: string; areaPath: string; typeCategory?: string };
+type DedupUpsertItem = { itemId: string; text: string; title: string; areaPath: string; typeCategory?: string; customerId?: string | null; parentPath?: string[] };
 const DEDUP_REINDEX_CHUNK_SIZE = 200;
 
 // One definition of what a created item contributes to the duplicate index, shared by confirm() and reindexDedup() so they cannot drift.
-function buildDedupUpsertItem(adoWorkItemId: number, entry: { title: string; description: string; type?: string }, areaPath: string): DedupUpsertItem {
-  // `type` is the kind (Epic / Feature / Requirement): a later check compares an item only with items of its own kind.
-  return { itemId: String(adoWorkItemId), text: entry.description, title: entry.title, areaPath, ...(entry.type ? { typeCategory: entry.type } : {}) };
+function buildDedupUpsertItem(
+  adoWorkItemId: number,
+  entry: { title: string; description: string; type?: string; customerId?: string | null; statement?: string | null },
+  areaPath: string,
+  parentPath?: string[],
+): DedupUpsertItem {
+  // `type` is the kind (Epic / Feature / Requirement): a later check compares an item only with items of its own kind. The canonical
+  // statement, when the item has one, is what is indexed (a later check compares statements, never trace lines); its Customer ID and
+  // section path are kept for the duplicate judge (C4).
+  return {
+    itemId: String(adoWorkItemId),
+    text: entry.statement || entry.description,
+    title: entry.title,
+    areaPath,
+    ...(entry.type ? { typeCategory: entry.type } : {}),
+    ...(entry.customerId ? { customerId: entry.customerId } : {}),
+    ...(parentPath && parentPath.length > 0 ? { parentPath } : {}),
+  };
 }
 
 // How a counted acceptance reads on the audit trail, per kind (the kinds are write-gate's COUNTED_ACK_KINDS).
 const COUNTED_ACCEPTANCE_LABELS: Record<string, { singular: string; plural: string; without: string }> = {
   missing_source_reference: { singular: 'requirement', plural: 'requirements', without: 'without a Customer ID' },
+  structure_model_unqualified: { singular: 'structure reading', plural: 'structure readings', without: 'checked by a person (model not yet qualified)' },
 };
 
 // How an acknowledgement of an ACKNOWLEDGE_ONLY_KINDS finding reads on the audit trail (counted in records: one per finding).
@@ -395,6 +416,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   async submit(input: SubmitJobInput): Promise<{ jobId: string }> {
     const job = await this.prisma.job.create({
       data: {
+        ...(input.jobId ? { id: input.jobId } : {}),
         mode: input.mode,
         status: 'pending',
         sourceHash: input.sourceHash,
@@ -439,6 +461,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         ...(input.model ? { model: input.model } : {}),
         ...(input.mode === 'survey' && input.documentOverview?.structureHint ? { structureHint: input.documentOverview.structureHint } : {}),
         ...(input.fileRulebook ? { fileRulebook: input.fileRulebook, fileRulebookHash: input.fileRulebookHash ?? null } : {}),
+        ...(input.structureReading ? { structureReading: input.structureReading } : {}),
       },
       { jobId: job.id },
     );
@@ -986,7 +1009,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       for (const localId of unique) {
         const index = indexById.get(localId);
         if (index === undefined) throw new NotFoundException(`Diff entry ${localId} not found`);
-        if (diff[index].action !== 'dedup_skip') throw new BadRequestException(`Diff entry ${localId} is not a skipped near-duplicate`);
+        if (!needsSkipApproval(diff[index])) {
+          throw new BadRequestException(`Diff entry ${localId} is not a skipped near-duplicate or an item changed since it was written`);
+        }
       }
       for (const localId of unique) {
         const index = indexById.get(localId)!;
@@ -2202,11 +2227,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     if (!job) throw new NotFoundException(`Job ${id} not found`);
     const diff = (job.dryRunDiff as unknown as DryRunDiffEntry[] | null) ?? [];
     const entryByLocalId = new Map(diff.map((e) => [e.localId, e] as const));
+    const reindexPaths = parentPathsOf(diff);
     const mappings = await this.prisma.createdItemMapping.findMany({ where: { jobId: id } });
     const items: DedupUpsertItem[] = [];
     for (const mapping of mappings) {
       const entry = entryByLocalId.get(mapping.localId);
-      if (entry) items.push(buildDedupUpsertItem(mapping.adoWorkItemId, entry, job.areaPath));
+      if (entry) items.push(buildDedupUpsertItem(mapping.adoWorkItemId, entry, job.areaPath, reindexPaths.get(entry.localId)));
     }
     if (items.length === 0) return { indexed: 0 };
     try {
@@ -3006,6 +3032,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // each newly-created item triggered its own /dedup/upsert call (one
     // embed() round-trip per item) inline in the loop.
     const dedupUpsertItems: DedupUpsertItem[] = [];
+    // Section paths for the index entries of the items written below (C4), from the whole planned diff.
+    const writtenPaths = parentPathsOf(plannedDiff as unknown as DryRunDiffEntry[]);
 
     // Task 2: populated by the trace-link phase's per-link catch below, read
     // after the whole try block succeeds to append a WarningRecord (2c) to
@@ -3359,7 +3387,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         figureEligibleAdoIdByLocalId.set(entry.localId, result.value.id);
         // Backstop future dedup checks against this newly-real item --
         // collected here, actually upserted in one batched call below.
-        dedupUpsertItems.push(buildDedupUpsertItem(result.value.id, entry, job.areaPath));
+        dedupUpsertItems.push(buildDedupUpsertItem(result.value.id, entry, job.areaPath, writtenPaths.get(entry.localId)));
         createdCount += 1;
       }
       if (firstCreateError !== null) {

@@ -38,6 +38,10 @@ export const configSchema = z.object({
   // picker and refused at job submit/preview/resubmit/retry: models that fail the request contract, persona/agent
   // presets that inject their own prompt, and retired aliases. Empty by default.
   LLM_MODEL_HIDE_PATTERNS: z.string().optional(),
+  // Gateway presets approved for req2ado, by exact model id (comma-separated, case-insensitive; no patterns). Presets are dropped from
+  // the picker because one can carry its own system prompt; an id listed here is listed like a base model. LLM_MODEL_HIDE_PATTERNS, the
+  // model-health verdicts and each user's own access still apply. Empty by default.
+  LLM_MODEL_PRESET_ALLOW: z.string().optional(),
   // Automatic model health (model-health.ts): probe each listed model in the background and hide the ones that fail.
   // On by default; 'false' restores the plain catalog (the rollback switch).
   // The file-conventions pre-study (pipeline/file-rulebook.service.ts) attaches the uploaded file to its model calls only for a document, whose profile

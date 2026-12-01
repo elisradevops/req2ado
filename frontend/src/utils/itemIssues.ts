@@ -1,6 +1,7 @@
 import { categoryLabel, weakestCategory } from './qualityCategories';
 import { isLowQualityEntry, isScoredType, LOW_GROUNDING_THRESHOLD } from './diffFlagging';
 import { missingValuesOf } from './proposal';
+import { kindProgress, type WarningKindGroup } from './warningKinds';
 
 // One plain sentence per thing that needs the reviewer, in the order fix, review, info (DESIGN.md §11.4.5, §12). Pure: the dialog renders it.
 export type IssueSeverity = 'fix' | 'review' | 'info';
@@ -38,6 +39,36 @@ export interface StructureFinding {
   kind: string;
   title: string;
   group: IssueSeverity;
+  // Decided for this item (its kind accepted, the item reviewed or excluded, or, for a confirmed conflict, the conflict acknowledged or
+  // one of its items excluded): kept in the list as resolved, never shown as still to do.
+  resolved?: boolean;
+}
+
+// Per item, the warning kinds that list it, each marked resolved by the same rules the integrity panel and the Write gate use.
+export function structureFindingsFor(
+  groups: ReadonlyArray<WarningKindGroup>,
+  handledIds: ReadonlySet<string>,
+  leftOutIds: ReadonlySet<string>,
+): Map<string, StructureFinding[]> {
+  const byItem = new Map<string, StructureFinding[]>();
+  for (const group of groups) {
+    const kindDone = kindProgress(group, handledIds, leftOutIds).complete;
+    for (const nodeId of group.nodeIds) {
+      const resolved =
+        kindDone ||
+        (group.meta.ackPolicy === 'acknowledge'
+          ? group.records.some(
+              (record) =>
+                (record.nodeIds ?? []).includes(nodeId) &&
+                (record.acknowledged === true || (record.nodeIds ?? []).some((id) => leftOutIds.has(id))),
+            )
+          : handledIds.has(nodeId));
+      const list = byItem.get(nodeId) ?? [];
+      list.push({ kind: group.kind, title: group.meta.title, group: group.group, resolved });
+      byItem.set(nodeId, list);
+    }
+  }
+  return byItem;
 }
 
 const MAX_NAME_CHARS = 48;
@@ -92,7 +123,11 @@ export function itemIssues(entry: IssueEntry): ItemIssue[] {
   }
 
   for (const finding of entry.structureFindings ?? []) {
-    issues.push({ id: `structure-${finding.kind}`, severity: finding.group, text: `Structure: ${finding.title}.` });
+    issues.push(
+      finding.resolved
+        ? { id: `structure-${finding.kind}`, severity: 'info', text: `Structure: ${finding.title}. Resolved.` }
+        : { id: `structure-${finding.kind}`, severity: finding.group, text: `Structure: ${finding.title}.` },
+    );
   }
 
   return issues.sort((a, b) => ORDER[a.severity] - ORDER[b.severity]);

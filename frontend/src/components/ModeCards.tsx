@@ -160,7 +160,8 @@ export function ModeCards({
       </div>
       <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-2 md:gap-3">
         <p className="text-xs text-ink-3">Both modes use AI to read the file.</p>
-        {value === 'survey' && onModelChange && (
+        {/* One model choice for both modes: the file is read, and the job run, on the model chosen here (or the connection's). */}
+        {onModelChange && (
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="flex flex-none items-center gap-1 text-xs font-medium text-ink-2">
               <Cpu className="h-3.5 w-3.5 flex-none text-ink-3" />

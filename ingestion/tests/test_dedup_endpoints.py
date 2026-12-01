@@ -14,7 +14,7 @@ client = TestClient(main.app)
 class _ConfirmingJudge:
     """Stands in for the LLM judge: says every close pair is a real duplicate, as a live judge would for identical text."""
 
-    def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None) -> dict:
+    def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None, context: dict | None = None) -> dict:
         return {"verdict": "redundant"}
 
 
@@ -520,7 +520,7 @@ def test_dedup_check_response_carries_the_matched_text_so_the_caller_can_log_the
     body = _check("job-9")
 
     assert body["matched_text"] == "The unit shall survive a drop."
-    assert set(body) == {"is_duplicate", "matched_item_id", "similarity", "judge_verdict", "matched_text"}
+    assert set(body) == {"is_duplicate", "matched_item_id", "similarity", "judge_verdict", "matched_text", "numeric_comparison", "different_customer_ids", "content_match_item_id", "content_relation", "judge_model_qualified"}
 
 
 def test_dedup_check_with_no_match_has_no_matched_text(tmp_path, monkeypatch) -> None:
@@ -862,7 +862,7 @@ def test_embed_for_dedup_with_an_empty_list_returns_an_empty_list() -> None:
 
 def test_dedup_check_when_the_judge_cannot_be_reached_does_not_skip_the_item(tmp_path, monkeypatch) -> None:
     class _DownJudge:
-        def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None) -> dict:
+        def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None, context: dict | None = None) -> dict:
             raise RuntimeError("LLM unreachable")
 
     monkeypatch.setattr(main, "_vector_store", ChromaVectorStore(str(tmp_path)))
@@ -875,6 +875,7 @@ def test_dedup_check_when_the_judge_cannot_be_reached_does_not_skip_the_item(tmp
 
     assert body["is_duplicate"] is False
     assert body["judge_verdict"] == "judge_failed"
+    assert body["judge_model_qualified"] is None  # no verdict, nothing to qualify
     assert body["matched_item_id"] == "item-1"
 
 
@@ -934,3 +935,22 @@ def test_a_batch_upsert_keeps_the_type_of_each_item(tmp_path, monkeypatch) -> No
 
     assert as_epic["is_duplicate"] is True and as_epic["matched_item_id"] == "epic-1"
 
+
+
+@pytest.mark.parametrize(("qualified", "expected"), [([], False), (["judge-model"], True)])
+def test_dedup_check_says_whether_the_judge_model_is_qualified_in_this_deployment(tmp_path, monkeypatch, qualified, expected) -> None:  # noqa: ANN001
+    class _Judge:
+        def judge_duplicate_pair(self, candidate_text: str, matched_text: str, user_id: str | None = None, context: dict | None = None) -> dict:
+            return {"verdict": "distinct"}
+
+    monkeypatch.setattr(main, "_vector_store", ChromaVectorStore(str(tmp_path)))
+    monkeypatch.setattr(main, "_dedup_judge_for", lambda model: _Judge())
+    monkeypatch.setattr(main.settings, "duplicate_judge_qualified_models", qualified)
+    main._embed_client._transport = httpx.MockTransport(_mock_embed_handler)
+    payload = {"text": "The unit shall survive a drop.", "title": "The unit shall survive a drop.", "area_path": "Project\\Area1"}
+    client.post("/dedup/upsert", json={"item_id": "item-1", **payload})
+
+    body = client.post("/dedup/check", json={**payload, "model": "judge-model"}).json()
+
+    assert body["judge_verdict"] == "distinct"
+    assert body["judge_model_qualified"] is expected

@@ -1785,3 +1785,127 @@ describe('JobsController duplicate skip approval', () => {
     expect(jobsService.setDuplicateSkipApproval).not.toHaveBeenCalled();
   });
 });
+
+describe('JobsController.submit: one model, frozen at submit, in both modes', () => {
+  const TEST_USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const file = { buffer: Buffer.from('x'), originalname: 'req.docx', size: 4 } as Express.Multer.File;
+  const build = (clientFactory: unknown) => {
+    const jobsService = { submit: jest.fn().mockResolvedValue({ jobId: 'job-1' }) };
+    const controller = new JobsController(jobsService as any, {} as any, clientFactory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    return { controller, jobsService };
+  };
+  const factory = { isModelHidden: () => false, getClientFor: jest.fn().mockResolvedValue({ chatModel: 'connection-model' }) };
+
+  it.each(['baseline', 'survey'])('freezes the user\'s connection model on a %s job submitted with "Default"', async (mode) => {
+    const { controller, jobsService } = build(factory);
+    await controller.submit(file, TEST_USER, 'Project\\A', 'Project', mode, undefined, undefined, undefined, undefined);
+    expect(jobsService.submit).toHaveBeenCalledWith(expect.objectContaining({ model: 'connection-model', mode }));
+    expect(factory.getClientFor).toHaveBeenCalledWith('user-1');
+  });
+
+  it('keeps the model the reviewer chose, in Standard mode too', async () => {
+    const { controller, jobsService } = build(factory);
+    await controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, 'chosen-model', undefined);
+    expect(jobsService.submit).toHaveBeenCalledWith(expect.objectContaining({ model: 'chosen-model' }));
+  });
+
+  it('leaves the model to the job\'s start when the connection cannot be resolved now, as before', async () => {
+    const { controller, jobsService } = build({ isModelHidden: () => false, getClientFor: jest.fn().mockRejectedValue(new Error('no connection')) });
+    await controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined);
+    expect(jobsService.submit).toHaveBeenCalledWith(expect.objectContaining({ model: undefined }));
+  });
+});
+
+describe('JobsController.submit: the job takes exactly the previewed structure reading (Candidate C)', () => {
+  const TEST_USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const file = { buffer: Buffer.from('synthetic'), originalname: 'synthetic.md', size: 9 } as Express.Multer.File;
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { StructureReadingError } = require('../src/modules/pipeline/ingestion-http.client');
+  const reading = { session_id: 's-1', model: 'claude-opus-5-5', contract: { requirements: [] } };
+  const build = (ingestion: Record<string, jest.Mock>, submit = jest.fn().mockResolvedValue({ jobId: 'from-service' })) => {
+    const jobsService = { submit };
+    const factory = {
+      isModelHidden: () => false,
+      getClientFor: jest.fn().mockResolvedValue({ chatModel: 'claude-opus-5-5', listSelectableModels: offered }),
+    };
+    const controller = new JobsController(jobsService as any, ingestion as any, factory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    return { controller, jobsService };
+  };
+  // The models this user is offered now (the picker's list).
+  let offered: jest.Mock;
+  beforeEach(() => {
+    offered = jest.fn().mockResolvedValue([{ id: 'claude-opus-5-5', name: 'Opus', vision: true }]);
+  });
+  const submitWith = (controller: JobsController, sessionId?: string) =>
+    controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, undefined, sessionId);
+  const ingestionMocks = () => ({
+    claimReading: jest.fn().mockResolvedValue(reading),
+    completeReading: jest.fn().mockResolvedValue(undefined),
+    releaseReading: jest.fn().mockResolvedValue(undefined),
+  });
+
+  it('claims the reading for the new job id, creates the job with it, then deletes the temporary copy', async () => {
+    const ingestion = ingestionMocks();
+    const { controller, jobsService } = build(ingestion);
+    await submitWith(controller, 's-1');
+    const [sessionId, userId, sha, model, jobId] = ingestion.claimReading.mock.calls[0];
+    expect([sessionId, userId, model]).toEqual(['s-1', 'user-1', 'claude-opus-5-5']); // the frozen model, bound to the reading
+    expect(sha).toMatch(/^[0-9a-f]{64}$/);
+    expect(jobsService.submit).toHaveBeenCalledWith(expect.objectContaining({ jobId, structureReading: reading, model: 'claude-opus-5-5' }));
+    expect(ingestion.completeReading).toHaveBeenCalledWith('s-1', 'user-1', jobId);
+    expect(ingestion.releaseReading).not.toHaveBeenCalled();
+  });
+
+  it('releases the claim when the job cannot be created, so the reviewer can submit again', async () => {
+    const ingestion = ingestionMocks();
+    const { controller } = build(ingestion, jest.fn().mockRejectedValue(new Error('database down')));
+    await expect(submitWith(controller, 's-1')).rejects.toThrow('database down');
+    expect(ingestion.releaseReading).toHaveBeenCalledWith('s-1', 'user-1', ingestion.claimReading.mock.calls[0][4]);
+    expect(ingestion.completeReading).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['expired', 410, 'reading_expired'],
+    ['mismatch', 409, 'reading_mismatch'],
+    ['claimed', 409, 'reading_claimed'],
+  ])('refuses a %s reading with %i, creating no job', async (code, status, apiCode) => {
+    const ingestion = { ...ingestionMocks(), claimReading: jest.fn().mockRejectedValue(new StructureReadingError(status, code, 'refused', 'model', 'job-0')) };
+    const { controller, jobsService } = build(ingestion);
+    await expect(submitWith(controller, 's-1')).rejects.toMatchObject({ status, response: expect.objectContaining({ code: apiCode }) });
+    expect(jobsService.submit).not.toHaveBeenCalled();
+  });
+
+  it('refuses the claim when access to the reading model was revoked after the preview: no claim, no job', async () => {
+    offered.mockResolvedValue([{ id: 'other-model', name: 'Other', vision: false }]);
+    const ingestion = ingestionMocks();
+    const { controller, jobsService } = build(ingestion);
+    await expect(submitWith(controller, 's-1')).rejects.toMatchObject({ status: 403, response: expect.objectContaining({ code: 'model_not_offered' }) });
+    expect(ingestion.claimReading).not.toHaveBeenCalled();
+    expect(jobsService.submit).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the model list cannot be read', async () => {
+    offered.mockRejectedValue(new Error('connection down'));
+    const ingestion = ingestionMocks();
+    const { controller } = build(ingestion);
+    await expect(submitWith(controller, 's-1')).rejects.toMatchObject({ status: 503 });
+    expect(ingestion.claimReading).not.toHaveBeenCalled();
+  });
+
+  it('reads the structure only with a model the user is offered now', async () => {
+    offered.mockResolvedValue([]);
+    const ingestion = { ...ingestionMocks(), ingest: jest.fn().mockResolvedValue({ blocks: [] }), readStructure: jest.fn() };
+    const { controller } = build(ingestion);
+    await expect(controller.previewStructure(file, TEST_USER, 'claude-opus-5-5')).rejects.toMatchObject({ status: 403 });
+    expect(ingestion.ingest).not.toHaveBeenCalled();
+    expect(ingestion.readStructure).not.toHaveBeenCalled();
+  });
+
+  it('leaves a submit without a reading exactly as before (the legacy flow)', async () => {
+    const ingestion = ingestionMocks();
+    const { controller, jobsService } = build(ingestion);
+    await submitWith(controller);
+    expect(ingestion.claimReading).not.toHaveBeenCalled();
+    expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('structureReading');
+  });
+});

@@ -178,6 +178,11 @@ export function CollapsibleWarnings({
         {GROUP_ORDER.map((group) => {
           const entries = kindGroups.filter((entry) => entry.group === group);
           if (entries.length === 0) return null;
+          // The heading counts what is still open, as the summary line and the Write footer do; finished kinds stay listed as Done.
+          const openCount =
+            group === 'info' ? entries.length : entries.filter((entry) => !kindProgress(entry, reviewedIds, leftOutIds).complete).length;
+          const doneCount = entries.length - openCount;
+          const headCount = doneCount > 0 ? `${openCount} open, ${doneCount} done` : `${openCount}`;
           const { line } = GROUP_META[group];
           const title = group === 'fix' && fixGroupTitle ? fixGroupTitle : GROUP_META[group].title;
           const collapsible = group === 'info' || narrow;
@@ -193,14 +198,14 @@ export function CollapsibleWarnings({
                 >
                   {open ? <ChevronDown className="h-3.5 w-3.5 flex-none" /> : <ChevronRight className="h-3.5 w-3.5 flex-none" />}
                   <span className="font-semibold">
-                    {title} ({entries.length})
+                    {title} ({headCount})
                   </span>
                   <span className="opacity-85">{line}</span>
                 </button>
               ) : (
                 <div className={cn('flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 px-3.5 py-2 text-xs', GROUP_HEAD_CLASS[group])}>
                   <span className="font-semibold">
-                    {title} ({entries.length})
+                    {title} ({headCount})
                   </span>
                   <span className="opacity-85">{line}</span>
                 </div>

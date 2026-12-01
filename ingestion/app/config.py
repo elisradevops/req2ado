@@ -242,6 +242,31 @@ class Settings(BaseSettings):
     # Requirement scoring from the user's KB profile (one fixed category list built from every KB document) instead of the
     # single best-matching document's checklist. "False" restores the earlier behaviour (KB_PROFILE_SCORING=false).
     kb_profile_scoring: bool = True
+    # Candidate C, the canonical structure engine (app.structure). "legacy" (the default) keeps today's structure builders; "candidate_c"
+    # builds a job from the reading its wizard preview approved. Off by default: activation is an operator change.
+    structure_engine: Literal["legacy", "candidate_c"] = "legacy"
+    # A reading is kept between the preview and the job's submit (app.structure.reading_session): document text, per user, for at most
+    # structure_reading_ttl_seconds. Off until the organisation authorises that storage; with it off, no reading is stored and the engine
+    # cannot run, whatever structure_engine says.
+    structure_reading_storage_authorized: bool = False
+    structure_reading_ttl_seconds: int = Field(default=3600, ge=60, le=86_400)
+    # Per feature, the models this deployment qualified with its own probes (docs/handoff-candidate-c-integration-2026-12-01.md, C-E).
+    # Each is separate: a model can be available and compatible, qualified for one feature and not another. Empty by default: no model is
+    # qualified until the deployment's results say so. An unqualified model still runs; what it produced is marked as not validated.
+    #   structure          a reading by another model cannot be written until a person confirms its structure
+    #                      (STRUCTURE_MODEL_UNQUALIFIED, a counted acknowledgement)
+    #   kb_scoring         its quality scores carry SCORING_MODEL_UNQUALIFIED (a Check notice)
+    #   duplicate_judge    its verdicts on existing work items carry JUDGE_MODEL_UNQUALIFIED (a Check notice)
+    #   conflict_judge     its within-document conflict judgments carry JUDGE_MODEL_UNQUALIFIED (a Check notice)
+    structure_qualified_models: list[str] = Field(default_factory=list)
+    kb_scoring_qualified_models: list[str] = Field(default_factory=list)
+    duplicate_judge_qualified_models: list[str] = Field(default_factory=list)
+    conflict_judge_qualified_models: list[str] = Field(default_factory=list)
+
+    def qualified_for(self, feature: str, model: str | None) -> bool:
+        """Whether `model` passed this deployment's probe for `feature` ("structure", "kb_scoring", "duplicate_judge",
+        "conflict_judge"). An unknown model is never qualified."""
+        return model is not None and model in getattr(self, f"{feature}_qualified_models")
     # The profile's definitions, rules, terms and quality bar lead every prompt that writes an item's title or description
     # (KB_PROFILE_GENERATION=false removes them).
     kb_profile_generation: bool = True

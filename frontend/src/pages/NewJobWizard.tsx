@@ -25,6 +25,8 @@ import {
   editRules,
   previewJob,
   previewRules,
+  previewStructure,
+  cancelStructure,
   previewStudy,
   previewSummary,
   getCachedResult,
@@ -328,12 +330,8 @@ function RunFacts({
                   <dt className="w-12 flex-none text-ink-3">Mode</dt>
                   <dd className="min-w-0 text-ink-1">
                     {MODE_COPY[mode].title}
-                    {mode === 'survey' && (
-                      <>
-                        {' · '}
-                        <span className="font-mono">{model || 'default model'}</span>
-                      </>
-                    )}
+                    {' · '}
+                    <span className="font-mono">{model || 'default model'}</span>
                   </dd>
                 </div>
                 {(project || areaPath) && (
@@ -348,6 +346,16 @@ function RunFacts({
               </dl>
     </>
   );
+}
+
+type StructureState =
+  | { status: 'off' | 'loading' | 'error' | 'expired' | 'not_offered' }
+  | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number };
+
+// The server's code for a refused structure call (`code` in the response body), or null for a network failure or another answer.
+function structureErrorCode(err: unknown): string | null {
+  const data = (err as { response?: { data?: { code?: unknown; message?: unknown } } } | null)?.response?.data;
+  return typeof data?.code === 'string' ? data.code : null;
 }
 
 export function NewJobWizard(): React.ReactElement {
@@ -460,6 +468,50 @@ export function NewJobWizard(): React.ReactElement {
   const [iterationPath, setIterationPath] = useState(initial.iterationPath);
   const [dedupScope, setDedupScope] = useState<'area_path' | 'project'>(initial.dedupScope);
   const [model, setModel] = useState(initial.model);
+  // Candidate C (inactive unless the server enables it): the structure reading the job will take. 'off': the server does not read structure
+  // (the legacy flow); 'expired': the reading timed out or no longer fits, and must be read again before Start.
+  const [structure, setStructure] = useState<StructureState>({ status: 'off' });
+  const [structureRun, setStructureRun] = useState(0);
+  const structureSessionRef = useRef<string | null>(null);
+  const dropStructureSession = useCallback((): void => {
+    const sessionId = structureSessionRef.current;
+    structureSessionRef.current = null;
+    if (sessionId) void cancelStructure(sessionId).catch(() => undefined); // best effort: it expires anyway
+  }, []);
+  // A new file or model makes a new reading; the old one is deleted, and so is the last one when the wizard is left.
+  useEffect(() => {
+    if (!file) return undefined;
+    const controller = new AbortController();
+    setStructure((current) => (current.status === 'off' && structureRun === 0 ? current : { status: 'loading' }));
+    previewStructure(file, model || undefined, controller.signal)
+      .then((reading) => {
+        if (controller.signal.aborted) return;
+        structureSessionRef.current = reading.readingSessionId;
+        setStructure({
+          status: 'ready',
+          sessionId: reading.readingSessionId,
+          expiresAt: reading.expiresAt,
+          model: reading.model,
+          requirements: reading.contract.requirements.length,
+          sections: reading.contract.sections.length,
+        });
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        const code = structureErrorCode(err);
+        setStructure(
+          code === 'structure_engine_disabled' || code === null
+            ? { status: 'off' }
+            : code === 'model_not_offered'
+              ? { status: 'not_offered' }
+              : { status: 'error' },
+        );
+      });
+    return () => {
+      controller.abort();
+      dropStructureSession();
+    };
+  }, [file, model, structureRun, dropStructureSession]);
   // Mirror the user's work into the draft store so it survives a visit to another page (cleared on submit, replace and logout).
   useEffect(() => {
     useNewJobDraftStore.getState().patch({ step, file, preview, parseStatus, mode, model, project, areaPath, state, iterationPath, dedupScope });
@@ -536,7 +588,8 @@ export function NewJobWizard(): React.ReactElement {
   const hasAdoSession = !!orgUrl;
 
   useEffect(() => {
-    if (mode !== 'survey' || availableModels.length > 0) return;
+    // Both modes read the file with a model, so both offer the choice (one model for the reading and the job).
+    if (availableModels.length > 0) return;
     // Best-effort: if this fails, the dropdown just stays empty and the job
     // submits with no model override (falls back to the orchestrator's
     // configured default), matching pre-model-selection behavior.
@@ -555,7 +608,7 @@ export function NewJobWizard(): React.ReactElement {
         setModelsError(true);
       })
       .finally(() => setModelsLoading(false));
-  }, [mode, availableModels.length]);
+  }, [availableModels.length]);
 
 
   // A stale area path picked under a previous project must not be
@@ -719,7 +772,7 @@ export function NewJobWizard(): React.ReactElement {
     view: null,
     error: null,
   });
-  const studyModel = mode === 'survey' ? model || undefined : undefined;
+  const studyModel = model || undefined;
   const studyRulebookId = rules.view?.id || undefined;
   const studyKey = file && hasPreview && !rulesBusy ? [fileHash, mode, studyModel ?? '', studyRulebookId ?? ''].join('|') : null;
   useEffect(() => {
@@ -820,18 +873,36 @@ export function NewJobWizard(): React.ReactElement {
         state: state || undefined,
         iterationPath: iterationPath || undefined,
         dedupScope: dedupScope === 'project' ? 'project' : undefined,
-        model: mode === 'survey' ? model || undefined : undefined,
+        // Both modes: the reading and the job use the same model. "Default" sends none; the server then freezes the connection's model.
+        model: model || undefined,
         // The rulebook shown in the card: the job is built from exactly it (only when the study learned something worth storing).
         rulebookId,
+        ...(structure.status === 'ready' ? { readingSessionId: structure.sessionId } : {}),
         // The AI summary goes with the job only if it was ready: the start button never waits for it.
         documentOverview: mode === 'survey' ? (documentOverview && aiSummary.status === 'ready' && aiSummary.text ? { ...documentOverview, aiSummary: aiSummary.text } : documentOverview) : undefined,
       });
       // Remembered for the next one; then the next visit starts from those choices, not from this draft.
       rememberJobChoices(userId, { mode, project, areaPath });
+      structureSessionRef.current = null; // the job owns the reading now: leaving the wizard must not delete it
       useNewJobDraftStore.getState().reset();
       navigate(`/jobs/${jobId}`);
     } catch (err) {
-      showErrorToast('Failed to start the job. Please try again.', err);
+      const code = structureErrorCode(err);
+      if (code === 'reading_expired' || code === 'reading_mismatch' || code === 'reading_claimed') {
+        // Never a silently different structure: the reviewer reads the file again and starts from that reading.
+        structureSessionRef.current = null;
+        setStructure({ status: 'expired' });
+        showErrorToast(
+          code === 'reading_claimed' ? 'This structure reading was already submitted.' : 'The structure reading expired or no longer fits. Read the file again.',
+          err,
+        );
+      } else if (code === 'model_not_offered') {
+        structureSessionRef.current = null;
+        setStructure({ status: 'not_offered' });
+        showErrorToast('This model is no longer available to you. Choose another model and read the file again.', err);
+      } else {
+        showErrorToast('Failed to start the job. Please try again.', err);
+      }
       isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
@@ -1262,6 +1333,23 @@ export function NewJobWizard(): React.ReactElement {
               )}
             </div>
           </SectionCard>
+          {structure.status !== 'off' && (
+            <p className="text-xs text-ink-2" data-testid="structure-reading" role="status">
+              {structure.status === 'loading' && 'Reading the structure…'}
+              {structure.status === 'ready' &&
+                `Structure read with ${structure.model}: ${structure.requirements} ${structure.requirements === 1 ? 'requirement' : 'requirements'} in ${structure.sections} ${structure.sections === 1 ? 'section' : 'sections'}. The job takes exactly this reading; it is kept until ${new Date(structure.expiresAt * 1000).toLocaleTimeString()}.`}
+              {structure.status === 'error' && 'The structure could not be read. Nothing was kept.'}
+              {structure.status === 'not_offered' && 'This model is not available to you, so the structure was not read. Choose another model.'}
+              {structure.status === 'expired' && (
+                <>
+                  The structure reading expired or no longer fits this file and model.{' '}
+                  <button type="button" className="underline" onClick={() => setStructureRun((run) => run + 1)}>
+                    Read again
+                  </button>
+                </>
+              )}
+            </p>
+          )}
           {finalStep && reading && (
             <BuildPreview reading={reading} decisions={decisions} typeCatalog={typeIcons?.catalog} categoryLabels={typeIcons?.labels} />
           )}

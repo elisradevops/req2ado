@@ -693,3 +693,17 @@ describe('CollapsibleWarnings foldable', () => {
     expect(screen.queryByRole('button', { name: /^integrity warnings/i })).not.toBeInTheDocument();
   });
 });
+
+describe('CollapsibleWarnings: the group heading counts what is still open (R2)', () => {
+  it('says how many kinds are open and how many are done, agreeing with the summary line', () => {
+    renderWarnings(
+      [
+        warning({ kind: 'requirement_holds_others', severity: 'needs_review', raw: 'h', nodeIds: ['a'] }),
+        warning({ kind: 'item_crosses_heading', severity: 'needs_review', raw: 'x', nodeIds: ['b'] }),
+      ],
+      { reviewedIds: new Set(['a']) },
+    );
+    expect(screen.getByText(/Fix before writing \(1 open, 1 done\)/)).toBeInTheDocument();
+    expect(screen.getByText('1 to fix')).toBeInTheDocument();
+  });
+});

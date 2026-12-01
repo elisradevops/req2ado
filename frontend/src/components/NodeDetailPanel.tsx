@@ -819,6 +819,15 @@ export function NodeDetailPanel({
   // Stale (edited since last scored): dimmed, never zeroed -- the last-known numbers stay on screen, only their freshness is in question.
   // See DryRunDiffEntry.qualityStale's own doc comment. The key forces a remount on node switch: QualityGauge owns its own
   // expandedCategories state, which would otherwise bleed from entry A into entry B's identical-looking row.
+  // A node the Azure DevOps projection generated (or moved under one) says so, so it is never taken for a section of the document.
+  const mappingNote =
+    entry.mappingArtifact || entry.canonicalParentLocalId ? (
+      <p className="rounded-sm border border-hairline bg-surface-alt px-2.5 py-1.5 text-xs text-ink-2" data-testid="mapping-artifact">
+        {entry.mappingArtifact
+          ? 'Generated for the Azure DevOps hierarchy: not a section of the document. It keeps the items under it in their order.'
+          : 'Placed under a generated Feature for the Azure DevOps hierarchy; in the document it sits directly under its section.'}
+      </p>
+    ) : null;
   const qualityGauge =
     showQualityPanel && entry.qualityScore != null ? (
       <div className={cn(entry.qualityStale && 'opacity-50')}>
@@ -834,6 +843,20 @@ export function NodeDetailPanel({
           previousIssues={preRescoreSnapshot?.issues}
           flat={foldQuality}
         />
+        {entry.statement && entry.proposedQualityScore != null && (
+          // C10: the score above is the original statement's. The rewrite enrichment proposed has its own score, shown apart, never
+          // in its place.
+          <div className="mt-2 flex flex-col gap-1 border-t border-hairline pt-2 text-xs text-ink-2" data-testid="proposal-score">
+            <p>
+              <span className="font-medium text-ink-1">Original statement</span> (scored above): {entry.statement}
+            </p>
+            <p>
+              <span className="font-medium text-ink-1">Proposed rewrite</span> scores{' '}
+              <span className="font-mono tabular-nums">{Math.round(entry.proposedQualityScore)}</span> / 100. It is a proposal: the original
+              statement and its score are unchanged.
+            </p>
+          </div>
+        )}
       </div>
     ) : null;
   // Why each low category got its score, on demand: only for a score that still describes the current text.
@@ -1017,6 +1040,7 @@ export function NodeDetailPanel({
           </Button>
         </div>
       )}
+      {mappingNote}
       <IssuesList issues={issues} onAsk={onAskAssistant} onReview={onReviewSuggestion} showWhenClean={!isParentEntry && canEdit && entry.qualityScore != null} />
       {duplicateSlot}
       {/* 'excluded' has no message of its own here -- the dialog header

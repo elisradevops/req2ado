@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeJobKbCoverage, describeStepKbGrounding, distinctKbFiles } from './kbCoverage';
+import { describeJobKbCoverage, describeStepKbGrounding, distinctKbFiles, kbCitationsByFile, similaritiesText } from './kbCoverage';
 
 describe('describeStepKbGrounding', () => {
   it('returns null when the number of available files is unknown', () => {
@@ -80,5 +80,14 @@ describe('distinctKbFiles', () => {
     const citations = [{ sourceFile: 'a' }, { sourceFile: 'a' }, { sourceFile: 'b' }, { sourceFile: 'c' }, { sourceFile: 'b' }];
     expect(distinctKbFiles(citations)).toBe(3);
     expect(describeStepKbGrounding(3, distinctKbFiles(citations), true)?.text).toBe('Used 3 of 3 KB files');
+  });
+});
+
+describe('kbCitationsByFile (F9)', () => {
+  it('lists a file cited twice in one step once, with both scores', () => {
+    const files = kbCitationsByFile([{ sourceFile: 'a.md', similarity: 1 }, { sourceFile: 'b.md', similarity: 0.7 }, { sourceFile: 'a.md', similarity: 0.62 }]);
+    expect(files.map((f) => f.sourceFile)).toEqual(['a.md', 'b.md']);
+    expect(similaritiesText(files[0].citations)).toBe('100%, 62%');
+    expect(distinctKbFiles(files.flatMap((f) => f.citations))).toBe(2);
   });
 });

@@ -152,3 +152,20 @@ describe('openFixItems: proposed duplicate skips and confirmed conflicts', () =>
     expect(openFixItems([warning('near_duplicate_conflict', ['a', 'b'])], [entry('a')]).remaining).toBe(0);
   });
 });
+
+describe('openFixItems: a canonical reading\'s identity match whose text changed since it was written', () => {
+  it('leaves a changed match on the legacy path a Check notice, never a Write blocker (W1, D-W1b)', () => {
+    expect(openFixItems([], [entry('a', { action: 'reuse', changedSinceWritten: true })]).remaining).toBe(0);
+  });
+
+  it('blocks the write until the reviewer approves keeping the existing item', () => {
+    const changed = entry('a', { action: 'reuse', changedSinceWritten: true, statement: 'The unit shall do a.' });
+    expect(openFixItems([], [changed]).blockers).toEqual([{ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: 1 }]);
+    expect(openFixItems([], [{ ...changed, skipApproved: true }]).remaining).toBe(0);
+    expect(openFixItems([], [{ ...changed, reviewed: true }]).remaining).toBe(1);
+  });
+
+  it('never blocks an unchanged identity match: it is certain', () => {
+    expect(openFixItems([], [entry('a', { action: 'reuse' })]).remaining).toBe(0);
+  });
+});

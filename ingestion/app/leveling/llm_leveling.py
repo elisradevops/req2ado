@@ -1246,20 +1246,30 @@ def _build_survey_tree(
     # is completely unaware this detection ever happened for a document
     # that doesn't use any of these conventions -- `llm_doc is doc` in that
     # case (a true no-op, not a copy).
-    det_nodes, det_warnings, llm_doc = _detect_deterministic_subtrees(
-        doc,
-        title_tag_client,
-        synthesis_client,
-        parent_summary_client,
-        model,
-        progress_callback=progress_callback,
-        figure_id_by_block_id=figure_id_by_block_id,
-        chunk_concurrency=chunk_concurrency,
-        user_id=user_id,
-        sheet_study_client=analysis_client if hasattr(analysis_client, "study_spreadsheet") else None,
-        rulebook=rulebook,
-        hierarchy_client=hierarchy_client,
-    )
+    from app.structure.integration import canonical_tree, uses_canonical_reading
+    from app.workitem.model import WorkItemMode
+
+    if uses_canonical_reading(doc):
+        # Candidate C: the claimed reading is the whole structure (the same nodes as Standard); the detectors and the residual builder do
+        # not run, and every later pass works on these nodes. finalize_canonical (below) puts back anything they may not change.
+        canonical = canonical_tree(doc, WorkItemMode.SURVEY)
+        det_nodes, det_warnings = canonical.nodes, canonical.warnings
+        llm_doc = doc.model_copy(update={"blocks": [], "tables": [], "figures": []})
+    else:
+        det_nodes, det_warnings, llm_doc = _detect_deterministic_subtrees(
+            doc,
+            title_tag_client,
+            synthesis_client,
+            parent_summary_client,
+            model,
+            progress_callback=progress_callback,
+            figure_id_by_block_id=figure_id_by_block_id,
+            chunk_concurrency=chunk_concurrency,
+            user_id=user_id,
+            sheet_study_client=analysis_client if hasattr(analysis_client, "study_spreadsheet") else None,
+            rulebook=rulebook,
+            hierarchy_client=hierarchy_client,
+        )
 
     residual_nodes: list[WorkItemNode] = []
     if llm_doc.blocks or llm_doc.tables or llm_doc.figures:
@@ -1471,6 +1481,12 @@ def _build_survey_tree(
     section_notice = requirement_heading_warning(all_nodes)
     if section_notice is not None:
         all_warnings.append(section_notice)
+    conflicts_checked = (
+        conflict_client is not None
+        and embed_client is not None
+        and sum(1 for n in all_nodes if n.type == WorkItemType.REQUIREMENT) >= 2
+    )
+    all_warnings.extend(_unqualified_model_notices(all_nodes, model, conflicts_checked))
     return WorkItemTree(
         nodes=all_nodes,
         warnings=finalize_warnings(all_warnings),
@@ -1478,6 +1494,33 @@ def _build_survey_tree(
         kb_coverage=_kb_coverage(kb_files_available, deduped_citations),
         trace_links=trace_links,
     )
+
+
+def _unqualified_model_notices(nodes: list[WorkItemNode], model: str | None, conflicts_checked: bool) -> list[IntegrityWarning]:
+    """One Check notice per feature the job's model ran without having passed this deployment's probe for it (settings.qualified_for):
+    its quality scores, and its within-document conflict judgments. Nothing is changed or hidden: the output is only marked as not
+    validated, so a reviewer does not read it as an independently validated assessment."""
+    shown = model or "unknown"
+    notices: list[IntegrityWarning] = []
+    if any(n.quality_score is not None for n in nodes) and not settings.qualified_for("kb_scoring", model):
+        notices.append(
+            IntegrityWarning.make(
+                WarningKind.SCORING_MODEL_UNQUALIFIED,
+                f"The quality scores were given by a model not qualified for scoring in this deployment ({shown}). Read them as the "
+                "model's assessment, not a validated one.",
+                detail={"model": shown, "feature": "kb_scoring"},
+            )
+        )
+    if conflicts_checked and not settings.qualified_for("conflict_judge", model):
+        notices.append(
+            IntegrityWarning.make(
+                WarningKind.JUDGE_MODEL_UNQUALIFIED,
+                f"Near-duplicates in this document were checked for conflicting values by a model not qualified for that in this deployment "
+                f"({shown}). A conflict it did not find may still exist.",
+                detail={"model": shown, "feature": "conflict_judge"},
+            )
+        )
+    return notices
 
 
 def build_survey_tree(
@@ -1619,6 +1662,10 @@ def build_survey_tree(
                 doc, tree, {t: r for t, r in study_tables(doc, rulebook).items() if t in rulebook.tables}
             )
         )
+    from app.structure.integration import finalize_canonical, uses_canonical_reading
+
+    if uses_canonical_reading(doc):
+        tree = finalize_canonical(tree, doc)
     return assign_identity_v2(tree, doc)
 
 

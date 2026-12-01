@@ -1970,6 +1970,7 @@ class OrchestratorLlmClient:
         candidate_text: str,
         matched_text: str,
         user_id: str | None = None,
+        context: dict | None = None,
     ) -> dict:
         """Backs the DuplicateJudgeClient protocol
         (check_for_duplicates.py) -- verifies a >=threshold embedding
@@ -1985,8 +1986,15 @@ class OrchestratorLlmClient:
         'contradictory' (similar wording, different content) both mean the
         candidate is kept -- skipping a contradictory one would silently
         drop a requirement that disagrees with an existing one."""
+        # v2 (C4): each side's statement with its title, Customer ID and section path; "unknown" where none was recorded (never a guess).
+        unknown = {"title": "unknown", "customer_id": "unknown", "section_path": "unknown"}
+        given = context or {}
         source = json.dumps(
-            {"candidate": candidate_text, "existing": matched_text}, ensure_ascii=False
+            {
+                "candidate": {"statement": candidate_text, **unknown, **(given.get("candidate") or {})},
+                "existing": {"statement": matched_text, **unknown, **(given.get("existing") or {})},
+            },
+            ensure_ascii=False,
         )
         call = build_call("judge_duplicate_pair", blocks=[DataBlock("source", source)])
         return self._chat_json(

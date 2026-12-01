@@ -195,6 +195,19 @@ export interface KbSourceEntry {
 }
 
 @Injectable()
+/** A refused reading-session call, with ingestion's own code (see IngestionHttpClient.readStructure). */
+export class StructureReadingError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+    public readonly field?: string,
+    public readonly jobId?: string,
+  ) {
+    super(message);
+  }
+}
+
 export class IngestionHttpClient {
   private readonly longRunningAgent: Agent;
   /** /level only: its limit on a silent body is the idle timeout, not the whole request's, because the stream proves the run is alive. */
@@ -817,8 +830,27 @@ export class IngestionHttpClient {
     jobId?: string,
     // What the item is compared against: its own kind (Epic / Feature / Requirement) and how wide to look (the area path and the
     // ones under it, or the whole project). Both omitted: as before.
-    options?: { typeCategory?: string; scope?: 'area_path' | 'project' },
-  ): Promise<{ isDuplicate: boolean; matchedItemId: string | null; similarity: number | null; judgeVerdict: string | null; matchedText: string | null }> {
+    options?: {
+      typeCategory?: string;
+      scope?: 'area_path' | 'project';
+      // C4 (see ingestion's DedupCheckRequest): the canonical statement, printed Customer ID and section path, and the job's model.
+      statement?: string;
+      customerId?: string | null;
+      parentPath?: string[];
+      model?: string;
+    },
+  ): Promise<{
+    isDuplicate: boolean;
+    matchedItemId: string | null;
+    similarity: number | null;
+    judgeVerdict: string | null;
+    matchedText: string | null;
+    numericComparison: string | null;
+    differentCustomerIds: boolean;
+    contentMatchItemId: string | null;
+    contentRelation: string | null;
+    judgeModelQualified: boolean | null;
+  }> {
     const response = await fetch(`${this.baseUrl}/dedup/check`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -831,6 +863,10 @@ export class IngestionHttpClient {
         ...(jobId ? { job_id: jobId } : {}),
         ...(options?.typeCategory ? { type_category: options.typeCategory } : {}),
         ...(options?.scope ? { scope: options.scope } : {}),
+        ...(options?.statement ? { statement: options.statement } : {}),
+        ...(options?.customerId ? { customer_id: options.customerId } : {}),
+        ...(options?.parentPath && options.parentPath.length > 0 ? { parent_path: options.parentPath } : {}),
+        ...(options?.model ? { model: options.model } : {}),
       }),
     });
     if (!response.ok) {
@@ -842,6 +878,11 @@ export class IngestionHttpClient {
       similarity: number | null;
       judge_verdict?: string | null;
       matched_text?: string | null;
+      numeric_comparison?: string | null;
+      different_customer_ids?: boolean;
+      content_match_item_id?: string | null;
+      content_relation?: string | null;
+      judge_model_qualified?: boolean | null;
     };
     // The verdict and the matched item's text are only for the decision log (why was this item skipped?); the check itself needs neither.
     return {
@@ -850,6 +891,13 @@ export class IngestionHttpClient {
       similarity: body.similarity,
       judgeVerdict: body.judge_verdict ?? null,
       matchedText: body.matched_text ?? null,
+      numericComparison: body.numeric_comparison ?? null,
+      differentCustomerIds: body.different_customer_ids === true,
+      // Canonical statement only: a stored item whose text is this statement's, exactly or as a part (never a similarity score).
+      contentMatchItemId: body.content_match_item_id ?? null,
+      contentRelation: body.content_relation ?? null,
+      // Whether the judge's model passed this deployment's duplicate-judge probe; null when no judge was asked.
+      judgeModelQualified: body.judge_model_qualified ?? null,
     };
   }
 
@@ -873,13 +921,57 @@ export class IngestionHttpClient {
    * run) -- needed so ingestion's /llm/embed call can resolve the
    * submitting user's own Open WebUI connection.
    */
-  async upsertDedupEntriesBatch(items: { itemId: string; text: string; title: string; areaPath: string; typeCategory?: string }[], userId?: string): Promise<void> {
+  // Candidate C reading sessions (ingestion's /structure/reading*). A refusal keeps ingestion's code: "disabled", "expired",
+  // "mismatch" (with the field), "claimed" (with the job id) or "read_failed".
+  async readStructure(doc: CanonicalDoc, fileSha256: string, model: string, userId: string): Promise<{ sessionId: string; expiresAt: number; model: string; contract: Record<string, unknown> }> {
+    const body = await this.structureCall('/structure/reading', { doc, file_sha256: fileSha256, model, user_id: userId });
+    return { sessionId: body.session_id as string, expiresAt: body.expires_at as number, model: body.model as string, contract: body.contract as Record<string, unknown> };
+  }
+
+  async claimReading(sessionId: string, userId: string, fileSha256: string, model: string, jobId: string): Promise<Record<string, unknown>> {
+    return this.structureCall('/structure/reading/claim', { session_id: sessionId, user_id: userId, file_sha256: fileSha256, model, job_id: jobId });
+  }
+
+  async releaseReading(sessionId: string, userId: string, jobId: string): Promise<void> {
+    await this.structureCall('/structure/reading/release', { session_id: sessionId, user_id: userId, job_id: jobId });
+  }
+
+  async completeReading(sessionId: string, userId: string, jobId: string): Promise<void> {
+    await this.structureCall('/structure/reading/complete', { session_id: sessionId, user_id: userId, job_id: jobId });
+  }
+
+  async cancelReading(sessionId: string, userId: string): Promise<void> {
+    await this.structureCall('/structure/reading/cancel', { session_id: sessionId, user_id: userId });
+  }
+
+  private async structureCall(path: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const response = await fetch(`${this.baseUrl}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (!response.ok) {
+      const detail = ((await response.json().catch(() => ({}))) as { detail?: { code?: string; message?: string; field?: string; jobId?: string } }).detail;
+      throw new StructureReadingError(response.status, detail?.code ?? 'error', detail?.message ?? `Ingestion ${path} failed: ${response.status}`, detail?.field, detail?.jobId);
+    }
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  async upsertDedupEntriesBatch(
+    items: { itemId: string; text: string; title: string; areaPath: string; typeCategory?: string; customerId?: string | null; parentPath?: string[] }[],
+    userId?: string,
+  ): Promise<void> {
     if (items.length === 0) return;
     const response = await fetch(`${this.baseUrl}/dedup/upsert-batch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        items: items.map((item) => ({ item_id: item.itemId, text: item.text, title: item.title, area_path: item.areaPath, ...(item.typeCategory ? { type_category: item.typeCategory } : {}) })),
+        items: items.map((item) => ({
+          item_id: item.itemId,
+          text: item.text,
+          title: item.title,
+          area_path: item.areaPath,
+          ...(item.typeCategory ? { type_category: item.typeCategory } : {}),
+          // Kept with the index entry for the duplicate judge (C4), when known.
+          ...(item.customerId ? { customer_id: item.customerId } : {}),
+          ...(item.parentPath && item.parentPath.length > 0 ? { parent_path: item.parentPath } : {}),
+        })),
         ...(userId ? { user_id: userId } : {}),
       }),
     });

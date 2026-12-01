@@ -4,7 +4,7 @@ import { cn } from '../lib/cn';
 import { WorkItemTypeBadge } from './WorkItemTypeBadge';
 import { QualityGauge } from './QualityGauge';
 import { Chip } from '../ui/Chip';
-import { describeStepKbGrounding, distinctKbFiles } from '../utils/kbCoverage';
+import { describeStepKbGrounding, distinctKbFiles, kbCitationsByFile, similaritiesText } from '../utils/kbCoverage';
 
 export interface SectionResultNode {
   type: string;
@@ -99,15 +99,15 @@ function SectionResultRow({ item }: { item: SectionResultEntry }): React.ReactEl
             return item.kbGrounded && item.kbCitations.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-ink-3">{note ? `${note.text}:` : 'Used:'}</span>
-                {item.kbCitations.map((citation) => (
+                {kbCitationsByFile(item.kbCitations).map((file) => (
                   <Chip
-                    key={citation.sourceFile}
+                    key={file.sourceFile}
                     bg="var(--color-surface-alt)"
                     color="var(--color-ink-2)"
                     className="border border-hairline-strong font-mono text-meta font-normal"
-                    title={`similarity ${Math.round(citation.similarity * 100)}%`}
+                    title={`similarity ${similaritiesText(file.citations)}`}
                   >
-                    {citation.sourceFile}
+                    {file.sourceFile}
                   </Chip>
                 ))}
               </div>

@@ -132,9 +132,11 @@ def test_synthesize_leaf_requirements_prompt() -> None:
 
 
 def test_judge_duplicate_pair_prompt_loads() -> None:
-    assert load_prompt("judge_duplicate_pair").startswith(
-        "You are given two requirement statements"
-    )
+    # v2 (C4): four verdicts and each side's context; v1 is kept.
+    current = load_prompt("judge_duplicate_pair")
+    assert current.startswith("You are given two requirements")
+    assert all(f"'{verdict}'" in current for verdict in ("equivalent", "related", "contradictory", "distinct"))
+    assert load_prompt("judge_duplicate_pair", 1).startswith("You are given two requirement statements")
 
 
 def test_judge_parameter_pairs_prompt_loads() -> None:

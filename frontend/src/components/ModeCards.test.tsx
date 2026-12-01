@@ -97,9 +97,11 @@ describe('ModeCards', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('shows the model picker only with the AI review chosen', () => {
-    render(<ModeCards value="baseline" onChange={vi.fn()} model="" onModelChange={vi.fn()} availableModels={['qwen2.5:32b']} />);
-    expect(screen.queryByRole('combobox', { name: 'AI model' })).toBeNull();
+  it('shows the model picker in both modes: the reading and the job use one model either way', () => {
+    const { rerender } = render(<ModeCards value="baseline" onChange={vi.fn()} model="" onModelChange={vi.fn()} availableModels={['qwen2.5:32b']} />);
+    expect(screen.getByRole('combobox', { name: 'AI model' })).toBeInTheDocument();
+    rerender(<ModeCards value="survey" onChange={vi.fn()} model="" onModelChange={vi.fn()} availableModels={['qwen2.5:32b']} />);
+    expect(screen.getByRole('combobox', { name: 'AI model' })).toBeInTheDocument();
   });
 
   describe('model facts', () => {

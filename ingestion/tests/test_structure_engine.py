@@ -290,18 +290,17 @@ def test_the_schema_is_portable_across_model_vendors() -> None:
     assert portable_schema_violations(E.SCHEMA["schema"]) == []
 
 
-def test_the_application_does_not_use_the_engine_yet() -> None:
-    """Inactive until validated and activated by the owner: no module outside app/structure imports it."""
-    importers = [
-        p
+def test_the_application_reaches_the_engine_only_through_its_integration_seams() -> None:
+    """Inactive by default (owner decision 2026-12-01): the application uses the engine only through these seams, and each one acts only
+    when a job carries a claimed reading (CanonicalDoc.structure_reading), which only the reading routes can give, and those refuse while
+    STRUCTURE_ENGINE / STRUCTURE_READING_STORAGE_AUTHORIZED are off (tests/test_structure_integration.py)."""
+    importers = sorted(
+        p.relative_to(ROOT).as_posix()
         for p in (ROOT / "app").rglob("*.py")
         if "app/structure/" not in p.as_posix()
-        and any(
-            m in p.read_text(encoding="utf-8")
-            for m in ("from app.structure", "import app.structure")
-        )
-    ]
-    assert importers == []
+        and any(m in p.read_text(encoding="utf-8") for m in ("from app.structure", "import app.structure"))
+    )
+    assert importers == ["app/leveling/llm_leveling.py", "app/leveling/tree_builder.py", "app/main.py"]
 
 
 # -- window size and bounded splitting on a cut-off answer (validation of 2026-12-01) -------------------------------------------

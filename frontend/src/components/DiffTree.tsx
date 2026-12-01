@@ -193,6 +193,17 @@ export interface DryRunDiffEntry {
   // Categories assessed without a score: 'not_applicable' or 'insufficient_evidence' (ingestion's QualityCategoryStatus). Never part of
   // qualityScore; QualityGauge shows them, and marks the score partial when evidence was insufficient.
   qualityCategoryStatus?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
+  // The canonical reading (structure engine, inactive by default): the original statement, verbatim, its notes and trace references.
+  // qualityScore always scores the statement; proposedQualityScore scores the rewrite enrichment proposed (the description), apart.
+  statement?: string | null;
+  statementNotes?: string[];
+  traceRefs?: string[];
+  proposedQualityScore?: number | null;
+  proposedQualityCategoryScores?: Record<string, number> | null;
+  // Added by the Azure DevOps projection because the configured hierarchy needs it (a bridge Feature): generated, not a section of the
+  // document. On a node moved under one: its parent in the document's own reading.
+  mappingArtifact?: boolean;
+  canonicalParentLocalId?: string | null;
   // A 'dedup_skip' holds only once the reviewer approves it; the write is blocked until then (orchestrator write-gate.ts).
   skipApproved?: boolean;
   // The matched work item's stored text, for comparing before approving a skip. Null: not stored with the match.

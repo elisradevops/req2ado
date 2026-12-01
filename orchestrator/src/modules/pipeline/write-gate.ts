@@ -25,11 +25,17 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   // decision (reviewed, edited or left out); nothing is resolved automatically. Similarity alone never raises it (an unsure judgment is
   // conflict_judgment_skipped, a "Check" kind).
   'near_duplicate_conflict',
+  // A canonical reading made by a model not yet qualified for structure: one counted confirmation that a person checked the structure.
+  'structure_model_unqualified',
+  // A canonical reading's item that could not be checked against Azure DevOps by its Customer ID (reconcileByCustomerId): decided per item.
+  'identity_check_failed',
+  // A canonical reading's uncoded item that matched nothing written, in a document imported before (holdUnreconciledIdentities).
+  'identity_unreconciled',
   // An unapproved near-duplicate skip (UNAPPROVED_DUPLICATE_SKIP below).
   'duplicate_skip_unapproved',
 ]);
 
-export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference']);
+export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference', 'structure_model_unqualified']);
 
 // Kinds decided record by record, only on purpose: a record is open until the reviewer acknowledges it (for a confirmed conflict: keep
 // both items as they are) or leaves one of its items out of the write. Marking an item reviewed is a general progress mark, not a
@@ -56,6 +62,18 @@ interface GateEntry {
   reviewed?: boolean;
   action?: string;
   skipApproved?: boolean;
+  changedSinceWritten?: boolean;
+  statement?: string | null;
+}
+
+/**
+ * An entry that leaves a requirement uncreated on a match the reviewer has to confirm: a near-duplicate skip (a similarity match), or, for
+ * a canonical reading's item (it carries its statement), an identity match whose text changed since it was written (the same source item
+ * now says something else, so it may be a different requirement). Both are written as "already exists" only once approved. On the legacy
+ * path a changed identity match stays what it was (W1, D-W1b): a Check notice, never a Write blocker. An unchanged match needs nothing.
+ */
+export function needsSkipApproval(entry: { action?: string; changedSinceWritten?: boolean; statement?: string | null }): boolean {
+  return entry.action === 'dedup_skip' || (entry.action === 'reuse' && entry.changedSinceWritten === true && !!entry.statement);
 }
 
 export interface OpenFixItems {
@@ -117,7 +135,7 @@ export function openFixItems(
   }
   // The selection is not consulted: it lists the items to create, and a skip is never created, so leaving it out of a selection is no
   // decision about it.
-  const unapprovedSkips = diff.filter((entry) => entry.action === 'dedup_skip' && entry.skipApproved !== true && !isExcluded(entry)).length;
+  const unapprovedSkips = diff.filter((entry) => needsSkipApproval(entry) && entry.skipApproved !== true && !isExcluded(entry)).length;
   if (unapprovedSkips > 0) blockers.push({ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: unapprovedSkips });
   return { remaining: blockers.reduce((sum, blocker) => sum + blocker.remaining, 0), blockers };
 }

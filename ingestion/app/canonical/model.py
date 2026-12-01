@@ -299,6 +299,10 @@ class CanonicalDoc(BaseModel):
     # the file (the wizard's preview, or the user's edit) and carried to /level in this same body, like the vision flags above. None: /level reads only the
     # conventions the code recognises (BASELINE) or asks the model once itself (SURVEY). {} (an empty rulebook) means "asked, nothing to learn": no second ask.
     rulebook: dict | None = None
+    # The canonical reading the job's wizard preview approved (app.structure.reading_session.ClaimedReading, as JSON: the contract and
+    # what it is bound to), set by the orchestrator from the claimed reading session and carried to /level in this body, like the
+    # rulebook. None: the legacy structure builders (the default). Present: the job is built from exactly this reading, never read again.
+    structure_reading: dict | None = None
     # The Study of this document (app.leveling.study, in its JSON form), set by the orchestrator when STUDY_PHASE is on: /level reads it instead
     # of starting its own background study. None: no Study (today's path).
     study: dict | None = None

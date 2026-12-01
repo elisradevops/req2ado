@@ -249,7 +249,8 @@ def duplicate_pair_verdict_schema() -> dict:
         "schema": {
             "type": "object",
             "properties": {
-                "verdict": {"type": "string", "enum": ["redundant", "contradictory", "distinct"]},
+                # judge_duplicate_pair v2 (C4): only "equivalent" can lead to a skip, and only once the reviewer approves it.
+                "verdict": {"type": "string", "enum": ["equivalent", "related", "contradictory", "distinct"]},
             },
             "required": ["verdict"],
             "additionalProperties": False,
