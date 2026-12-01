@@ -112,7 +112,8 @@
       "required": ["ref", "text"],
       "properties": {
         "ref": { "type": "string" },
-        "text": { "type": "string", "maxLength": 400 }
+        "text": { "type": "string", "maxLength": 400 },
+        "title": { "type": ["string", "null"], "maxLength": 200, "description": "The item's title. null: not recorded (an existing work item's title is not kept with a duplicate match). Absent: not sent." }
       }
     },
     "ComparePayload": {

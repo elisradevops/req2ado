@@ -78,6 +78,20 @@ def clip_text(text: str | None, max_chars: int) -> str | None:
     return cut.rstrip() + "…"
 
 
+
+# A title that was not passed at all (distinct from None, "not recorded").
+_NOT_GIVEN = object()
+
+
+
+def _compare_side(side: dict) -> dict:
+    """One side of a compare frame, capped like every other text field. A title is sent only when one was given; None stays None
+    (the screen says "not recorded")."""
+    out: dict = {"ref": str(side["ref"]), "text": clip_text(side["text"], COMPARE_TEXT_MAX_CHARS) or ""}
+    if "title" in side:
+        out["title"] = clip_text(side["title"], TITLE_MAX_CHARS) if side["title"] is not None else None
+    return out
+
 class _RedisLike(Protocol):
     def incr(self, name: str) -> Any: ...
     def expire(self, name: str, time: int) -> Any: ...
@@ -213,17 +227,22 @@ class LiveEmitter:
         b_ref: str,
         b_text: str,
         similarity: float,
+        a_title: str | None | object = _NOT_GIVEN,
+        b_title: str | None | object = _NOT_GIVEN,
     ) -> None:
+        """`a_title`/`b_title`: each side's title. None says it was not recorded (an existing work item's title is not kept with a
+        duplicate match), which the screen states; leaving one out sends no title at all, as before."""
+        a: dict = {"ref": a_ref, "text": a_text}
+        b: dict = {"ref": b_ref, "text": b_text}
+        if a_title is not _NOT_GIVEN:
+            a["title"] = a_title
+        if b_title is not _NOT_GIVEN:
+            b["title"] = b_title
         self._submit(
             {
                 "kind": "compare",
                 "lane": lane,
-                "compare": {
-                    "kind": kind,
-                    "similarity": similarity,
-                    "a": {"ref": a_ref, "text": a_text},
-                    "b": {"ref": b_ref, "text": b_text},
-                },
+                "compare": {"kind": kind, "similarity": similarity, "a": a, "b": b},
             }
         )
 
@@ -333,14 +352,8 @@ class LiveEmitter:
             frame["compare"] = {
                 "kind": compare["kind"],
                 "similarity": max(0.0, min(1.0, float(compare["similarity"]))),
-                "a": {
-                    "ref": str(compare["a"]["ref"]),
-                    "text": clip_text(compare["a"]["text"], COMPARE_TEXT_MAX_CHARS) or "",
-                },
-                "b": {
-                    "ref": str(compare["b"]["ref"]),
-                    "text": clip_text(compare["b"]["text"], COMPARE_TEXT_MAX_CHARS) or "",
-                },
+                "a": _compare_side(compare["a"]),
+                "b": _compare_side(compare["b"]),
             }
         if fields.get("page") is not None:
             frame["page"] = int(fields["page"])

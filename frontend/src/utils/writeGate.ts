@@ -1,4 +1,4 @@
-import { kindProgress, type AckPolicy, type WarningKindGroup } from './warningKinds';
+import { kindMeta, kindProgress, type AckPolicy, type WarningKindGroup } from './warningKinds';
 
 // The write gate: Write stays disabled while any "Fix before writing" kind is open. Pure, so the header, the sticky bar, the
 // confirm dialog and the tests all read the same answer. One pass over the kinds; a kind's items are checked against a Set.
@@ -22,16 +22,33 @@ export interface WriteGate {
 }
 
 // `handledIds`: items the reviewer has decided on: marked reviewed, or excluded (an excluded item is not written, so its warning
-// no longer reaches Azure DevOps).
-export function computeWriteGate(kindGroups: WarningKindGroup[], handledIds: ReadonlySet<string>): WriteGate {
+// no longer reaches Azure DevOps). `unapprovedSkipIds`: items proposed to be skipped as duplicates of existing work items that the reviewer
+// has not approved (see unapprovedSkipIds below); marking them reviewed does not decide them. The server holds the write to the same rule.
+export function computeWriteGate(
+  kindGroups: WarningKindGroup[],
+  handledIds: ReadonlySet<string>,
+  unapprovedSkipIds: ReadonlyArray<string> = [],
+  // Items left out of the write; an `acknowledge` kind (a confirmed conflict) is decided by an acknowledgement or by one of its items
+  // left out, never by the reviewed mark.
+  leftOutIds: ReadonlySet<string> = new Set(),
+): WriteGate {
   const blockers: WriteBlocker[] = [];
   let remaining = 0;
   for (const entry of kindGroups) {
     if (entry.group !== 'fix') continue;
-    const progress = kindProgress(entry, handledIds);
+    const progress = kindProgress(entry, handledIds, leftOutIds);
     if (!progress.trackable || progress.complete) continue;
-    const open = entry.nodeIds.length > 0 ? entry.nodeIds.filter((nodeId) => !handledIds.has(nodeId)) : [];
-    const left = entry.nodeIds.length > 0 ? open.length : progress.total - progress.reviewed;
+    const byRecord = entry.meta.ackPolicy === 'acknowledge';
+    const openRecords = byRecord
+      ? entry.records.filter((record) => record.acknowledged !== true && !(record.nodeIds ?? []).some((nodeId) => leftOutIds.has(nodeId)))
+      : [];
+    const open = byRecord
+      ? [...new Set(openRecords.flatMap((record) => record.nodeIds ?? []))]
+      : entry.nodeIds.length > 0
+        ? entry.nodeIds.filter((nodeId) => !handledIds.has(nodeId))
+        : [];
+    // An `acknowledge` kind counts its open findings (as the server does); the others count items, or records when they have none.
+    const left = byRecord ? openRecords.length : entry.nodeIds.length > 0 ? open.length : progress.total - progress.reviewed;
     blockers.push({
       kind: entry.kind,
       title: entry.meta.title,
@@ -42,7 +59,32 @@ export function computeWriteGate(kindGroups: WarningKindGroup[], handledIds: Rea
     });
     remaining += left;
   }
+  if (unapprovedSkipIds.length > 0) {
+    blockers.push({
+      kind: UNAPPROVED_DUPLICATE_SKIP,
+      title: kindMeta(UNAPPROVED_DUPLICATE_SKIP).title,
+      ackPolicy: 'per_item',
+      nodeIds: [...unapprovedSkipIds],
+      remaining: unapprovedSkipIds.length,
+      total: unapprovedSkipIds.length,
+    });
+    remaining += unapprovedSkipIds.length;
+  }
   return { blocked: blockers.length > 0, remaining, blockers, firstBlocker: blockers[0] ?? null };
+}
+
+export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
+
+interface SkipEntry {
+  localId: string;
+  action: string;
+  skipApproved?: boolean;
+}
+
+// The proposed duplicate skips still waiting for the reviewer's approval: a skip that is left out of the write (itself or under an excluded
+// parent, `isLeftOut`) is decided. Same rule as the server's write gate (orchestrator write-gate.ts).
+export function unapprovedSkipIds<T extends SkipEntry>(diff: ReadonlyArray<T>, isLeftOut: (entry: T) => boolean): string[] {
+  return diff.filter((entry) => entry.action === 'dedup_skip' && entry.skipApproved !== true && !isLeftOut(entry)).map((entry) => entry.localId);
 }
 
 // Records of "Check" kinds the reviewer has not finished: the dialog's "N to check", read from the same progress the page banner uses, so

@@ -1259,10 +1259,11 @@ class OrchestratorLlmClient:
             ordered = list((descriptions_by_node_id if items is None else items).items())
             batch = dict(reversed(ordered) if number % 2 else ordered)
             key = None
-            if self._cache is not None:
-                # The key is the request this vote sends first (the whole batch, in its order and in the mode it starts in).
+            if self._cache is not None and user_id:  # a call without a user id shares no cached answer
+                # The key is the request this vote sends first (the whole batch, in its order and in the mode it starts in), for this
+                # user only: an answer is never served to another user, whatever the request.
                 first_call, first_params = build(batch, mode_for(spec, self._model))
-                key = payload_key(first_call.payload(first_params), "vote", number)
+                key = payload_key(first_call.payload(first_params), user_scope(user_id), "vote", number)
                 cached = self._cache.get(key)
                 if isinstance(cached, dict):
                     logger.info("score_requirements_for_document: vote %d cache hit", number)
@@ -2451,11 +2452,11 @@ class OrchestratorLlmClient:
             return call, self._params(schema=schema_for(spec, mode))
 
         key = None
-        if self._cache is not None:
+        if self._cache is not None and user_id:  # a call without a user id shares no cached answer
             # The key is the request this call sends (the whole tree, in the mode it starts in): the prompt, the section, the
-            # already-decided tree, the standard, the grounding context and every model parameter.
+            # already-decided tree, the standard, the grounding context and every model parameter, for this user only.
             first_call, first_params = build(skeleton_nodes, mode_for(spec, self._model))
-            key = payload_key(first_call.payload(first_params))
+            key = payload_key(first_call.payload(first_params), user_scope(user_id))
             cached = self._cache.get(key)
             if cached is not None:
                 logger.info("author_content: cache hit, skipping LLM call")

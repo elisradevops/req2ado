@@ -453,7 +453,13 @@ export class IngestionHttpClient {
     categoryChecklist?: string[] | null,
     userId?: string | null,
     model?: string | null,
-  ): Promise<{ qualityScore: number | null; qualityIssues: string[]; qualityCategoryScores: Record<string, number> | null; qualityConfidence: string | null }> {
+  ): Promise<{
+    qualityScore: number | null;
+    qualityIssues: string[];
+    qualityCategoryScores: Record<string, number> | null;
+    qualityCategoryStatus: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
+    qualityConfidence: string | null;
+  }> {
     const response = await fetch(`${this.baseUrl}/score-item`, {
       method: 'POST',
       // A model call behind it: the long-running dispatcher, so fetch's default 300 s header cut does not end it first.
@@ -473,6 +479,8 @@ export class IngestionHttpClient {
       quality_score: number | null;
       quality_issues: string[];
       quality_category_scores: Record<string, number> | null;
+      // Optional: an ingestion deployed before it existed sends none.
+      quality_category_status?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
       // SWEEP.md section 7's abstain channel. Optional in the parse (not
       // `string | null`) so an ingestion deployed before this field existed
       // still parses -- it reads as undefined, mapped to null below.
@@ -482,6 +490,7 @@ export class IngestionHttpClient {
       qualityScore: body.quality_score,
       qualityIssues: body.quality_issues,
       qualityCategoryScores: body.quality_category_scores,
+      qualityCategoryStatus: body.quality_category_status ?? null,
       qualityConfidence: body.quality_confidence ?? null,
     };
   }

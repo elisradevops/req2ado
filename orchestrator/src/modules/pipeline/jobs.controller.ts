@@ -980,6 +980,40 @@ export class JobsController {
     return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
   }
 
+  // Approves (or takes back the approval of) one proposed near-duplicate skip. An unapproved skip blocks the write.
+  @Patch(':id/diff/:localId/skip-approval')
+  async setDuplicateSkipApproval(
+    @Param('id') id: string,
+    @Param('localId') localId: string,
+    @CurrentUser() user: SessionUser,
+    @Body('approved') approved: boolean | undefined,
+  ): Promise<{ dryRunDiff: unknown; changed: number }> {
+    if (typeof approved !== 'boolean') throw new BadRequestException('approved must be a boolean');
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const { dryRunDiff, changed } = await this.jobsService.setDuplicateSkipApproval(id, [localId], approved);
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds), changed };
+  }
+
+  // Bulk approval of exactly the listed skips (the ones the reviewer was shown and counted), all or none. `expectedCount` must equal the
+  // number of distinct ids sent, so a page that counted one set cannot approve another.
+  @Post(':id/skip-approvals')
+  async approveDuplicateSkips(
+    @Param('id') id: string,
+    @CurrentUser() user: SessionUser,
+    @Body('localIds') localIds: unknown,
+    @Body('expectedCount') expectedCount: unknown,
+  ): Promise<{ dryRunDiff: unknown; changed: number }> {
+    if (!Array.isArray(localIds) || localIds.length === 0 || !localIds.every((value) => typeof value === 'string' && value.length > 0)) {
+      throw new BadRequestException('localIds must be a non-empty list of item ids');
+    }
+    if (typeof expectedCount !== 'number' || expectedCount !== new Set(localIds).size) {
+      throw new BadRequestException('expectedCount must equal the number of distinct items sent');
+    }
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const { dryRunDiff, changed } = await this.jobsService.setDuplicateSkipApproval(id, localIds as string[], true);
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds), changed };
+  }
+
   @Delete(':id/diff/:localId/duplicate-override')
   async undoDuplicateOverride(
     @Param('id') id: string,

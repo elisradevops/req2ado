@@ -51,12 +51,14 @@ export interface KindMeta {
   actionLabel?: string;
   // How a `fix` kind is cleared before the write. `per_item` (the default): every affected item gets its own decision. `kind_counted`:
   // the value is missing from the source document (nothing to correct), so one counted acknowledgement of the whole kind is allowed.
+  // `acknowledge`: each finding (record) is cleared only on purpose -- acknowledged, or one of its items left out of the write; marking
+  // the items reviewed never clears it. The server's list is ACKNOWLEDGE_ONLY_KINDS (orchestrator write-gate.ts).
   ackPolicy?: AckPolicy;
   // The tail of the counted action's label: "Accept 7 <countedAckLabel>". Required for a `kind_counted` kind.
   countedAckLabel?: string;
 }
 
-export type AckPolicy = 'per_item' | 'kind_counted';
+export type AckPolicy = 'per_item' | 'kind_counted' | 'acknowledge';
 
 // Closed vocabulary (ingestion's app.workitem.model.WarningKind). `kind` on
 // WarningRecord is `string` on purpose -- ingestion can add one without a
@@ -221,12 +223,28 @@ export const KIND_META: Record<string, KindMeta> = {
 
   near_duplicate_conflict: {
     title: 'Near-duplicates with conflicting values',
-    group: 'review',
+    // Fix before writing: a confirmed conflict (the judge found the same parameter with different values) needs a decision on each item.
+    // Both items stay; nothing is resolved automatically. An unsure judgment is conflict_judgment_skipped, which does not block.
+    group: 'fix',
     short: 'Items that describe the same thing but state different values.',
-    means: 'The source restates one parameter inconsistently, or the model split one requirement in two.',
-    todo: 'Open both items. Keep the correct value, then edit or exclude the other.',
+    means: 'The source restates one parameter inconsistently, or the model split one requirement in two. Both items are kept until you decide.',
+    todo: 'Open both items. Keep the correct value, then edit or exclude the other, or mark each one reviewed to keep both as they are.',
     chip: 'Conflicting value',
     unit: ['conflict', 'conflicts'],
+    actionLabel: 'Compare',
+    ackPolicy: 'acknowledge',
+    countedAckLabel: 'keeping both items as they are',
+  },
+  // Not a warning ingestion sends: an item proposed to be skipped as a duplicate of an existing work item, not yet approved. It is counted
+  // from the diff (utils/writeGate.ts), and only approving the skip, creating the item anyway or excluding it decides it.
+  duplicate_skip_unapproved: {
+    title: 'Skips to approve: matches existing work items',
+    group: 'fix',
+    short: 'These items match an existing work item and will not be created unless you decide otherwise.',
+    means: 'A match is a similarity judgment, not proof. Nothing is skipped until you approve it.',
+    todo: 'Open each item, compare it with the existing one, then approve the skip or create it as a new item. You can approve all of them at once.',
+    chip: 'Skip to approve',
+    unit: ['item', 'items'],
     actionLabel: 'Compare',
   },
   conflict_judgment_skipped: {
@@ -813,13 +831,21 @@ export interface KindProgress {
 // by notice; Review kinds may be accepted. The queue, the write gate and the warning rows all read this one answer.
 export function acknowledgementClears(entry: WarningKindGroup): boolean {
   if (entry.group !== 'fix' || entry.nodeIds.length === 0) return true;
-  return entry.meta.ackPolicy === 'kind_counted';
+  return entry.meta.ackPolicy === 'kind_counted' || entry.meta.ackPolicy === 'acknowledge';
 }
 
-export function kindProgress(entry: WarningKindGroup, reviewedIds?: ReadonlySet<string>): KindProgress {
+// `leftOutIds`: items left out of the write (excluded, themselves or through a parent). Only an `acknowledge` kind reads it: there a finding
+// is decided by its acknowledgement or by one of its items being left out, never by the reviewed mark in `reviewedIds`.
+export function kindProgress(entry: WarningKindGroup, reviewedIds?: ReadonlySet<string>, leftOutIds?: ReadonlySet<string>): KindProgress {
   const allAcknowledged = entry.records.length > 0 && entry.records.every((record) => record.acknowledged === true);
   if (entry.group === 'info') {
     return { trackable: false, reviewed: 0, total: 0, complete: false, allAcknowledged };
+  }
+  if (entry.meta.ackPolicy === 'acknowledge') {
+    const decided = entry.records.filter(
+      (record) => record.acknowledged === true || (record.nodeIds ?? []).some((nodeId) => leftOutIds?.has(nodeId)),
+    ).length;
+    return { trackable: true, reviewed: decided, total: entry.records.length, complete: decided === entry.records.length, allAcknowledged };
   }
   if (entry.nodeIds.length > 0) {
     const reviewed = reviewedIds ? entry.nodeIds.filter((nodeId) => reviewedIds.has(nodeId)).length : 0;

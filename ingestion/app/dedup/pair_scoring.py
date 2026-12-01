@@ -92,8 +92,13 @@ def pairs_from_decisions(rows: list[dict]) -> tuple[list[dict], int]:
     return pairs, undecided
 
 
-def score_pairs(rows: list[dict], embed: Embed) -> list[dict]:
-    """One scored row per input row: {"score", "label", "lang", "source"}, in the same order."""
+def score_pairs(rows: list[dict], embed: Embed, title_weight: float = 0.5) -> list[dict]:
+    """One scored row per input row: {"score", "label", "lang", "source"}, in the same order.
+
+    `title_weight` is the title's share of the blended vector. 0.5 is what the real check uses (embedding_blend.py); an evaluation can
+    compare other shares on the same pairs, and 0 is the text alone. It changes only this measurement, never the check."""
+    if not 0.0 <= title_weight <= 1.0:
+        raise ValueError("title_weight must be between 0 and 1")
     texts: list[str] = []
     for row in rows:
         texts.extend([row.get("title_a", row["a"]), row["a"], row.get("title_b", row["b"]), row["b"]])
@@ -101,7 +106,7 @@ def score_pairs(rows: list[dict], embed: Embed) -> list[dict]:
     scored: list[dict] = []
     for index, row in enumerate(rows):
         title_a, text_a, title_b, text_b = vectors[index * 4 : index * 4 + 4]
-        score = cosine(blend_embeddings(title_a, text_a), blend_embeddings(title_b, text_b))
+        score = cosine(blend_embeddings(title_a, text_a, title_weight), blend_embeddings(title_b, text_b, title_weight))
         scored.append({"score": score, "label": row["label"], "lang": row.get("lang", "unknown"), "source": row.get("source", "")})
     return scored
 

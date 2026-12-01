@@ -8,13 +8,15 @@ import { compareSideLabel } from '../../utils/liveCopy';
 // underline, so it is never the only signal (DESIGN.md section 13). Text is
 // rendered as React text, never as HTML.
 function Side({
-  tokens, label, name, where,
+  tokens, label, name, where, title,
 }: {
   tokens: DiffToken[];
   label: string;
   name: string;
   /** The headings above this item, when the outline knows them. */
   where?: string;
+  /** The item's own title; null when it was not recorded (said so, never guessed). */
+  title?: string | null;
 }): React.ReactElement {
   return (
     <div role='group' aria-label={name} className='min-w-0 flex-1 rounded-md border border-hairline bg-surface p-3'>
@@ -25,6 +27,11 @@ function Side({
         {where && (
           <p className='truncate text-meta text-ink-3' title={where} data-testid='compare-where'>
             In: {where}
+          </p>
+        )}
+        {title !== undefined && (
+          <p className='truncate text-meta text-ink-2' title={title ?? undefined} data-testid='compare-title'>
+            Title: {title ?? <span className='italic text-ink-3'>not recorded with the match</span>}
           </p>
         )}
       </div>
@@ -51,6 +58,19 @@ const HEADLINE: Record<ComparePayload['kind'], string> = {
   duplicate: 'This proposed item matches an existing work item',
 };
 
+// Which check produced the pair: the two are different findings with different consequences, never one "similarity" result.
+const CHECK: Record<ComparePayload['kind'], string> = {
+  conflict: 'Conflict check: two items of this document',
+  duplicate: 'Duplicate check: against existing work items',
+};
+
+/** The share of identical words (or lines) in the two texts shown, as the side-by-side diff counted it. */
+function overlapText(diff: ReturnType<typeof diffSideBySide>): string {
+  if (diff.mode === 'plain') return 'not counted (text too long)';
+  const percent = `${Math.round(diff.similarity * 100)}%`;
+  return diff.mode === 'lines' ? `${percent} of lines` : percent;
+}
+
 export function ComparePair({
   compare,
   titleByRef,
@@ -74,15 +94,28 @@ export function ComparePair({
     >
       <div className='flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1'>
         <p className='text-sm font-semibold text-ink-1'>{HEADLINE[compare.kind]}</p>
-        <p className='text-meta text-ink-3'>
-          <span className='font-mono tabular-nums text-ink-2'>{Math.round(compare.similarity * 100)}%</span> similar
-          {diff.mode === 'words' && differing > 0 && <> · differing words are underlined</>}
-          {diff.mode !== 'words' && <> · text is long, so it is shown without highlighting</>}
-        </p>
+        <p className='text-meta text-ink-3' data-testid='compare-check'>{CHECK[compare.kind]}</p>
       </div>
+      <dl className='flex flex-wrap gap-x-5 gap-y-1 text-meta' data-testid='compare-metrics'>
+        <div className='flex gap-1.5'>
+          <dt className='text-ink-3'>Meaning similarity</dt>
+          <dd className='font-mono tabular-nums text-ink-2'>{Math.round(compare.similarity * 100)}%</dd>
+        </div>
+        <div className='flex gap-1.5'>
+          <dt className='text-ink-3'>Word overlap</dt>
+          <dd className='font-mono tabular-nums text-ink-2' data-testid='compare-overlap'>{overlapText(diff)}</dd>
+        </div>
+      </dl>
+      <p className='text-meta text-ink-3'>
+        Meaning similarity compares {compare.kind === 'duplicate' ? 'title and text together' : 'the two items'} by meaning; it is not the
+        share of identical words. Word overlap is the share of identical words in the texts below.
+        {diff.mode === 'words' && differing > 0 && <> Highlighted: differing words are underlined on both sides.</>}
+        {diff.mode === 'words' && differing === 0 && <> The texts are identical word for word.</>}
+        {diff.mode !== 'words' && <> The text is long, so it is shown without highlighting.</>}
+      </p>
       <div className='flex flex-col gap-2 md:flex-row'>
-        <Side tokens={diff.left} label={left.label} name={left.name} where={pathByRef?.get(compare.a.ref)} />
-        <Side tokens={diff.right} label={right.label} name={right.name} where={pathByRef?.get(compare.b.ref)} />
+        <Side tokens={diff.left} label={left.label} name={left.name} where={pathByRef?.get(compare.a.ref)} title={compare.a.title} />
+        <Side tokens={diff.right} label={right.label} name={right.name} where={pathByRef?.get(compare.b.ref)} title={compare.b.title} />
       </div>
     </section>
   );

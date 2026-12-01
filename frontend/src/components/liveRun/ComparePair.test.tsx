@@ -122,4 +122,41 @@ describe('ComparePair', () => {
     expect(row).not.toBeNull();
     expect(row?.className).toContain('flex-col');
   });
+
+  it('shows meaning similarity and word overlap as two separate figures, and says they differ', () => {
+    // About 10% of the words are shared, yet the meaning score is 90%: the two are different measures, never one "similarity".
+    const pair: ComparePayload = {
+      kind: 'duplicate',
+      similarity: 0.9,
+      a: { ref: 'proposed', text: 'The power supply shall deliver regulated output to all modules.', title: 'Power supply' },
+      b: { ref: '1001', text: 'Each operator console shall display alarms in red with audible tone.', title: null },
+    };
+    render(<ComparePair compare={pair} />);
+    const metrics = screen.getByTestId('compare-metrics');
+    expect(metrics).toHaveTextContent('Meaning similarity90%');
+    expect(screen.getByTestId('compare-overlap')).toHaveTextContent('10%');
+    expect(screen.getByText(/it is not the\s+share of identical words/)).toBeInTheDocument();
+  });
+
+  it('says which check found the pair', () => {
+    const { rerender } = render(<ComparePair compare={conflict} />);
+    expect(screen.getByTestId('compare-check')).toHaveTextContent('Conflict check: two items of this document');
+    rerender(<ComparePair compare={{ ...conflict, kind: 'duplicate' }} />);
+    expect(screen.getByTestId('compare-check')).toHaveTextContent('Duplicate check: against existing work items');
+  });
+
+  it('shows each title, and says plainly when one was not recorded', () => {
+    render(
+      <ComparePair
+        compare={{ kind: 'duplicate', similarity: 0.95, a: { ref: 'proposed', text: 'a b', title: 'Fault logging' }, b: { ref: '7', text: 'a c', title: null } }}
+      />,
+    );
+    const shown = screen.getAllByTestId('compare-title').map((node) => node.textContent);
+    expect(shown).toEqual(['Title: Fault logging', 'Title: not recorded with the match']);
+  });
+
+  it('shows no title line for a frame that carries no titles (an older ingestion)', () => {
+    render(<ComparePair compare={conflict} />);
+    expect(screen.queryAllByTestId('compare-title')).toHaveLength(0);
+  });
 });

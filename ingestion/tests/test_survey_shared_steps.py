@@ -122,7 +122,8 @@ def test_category_scores_reach_the_node() -> None:
     )
     node = _by_text(build_survey_tree(_two_requirements(), object(), scoring))[_HDR]
 
-    assert node.quality_score == 40
+    # The score is the one its breakdown gives (the mean of the five, no completeness gate: 52), not the answer's own 40.
+    assert node.quality_score == 52
     assert node.quality_category_scores == categories
 
 

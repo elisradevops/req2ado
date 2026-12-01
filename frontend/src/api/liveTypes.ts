@@ -60,6 +60,8 @@ export interface ProgressEvent {
 export interface CompareSide {
   ref: string;
   text: string;
+  /** The item's title. `null`: not recorded (an existing work item's title is not kept with a duplicate match); absent: an older frame. */
+  title?: string | null;
 }
 
 export interface ComparePayload {

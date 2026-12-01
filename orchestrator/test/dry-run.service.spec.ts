@@ -368,6 +368,8 @@ describe('DryRunService', () => {
         action: 'dedup_skip',
         existingAdoId: 123,
         similarity: 0.94,
+        // The check returned no matched text (an older stored match): said as null, not left out.
+        matchedText: null,
         sourceHash: 'hash1',
         customerId: null,
         seCoverageRef: null,
@@ -1489,5 +1491,18 @@ describe('changedSinceWrittenWarning', () => {
       raw: '2 items match items already in Azure DevOps whose text differs. Nothing was updated in Azure DevOps.',
     });
     expect(changedSinceWrittenWarning([{ localId: 'b' }] as DryRunDiffEntry[])).toBeNull();
+  });
+});
+
+
+describe('DryRunService: the matched text of a proposed skip', () => {
+  it('carries the matched item\'s stored text on a dedup_skip entry so the reviewer can compare before approving', async () => {
+    const service = new DryRunService();
+    const idempotency = { lookupMany: jest.fn().mockResolvedValue(new Map()) } as any;
+    const node = { localId: 'n0', parentLocalId: null, type: 'Requirement', title: 'T', description: '<p>The unit shall log faults.</p>', sourceHash: 'h0', customerId: null, areaPath: 'P\\A' };
+    const dedupCheck = jest.fn().mockResolvedValue({ isDuplicate: true, matchedItemId: '55', similarity: 0.97, matchedText: 'The unit shall log every fault.' });
+    const [entry] = await service.diff([node] as any, idempotency, dedupCheck);
+    expect(entry).toMatchObject({ action: 'dedup_skip', existingAdoId: 55, matchedText: 'The unit shall log every fault.' });
+    expect(entry.skipApproved).toBeUndefined();
   });
 });

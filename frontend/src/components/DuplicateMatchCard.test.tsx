@@ -166,3 +166,51 @@ describe('DuplicateMatchCard', () => {
     expect(container).toBeEmptyDOMElement();
   });
 });
+
+
+describe('DuplicateMatchCard: a proposed skip needs the reviewer\'s approval', () => {
+  it('says the skip is only proposed, and that Write waits for a decision', () => {
+    renderCard(skipped, { onApproveSkip: vi.fn() });
+    expect(screen.getByText(/proposed skip/i)).toBeInTheDocument();
+    expect(screen.getByText(/until you decide, write is blocked/i)).toBeInTheDocument();
+  });
+
+  it('approves the skip, and once approved offers to take the approval back', async () => {
+    const onApproveSkip = vi.fn().mockResolvedValue(undefined);
+    renderCard(skipped, { onApproveSkip });
+    await userEvent.click(screen.getByRole('button', { name: 'Approve skip' }));
+    expect(onApproveSkip).toHaveBeenCalledWith(true);
+  });
+
+  it('takes an approval back', async () => {
+    const onApproveSkip = vi.fn().mockResolvedValue(undefined);
+    renderCard({ ...skipped, skipApproved: true }, { onApproveSkip });
+    expect(screen.getByText(/skip approved/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Take back approval' }));
+    expect(onApproveSkip).toHaveBeenCalledWith(false);
+  });
+
+  it('offers no approval once the review is closed', () => {
+    renderCard(skipped, { onApproveSkip: vi.fn(), canDecide: false });
+    expect(screen.queryByRole('button', { name: 'Approve skip' })).toBeNull();
+  });
+
+  it('compares the proposed text with the matched one, with both measures, when the match kept its text', () => {
+    renderCard({ ...skipped, title: 'Fault logging', description: '<p>The system shall log faults.</p>', matchedText: 'The system shall log every fault.' });
+    expect(screen.getByTestId('compare-metrics')).toHaveTextContent('Meaning similarity93%');
+    expect(screen.getByTestId('compare-overlap')).not.toHaveTextContent('93%');
+    expect(screen.getAllByTestId('compare-title').map((n) => n.textContent)).toEqual(['Title: Fault logging', 'Title: not recorded with the match']);
+  });
+
+  it('says plainly when the matched text was not stored, instead of a comparison', () => {
+    renderCard({ ...skipped, matchedText: null });
+    expect(screen.getByText(/was not stored with the match/i)).toBeInTheDocument();
+    expect(screen.queryByTestId('compare-metrics')).toBeNull();
+  });
+
+  it('says the percentage is about meaning, not identical words', () => {
+    renderCard(skipped);
+    expect(screen.getByText(/93% similar in meaning/i)).toBeInTheDocument();
+    expect(screen.getByText(/not the share of identical words/i)).toBeInTheDocument();
+  });
+});

@@ -64,7 +64,7 @@ def test_returns_parsed_score_issues_and_category_scores() -> None:
         },
     )
 
-    score, issues, category_scores, _confidence = score_single_requirement_text(
+    score, issues, category_scores, _confidence, _status = score_single_requirement_text(
         "The system shall do x.",
         client,
         None,
@@ -72,7 +72,8 @@ def test_returns_parsed_score_issues_and_category_scores() -> None:
         None,
     )
 
-    assert score == 72
+    # The score shown is the one its breakdown gives (clarity alone: 60), never the answer's own 72 that the breakdown cannot reproduce.
+    assert score == 60
     # "not_a_real_issue" is outside the closed vocabulary and silently
     # dropped, same tolerant philosophy as _apply_quality_scores.
     assert issues == ["vague_term"]
@@ -91,7 +92,7 @@ def test_confidence_round_trips_through_single_requirement_scoring() -> None:
         }
     )
 
-    score, issues, category_scores, confidence = score_single_requirement_text(
+    score, issues, category_scores, confidence, _status = score_single_requirement_text(
         "The system shall do a thing.",
         client,
         None,
@@ -116,7 +117,7 @@ def test_missing_confidence_falls_back_to_none_without_crashing() -> None:
         {"adhoc": {"score": 80, "issues": [], "categoryScores": {"clarity": 80}}}
     )
 
-    _, _, _, confidence = score_single_requirement_text(
+    _, _, _, confidence, _status = score_single_requirement_text(
         "The system shall do a thing.", client, None, None, None
     )
 
@@ -131,7 +132,7 @@ def test_unknown_confidence_value_falls_back_to_none() -> None:
         client = _FakeScoringClient(
             {"adhoc": {"score": 80, "issues": [], "categoryScores": {}, "confidence": bad}}
         )
-        _, _, _, confidence = score_single_requirement_text("x shall y.", client, None, None, None)
+        _, _, _, confidence, _status = score_single_requirement_text("x shall y.", client, None, None, None)
         assert confidence is None, f"expected None for {bad!r}"
 
 
@@ -159,7 +160,7 @@ def test_sends_the_single_description_under_an_adhoc_key() -> None:
 def test_missing_score_entry_returns_none_score_and_empty_issues() -> None:
     client = _FakeScoringClient({})  # the LLM returned no entry for "adhoc" at all
 
-    score, issues, category_scores, _confidence = score_single_requirement_text(
+    score, issues, category_scores, _confidence, _status = score_single_requirement_text(
         "The system shall do x.",
         client,
         None,
@@ -175,7 +176,7 @@ def test_missing_score_entry_returns_none_score_and_empty_issues() -> None:
 def test_malformed_score_out_of_range_falls_back_to_none() -> None:
     client = _FakeScoringClient({"adhoc": {"score": 150, "issues": [], "categoryScores": None}})
 
-    score, _issues, _category_scores, _confidence = score_single_requirement_text(
+    score, _issues, _category_scores, _confidence, _status = score_single_requirement_text(
         "The system shall do x.",
         client,
         None,
@@ -192,7 +193,7 @@ def test_boolean_score_is_rejected_same_as_batched_scoring() -> None:
     # already has for the batched path.
     client = _FakeScoringClient({"adhoc": {"score": True, "issues": [], "categoryScores": None}})
 
-    score, _issues, _category_scores, _confidence = score_single_requirement_text(
+    score, _issues, _category_scores, _confidence, _status = score_single_requirement_text(
         "The system shall do x.",
         client,
         None,
@@ -953,6 +954,6 @@ def test_structural_flags_cap_high_confidence_in_single_text_scoring() -> None:
         },
     )
 
-    _, _, _, confidence = score_single_requirement_text("TBD", client, None, None, None)
+    _, _, _, confidence, _status = score_single_requirement_text("TBD", client, None, None, None)
 
     assert confidence is QualityConfidence.MEDIUM

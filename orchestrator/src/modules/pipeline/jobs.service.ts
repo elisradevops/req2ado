@@ -18,13 +18,13 @@ import { IngestionHttpError, type IngestionHttpClient, type RewriteComparison, t
 import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
-import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, SuggestionDecision, TraceLink, WarningRecord } from '../writeback/dry-run.service';
+import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, SuggestionDecision, TraceLink, WarningRecord } from '../writeback/dry-run.service';
 import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
 import { buildExclusionChecker, filterExcludedDiffEntries, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
 import { attachableFigureIds, buildWritePreview, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
-import { COUNTED_ACK_KINDS, openFixItems } from './write-gate';
+import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, openFixItems } from './write-gate';
 import { DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES } from '../../config/customer-id-fields';
 import {
   DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
@@ -236,6 +236,16 @@ function buildDedupUpsertItem(adoWorkItemId: number, entry: { title: string; des
 // How a counted acceptance reads on the audit trail, per kind (the kinds are write-gate's COUNTED_ACK_KINDS).
 const COUNTED_ACCEPTANCE_LABELS: Record<string, { singular: string; plural: string; without: string }> = {
   missing_source_reference: { singular: 'requirement', plural: 'requirements', without: 'without a Customer ID' },
+};
+
+// How an acknowledgement of an ACKNOWLEDGE_ONLY_KINDS finding reads on the audit trail (counted in records: one per finding).
+const ACKNOWLEDGEMENT_LABELS: Record<string, { singular: string; plural: string; accepted: string; undone: string }> = {
+  near_duplicate_conflict: {
+    singular: 'conflict',
+    plural: 'conflicts',
+    accepted: 'both items of each are kept as they are',
+    undone: 'open again',
+  },
 };
 
 // Identifies the text of an item (title and description), so an Undo can tell whether the item was edited since a suggestion was applied.
@@ -943,8 +953,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       const related: TraceLink[] = options.relateToExisting && !alreadyRelated
         ? [{ sourceLocalId: entry.localId, referenceName: 'System.LinkTypes.Related', displayName: 'Related', targetKind: 'crossJob', resolvedAdoId: entry.existingAdoId, resolutionStatus: 'resolved' }]
         : [];
+      // The skip's approval and its matched text belong to the skip, not to the item created in its place.
+      const { skipApproved: _approval, matchedText: _matched, ...rest } = entry;
       diff[index] = {
-        ...entry,
+        ...rest,
         action: 'create',
         existingAdoId: null,
         similarity: null,
@@ -957,6 +969,35 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // The decision log learns what the reviewer chose (best-effort: never fails the action).
     await setReviewerOutcomes(this.prisma, id, { createdAnyway: [localId] });
     return updated;
+  }
+
+  // The reviewer's explicit decision on proposed near-duplicate skips: no item is left uncreated on a similarity match alone (write-gate.ts).
+  // `approved` true keeps each listed item skipped; false takes the approval back, and the write is blocked again until it is decided.
+  // Every listed id must be a skip still in the diff and not yet written, or nothing changes: a bulk approval covers exactly the items
+  // the reviewer was shown, never a different set.
+  async setDuplicateSkipApproval(id: string, localIds: string[], approved: boolean): Promise<{ dryRunDiff: DryRunDiffEntry[]; changed: number }> {
+    const unique = [...new Set(localIds)];
+    if (unique.length === 0) throw new BadRequestException('no items to decide');
+    for (const localId of unique) await this.assertNotWritten(id, localId);
+    let changed = 0;
+    const dryRunDiff = await this.mutateDiffVersioned(id, (diff) => {
+      changed = 0;
+      const indexById = new Map(diff.map((entry, index) => [entry.localId, index]));
+      for (const localId of unique) {
+        const index = indexById.get(localId);
+        if (index === undefined) throw new NotFoundException(`Diff entry ${localId} not found`);
+        if (diff[index].action !== 'dedup_skip') throw new BadRequestException(`Diff entry ${localId} is not a skipped near-duplicate`);
+      }
+      for (const localId of unique) {
+        const index = indexById.get(localId)!;
+        if ((diff[index].skipApproved === true) !== approved) changed += 1;
+        diff[index] = { ...diff[index], skipApproved: approved };
+      }
+      return diff;
+    });
+    // The decision log learns what the reviewer chose (best-effort: never fails the action).
+    await setReviewerOutcomes(this.prisma, id, approved ? { keptSkipped: unique } : { undone: unique });
+    return { dryRunDiff, changed };
   }
 
   async undoDuplicateOverride(id: string, localId: string): Promise<DryRunDiffEntry[]> {
@@ -1384,7 +1425,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         data: { warnings: next as any, diffVersion: { increment: 1 } },
       });
       if (written.count === 1) {
-        if (changedRecords > 0) await this.auditCountedAcceptance(id, input.kind, input.acknowledged, changedNodeIds.size || changedRecords);
+        if (changedRecords > 0) {
+          if (ACKNOWLEDGE_ONLY_KINDS.has(input.kind)) await this.auditAcknowledgement(id, input.kind, input.acknowledged, changedRecords);
+          else await this.auditCountedAcceptance(id, input.kind, input.acknowledged, changedNodeIds.size || changedRecords);
+        }
         return next;
       }
     }
@@ -1406,6 +1450,19 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       await this.prisma.auditEntry.create({ data: { jobId: id, message } });
     } catch {
       // Best effort, as described above.
+    }
+  }
+
+  // An acknowledged conflict is a decision to write both items as they are: on the audit trail, like a counted acceptance. Best effort.
+  private async auditAcknowledgement(id: string, kind: string, acknowledged: boolean, count: number): Promise<void> {
+    const label = ACKNOWLEDGEMENT_LABELS[kind];
+    if (!label) return;
+    const noun = count === 1 ? label.singular : label.plural;
+    const message = acknowledged ? `Acknowledged ${count} ${noun}: ${label.accepted}.` : `Acknowledgement undone: ${count} ${noun} (${label.undone}).`;
+    try {
+      await this.prisma.auditEntry.create({ data: { jobId: id, message } });
+    } catch {
+      // Best effort, as for a counted acceptance.
     }
   }
 
@@ -1491,6 +1548,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           qualityIssues: previous.qualityIssues,
           qualityCategoryScores: previous.qualityCategoryScores,
           qualityCategoryChecklist: previous.qualityCategoryChecklist,
+          qualityCategoryStatus: previous.qualityCategoryStatus,
           qualityConfidence: previous.qualityConfidence,
           qualityStale: previous.qualityStale,
           afterHash: textHash(next.title, next.description),
@@ -1560,7 +1618,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // qualityStale: false -- laundering a stale number as fresh, the very
     // thing DESIGN.md §11.4.4 forbids.
     const scoredDescription = diff[index].description;
-    let result: { qualityScore: number | null; qualityIssues: string[]; qualityCategoryScores: Record<string, number> | null; qualityConfidence: string | null };
+    let result: {
+      qualityScore: number | null;
+      qualityIssues: string[];
+      qualityCategoryScores: Record<string, number> | null;
+      qualityCategoryStatus: QualityCategoryStatus | null;
+      qualityConfidence: string | null;
+    };
     try {
       result = await this.ingestionClient.scoreItem(
         scoredDescription,
@@ -1649,6 +1713,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         qualityScore: result.qualityScore,
         qualityIssues: result.qualityIssues,
         qualityCategoryScores: result.qualityCategoryScores,
+        // A property of this judgment of this text, like the scores themselves: never carried over from the pre-edit text.
+        qualityCategoryStatus: result.qualityCategoryStatus,
         // Overwritten unconditionally, unlike qualityCategoryChecklist above:
         // confidence is a property of THIS judgment of THIS text, so carrying
         // the pre-edit value forward would be exactly the stale-number
@@ -1823,12 +1889,17 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private resolveCategoryChecklist(diff: DryRunDiffEntry[], index: number): string[] | null {
-    const own = diff[index].qualityCategoryScores;
-    if (own) return Object.keys(own);
+    // The list an item was assessed against is its scored categories AND the ones assessed without a score (not applicable,
+    // insufficient evidence): leaving those out would rescore against a shorter list and silently drop them from the rubric.
+    const assessed = (entry: DryRunDiffEntry): string[] => [
+      ...Object.keys(entry.qualityCategoryScores ?? {}),
+      ...Object.keys(entry.qualityCategoryStatus ?? {}),
+    ];
+    if (diff[index].qualityCategoryScores) return assessed(diff[index]);
     const sibling = diff.find(
       (entry, i) => i !== index && entry.type === 'Requirement' && entry.qualityCategoryScores,
     );
-    return sibling ? Object.keys(sibling.qualityCategoryScores as Record<string, number>) : null;
+    return sibling ? assessed(sibling) : null;
   }
 
   async addDiffEntry(

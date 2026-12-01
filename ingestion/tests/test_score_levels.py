@@ -14,6 +14,7 @@ from app.leveling.score_levels import (
     findings_of,
     levels_of,
     needs_second_vote,
+    overall_from_scores,
 )
 
 EVERYTHING = frozenset(STANDARD_REQUIREMENTS)
@@ -29,7 +30,8 @@ def _answer(levels: dict[str, object], findings: list[tuple[str, str]] = ()) -> 
 
 
 def test_levels_outside_the_scale_or_without_a_name_are_not_read() -> None:
-    answer = _answer({"clarity": 3, "style": 5, "rationale": -1, "atomicity": True, " ": 2})
+    # -1 and -2 are the two status answers (not applicable, insufficient evidence); -3 is outside the scale like 5.
+    answer = _answer({"clarity": 3, "style": 5, "rationale": -3, "atomicity": True, " ": 2})
     answer["categories"] += [{"level": 2}, "x", {"name": "clarity", "level": 0}]
     assert levels_of(answer) == {"clarity": 3}  # the first entry of a name wins
     assert levels_of("not an answer") == {} and levels_of({"categories": "x"}) == {}
@@ -219,3 +221,77 @@ def test_a_positional_answer_is_scored_and_voted_like_a_named_one() -> None:
     assert positional["score"] == named["score"] and positional["categoryScores"] == named["categoryScores"]
     assert needs_second_vote({"levels": [4, 2]}, names=NAMES)  # unusable: asked again
     assert needs_second_vote({"levels": [4, 4, 4]}, names=NAMES) is False
+
+
+# -- not applicable / insufficient evidence, and the score computed from the breakdown it shows ------------------------------------------
+
+ORG_NAMES = ["Traceability", "Safety hazard coverage", COMPLETENESS]
+
+
+def test_not_applicable_is_shown_and_left_out_of_the_score() -> None:
+    entry = entry_from_votes([{"levels": [4, -1, 4]}], "x", builtin=False, names=ORG_NAMES)
+    assert entry["categoryScores"] == {"Traceability": 100, COMPLETENESS: 100}
+    assert entry["categoryStatus"] == {"Safety hazard coverage": "not_applicable"}
+    assert entry["score"] == 100  # was 50 when an inapplicable category had to be given a level
+
+
+def test_insufficient_evidence_is_shown_and_left_out_of_the_score() -> None:
+    entry = entry_from_votes([{"levels": [2, -2, 4]}], "x", builtin=False, names=ORG_NAMES)
+    assert entry["categoryScores"] == {"Traceability": 50, COMPLETENESS: 100}
+    assert entry["categoryStatus"] == {"Safety hazard coverage": "insufficient_evidence"}
+    assert entry["score"] == 50
+
+
+def test_completeness_is_always_judged_a_status_for_it_is_no_answer() -> None:
+    assert entry_from_votes([{"levels": [4, 4, -1]}], "x", builtin=False, names=ORG_NAMES) is None
+    assert levels_of({"levels": [4, 4, -2]}, ORG_NAMES) == {}
+    assert needs_second_vote({"levels": [4, 4, -1]}, builtin=False, names=ORG_NAMES)  # asked again, never scored on it
+
+
+def test_a_missing_or_out_of_range_answer_is_a_failure_not_a_status() -> None:
+    assert levels_of({"levels": [4, -3, 4]}, ORG_NAMES) == {}
+    assert levels_of({"levels": [4, 4]}, ORG_NAMES) == {}  # one level short: nothing can be trusted to its category
+    assert entry_from_votes([{"levels": [4, None, 4]}], "x", builtin=False, names=ORG_NAMES) is None
+
+
+def test_an_invented_category_never_counts_when_the_list_is_fixed() -> None:
+    named = _answer({"Traceability": 4, "Safety hazard coverage": 4, "Invented": 0, COMPLETENESS: 4})
+    entry = entry_from_votes([named], "x", builtin=False, names=ORG_NAMES)
+    assert "Invented" not in entry["categoryScores"]
+    assert entry["score"] == 100
+
+
+def test_a_listed_name_is_read_in_the_lists_own_spelling() -> None:
+    assert levels_of(_answer({" traceability ": 3, COMPLETENESS: 4}), ORG_NAMES) == {"Traceability": 3, COMPLETENESS: 4}
+
+
+def test_votes_that_disagree_on_applicability_keep_the_judged_level_at_low_confidence() -> None:
+    entry = entry_from_votes([{"levels": [4, 1, 4]}, {"levels": [4, -1, 4]}], "x", builtin=False, names=ORG_NAMES)
+    assert entry["categoryScores"]["Safety hazard coverage"] == 25
+    assert "categoryStatus" not in entry
+    assert entry["confidence"] == "low"
+
+
+def test_votes_that_disagree_on_why_a_category_was_not_judged_mean_insufficient_evidence() -> None:
+    entry = entry_from_votes([{"levels": [4, -1, 4]}, {"levels": [4, -2, 4]}], "x", builtin=False, names=ORG_NAMES)
+    assert entry["categoryStatus"] == {"Safety hazard coverage": "insufficient_evidence"}
+
+
+def test_a_status_never_raises_a_level_issue_or_makes_an_item_borderline() -> None:
+    entry = entry_from_votes([_answer({"clarity": -1, "testability": -2, "atomicity": 4, COMPLETENESS: 4})], "x")
+    assert entry["issues"] == []
+    assert not needs_second_vote(_answer({"clarity": -1, "testability": -2, "atomicity": 4, COMPLETENESS: 4}))
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [_answer({"clarity": 4, "testability": 1, "atomicity": 3, COMPLETENESS: 3})],
+        [_answer({"clarity": 4, "testability": 1, "atomicity": 4, COMPLETENESS: 4}), _answer({"clarity": 3, "testability": 4, "atomicity": 4, COMPLETENESS: 4})],
+        [{"levels": [3, -1, 2]}],
+    ],
+)
+def test_the_score_is_always_the_one_its_breakdown_gives(answers) -> None:
+    names = ORG_NAMES if "levels" in answers[0] else None
+    entry = entry_from_votes(answers, "x", builtin=names is None, names=names)
+    assert entry["score"] == overall_from_scores(entry["categoryScores"])

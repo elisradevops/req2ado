@@ -190,6 +190,13 @@ export interface DryRunDiffEntry {
   // or the org's document states no separate definition for that one
   // category), not a parse failure -- see QualityGauge.categoryDescription.
   qualityCategoryChecklist?: Record<string, string> | null;
+  // Categories assessed without a score: 'not_applicable' or 'insufficient_evidence' (ingestion's QualityCategoryStatus). Never part of
+  // qualityScore; QualityGauge shows them, and marks the score partial when evidence was insufficient.
+  qualityCategoryStatus?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
+  // A 'dedup_skip' holds only once the reviewer approves it; the write is blocked until then (orchestrator write-gate.ts).
+  skipApproved?: boolean;
+  // The matched work item's stored text, for comparing before approving a skip. Null: not stored with the match.
+  matchedText?: string | null;
   // SWEEP.md section 7: how sure the scoring model was about qualityScore
   // (see ingestion's QualityConfidence docstring). 'low' sets the existing
   // ⚠ Review chip and the "Needs review" filter via isFlaggedDiffEntry --

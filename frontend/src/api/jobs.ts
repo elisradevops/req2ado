@@ -559,6 +559,18 @@ export async function overrideDuplicate(jobId: string, localId: string, options:
   return response.data;
 }
 
+// A proposed near-duplicate skip holds only once approved; until then the write is blocked (here and on the server).
+export async function setDuplicateSkipApproval(jobId: string, localId: string, approved: boolean): Promise<{ dryRunDiff: unknown; changed: number }> {
+  const response = await httpClient.patch(`/jobs/${jobId}/diff/${localId}/skip-approval`, { approved });
+  return response.data;
+}
+
+// Approves exactly the listed skips (all or none); `expectedCount` is the count the reviewer confirmed, checked by the server.
+export async function approveDuplicateSkips(jobId: string, localIds: string[]): Promise<{ dryRunDiff: unknown; changed: number }> {
+  const response = await httpClient.post(`/jobs/${jobId}/skip-approvals`, { localIds, expectedCount: new Set(localIds).size });
+  return response.data;
+}
+
 export async function undoDuplicateOverride(jobId: string, localId: string): Promise<{ dryRunDiff: unknown }> {
   const response = await httpClient.delete(`/jobs/${jobId}/diff/${localId}/duplicate-override`);
   return response.data;

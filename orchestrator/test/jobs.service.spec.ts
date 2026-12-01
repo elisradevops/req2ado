@@ -985,7 +985,7 @@ describe('JobsService.confirm', () => {
           dryRunDiff: [
             // A probable duplicate of an existing ADO item — must be skipped like 'reuse',
             // but its match is NOT a certainty, so it must never be re-parented.
-            { localId: 'n0', parentLocalId: null, type: 'Feature', title: 'Parent', description: 'd0', action: 'dedup_skip', existingAdoId: 42, similarity: 0.95, sourceHash: 'h0', customerId: null, sourceRef: null, tags: [] },
+            { localId: 'n0', parentLocalId: null, type: 'Feature', title: 'Parent', description: 'd0', action: 'dedup_skip', existingAdoId: 42, similarity: 0.95, skipApproved: true, sourceHash: 'h0', customerId: null, sourceRef: null, tags: [] },
             { localId: 'n1', parentLocalId: 'n0', type: 'Requirement', title: 'Child', description: 'd1', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: null, sourceRef: null, tags: [] },
           ],
         }),
@@ -1013,6 +1013,40 @@ describe('JobsService.confirm', () => {
     expect(linkParentChild).toHaveBeenCalledWith(300, 42, undefined);
   });
 
+  it('refuses to write while a proposed duplicate skip is not approved, before anything is created', async () => {
+    const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 300 });
+    const linkParentChild = jest.fn().mockResolvedValue(undefined);
+    const upsertDedupEntriesBatch = jest.fn().mockResolvedValue(undefined);
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project',
+          dryRunDiff: [
+            // A similarity match the reviewer has not approved: the write is refused before the job is claimed or anything created.
+            { localId: 'n0', parentLocalId: null, type: 'Feature', title: 'Parent', description: 'd0', action: 'dedup_skip', existingAdoId: 42, similarity: 0.95, sourceHash: 'h0', customerId: null, sourceRef: null, tags: [] },
+            { localId: 'n1', parentLocalId: 'n0', type: 'Requirement', title: 'Child', description: 'd1', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: null, sourceRef: null, tags: [] },
+          ],
+        }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem, linkParentChild, discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch } as any,
+      'redis://unused',
+    );
+
+    await expect(service.confirm('job-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'fix_before_writing', blockers: [{ kind: 'duplicate_skip_unapproved', remaining: 1 }] }) });
+
+    expect(createWorkItem).not.toHaveBeenCalled();
+  });
+
   it('does not re-parent an existing item matched by dedup_skip when IT is the child', async () => {
     const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 100 }); // only the new parent gets created
     const linkParentChild = jest.fn().mockResolvedValue(undefined);
@@ -1025,7 +1059,7 @@ describe('JobsService.confirm', () => {
             { localId: 'n0', parentLocalId: null, type: 'Feature', title: 'Parent', description: 'd0', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h0', customerId: null, sourceRef: null, tags: [] },
             // A probable duplicate that would otherwise be re-parented under the new n0 —
             // must NOT happen, since its match is a similarity guess, not a certainty.
-            { localId: 'n1', parentLocalId: 'n0', type: 'Requirement', title: 'Child', description: 'd1', action: 'dedup_skip', existingAdoId: 42, similarity: 0.95, sourceHash: 'h1', customerId: null, sourceRef: null, tags: [] },
+            { localId: 'n1', parentLocalId: 'n0', type: 'Requirement', title: 'Child', description: 'd1', action: 'dedup_skip', existingAdoId: 42, similarity: 0.95, skipApproved: true, sourceHash: 'h1', customerId: null, sourceRef: null, tags: [] },
           ],
         }),
         update: jest.fn().mockResolvedValue(undefined),
@@ -3828,7 +3862,7 @@ describe('JobsService.confirm — the decision log', () => {
   it('records which skips the reviewer left alone and which they created anyway, once the diff is final', async () => {
     const { service, logUpdateMany } = build([
       entry({ localId: 'n0', title: 'New one' }),
-      entry({ localId: 'n1', action: 'dedup_skip', existingAdoId: 123, similarity: 0.94 }),
+      entry({ localId: 'n1', action: 'dedup_skip', existingAdoId: 123, similarity: 0.94, skipApproved: true }),
       entry({ localId: 'n2', duplicateOf: { existingAdoId: 124, similarity: 0.93 }, duplicateOverride: { linkTree: true, relateToExisting: false } }),
     ]);
 
@@ -3848,7 +3882,7 @@ describe('JobsService.confirm — the decision log', () => {
 
   it('does not fail the confirm when the log cannot be updated', async () => {
     const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const { service, logUpdateMany } = build([entry({ localId: 'n0' }), entry({ localId: 'n1', action: 'dedup_skip', existingAdoId: 123, similarity: 0.94 })]);
+    const { service, logUpdateMany } = build([entry({ localId: 'n0' }), entry({ localId: 'n1', action: 'dedup_skip', existingAdoId: 123, similarity: 0.94, skipApproved: true })]);
     logUpdateMany.mockRejectedValue(new Error('db down'));
 
     await expect(service.confirm('job-1')).resolves.toMatchObject({ status: 'succeeded' });
@@ -4844,7 +4878,7 @@ describe('JobsService.confirm — dryRunDiff refresh on success', () => {
           dryRunDiff: [
             { localId: 'n0', parentLocalId: null, type: 'Feature', title: 'Parent', description: 'd0', action: 'create', existingAdoId: null, sourceHash: 'h0', customerId: null },
             { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Reused', description: 'd1', action: 'reuse', existingAdoId: 555, sourceHash: 'h1', customerId: null },
-            { localId: 'n2', parentLocalId: null, type: 'Requirement', title: 'Near-dup', description: 'd2', action: 'dedup_skip', existingAdoId: 777, sourceHash: 'h2', customerId: null },
+            { localId: 'n2', parentLocalId: null, type: 'Requirement', title: 'Near-dup', description: 'd2', action: 'dedup_skip', existingAdoId: 777, skipApproved: true, sourceHash: 'h2', customerId: null },
           ],
         }),
         update: jobUpdate,
@@ -7134,7 +7168,7 @@ describe('JobsService.confirm round-2 review fixes', () => {
     const { service, uploadAttachment } = build({
       diff: [
         node('n0', { action: 'reuse', existingAdoId: 7, figureIds: ['f0'] }),
-        node('n1', { action: 'dedup_skip', existingAdoId: 8, figureIds: ['f1'] }),
+        node('n1', { action: 'dedup_skip', existingAdoId: 8, skipApproved: true, figureIds: ['f1'] }),
         node('n2', { figureIds: ['f2'] }),
       ],
       figures: ['f0', 'f1', 'f2'],
@@ -8394,5 +8428,75 @@ describe('JobsService.getFileReading', () => {
     await expect(none.service.getFileReading('job-1')).resolves.toEqual({ reading: null, codes: [] });
     const old = serviceWith({ userId: 'u1', sourceHash: 'sha', fileRulebookHash: 'rh', fileRulebook: {} }, { details: { approximate: false } });
     await expect(old.service.getFileReading('job-1')).resolves.toEqual({ reading: null, codes: [] });
+  });
+});
+
+describe('JobsService duplicate skip approval', () => {
+  const skip = (localId: string, overrides: Record<string, unknown> = {}) => ({
+    localId, parentLocalId: null, type: 'Requirement', title: `T-${localId}`, description: 'd', action: 'dedup_skip', existingAdoId: 123, similarity: 0.93,
+    sourceHash: `h-${localId}`, customerId: null, traceLinks: [], ...overrides,
+  });
+  const build = (entries: Record<string, unknown>[], written: string[] = []) => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const logUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const prisma = {
+      createdItemMapping: { findUnique: jest.fn(({ where }) => Promise.resolve(written.includes(where.jobId_localId.localId) ? { localId: where.jobId_localId.localId } : null)) },
+      job: { updateMany, findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 0, dryRunDiff: entries }) },
+      dedupDecisionLog: { updateMany: logUpdateMany },
+    };
+    const service = new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused');
+    return { service, updateMany, logUpdateMany };
+  };
+
+  it('approves exactly the listed skips and records the reviewer kept them', async () => {
+    const { service, logUpdateMany } = build([skip('a'), skip('b'), skip('c')]);
+    const { dryRunDiff, changed } = await service.setDuplicateSkipApproval('job-1', ['a', 'c'], true);
+    expect(dryRunDiff.map((entry) => entry.skipApproved)).toEqual([true, undefined, true]);
+    expect(changed).toBe(2);
+    expect(logUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ localId: { in: ['a', 'c'] } }), data: expect.objectContaining({ reviewerOutcome: 'kept_skipped' }) }));
+  });
+
+  it('takes an approval back', async () => {
+    const { service } = build([skip('a', { skipApproved: true })]);
+    const { dryRunDiff, changed } = await service.setDuplicateSkipApproval('job-1', ['a'], false);
+    expect(dryRunDiff[0].skipApproved).toBe(false);
+    expect(changed).toBe(1);
+  });
+
+  it('changes nothing when one listed item is not a skip: a bulk approval is all or none', async () => {
+    const { service, updateMany } = build([skip('a'), skip('b', { action: 'create', existingAdoId: null })]);
+    await expect(service.setDuplicateSkipApproval('job-1', ['a', 'b'], true)).rejects.toThrow(BadRequestException);
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses an item that is not in the diff, or one already written', async () => {
+    await expect(build([skip('a')]).service.setDuplicateSkipApproval('job-1', ['nope'], true)).rejects.toThrow(NotFoundException);
+    await expect(build([skip('a')], ['a']).service.setDuplicateSkipApproval('job-1', ['a'], true)).rejects.toThrow(BadRequestException);
+  });
+
+  it('drops the approval and the matched text when the item is created anyway, so undo asks for a fresh decision', async () => {
+    const { service } = build([skip('a', { skipApproved: true, matchedText: 'existing text' })]);
+    const created = await service.overrideDuplicate('job-1', 'a', { linkTree: true, relateToExisting: false });
+    expect(created[0]).not.toHaveProperty('skipApproved');
+    expect(created[0]).not.toHaveProperty('matchedText');
+    const { service: again } = build(created as unknown as Record<string, unknown>[]);
+    const undone = await again.undoDuplicateOverride('job-1', 'a');
+    expect(undone[0]).toMatchObject({ action: 'dedup_skip' });
+    expect(undone[0].skipApproved).toBeUndefined();
+  });
+});
+
+describe('JobsService conflict acknowledgement audit', () => {
+  it('records an acknowledged conflict on the audit trail as keeping both items', async () => {
+    const warnings = [{ kind: 'near_duplicate_conflict', severity: 'needs_review', nodeIds: ['a', 'b'], detail: {}, raw: 'c1' }];
+    const auditCreate = jest.fn().mockResolvedValue(undefined);
+    const prisma = {
+      job: { findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 0, warnings }), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditEntry: { create: auditCreate },
+    };
+    const service = new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused');
+    const next = await service.setWarningsAcknowledged('job-1', { kind: 'near_duplicate_conflict', raws: ['c1'], acknowledged: true });
+    expect(next[0]).toMatchObject({ acknowledged: true });
+    expect(auditCreate).toHaveBeenCalledWith({ data: { jobId: 'job-1', message: 'Acknowledged 1 conflict: both items of each are kept as they are.' } });
   });
 });

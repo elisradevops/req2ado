@@ -2880,6 +2880,8 @@ class ScoreItemResponse(BaseModel):
     quality_score: int | None
     quality_issues: list[str]
     quality_category_scores: dict[str, int] | None
+    # The categories assessed without a score ({name: "not_applicable" | "insufficient_evidence"}); null when there are none.
+    quality_category_status: dict[str, str] | None = None
     # SWEEP.md section 7's abstain channel, serialized as its plain string
     # value ('high'|'medium'|'low') rather than the enum -- this is the JSON
     # response the orchestrator's IngestionHttpClient.scoreItem parses. null
@@ -2965,11 +2967,12 @@ async def score_item(body: ScoreItemRequest) -> ScoreItemResponse:
             user_id=body.user_id,
         )
 
-    score, issues, category_scores, confidence = await run_in_threadpool(_score)
+    score, issues, category_scores, confidence, category_status = await run_in_threadpool(_score)
     return ScoreItemResponse(
         quality_score=score,
         quality_issues=issues,
         quality_category_scores=category_scores,
+        quality_category_status=category_status,
         quality_confidence=confidence.value if confidence is not None else None,
     )
 
@@ -2994,11 +2997,12 @@ class RewriteCompareRequest(BaseModel):
 
 
 def _score_view(scored: tuple) -> dict:
-    score, issues, categories, confidence = scored
+    score, issues, categories, confidence, category_status = scored
     return {
         "score": score,
         "issues": issues,
         "categoryScores": categories,
+        "categoryStatus": category_status,
         "confidence": confidence.value if confidence is not None else None,
     }
 
@@ -3015,7 +3019,7 @@ async def rewrite_compare(body: RewriteCompareRequest) -> dict:
         body.proposed_title,
         body.proposed_description,
     )
-    nothing = {"score": None, "issues": [], "categoryScores": None, "confidence": None}
+    nothing = {"score": None, "issues": [], "categoryScores": None, "categoryStatus": None, "confidence": None}
     if body.warnings_only:
         return {
             "before": nothing,
@@ -3459,6 +3463,8 @@ def dedup_check(body: DedupCheckRequest) -> DuplicateCheckResult:
                     b_ref=result.matched_item_id or "existing",
                     b_text=result.matched_text,
                     similarity=result.similarity or 0.0,
+                    a_title=body.title,
+                    b_title=None,  # the store keeps the matched item's text, not its title: shown as not recorded
                 )
     return result
 

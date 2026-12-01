@@ -823,6 +823,7 @@ export function NodeDetailPanel({
           key={entry.localId}
           score={entry.qualityScore}
           categoryScores={entry.qualityCategoryScores}
+          categoryStatus={entry.qualityCategoryStatus}
           categoryChecklist={entry.qualityCategoryChecklist}
           qualityIssues={entry.qualityIssues}
           previousScore={preRescoreSnapshot?.score}

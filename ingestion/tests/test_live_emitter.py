@@ -316,3 +316,20 @@ def test_finished_items_are_remembered_for_a_page_opened_mid_run() -> None:
     done = redis.hashes[live_done_key("job-1")]
     assert set(done) == {"det0_1_1", "det0_1_2"}
     assert live_done_key("job-1") in redis.expires
+
+
+def test_a_compare_side_carries_its_title_capped_and_a_missing_one_as_not_recorded() -> None:
+    emitter, redis, _ = make(hz=1000)
+    emitter.compare(kind="duplicate", a_ref="a", a_text="x", b_ref="b", b_text="y", similarity=0.9, a_title="t" * 500, b_title=None)
+    emitter.flush()
+    (compare,) = frames(redis)
+    assert len(compare["compare"]["a"]["title"]) <= 200
+    assert compare["compare"]["b"]["title"] is None
+
+
+def test_a_compare_without_titles_sends_none_as_before() -> None:
+    emitter, redis, _ = make(hz=1000)
+    emitter.compare(kind="conflict", a_ref="a", a_text="x", b_ref="b", b_text="y", similarity=0.9)
+    emitter.flush()
+    (compare,) = frames(redis)
+    assert "title" not in compare["compare"]["a"] and "title" not in compare["compare"]["b"]

@@ -185,6 +185,11 @@
           "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 100 },
           "description": "Per-dimension 0-100 breakdown backing quality_score. Dynamic keys (KB-checklist-derived) or the 5-dimension fallback (clarity/testability/atomicity/style/rationale). Null whenever quality_score is null."
         },
+        "quality_category_status": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "string", "enum": ["not_applicable", "insufficient_evidence"] },
+          "description": "The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item) or 'insufficient_evidence' (it does, but the text says too little to judge it). Never in quality_category_scores and never part of quality_score. Null when there are none."
+        },
         "quality_category_checklist": {
           "type": ["object", "null"],
           "additionalProperties": { "type": "string" },

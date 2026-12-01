@@ -5,8 +5,11 @@ and a closed list of findings, each with the quote it concerns. Everything else 
 for every model:
 
 - a level becomes a 0-100 category score (level / MAX_LEVEL, so 0, 25, 50, 75, 100; the mean of two votes can fall between);
+- a category may instead be judged not applicable to the item (NOT_APPLICABLE) or not judgeable from its text (INSUFFICIENT_EVIDENCE):
+  it then has no score, is listed in "categoryStatus" so it stays visible, and is left out of the overall score. Completeness is always
+  judged: an answer that gives it either status is no usable answer;
 - the overall score is the mean of the quality categories, gated by completeness_as_requirement (a statement that is not a requirement
-  scores low however well it reads);
+  scores low however well it reads), computed from the very category scores the breakdown shows (overall_from_scores);
 - the issues are the findings whose quote the item's text really contains, plus the issues the levels themselves state (LEVEL_ISSUES);
   an issue about something the item lacks comes from the levels only (LEVEL_ONLY_ISSUES);
 - active voice and a stated rationale are judged only when the organization's standard requires them (STANDARD_REQUIREMENTS);
@@ -23,6 +26,15 @@ from collections.abc import Sequence
 COMPLETENESS = "completeness_as_requirement"
 BUILTIN_CATEGORIES = ("clarity", "testability", "atomicity", "style", "rationale")
 MAX_LEVEL = 4
+# The two answers that are not a level, as the model gives them (integers, so the answer schema stays the same for every vendor), and as
+# they are reported. Not applicable: the category does not concern this item. Insufficient evidence: it does, but the text says too little
+# to judge it. Neither is a failure: a missing or out-of-range answer still is.
+NOT_APPLICABLE_LEVEL = -1
+INSUFFICIENT_EVIDENCE_LEVEL = -2
+NOT_APPLICABLE = "not_applicable"
+INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+_STATUS_BY_LEVEL = {NOT_APPLICABLE_LEVEL: NOT_APPLICABLE, INSUFFICIENT_EVIDENCE_LEVEL: INSUFFICIENT_EVIDENCE}
+CATEGORY_STATUSES = frozenset(_STATUS_BY_LEVEL.values())
 
 # The issues a low level states by itself (the category's anchors in the prompt say so): a built-in category at or below the level, and
 # completeness always. A category the organization named has no fixed meaning to code, so its levels state no issue; its findings do.
@@ -87,7 +99,8 @@ def _squash(text: str) -> str:
 
 
 def _is_level(level: object) -> bool:
-    return isinstance(level, int) and not isinstance(level, bool) and 0 <= level <= MAX_LEVEL
+    """A level (0..MAX_LEVEL) or one of the two status answers."""
+    return isinstance(level, int) and not isinstance(level, bool) and (0 <= level <= MAX_LEVEL or level in _STATUS_BY_LEVEL)
 
 
 def levels_of(answer: object, names: Sequence[str] | None = None) -> dict[str, int]:
@@ -99,21 +112,36 @@ def levels_of(answer: object, names: Sequence[str] | None = None) -> dict[str, i
     in the named form is still read, with or without `names`.
 
     Named form: an entry without a name or with a level outside 0..MAX_LEVEL is left out (a bool is not a level). The first entry of a
-    name wins."""
+    name wins. With `names`, a name outside the list is left out too: a category the model made up never counts.
+
+    Either form may give NOT_APPLICABLE_LEVEL or INSUFFICIENT_EVIDENCE_LEVEL instead of a level; such a value is kept as it is (see
+    entry_from_votes). For completeness it makes the whole answer unusable: completeness is always judged."""
     if names is not None and isinstance(answer, dict) and "levels" in answer:
         given = answer.get("levels")
         if isinstance(given, list) and len(given) == len(names) and all(_is_level(level) for level in given):
-            return dict(zip(names, given, strict=True))
+            return _completeness_judged(dict(zip(names, given, strict=True)))
         return {}
     levels: dict[str, int] = {}
+    listed = {name.strip().casefold(): name for name in names} if names is not None else None
     categories = answer.get("categories") if isinstance(answer, dict) else None
     for entry in categories if isinstance(categories, list) else []:
         if not isinstance(entry, dict):
             continue
         name, level = entry.get("name"), entry.get("level")
-        if isinstance(name, str) and name.strip() and _is_level(level):
-            levels.setdefault(name.strip(), level)
-    return levels
+        if not (isinstance(name, str) and name.strip() and _is_level(level)):
+            continue
+        if listed is not None:
+            if name.strip().casefold() not in listed:
+                continue
+            name = listed[name.strip().casefold()]
+        levels.setdefault(name.strip(), level)
+    return _completeness_judged(levels)
+
+
+def _completeness_judged(levels: dict[str, int]) -> dict[str, int]:
+    """No usable answer when completeness was given a status instead of a level."""
+    completeness = levels.get(COMPLETENESS)
+    return {} if completeness is not None and completeness < 0 else levels
 
 
 def findings_of(answer: object, text: str, requires: frozenset[str] = frozenset()) -> set[str]:
@@ -146,12 +174,15 @@ def _score(level: float) -> float:
     return level * 100 / MAX_LEVEL
 
 
-def _overall(levels: dict[str, float]) -> int:
-    quality = [_score(level) for name, level in levels.items() if name != COMPLETENESS]
-    completeness = levels.get(COMPLETENESS)
+def overall_from_scores(category_scores: dict[str, int]) -> int:
+    """The overall score from exactly the category scores a breakdown shows (0-100 each): the mean of the quality categories, gated by
+    completeness (score x completeness / 100). A category judged not applicable or without sufficient evidence has no score here, so it
+    is outside the mean. Anyone can recompute the score from the breakdown."""
+    quality = [score for name, score in category_scores.items() if name != COMPLETENESS]
+    completeness = category_scores.get(COMPLETENESS)
     if not quality:
-        return round(_score(completeness or 0))
-    gate = 1.0 if completeness is None else completeness / MAX_LEVEL
+        return round(completeness or 0)
+    gate = 1.0 if completeness is None else completeness / 100
     return round(sum(quality) / len(quality) * gate)
 
 
@@ -161,6 +192,7 @@ def is_borderline(levels: dict[str, int]) -> bool:
     return any(
         level in (at_most, at_most + 1)
         for name, level in levels.items()
+        if level >= 0
         for at_most, _issue in LEVEL_ISSUES.get(name, ())
     )
 
@@ -182,6 +214,10 @@ def _confidence(votes: Sequence[dict[str, int]], issue_sets: Sequence[set[str]])
         return "medium" if is_borderline(votes[0]) else "high"
     first, second = votes[0], votes[1]
     shared = first.keys() & second.keys()
+    # One vote judging a category the other found not applicable or not judgeable is a disagreement on what was assessed at all.
+    if any((first[n] < 0) != (second[n] < 0) for n in shared):
+        return "low"
+    shared = {n for n in shared if first[n] >= 0}
     gap = max((abs(first[n] - second[n]) for n in shared), default=0)
     split = COMPLETENESS in shared and min(first[COMPLETENESS], second[COMPLETENESS]) <= 1 < max(
         first[COMPLETENESS], second[COMPLETENESS]
@@ -217,14 +253,26 @@ def entry_from_votes(
     usable = [a for a in answers if judged(a)]
     issue_sets = [findings_of(a, text, requires) for a in usable]
     names = list(dict.fromkeys(name for levels in votes for name in levels))
-    mean_levels = {
-        name: sum(v[name] for v in votes if name in v) / sum(1 for v in votes if name in v)
-        for name in names
-    }
+    mean_levels: dict[str, float] = {}
+    status: dict[str, str] = {}
+    for name in names:
+        given = [v[name] for v in votes if name in v]
+        judged_levels = [level for level in given if level >= 0]
+        if judged_levels:
+            # A vote that judged the category outweighs one that did not (the confidence then says they disagreed).
+            mean_levels[name] = sum(judged_levels) / len(judged_levels)
+        else:
+            statuses = {_STATUS_BY_LEVEL[level] for level in given}
+            # Two votes that disagree on WHY it could not be judged: it was not judged on sufficient evidence.
+            status[name] = statuses.pop() if len(statuses) == 1 else INSUFFICIENT_EVIDENCE
     issues = set().union(*issue_sets) | _level_issues(mean_levels)
-    return {
-        "score": _overall(mean_levels),
+    category_scores = {name: round(_score(level)) for name, level in mean_levels.items()}
+    entry = {
+        "score": overall_from_scores(category_scores),
         "issues": sorted(issues),
-        "categoryScores": {name: round(_score(level)) for name, level in mean_levels.items()},
+        "categoryScores": category_scores,
         "confidence": _confidence(votes, issue_sets),
     }
+    if status:
+        entry["categoryStatus"] = status
+    return entry

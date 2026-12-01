@@ -408,6 +408,8 @@ interface LeveledNode {
   // Optional for the same backward-compat reason as the other scoring
   // fields.
   quality_category_checklist?: Record<string, string> | null;
+  // The categories assessed without a score -- see ingestion's QualityCategoryStatus (app.workitem.model). Optional: older ingestion.
+  quality_category_status?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
   // SWEEP.md section 7's abstain channel -- see ingestion's
   // QualityConfidence docstring (app.workitem.model). Optional for the same
   // backward-compat reason as the other scoring fields.
@@ -1137,6 +1139,8 @@ export async function runPipelineJob(
         qualityIssues: node.quality_issues,
         qualityCategoryScores: node.quality_category_scores,
         qualityCategoryChecklist: node.quality_category_checklist,
+        // Only when some category was assessed without a score (not applicable, insufficient evidence).
+        ...(node.quality_category_status ? { qualityCategoryStatus: node.quality_category_status } : {}),
         // node.quality_confidence is typed as the literal union on LeveledNode
         // above, but that interface is only a compile-time label on parsed
         // ingestion JSON -- nothing narrows it at runtime. An unexpected
