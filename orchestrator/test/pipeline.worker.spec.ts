@@ -4240,5 +4240,23 @@ describe('runPipelineJob: what the duplicate check compares against', () => {
     const warnings = (prisma.job.update.mock.calls.at(-1)?.[0]?.data?.warnings ?? []) as { kind: string }[];
     expect(warnings.some((w) => w.kind === 'dedup_check_failed')).toBe(false);
   });
+
+  it('lists items whose skip was withheld (different Customer IDs or sections) in one Check notice, keeping them as creates', async () => {
+    const { ingestion, dryRun, prisma, run } = build();
+    ingestion.checkDuplicate.mockResolvedValue({
+      isDuplicate: false, matchedItemId: '9', similarity: 0.95, judgeVerdict: 'equivalent', skipWithheldReason: 'different_section_paths',
+    });
+    dryRun.diff.mockImplementation(async (_i: unknown, _d: unknown, check: (...args: string[]) => Promise<unknown>) => {
+      await check('t', 'a', 'Project\\Area1', 'Requirement', 'r1');
+      return [];
+    });
+
+    await run();
+
+    const warnings = (prisma.job.update.mock.calls.at(-1)?.[0]?.data?.warnings ?? []) as { kind: string; nodeIds: string[]; detail: any }[];
+    const kept = warnings.find((w) => w.kind === 'near_duplicate_kept');
+    expect(kept?.nodeIds).toEqual(['r1']);
+    expect(kept?.detail.items).toEqual([{ localId: 'r1', existingAdoId: 9, reason: 'different_section_paths' }]);
+  });
 });
 

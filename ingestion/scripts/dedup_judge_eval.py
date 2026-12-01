@@ -6,9 +6,11 @@ verdict decides, and only "equivalent" (or the legacy "redundant") would propose
     python scripts/dedup_judge_eval.py scripts/samples/dedup_pairs_synthetic_titled.jsonl --via-orchestrator --user-id <user id> \
         --model <model id> --out /tmp/dedup_judge_<short>.json
 
-Configurations (--config WEIGHT:THRESHOLD, repeatable) default to the production one (0.5:0.90), the two best-F0.5 points of the 60-pair
-retrieval sweep (0.25:0.787, 0:0.729) and a bounded higher-recall point from that sweep (0:0.70). Each text is embedded once and each pair
-is judged at most once: every configuration reuses the same vectors and verdicts. The pairwise figures assume one candidate per item;
+Configurations (--config WEIGHT:THRESHOLD, repeatable) default to the production title weight 0.50 (the weight the stored index vectors
+were built with: changing it would mean re-indexing) at thresholds 0.90 (production), 0.85, 0.80, 0.75 and 0.70, plus the description-only
+point measured before (0:0.729) for comparison. Each text is embedded once and each pair is judged at most once: every configuration of
+one run reuses the same vectors and verdicts (a verdict does not depend on the threshold). One run uses one model; nothing is reused
+across runs or models (the judge path has no response cache). The pairwise figures assume one candidate per item;
 `candidate_limit` adds what the real check's cap (the top `max_judged` of `top_k` nearest) would do with every pair's second text in the
 index at once. Retrieval for the within-document conflict detector is reported by dedup_score_pairs.py --sweep, and its judge by
 scripts/judge_probe.py: it is measured separately and does not share this threshold.
@@ -36,7 +38,7 @@ from app.dedup.embedding_blend import blend_embeddings  # noqa: E402
 from app.dedup.pair_scoring import cosine, load_text_pairs  # noqa: E402
 from app.leveling.quantities import compare  # noqa: E402
 
-DEFAULT_CONFIGS = [(0.5, 0.90), (0.25, 0.787), (0.0, 0.729), (0.0, 0.70)]
+DEFAULT_CONFIGS = [(0.5, 0.90), (0.5, 0.85), (0.5, 0.80), (0.5, 0.75), (0.5, 0.70), (0.0, 0.729)]
 _DEFAULTS = inspect.signature(check_for_duplicates).parameters
 TOP_K = _DEFAULTS["top_k"].default
 MAX_JUDGED = _DEFAULTS["max_judged"].default
@@ -72,19 +74,30 @@ class Judge:
         self.calls = 0
         self.failed = 0
         self.by_quantities = 0
+        self.by_code: set[int] = set()
         self.latencies: list[float] = []
-        self.usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        # The route's own field names (orchestrator LlmUsage: promptTokens, completionTokens). A call whose answer reported no usage is
+        # counted apart, so "unavailable" is never read as a genuine zero.
+        self.usage = {"promptTokens": 0, "completionTokens": 0}
+        self.usage_reported = 0
+        self.routed_models: set[str] = set()
         original = getattr(client, "_post_chat", None)
-        if original is not None:  # record the usage each answer reports, without changing the call
+        if original is not None:  # record what each answer reports, without changing the call
 
             def recording(call, params, user_id):  # noqa: ANN001, ANN202
                 response = original(call, params, user_id)
                 try:
-                    usage = response.json().get("usage") or {}
-                except Exception:  # noqa: BLE001 -- usage is a measurement, never a reason to fail
-                    usage = {}
-                for key in self.usage:
-                    self.usage[key] += int(usage.get(key) or 0)
+                    body = response.json()
+                except Exception:  # noqa: BLE001 -- a measurement, never a reason to fail
+                    body = {}
+                usage = body.get("usage") if isinstance(body.get("usage"), dict) else None
+                if usage is not None and any(usage.get(key) is not None for key in self.usage):
+                    self.usage_reported += 1
+                    for key in self.usage:
+                        self.usage[key] += int(usage.get(key) or 0)
+                routed = (body.get("routing") or {}).get("model") if isinstance(body.get("routing"), dict) else None
+                if routed:
+                    self.routed_models.add(str(routed))
                 return response
 
             client._post_chat = recording
@@ -96,6 +109,7 @@ class Judge:
         if compare(row["a"], row["b"]).status == "differ":
             self.verdicts[index] = "contradictory"  # code decided it: the judge is not asked
             self.by_quantities += 1
+            self.by_code.add(index)
             return self.verdicts[index]
         context = {"candidate": {"title": row.get("title_a", "unknown")}, "existing": {"title": row.get("title_b", "unknown")}}
         started = time.monotonic()
@@ -138,6 +152,12 @@ def evaluate_config(rows: list[dict], a: list, b: list, threshold: float, judge:
 
     everything = list(range(len(rows)))
     contradictions = [i for i, row in enumerate(rows) if _expected_contradiction(row.get("case", ""))]
+    pairs = [
+        {"pair": i, "lang": rows[i].get("lang", "unknown"), "case": rows[i].get("case", ""), "label": labels[i], "similarity": round(scores[i], 3),
+         "candidate": i in verdicts, "verdict": verdicts.get(i), "decided_by": ("quantities" if i in judge.by_code else "judge") if i in verdicts else None,
+         "proposed_skip": i in skipped}
+        for i in everything
+    ]  # fmt: skip
     # The real check's cap: with every pair's second text in the index, how many true duplicates reach the threshold but are not among
     # the `max_judged` closest candidates (so they are never judged).
     beyond_limit = 0
@@ -166,6 +186,7 @@ def evaluate_config(rows: list[dict], a: list, b: list, threshold: float, judge:
             "skipped_wrongly": sum(1 for i in contradictions if i in skipped),
         },
         "by_language": by_lang,
+        "pairs": pairs,
         "candidate_limit": {"top_k": TOP_K, "max_judged": MAX_JUDGED, "duplicates_beyond_limit": beyond_limit},
         "score_distribution": {
             lang: {
@@ -178,7 +199,7 @@ def evaluate_config(rows: list[dict], a: list, b: list, threshold: float, judge:
 
 
 def run_eval(rows: list[dict], embed, client, user_id: str | None, configs: list[tuple[float, float]]) -> dict:  # noqa: ANN001
-    judge = Judge(client, rows, user_id)
+    judge = Judge(client, rows, user_id)  # one per run: verdicts are never shared between runs or models
     results = []
     vectors: dict[float, tuple[list, list]] = {}
     for weight, threshold in configs:
@@ -197,7 +218,11 @@ def run_eval(rows: list[dict], embed, client, user_id: str | None, configs: list
             "decided_by_quantities": judge.by_quantities,
             "verdict_counts": {v: list(judge.verdicts.values()).count(v) for v in sorted(set(judge.verdicts.values()))},
             "latency_s": {"median": round(statistics.median(latencies), 2), "max": round(latencies[-1], 2)} if latencies else None,
-            "tokens": dict(judge.usage),
+            # None when no answer reported usage (unavailable, not zero).
+            "tokens": dict(judge.usage) if judge.usage_reported else None,
+            "calls_with_usage": judge.usage_reported,
+            "requested_model": getattr(client, "_model", None),
+            "routed_models": sorted(judge.routed_models),
         },
         "passed": judge.failed == 0,
     }
@@ -255,7 +280,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {lang:<6} retrieval recall {entry['retrieval']['recall']}, final recall {entry['final']['recall']} precision "
                   f"{entry['final']['precision']}; duplicates {dist['duplicates']}, non-duplicates {dist['non_duplicates']}")  # fmt: skip
     j = report["judge"]
-    print(f"judge calls {j['calls']} (failed {j['failed']}), verdicts {j['verdict_counts']}, latency {j['latency_s']}, tokens {j['tokens']}")
+    tokens = j["tokens"] if j["tokens"] is not None else "unavailable (no answer reported usage)"
+    print(
+        f"model {j['requested_model']} (routed to {', '.join(j['routed_models']) or 'not reported'}): judge calls {j['calls']} (failed "
+        f"{j['failed']}), verdicts {j['verdict_counts']}, latency {j['latency_s']}, tokens {tokens} ({j['calls_with_usage']} calls reported usage)"
+    )
     print("PASS" if report["passed"] else "FAIL")
     return 0 if report["passed"] else 1
 

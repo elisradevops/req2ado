@@ -510,6 +510,9 @@ MEN-3 The on-screen menu shall show a help text for the selected setting.
 
 Satisfies: SYS-13
 """
+# The trace references D9_MD prints under "Satisfies:", per requirement code (the gold annotation; the uncoded one has none).
+D9_TRACE = {"MEN-1": "SYS-10", "MEN-2": "SYS-11 SYS-12", "MEN-3": "SYS-13"}
+
 D9 = [
     (
         "S",
@@ -541,8 +544,9 @@ _D10_ACTIONS = [
 ]
 
 
-def _d10() -> tuple[list, str]:
+def _d10() -> tuple[list, str, dict[str, str]]:
     tree: list = []
+    traces: dict[str, str] = {}
     lines = [f"# {D10_TITLE}", ""]
     count = 0
     for s, section in enumerate(_D10_SECTIONS, start=1):
@@ -556,16 +560,18 @@ def _d10() -> tuple[list, str]:
             reqs.append(("R", code, text, []))
             lines += [f"{code} {text}", ""]
             trace = f"SYS-{s}.{r} MRD-{100 * s + r}"
+            traces[code] = trace
             lines += (["Satisfies:", "", trace, ""] if r % 4 == 0 else [f"Satisfies: {trace}", ""])
             if (s, r) in {(5, 7), (6, 12)}:  # after a one-line trace, and after a trace split over two paragraphs
                 uncoded = f"The {section.lower()} indicator shall keep a contrast ratio of at least {3 + s / 2} to 1 against its background."
                 reqs.append(("R", None, uncoded, []))
                 lines += [uncoded, ""]
         tree.append(("S", section, [], reqs))
-    return tree, "\n".join(lines)
+    return tree, "\n".join(lines), traces
 
 
-D10, D10_MD = _d10()
+# D10_TRACE: the trace references D10_MD prints under "Satisfies:" (one line, or split over two paragraphs), per requirement code.
+D10, D10_MD, D10_TRACE = _d10()
 
 
 TRUTH = {

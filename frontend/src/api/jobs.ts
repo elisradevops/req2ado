@@ -429,6 +429,19 @@ export async function previewStructure(file: File, model: string | undefined, si
   return response.data;
 }
 
+// Which structure engine a job for this area path gets (the server's own rule at submit): Candidate C (the default), or the legacy
+// engine on the explicit rollback or outside the initial activation scope. An empty area path asks about the deployment as a whole.
+export interface StructureEngineStatus {
+  engine: 'candidate_c' | 'legacy';
+  reason: 'default' | 'rollback' | 'outside_scope';
+  storageAuthorized: boolean;
+}
+
+export async function getStructureStatus(areaPath: string, signal?: AbortSignal): Promise<StructureEngineStatus> {
+  const response = await httpClient.get('/jobs/structure/status', { params: { areaPath }, signal });
+  return response.data;
+}
+
 // The reviewer left the wizard or changed the file or model: the temporary reading is deleted now instead of expiring.
 export async function cancelStructure(readingSessionId: string): Promise<void> {
   await httpClient.post('/jobs/preview/structure/cancel', { readingSessionId });

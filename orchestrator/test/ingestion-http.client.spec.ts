@@ -412,7 +412,7 @@ describe('IngestionHttpClient', () => {
     const client = new IngestionHttpClient('http://ingestion.internal');
     const result = await client.checkDuplicate('a description', 'a title', 'Proj\\Area');
 
-    expect(result).toEqual({ isDuplicate: true, matchedItemId: '649', similarity: 0.92, judgeVerdict: null, matchedText: null, numericComparison: null, differentCustomerIds: false, contentMatchItemId: null, contentRelation: null });
+    expect(result).toEqual({ isDuplicate: true, matchedItemId: '649', similarity: 0.92, judgeVerdict: null, matchedText: null, numericComparison: null, differentCustomerIds: false, differentSectionPaths: false, skipWithheldReason: null, contentMatchItemId: null, contentRelation: null });
     const [url, options] = (global.fetch as jest.Mock).mock.calls[0];
     expect(url).toBe('http://ingestion.internal/dedup/check');
     expect(JSON.parse(options.body)).toEqual({ text: 'a description', title: 'a title', area_path: 'Proj\\Area' });
@@ -427,7 +427,7 @@ describe('IngestionHttpClient', () => {
 
     const result = await client.checkDuplicate('a description', 'a title', 'Proj\\Area');
 
-    expect(result).toEqual({ isDuplicate: false, matchedItemId: '649', similarity: 0.93, judgeVerdict: 'distinct', matchedText: 'The existing requirement.', numericComparison: null, differentCustomerIds: false, contentMatchItemId: null, contentRelation: null });
+    expect(result).toEqual({ isDuplicate: false, matchedItemId: '649', similarity: 0.93, judgeVerdict: 'distinct', matchedText: 'The existing requirement.', numericComparison: null, differentCustomerIds: false, differentSectionPaths: false, skipWithheldReason: null, contentMatchItemId: null, contentRelation: null });
   });
 
   it('checkDuplicate says what kind of item it is and how wide to search, and leaves both out when not given', async () => {
@@ -1077,5 +1077,22 @@ describe('IngestionHttpClient: model-backed item calls', () => {
     for (const path of ['/score-item', '/score-explain', '/rewrite/compare', '/enhance-items']) {
       expect(seen[path]).toBeDefined();
     }
+  });
+});
+
+describe('IngestionHttpClient.structureStatus (Candidate C as the default engine)', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  it('reads the engine, the storage switch and the scope, and reads anything but "legacy" as Candidate C', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'candidate_c', storage_authorized: true, scope: ['P\\T', 3] }) }) as any;
+    const client = new IngestionHttpClient('http://ingestion.internal');
+    await expect(client.structureStatus()).resolves.toEqual({ engine: 'candidate_c', storageAuthorized: true, scope: ['P\\T'] });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'something-new' }) }) as any;
+    await expect(client.structureStatus()).resolves.toEqual({ engine: 'candidate_c', storageAuthorized: false, scope: [] });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'legacy' }) }) as any;
+    expect((await client.structureStatus()).engine).toBe('legacy');
   });
 });

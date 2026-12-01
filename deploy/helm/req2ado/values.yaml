@@ -178,6 +178,17 @@ config:
   # Gateway presets approved for req2ado, by exact id (comma-separated, no patterns): listed like a base model. The hide list, the model
   # health check and each user's own access still apply. Unset by default: every preset stays out of the picker.
   # LLM_MODEL_PRESET_ALLOW: "<approved preset id>,<another approved preset id>"
+  # Ingestion (read by the orchestrator through ingestion's /structure/status): the structure engine. Candidate C is the default and the
+  # replacement for the legacy builders; "legacy" is the explicit emergency rollback only. There is no automatic fallback.
+  STRUCTURE_ENGINE: "candidate_c"
+  # Reading storage, a separate explicit authorisation: the wizard's reading is kept in the in-cluster Valkey (no snapshots, no AOF, no
+  # volume) for STRUCTURE_READING_TTL_SECONDS. While "false", every Candidate C job is refused with a clear error (never built by the
+  # legacy engine instead): set "true" in the deployment that authorises it.
+  STRUCTURE_READING_STORAGE_AUTHORIZED: "false"
+  STRUCTURE_READING_TTL_SECONDS: "3600"
+  # Initial activation: a JSON list of Azure DevOps area paths (prefixes) where Candidate C applies; every other area path is built by
+  # the legacy engine, and the wizard says so. "[]" (the default): everywhere. Example: '["<Project>\\<Test area>"]'.
+  STRUCTURE_ENGINE_SCOPE: "[]"
   # Ingestion: per-model sizing overrides as JSON (any subset of context_budget_tokens, branch_cap, supports_tools,
   # max_output_tokens), keyed by model name with or without the provider prefix. Optional; unset by default.
   # MODEL_PROFILES: '{"OpenAI/gpt-5.4": {"context_budget_tokens": 120000}}'

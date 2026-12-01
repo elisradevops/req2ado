@@ -164,3 +164,25 @@ def test_candidate_c_keeps_uncoded_obligations_inside_a_long_dense_run_of_traced
     run = oracle_lines["d10_uncoded_in_dense_trace"]["C"]["runs"][0]
     assert run["recall"] == 1.0 and run["precision"] == 1.0 and run["missed"] == []
     assert run["truth_requirements"] == 8 * 17 + 2
+
+
+# -- trace annotation (2026-12-01 delta probe): a source trace line is in the gold; an invented one is counted apart --------------------
+
+
+@pytest.mark.parametrize("name", ["d9_uncoded_after_trace", "d10_uncoded_in_dense_trace"])
+def test_every_printed_trace_line_is_in_the_gold_and_read_back_exactly(oracle_lines: dict[str, dict], name: str) -> None:
+    from experiments.structure_eval.run import truth_of
+
+    coded = [n for n in truth_of(name) if n.kind == "requirement" and n.code]
+    assert coded and all(n.trace for n in coded)  # each coded requirement's "Satisfies:" codes are annotated
+    run = oracle_lines[name]["C"]["runs"][0]
+    assert (run["trace_attached"], run["trace_where_source_has_none"], run["trace_text_not_in_source"]) == (1.0, 0, 0)
+
+
+def test_trace_text_that_is_not_in_the_document_is_counted_as_invented() -> None:
+    from experiments.structure_eval.harness import Node, Result, score
+
+    truth = [Node("requirement", "The receiver shall report its position.", "nav.001", trace="SYS-1")]
+    pred = Result([Node("requirement", "The receiver shall report its position.", "nav.001", trace="Satisfies: SYS-99")])
+    metrics = score(truth, pred, "nav.001 The receiver shall report its position. Satisfies: SYS-1")
+    assert metrics["trace_text_not_in_source"] == 1 and metrics["trace_attached"] == 0.0

@@ -47,9 +47,26 @@ def test_a_model_that_answers_as_labelled_passes_and_the_context_reaches_the_jud
     assert {"candidate": {"customer_id": "TX-010"}, "existing": {"customer_id": "RX-010"}} in client.contexts
 
 
-def test_a_non_equivalent_pair_judged_skippable_fails_the_probe() -> None:
-    report = probe.run_probe(_Expected({"J04": "equivalent"}), CASES, "u", 1)
-    assert not report["passed"] and report["summary"]["wrongly_skippable"] == 1
+def test_a_non_equivalent_pair_that_would_be_proposed_as_a_skip_fails_the_probe() -> None:
+    report = probe.run_probe(_Expected({"J05": "equivalent"}), CASES, "u", 1)
+    assert not report["passed"] and report["summary"]["wrongly_eligible_for_skip"] == 1
+
+
+def test_an_equivalent_verdict_across_different_customer_ids_or_sections_is_withheld_by_the_rules_not_failed() -> None:
+    # The 2026-12-01 delta probe: one model judged J06 (different Customer IDs) and J07 (different parents) "equivalent".
+    report = probe.run_probe(_Expected({"J06": "equivalent", "J07": "equivalent"}), CASES, "u", 1)
+    by_id = {r["id"]: r for r in report["results"]}
+    assert (by_id["J06"]["skip_withheld"], by_id["J07"]["skip_withheld"]) == ("different_customer_ids", "different_section_paths")
+    assert not by_id["J06"]["eligible_for_skip"] and not by_id["J07"]["eligible_for_skip"]
+    summary = report["summary"]
+    assert (summary["wrongly_skippable_raw"], summary["wrongly_eligible_for_skip"], report["passed"]) == (2, 0, True)
+
+
+def test_a_quantity_contradiction_is_decided_by_code_whatever_the_model_said() -> None:
+    by_id = {r["id"]: r for r in probe.run_probe(_Expected({"J04": "equivalent"}), CASES, "u", 1)["results"]}
+    assert (by_id["J04"]["judge_verdict"], by_id["J04"]["effective_verdict"], by_id["J04"]["eligible_for_skip"]) == (
+        "equivalent", "contradictory", False,
+    )  # fmt: skip
 
 
 def test_a_failed_call_fails_the_probe_and_prints_no_statement(capsys, monkeypatch, tmp_path) -> None:  # noqa: ANN001

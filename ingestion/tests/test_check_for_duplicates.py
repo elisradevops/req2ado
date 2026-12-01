@@ -852,3 +852,49 @@ def test_similar_but_different_text_is_never_a_content_match_and_the_legacy_path
         legacy = _c4_check(store, _Judge("distinct"), text="The PSU shall deliver 24 V DC to the payload.", embed_client=_SameVector())
     assert canonical.content_match_item_id is None
     assert legacy.content_match_item_id is None  # no statement: the legacy check is unchanged
+
+
+# -- judge safety (2026-12-01 delta probe): the raw verdict, the effective decision and why a skip was withheld ---------------------------
+
+
+def test_different_known_customer_ids_never_propose_a_skip_whatever_the_verdict() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _c4_check(
+            _store_with(tmp, "The PSU shall deliver 28 V DC.", {"customer_id": "PSU-002"}), _Judge("equivalent"), customer_id="PSU-001"
+        )
+    assert (result.judge_verdict, result.is_duplicate, result.skip_withheld_reason) == ("equivalent", False, "different_customer_ids")
+
+
+def test_different_known_section_paths_keep_the_match_but_never_propose_a_skip() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _c4_check(
+            _store_with(tmp, "The PSU shall deliver 28 V DC.", {"parent_path": ["Receiver", "Power"]}),
+            _Judge("equivalent"),
+            parent_path=["Transmitter", "Power"],
+        )
+    assert (result.judge_verdict, result.is_duplicate, result.different_section_paths) == ("equivalent", False, True)
+    assert result.skip_withheld_reason == "different_section_paths" and result.matched_item_id == "41"  # still reported
+
+
+@pytest.mark.parametrize(
+    ("own", "stored"),
+    [
+        (["Transmitter", "Power"], None),  # indexed before paths were stored: unknown, never "different"
+        (None, ["Receiver", "Power"]),  # the item has no path: unknown
+        (["Transmitter ", "power"], ["transmitter", "Power"]),  # the same path, written differently
+    ],
+)
+def test_an_unknown_or_equal_section_path_leaves_the_decision_to_the_judge(own, stored) -> None:  # noqa: ANN001
+    with tempfile.TemporaryDirectory() as tmp:
+        metadata = {"parent_path": stored} if stored else None
+        result = _c4_check(_store_with(tmp, "The PSU shall deliver 28 V DC.", metadata), _Judge("equivalent"), parent_path=own)
+    assert (result.is_duplicate, result.different_section_paths, result.skip_withheld_reason) == (True, False, None)
+
+
+def test_a_quantity_contradiction_is_still_decided_before_any_context_rule() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        judge = _Judge("equivalent")
+        result = _c4_check(
+            _store_with(tmp, "The PSU shall deliver 24 V DC.", {"parent_path": ["Receiver"]}), judge, parent_path=["Transmitter"]
+        )
+    assert (result.judge_verdict, result.is_duplicate, judge.calls) == ("contradictory", False, [])

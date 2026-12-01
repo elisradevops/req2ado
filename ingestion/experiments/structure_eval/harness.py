@@ -237,6 +237,10 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
     # A trace given where the source has none (a table's Verification cell read as a trace reference, say): reported, never scored as
     # a trace that was found.
     trace_where_source_has_none = sum(1 for t in pairs if not truth[t].trace and pred.nodes[pairs[t]].trace.strip())
+    # Independent of the gold annotation: trace text the reading attached that is not in the document (invented trace).
+    trace_text_not_in_source = sum(
+        1 for p in p_reqs if pred.nodes[p].trace.strip() and _norm(pred.nodes[p].trace)[:60] not in src
+    )
     trace_ok = sum(
         1
         for t in with_trace
@@ -261,6 +265,7 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         "statement_exact": round(exact / len(t_reqs), 3) if t_reqs else None,
         "trace_attached": round(trace_ok / len(with_trace), 3) if with_trace else None,
         "trace_where_source_has_none": trace_where_source_has_none,
+        "trace_text_not_in_source": trace_text_not_in_source,
         "parent_accuracy": round(parent_correct / found, 3) if found else None,
         "code_fidelity": round(code_ok / len(with_code), 3) if with_code else None,
         "invented_codes": invented_codes,

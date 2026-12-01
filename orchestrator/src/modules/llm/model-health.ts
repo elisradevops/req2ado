@@ -23,7 +23,15 @@ export interface ModelVerdict {
   checkedAt: number;
   /** A short code, never model output or request content. */
   reason?: string;
+  /** Consecutive probe rounds the gateway answered 404 for this model (see UNAVAILABLE_ROUNDS_TO_HIDE); absent after a success. */
+  notFoundRounds?: number;
 }
+
+/**
+ * A gateway 404 ("Model not found") has been seen intermittently for valid models, so one says nothing certain about the model: it
+ * is hidden for unavailability only after this many consecutive probe rounds answered 404, and a success resets the count.
+ */
+export const UNAVAILABLE_ROUNDS_TO_HIDE = 3;
 
 /** What a probe round concluded: a verdict, or 'inconclusive' when every failure was transient. */
 export type ProbeOutcome = (ModelVerdict & { status: 'ok' | 'failed' }) | { status: 'inconclusive'; checkedAt: number; reason: string };
@@ -45,7 +53,12 @@ export function parseVerdict(raw: string | null | undefined): ModelVerdict | und
   try {
     const parsed = JSON.parse(raw) as Partial<ModelVerdict>;
     if ((parsed.status === 'ok' || parsed.status === 'failed' || parsed.status === 'unknown') && typeof parsed.checkedAt === 'number') {
-      return { status: parsed.status, checkedAt: parsed.checkedAt, ...(parsed.reason ? { reason: String(parsed.reason) } : {}) };
+      return {
+        status: parsed.status,
+        checkedAt: parsed.checkedAt,
+        ...(parsed.reason ? { reason: String(parsed.reason) } : {}),
+        ...(typeof parsed.notFoundRounds === 'number' && parsed.notFoundRounds > 0 ? { notFoundRounds: parsed.notFoundRounds } : {}),
+      };
     }
   } catch {
     /* a corrupt entry is treated as no verdict */
@@ -106,16 +119,17 @@ function reasonOf(err: unknown): string {
 
 /**
  * What a probe failure says, in five classes. Only `incompatible` says something about the model itself (it answered, and
- * not as req2ado needs: it ignored the instruction, could not return the structure, is unknown to the proxy or refuses the
- * request contract). The others say nothing about the model and never hide it:
+ * not as req2ado needs: it ignored the instruction, could not return the structure, is or refuses the request contract). The others say nothing about the model and never hide it:
  * - `transport`: unreachable, a timeout, an overloaded or failing upstream (5xx, 408, 425);
  * - `rate_limit`: 429 (a rate-limited probe round once hid healthy models for an hour);
  * - `truncation`: the answer ran out of its output budget before saying anything usable (a reasoning model spends the
  *   budget on hidden reasoning), which is the probe's budget, not the model;
  * - `authorization`: 401/403 for the probing user's own token. Verdicts are deployment-wide, so one user's access must
- *   never hide a model from everyone.
+ *   never hide a model from everyone;
+ * - `unavailable`: 404 from the gateway, which has answered it intermittently for valid models. Counted, and the model is
+ *   hidden only after UNAVAILABLE_ROUNDS_TO_HIDE consecutive rounds (model-health.service.ts).
  */
-export type ReasonClass = 'transport' | 'rate_limit' | 'truncation' | 'authorization' | 'incompatible';
+export type ReasonClass = 'transport' | 'rate_limit' | 'truncation' | 'authorization' | 'unavailable' | 'incompatible';
 
 export function reasonClass(reason: string | undefined): ReasonClass {
   if (!reason || reason === 'timeout' || reason === 'error') return 'transport';
@@ -125,6 +139,8 @@ export function reasonClass(reason: string | undefined): ReasonClass {
   const code = Number(status[1]);
   if (code === 429) return 'rate_limit';
   if (code === 401 || code === 403) return 'authorization';
+  // "Model not found" from the gateway: inconclusive on its own (see UNAVAILABLE_ROUNDS_TO_HIDE), never proof of incompatibility.
+  if (code === 404) return 'unavailable';
   if (code === 408 || code === 425 || code >= 500) return 'transport';
   return 'incompatible';
 }

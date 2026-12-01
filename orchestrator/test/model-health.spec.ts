@@ -54,9 +54,9 @@ describe('probeModel', () => {
   });
 
   it('records the HTTP status of an upstream failure, as a code and never as text', async () => {
-    const err = Object.assign(new Error('secret upstream text'), { status: 404 });
+    const err = Object.assign(new Error('secret upstream text'), { status: 400 });
     const verdict = await probeModel(clientWith(() => err), 'retired', { sleep: noSleep });
-    expect(verdict).toMatchObject({ status: 'failed', reason: 'status_404' });
+    expect(verdict).toMatchObject({ status: 'failed', reason: 'status_400' });
     expect(JSON.stringify(verdict)).not.toContain('secret');
   });
 
@@ -265,7 +265,7 @@ describe('probe failure classes (validation finding F-M1, 2026-12-01)', () => {
     ['truncated', 'truncation'],
     ['status_401', 'authorization'],
     ['status_403', 'authorization'],
-    ['status_404', 'incompatible'],
+    ['status_404', 'unavailable'],
     ['status_400', 'incompatible'],
     ['ignored_instruction', 'incompatible'],
     ['structured_output_failed', 'incompatible'],
@@ -322,5 +322,36 @@ describe('model health diagnostics', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('catalog=1 listed=0 unrated=0 hidden=1 [a:incompatible/ignored_instruction]'));
     expect(warn.mock.calls.flat().join(' ')).not.toContain('u1');
     warn.mockRestore();
+  });
+});
+
+describe('a gateway 404 hides a model only after three consecutive rounds (2026-12-01 delta probe)', () => {
+  const notFound = () => clientWith(() => Object.assign(new Error('Model not found'), { status: 404 }));
+
+  it('keeps the model listed for the first two 404 rounds, hides it at the third, and a success resets the count', async () => {
+    const env = makeService({ now: 1000, client: notFound() });
+    const first = await env.service.runProbe({ userId: 'u', model: 'm' });
+    expect(first).toMatchObject({ status: 'unknown', reason: 'status_404', notFoundRounds: 1 });
+    expect(isListed(first)).toBe(true);
+    const second = await env.service.runProbe({ userId: 'u', model: 'm' });
+    expect(second).toMatchObject({ status: 'unknown', notFoundRounds: 2 });
+    const third = await env.service.runProbe({ userId: 'u', model: 'm' });
+    expect(third).toMatchObject({ status: 'failed', reason: 'status_404', notFoundRounds: 3 });
+    expect(isListed(third)).toBe(false);
+
+    const recovered = makeService({ stored: { m: third as ModelVerdict }, now: 99_999_999, client: clientWith(healthy) });
+    const ok = await recovered.service.runProbe({ userId: 'u', model: 'm' });
+    expect(ok?.status).toBe('ok');
+    expect(ok).not.toHaveProperty('notFoundRounds');
+  }, 30_000); // each probe round includes its real 2 s retry pause
+
+  it('lists again a model an earlier release hid after a single 404 (no count stored), on its next 404 round', async () => {
+    const env = makeService({ stored: { m: { status: 'failed', checkedAt: 1, reason: 'status_404' } }, now: 99_999_999, client: notFound() });
+    expect(await env.service.runProbe({ userId: 'u', model: 'm' })).toMatchObject({ status: 'unknown', notFoundRounds: 2 });
+  }, 15_000);
+
+  it('still hides at once a model that ignores the instruction (a genuine incompatibility)', async () => {
+    const env = makeService({ now: 1000, client: clientWith(() => 'something unrelated') });
+    expect((await env.service.runProbe({ userId: 'u', model: 'persona' }))?.status).toBe('failed');
   });
 });

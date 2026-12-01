@@ -33,6 +33,11 @@ import type { Response } from 'express';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
 import { decorateStoredDiff, JobsService, JobSummary, type JobDetail } from './jobs.service';
 import { IngestionHttpClient, StructureReadingError, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+import { engineFor, type EngineDecision, type StructureStatus } from './structure-engine';
+
+// What an administrator does when Candidate C cannot keep its reading (ingestion's own message says the same).
+const READING_STORAGE_NOT_AUTHORIZED =
+  'Candidate C needs reading storage, which is not authorised on this deployment. An administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback).';
 import { WorkItemTypeCatalogService, type WorkItemTypeCatalogEntry } from './work-item-type-catalog.service';
 import { jobFigureFileUploadSchema } from './job-figure-file.dto';
 import { etaEstimateQuerySchema } from './eta-estimate.dto';
@@ -363,11 +368,31 @@ export class JobsController {
     if (dedupScope !== undefined && dedupScope !== 'area_path' && dedupScope !== 'project') {
       throw new BadRequestException(`dedupScope must be 'area_path' or 'project', got: ${dedupScope}`);
     }
+    // The structure engine for this job (structure-engine.ts). Candidate C never falls back: without authorised reading storage, or
+    // without the reading the wizard made, the job is refused with what to do. A reading is never taken into a legacy job.
+    const engine = await this.structureEngineFor(areaPath);
+    if (engine.engine === 'candidate_c' && !engine.storageAuthorized) {
+      throw new ConflictException({ code: 'reading_storage_not_authorized', message: READING_STORAGE_NOT_AUTHORIZED });
+    }
+    if (engine.engine === 'candidate_c' && !readingSessionId) {
+      throw new ConflictException({
+        code: 'structure_reading_required',
+        message: 'This job is built by Candidate C from a structure reading. Read the file in New job, then submit it.',
+      });
+    }
+    if (engine.engine === 'legacy' && readingSessionId) {
+      throw new ConflictException(
+        engine.reason === 'outside_scope'
+          ? { code: 'outside_activation_scope', message: 'This area path is outside the Candidate C activation scope: the job is built by the legacy engine, without the reading.' }
+          : { code: 'structure_engine_disabled', message: 'The legacy engine is selected (emergency rollback): the reading cannot be used.' },
+      );
+    }
     const sourceHash = createHash('sha256').update(file.buffer).digest('hex');
     // Parsed defensively: a malformed overview is no overview, and never fails job creation.
     const documentOverview = parseDocumentOverview(documentOverviewRaw);
     let storedRulebook: { rulebook: Record<string, unknown>; hash: string } | undefined;
-    if (rulebookId) {
+    // The file pre-study's rulebook drives the legacy builders only: a Candidate C job never takes it.
+    if (rulebookId && engine.engine === 'legacy') {
       const row = await this.fileRulebooks?.getFor(user.userId, rulebookId, sourceHash);
       if (!row) throw new BadRequestException('rulebookId does not name a rulebook stored for this file');
       storedRulebook = { rulebook: row.rulebook as Record<string, unknown>, hash: row.hash };
@@ -420,6 +445,23 @@ export class JobsController {
     return submitted;
   }
 
+  // Fail closed: when ingestion cannot say which engine applies, no job is created (it could not be built either way).
+  private async structureEngineFor(areaPath: string): Promise<EngineDecision> {
+    let status: StructureStatus;
+    try {
+      status = await this.ingestionClient.structureStatus();
+    } catch {
+      throw new ServiceUnavailableException({ code: 'structure_status_unavailable', message: 'The structure engine could not be checked. Try again.' });
+    }
+    return engineFor(status, areaPath);
+  }
+
+  // The wizard's engine line for the chosen area path: what the server will do at submit (structure-engine.ts), before it is submitted.
+  @Get('structure/status')
+  async structureEngineStatus(@Query('areaPath') areaPath: string | undefined): Promise<EngineDecision> {
+    return this.structureEngineFor(areaPath ?? '');
+  }
+
   private async claimReading(sessionId: string, userId: string, fileSha256: string, model: string, jobId: string): Promise<Record<string, unknown>> {
     try {
       return await this.ingestionClient.claimReading(sessionId, userId, fileSha256, model, jobId);
@@ -431,6 +473,7 @@ export class JobsController {
         }
         if (err.code === 'claimed') throw new ConflictException({ code: 'reading_claimed', jobId: err.jobId, message: 'This reading was already submitted.' });
         if (err.code === 'disabled') throw new ConflictException({ code: 'structure_engine_disabled', message: 'The structure engine is not enabled.' });
+        if (err.code === 'storage_not_authorized') throw new ConflictException({ code: 'reading_storage_not_authorized', message: READING_STORAGE_NOT_AUTHORIZED });
       }
       throw err;
     }
@@ -457,6 +500,9 @@ export class JobsController {
     } catch (err) {
       if (err instanceof StructureReadingError && err.code === 'disabled') {
         throw new ConflictException({ code: 'structure_engine_disabled', message: 'The structure engine is not enabled.' });
+      }
+      if (err instanceof StructureReadingError && err.code === 'storage_not_authorized') {
+        throw new ConflictException({ code: 'reading_storage_not_authorized', message: READING_STORAGE_NOT_AUTHORIZED });
       }
       if (err instanceof StructureReadingError && err.code === 'read_failed') {
         throw new UnprocessableEntityException({ code: 'structure_read_failed', message: 'The model could not read the structure. Nothing was kept.' });
@@ -1349,8 +1395,24 @@ export class JobsController {
 
   @Post(':id/resubmit')
   async resubmit(@Param('id') id: string, @CurrentUser() user: SessionUser): Promise<{ jobId: string }> {
-    await this.ownedJob(id, user);
+    const job = await this.ownedJob(id, user);
     await this.assertModelAllowed(await this.jobsService.modelOf(id));
+    // A resubmit rebuilds from the stored file without a reading: never a Candidate C job through the legacy engine, and never a
+    // silent legacy run where Candidate C applies. Both are refused with what to do.
+    const engine = await this.structureEngineFor(job.areaPath);
+    if (engine.engine === 'candidate_c') {
+      throw new ConflictException({
+        code: 'structure_reading_required',
+        message: 'Candidate C reads the structure again for a new run: start New job with this file.',
+      });
+    }
+    const builtByCandidateC = ((job.dryRunDiff as { statement?: unknown }[] | null) ?? []).some((entry) => typeof entry.statement === 'string');
+    if (builtByCandidateC) {
+      throw new ConflictException({
+        code: 'canonical_job_not_rebuildable',
+        message: 'This job was built by Candidate C; the legacy engine never rebuilds it. Start New job with this file once Candidate C is back.',
+      });
+    }
     return this.jobsService.resubmit(id);
   }
 

@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { StructureStatus } from './structure-engine';
 import { Agent } from 'undici';
 import type { CanonicalDoc, WorkItemTree } from '@req2ado/shared-ts';
 import type { FolderIngestFile } from '../kb/kb.service';
@@ -847,6 +848,8 @@ export class IngestionHttpClient {
     matchedText: string | null;
     numericComparison: string | null;
     differentCustomerIds: boolean;
+    differentSectionPaths: boolean;
+    skipWithheldReason: 'different_customer_ids' | 'different_section_paths' | null;
     contentMatchItemId: string | null;
     contentRelation: string | null;
   }> {
@@ -879,6 +882,8 @@ export class IngestionHttpClient {
       matched_text?: string | null;
       numeric_comparison?: string | null;
       different_customer_ids?: boolean;
+      different_section_paths?: boolean;
+      skip_withheld_reason?: string | null;
       content_match_item_id?: string | null;
       content_relation?: string | null;
     };
@@ -891,6 +896,12 @@ export class IngestionHttpClient {
       matchedText: body.matched_text ?? null,
       numericComparison: body.numeric_comparison ?? null,
       differentCustomerIds: body.different_customer_ids === true,
+      // The judge's verdict alone would have proposed a skip, but the items' known Customer IDs or section paths differ: kept, reported.
+      differentSectionPaths: body.different_section_paths === true,
+      skipWithheldReason:
+        body.skip_withheld_reason === 'different_customer_ids' || body.skip_withheld_reason === 'different_section_paths'
+          ? body.skip_withheld_reason
+          : null,
       // Canonical statement only: a stored item whose text is this statement's, exactly or as a part (never a similarity score).
       contentMatchItemId: body.content_match_item_id ?? null,
       contentRelation: body.content_relation ?? null,
@@ -934,6 +945,19 @@ export class IngestionHttpClient {
 
   async completeReading(sessionId: string, userId: string, jobId: string): Promise<void> {
     await this.structureCall('/structure/reading/complete', { session_id: sessionId, user_id: userId, job_id: jobId });
+  }
+
+  // Which engine new jobs use, whether reading storage is authorised, and the activation scope (ingestion's settings, one source).
+  // An unknown engine value reads as Candidate C: never a silent legacy run.
+  async structureStatus(): Promise<StructureStatus> {
+    const response = await fetch(`${this.baseUrl}/structure/status`);
+    if (!response.ok) throw await _ingestionError(response, 'Ingestion /structure/status request failed: ');
+    const body = (await response.json()) as { engine?: unknown; storage_authorized?: unknown; scope?: unknown };
+    return {
+      engine: body.engine === 'legacy' ? 'legacy' : 'candidate_c',
+      storageAuthorized: body.storage_authorized === true,
+      scope: Array.isArray(body.scope) ? body.scope.filter((entry): entry is string => typeof entry === 'string') : [],
+    };
   }
 
   async cancelReading(sessionId: string, userId: string): Promise<void> {

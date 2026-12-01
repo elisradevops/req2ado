@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
-import { isListed, needsProbe, parseVerdict, probeModel, reasonClass, type ModelVerdict, type ProbeClient } from './model-health';
+import { isListed, needsProbe, parseVerdict, probeModel, reasonClass, UNAVAILABLE_ROUNDS_TO_HIDE, type ModelVerdict, type ProbeClient } from './model-health';
 import { closeWhenReady } from '../../common/queue-errors';
 
 const logger = new Logger('ModelHealth');
@@ -143,6 +143,19 @@ export class ModelHealthService implements OnModuleInit, OnModuleDestroy {
     }
     const previous = (await this.verdicts([data.model])).get(data.model);
     const outcome = await probeModel(client, data.model, { now: this.deps.now });
+    if (outcome.status === 'inconclusive' && reasonClass(outcome.reason) === 'unavailable') {
+      // A gateway 404: one round is inconclusive. Consecutive rounds are counted (an inconclusive round of another kind neither adds
+      // to nor resets the count); at UNAVAILABLE_ROUNDS_TO_HIDE the model is hidden for unavailability, and the usual re-check after
+      // FAILED_TTL lists it again as soon as it answers.
+      const rounds = (previous?.reason === outcome.reason ? (previous.notFoundRounds ?? 1) : 0) + 1;
+      const hidden = rounds >= UNAVAILABLE_ROUNDS_TO_HIDE;
+      const counted: ModelVerdict = { status: hidden ? 'failed' : 'unknown', checkedAt: outcome.checkedAt, reason: outcome.reason, notFoundRounds: rounds };
+      await this.deps.store.set(this.key(data.model), JSON.stringify(counted), 'EX', STORE_RETENTION_SECONDS);
+      logger.warn(
+        `model health: model=${data.model} not found by the gateway (${rounds} of ${UNAVAILABLE_ROUNDS_TO_HIDE} consecutive rounds); ${hidden ? 'hidden as unavailable' : 'still listed'}`,
+      );
+      return counted;
+    }
     if (outcome.status === 'inconclusive') {
       // Rate limit, overload or timeout says nothing about the model: keep what is known. A model that had no verdict
       // stays listed; one that had a verdict keeps it, with a fresh time so it is probed again after its normal wait.

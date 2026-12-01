@@ -1,7 +1,7 @@
 # Candidate C integration: storage, activation, validation and rollback (2026-12-01)
 
-Branch `feat/candidate-c-integration`, inactive by default. It builds on PR #70 (the engine) and PR #72 (12k windows, probes). Nothing in it
-runs unless an operator enables it, and it cannot run until the storage below is authorised.
+Merged as PR #73 (inactive then). Since PR #74, Candidate C is the **default engine** (owner decision, 2026-12-01; see "Candidate C is the
+default engine" below); it still needs reading storage authorised, and without it a job is refused, never built by the legacy engine.
 
 ## What it does when enabled
 
@@ -161,6 +161,103 @@ orchestrator pods; the catalog line then reads `... kept=<n> preset_allowed=<m>`
    re-uploads of legacy-written documents on the legacy flow.
 6. Unattached figures and tables need the reviewer (`assets_unattached`).
 7. Duplicate-check weight and threshold stay unchanged until D3 runs and you decide.
+
+## Candidate C is the default engine (owner decision, 2026-12-01)
+
+Candidate C replaces the legacy structure builders. The legacy engine stays only as the explicit emergency rollback, with no automatic
+fallback in either direction.
+
+**What decides each new job** (`orchestrator/src/modules/pipeline/structure-engine.ts`, from ingestion's `GET /structure/status`; the same
+rule drives the wizard's "Structure engine" line and the server at submit):
+
+| Settings (ingestion, shared config map) | New job for an area path | Without what it needs |
+|---|---|---|
+| `STRUCTURE_ENGINE=candidate_c` (default), scope empty | Candidate C, from the wizard's reading | No storage authorised: refused, `reading_storage_not_authorized`. No reading: refused, `structure_reading_required` |
+| `STRUCTURE_ENGINE_SCOPE` set, area inside it | Candidate C | as above |
+| `STRUCTURE_ENGINE_SCOPE` set, area outside it | Legacy engine; the wizard says so; a reading is refused (`outside_activation_scope`) | none |
+| `STRUCTURE_ENGINE=legacy` (rollback) | Legacy engine; a reading is refused (`structure_engine_disabled`) | none |
+
+- A Candidate C job never takes the legacy file pre-study's rulebook. With Candidate C everywhere, the wizard does not run that pre-study.
+- **Resubmit** never rebuilds a Candidate C job through the legacy engine (`canonical_job_not_rebuildable`). Where Candidate C applies, a
+  resubmit is refused with "start New job" (the structure is read again).
+- **Jobs already submitted** keep building from their own queue data: a job with a reading from it, a job without one with the legacy
+  builders. Neither is rebuilt by the other.
+- When ingestion cannot say which engine applies, no job is created (503).
+
+### Deployment settings (shared `config:` block in values.yaml)
+
+The chart ships `STRUCTURE_ENGINE: "candidate_c"`, `STRUCTURE_READING_STORAGE_AUTHORIZED: "false"`, `STRUCTURE_READING_TTL_SECONDS:
+"3600"` and `STRUCTURE_ENGINE_SCOPE: "[]"`. **Deployed as shipped, every new job is refused with a clear "reading storage is not
+authorised" error until storage is authorised.** That is by design (no fallback). The deployment sets:
+
+**Initial activation** (restricted to an authorised test area path with no earlier legacy import):
+
+    STRUCTURE_ENGINE: "candidate_c"
+    STRUCTURE_READING_STORAGE_AUTHORIZED: "true"
+    STRUCTURE_READING_TTL_SECONDS: "3600"
+    STRUCTURE_ENGINE_SCOPE: '["<Project>\\<Test area>"]'
+
+- Every other area path keeps the legacy engine meanwhile, and the wizard says so.
+- **Isolation:** the scope is enforced by the server at submit, by area-path segment. `Project\Testing` is not inside `Project\Test`;
+  areas under the test area are inside it.
+- What the scope does **not** isolate:
+  - The duplicate check with "whole project" scope reads items indexed from other area paths. It only proposes skips that need approval.
+  - Users who pick the test area path. Choose one only the testers use.
+
+**Full activation:** the same, with `STRUCTURE_ENGINE_SCOPE: "[]"`.
+
+Apply by `helm upgrade` with these values: one config-map change, then restart ingestion only (the orchestrator asks ingestion's
+`/structure/status` on every submit, so it follows at once). No code change or image build is needed.
+
+### Activation checks (operator)
+
+    # expected: candidate_c True 3600 ['<Project>\<Test area>']
+    kubectl -n <namespace> exec deploy/req2ado-ingestion -c req2ado-ingestion -- sh -c 'cd /app && python -c "
+    from app.config import settings as s; print(s.structure_engine, s.structure_reading_storage_authorized, s.structure_reading_ttl_seconds, s.structure_engine_scope)"'
+
+Then in the browser:
+1. New job into the test area path. The final step reads "Structure engine: Candidate C.", the structure line shows the reading, and the
+   job shows the same hierarchy in Standard and AI Review.
+2. New job into another area path. The line reads "Structure engine: legacy. This area path is outside the Candidate C activation scope."
+3. Leave a Candidate C wizard open past 60 minutes and submit. Expect "expired, read the file again", with nothing regenerated.
+
+### Emergency rollback
+
+    STRUCTURE_ENGINE: "legacy"
+
+1. Restart ingestion. New jobs are built by the legacy engine; an open wizard's submit with a reading is refused.
+2. Submitted Candidate C jobs finish from their own reading and are never rebuilt by the legacy engine.
+3. Sessions expire within the TTL, or can be deleted at once (`structure-reading*`, see Rollback below).
+4. Return: set `STRUCTURE_ENGINE: "candidate_c"` again.
+
+## PR #73 production delta probe (helm revision 76) and the corrections after it
+
+Results: release checks pass; Candidate C read D3, D9 and D10 exactly on both models (GPT-5 kept all 138 D10 requirements, so D10 does
+not reproduce TV-twin uncoded #52, which stays open); judge with retrieval never confirmed a wrong duplicate; the review counts and the
+KB list pass in the browser. Corrections:
+
+| Finding | Correction |
+|---|---|
+| `trace_where_source_has_none` 136 (D10), 3 (D9) | A gold-annotation gap, not invented trace: D9/D10 now list their "Satisfies:" codes (the other fixtures had no gap). New `trace_text_not_in_source` counts trace text that is not in the document, independently of the gold. |
+| Tokens 0/0, identical results for two models | The evaluation read `prompt_tokens`; the route returns `promptTokens`/`completionTokens`. Usage no answer reported is "unavailable", never 0. The report names the requested and the routed model and lists each pair's verdict. The judge path has no response cache; each run uses its own verdicts. |
+| GPT-5 judged J06/J07 "equivalent" | J06 (different Customer IDs) was already never a duplicate in code. New: when both items' section paths are known and differ, an "equivalent" verdict alone never proposes a skip; the match is kept and listed in `near_duplicate_kept` (a Check notice). Unknown paths stay unknown. The judge probe reports the raw verdict, the effective decision and skip eligibility separately; it fails only when a non-equivalent case would be proposed as a skip. |
+| A gateway 404 hid a model | A 404 is inconclusive on its own; three consecutive 404 rounds hide the model as unavailable; a success resets the count; the periodic re-check lists it again. |
+| Decisions after reopening a job | A local regression test confirms that acknowledgements, reviewed marks and skip approvals survive reopening the same job; no persistence defect. A resubmission is a new job. |
+
+## Delta validation for the corrections (operator only, synthetic only, engine off)
+
+    # structure: D9, D10 (trace now annotated) and the full TV twin; uncoded #52 tracked in "missed"
+    python -m experiments.structure_eval.run --docs experiments/structure_eval/data --twin \
+      --only d9_uncoded_after_trace,d10_uncoded_in_dense_trace,tv_twin --candidates C --client orchestrator \
+      --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_delta2.json
+    # judge: raw verdict, effective decision, eligibility
+    python scripts/judge_probe.py scripts/samples/judge_cases_synthetic.jsonl --user-id <user id> --model <model id> --runs 3 \
+      --out /tmp/judge_<short>.json
+    # duplicate check at the stored title weight 0.50, thresholds 0.90 to 0.70, plus the description-only point
+    python scripts/dedup_judge_eval.py scripts/samples/dedup_pairs_synthetic_titled.jsonl --via-orchestrator --user-id <user id> \
+      --model <model id> --out /tmp/dedup_judge_<short>.json
+    # model health: no model hidden after a single 404
+    kubectl -n <namespace> logs deploy/req2ado-api -c orchestrator --since=30m | grep -E "model health|not found by the gateway"
 
 ## Delta validation for this round (operator only, synthetic only, engine off)
 

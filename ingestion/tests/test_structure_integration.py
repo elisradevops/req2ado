@@ -242,13 +242,38 @@ def test_a_coded_line_that_is_not_a_requirement_still_blocks_the_write(engine_on
 client = TestClient(main.app)
 
 
-def test_the_routes_refuse_until_the_engine_and_its_storage_are_both_enabled(monkeypatch) -> None:  # noqa: ANN001
+def test_candidate_c_is_the_default_engine_and_reading_storage_stays_an_explicit_separate_switch() -> None:
+    from app.config import Settings
+
+    defaults = Settings()
+    assert (defaults.structure_engine, defaults.structure_reading_storage_authorized, defaults.structure_engine_scope) == ("candidate_c", False, [])
+    assert defaults.structure_reading_ttl_seconds == 3600
+
+
+def test_without_authorised_storage_a_reading_is_refused_clearly_never_switched_to_the_legacy_engine(monkeypatch) -> None:  # noqa: ANN001
     doc, _ = _doc_and_contract("d5_multi")
     body = {"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"}
     monkeypatch.setattr(settings, "structure_engine", "candidate_c")
     monkeypatch.setattr(settings, "structure_reading_storage_authorized", False)  # storage not authorised: no reading is kept
     response = client.post("/structure/reading", json=body)
-    assert response.status_code == 409 and response.json()["detail"]["code"] == "disabled"
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "storage_not_authorized"
+    assert "STRUCTURE_READING_STORAGE_AUTHORIZED" in response.json()["detail"]["message"]  # says what to do
+    claim = {"session_id": "s", "user_id": "u", "file_sha256": "h", "model": "m", "job_id": "j"}
+    assert client.post("/structure/reading/claim", json=claim).json()["detail"]["code"] == "storage_not_authorized"
+
+
+def test_the_explicit_legacy_rollback_refuses_readings(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(settings, "structure_engine", "legacy")
+    monkeypatch.setattr(settings, "structure_reading_storage_authorized", True)
+    claim = {"session_id": "s", "user_id": "u", "file_sha256": "h", "model": "m", "job_id": "j"}
+    assert client.post("/structure/reading/claim", json=claim).json()["detail"]["code"] == "disabled"
+
+
+def test_the_status_route_is_the_one_source_for_the_engine_the_storage_switch_and_the_scope(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(settings, "structure_engine", "candidate_c")
+    monkeypatch.setattr(settings, "structure_reading_storage_authorized", True)
+    monkeypatch.setattr(settings, "structure_engine_scope", ["Proj\\Test"])
+    assert client.get("/structure/status").json() == {"engine": "candidate_c", "storage_authorized": True, "scope": ["Proj\\Test"]}
 
 
 def test_preview_then_submit_takes_the_same_reading_through_the_routes(engine_on, monkeypatch) -> None:  # noqa: ANN001

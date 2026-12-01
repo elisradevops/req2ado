@@ -58,12 +58,12 @@ def truth_of(name: str) -> list[Node]:
     if name == "tv_twin":
         return twin_truth(json.loads(TWIN_GOLD.read_text()))
     nodes = truth_nodes(D.TRUTH[name])
-    if name in ("d6_file2_shape", "d7_large_nested"):
-        trace = (
-            D.D7_TRACE
-            if name == "d7_large_nested"
-            else {code: t for _, _, reqs in D.D6_LINES for code, _, t, _ in reqs}
-        )
+    if name in ("d6_file2_shape", "d7_large_nested", "d9_uncoded_after_trace", "d10_uncoded_in_dense_trace"):
+        trace = {
+            "d7_large_nested": D.D7_TRACE,
+            "d9_uncoded_after_trace": D.D9_TRACE,
+            "d10_uncoded_in_dense_trace": D.D10_TRACE,
+        }.get(name) or {code: t for _, _, reqs in D.D6_LINES for code, _, t, _ in reqs}
         for n in nodes:
             n.trace = trace.get(n.code or "", "")
     return nodes
