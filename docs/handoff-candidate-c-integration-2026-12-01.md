@@ -162,6 +162,35 @@ orchestrator pods; the catalog line then reads `... kept=<n> preset_allowed=<m>`
 6. Unattached figures and tables need the reviewer (`assets_unattached`).
 7. Duplicate-check weight and threshold stay unchanged until D3 runs and you decide.
 
+## PR #73 production delta probe (helm revision 76) and the corrections after it
+
+Results: release checks pass; Candidate C read D3, D9 and D10 exactly on both models (GPT-5 kept all 138 D10 requirements, so D10 does
+not reproduce TV-twin uncoded #52, which stays open); judge with retrieval never confirmed a wrong duplicate; the review counts and the
+KB list pass in the browser. Corrections:
+
+| Finding | Correction |
+|---|---|
+| `trace_where_source_has_none` 136 (D10), 3 (D9) | A gold-annotation gap, not invented trace: D9/D10 now list their "Satisfies:" codes (the other fixtures had no gap). New `trace_text_not_in_source` counts trace text that is not in the document, independently of the gold. |
+| Tokens 0/0, identical results for two models | The evaluation read `prompt_tokens`; the route returns `promptTokens`/`completionTokens`. Usage no answer reported is "unavailable", never 0. The report names the requested and the routed model and lists each pair's verdict. The judge path has no response cache; each run uses its own verdicts. |
+| GPT-5 judged J06/J07 "equivalent" | J06 (different Customer IDs) was already never a duplicate in code. New: when both items' section paths are known and differ, an "equivalent" verdict alone never proposes a skip; the match is kept and listed in `near_duplicate_kept` (a Check notice). Unknown paths stay unknown. The judge probe reports the raw verdict, the effective decision and skip eligibility separately; it fails only when a non-equivalent case would be proposed as a skip. |
+| A gateway 404 hid a model | A 404 is inconclusive on its own; three consecutive 404 rounds hide the model as unavailable; a success resets the count; the periodic re-check lists it again. |
+| Decisions after reopening a job | A local regression test confirms that acknowledgements, reviewed marks and skip approvals survive reopening the same job; no persistence defect. A resubmission is a new job. |
+
+## Delta validation for the corrections (operator only, synthetic only, engine off)
+
+    # structure: D9, D10 (trace now annotated) and the full TV twin; uncoded #52 tracked in "missed"
+    python -m experiments.structure_eval.run --docs experiments/structure_eval/data --twin \
+      --only d9_uncoded_after_trace,d10_uncoded_in_dense_trace,tv_twin --candidates C --client orchestrator \
+      --model <model id> --user-id <user id> --runs 3 --out /tmp/structure_<short>_delta2.json
+    # judge: raw verdict, effective decision, eligibility
+    python scripts/judge_probe.py scripts/samples/judge_cases_synthetic.jsonl --user-id <user id> --model <model id> --runs 3 \
+      --out /tmp/judge_<short>.json
+    # duplicate check at the stored title weight 0.50, thresholds 0.90 to 0.70, plus the description-only point
+    python scripts/dedup_judge_eval.py scripts/samples/dedup_pairs_synthetic_titled.jsonl --via-orchestrator --user-id <user id> \
+      --model <model id> --out /tmp/dedup_judge_<short>.json
+    # model health: no model hidden after a single 404
+    kubectl -n <namespace> logs deploy/req2ado-api -c orchestrator --since=30m | grep -E "model health|not found by the gateway"
+
 ## Delta validation for this round (operator only, synthetic only, engine off)
 
 After deploying the integration release:
