@@ -1481,12 +1481,6 @@ def _build_survey_tree(
     section_notice = requirement_heading_warning(all_nodes)
     if section_notice is not None:
         all_warnings.append(section_notice)
-    conflicts_checked = (
-        conflict_client is not None
-        and embed_client is not None
-        and sum(1 for n in all_nodes if n.type == WorkItemType.REQUIREMENT) >= 2
-    )
-    all_warnings.extend(_unqualified_model_notices(all_nodes, model, conflicts_checked))
     return WorkItemTree(
         nodes=all_nodes,
         warnings=finalize_warnings(all_warnings),
@@ -1494,33 +1488,6 @@ def _build_survey_tree(
         kb_coverage=_kb_coverage(kb_files_available, deduped_citations),
         trace_links=trace_links,
     )
-
-
-def _unqualified_model_notices(nodes: list[WorkItemNode], model: str | None, conflicts_checked: bool) -> list[IntegrityWarning]:
-    """One Check notice per feature the job's model ran without having passed this deployment's probe for it (settings.qualified_for):
-    its quality scores, and its within-document conflict judgments. Nothing is changed or hidden: the output is only marked as not
-    validated, so a reviewer does not read it as an independently validated assessment."""
-    shown = model or "unknown"
-    notices: list[IntegrityWarning] = []
-    if any(n.quality_score is not None for n in nodes) and not settings.qualified_for("kb_scoring", model):
-        notices.append(
-            IntegrityWarning.make(
-                WarningKind.SCORING_MODEL_UNQUALIFIED,
-                f"The quality scores were given by a model not qualified for scoring in this deployment ({shown}). Read them as the "
-                "model's assessment, not a validated one.",
-                detail={"model": shown, "feature": "kb_scoring"},
-            )
-        )
-    if conflicts_checked and not settings.qualified_for("conflict_judge", model):
-        notices.append(
-            IntegrityWarning.make(
-                WarningKind.JUDGE_MODEL_UNQUALIFIED,
-                f"Near-duplicates in this document were checked for conflicting values by a model not qualified for that in this deployment "
-                f"({shown}). A conflict it did not find may still exist.",
-                detail={"model": shown, "feature": "conflict_judge"},
-            )
-        )
-    return notices
 
 
 def build_survey_tree(

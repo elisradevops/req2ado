@@ -33,9 +33,8 @@ runs unless an operator enables it, and it cannot run until the storage below is
    - turns a changed description into the reviewer's suggestion, so the **original statement is what is written** unless the reviewer
      accepts the rewrite;
    - adds, in the **Azure DevOps projection only**, the bridge Features the hierarchy needs: marked `mapping_artifact`, with a stable
-     identity, shown as generated in the dry-run, and with the moved items keeping their `canonical_parent_local_id`;
-   - adds `structure_model_unqualified` (a Write-blocking, counted confirmation by a person) when the reading model is not in
-     `STRUCTURE_QUALIFIED_MODELS`.
+     identity, shown as generated in the dry-run, and with the moved items keeping their `canonical_parent_local_id`.
+   No model is gated by name: every model gets the same reading and the same safeguards.
 5. **Dry-run.** The duplicate check, the judge and quality scoring read the canonical statement (C4, C5, C10).
 6. **Re-upload identity.** A reading's identities never match another engine's or model's: on the synthetic documents, canonical and
    legacy identity hashes share none. So the dry-run never trusts a non-match:
@@ -104,8 +103,8 @@ Kept as verified; this round re-runs only what changed:
 
 | Finding | Change |
 |---|---|
-| P1 model qualification | Every qualification list is empty by default; qualification is per feature and per deployment (below). |
-| P3 GPT-5 insufficient evidence | Recorded as a KB scoring qualification limit. A model not in `KB_SCORING_QUALIFIED_MODELS` still scores; the job carries `scoring_model_unqualified` (a Check notice). Formula, completeness multiplier, N/A, insufficient evidence and original-vs-proposal scores are unchanged. |
+| P1 model qualification | Owner decision: no list of approved models (models change too often to maintain one). Probe results are per-release data, not configuration (below). |
+| P3 GPT-5 insufficient evidence | Recorded as a known model behaviour from the 12-01 probe; nothing is gated on it. Formula, completeness multiplier, N/A, insufficient evidence and original-vs-proposal scores are unchanged. |
 | R1 conflict help text | "What to do" now says that only Acknowledge keeps both items and unblocks Write; Reviewed does not. |
 | R2 counts after resolving | Group headings count open kinds ("1 open, 1 done"). The Write footer and its announcements count distinct items to fix and conflicts to acknowledge apart ("1 item to fix and 1 conflict to acknowledge (2 items)"). The item dialog shows a decided finding as "Resolved". |
 | R3 stability measurement | The harness compares requirement set, statements, Customer IDs, parents, sections, notes and trace separately, reports `output_identical_across_runs` beside `structure_identical_across_runs`, and counts `trace_where_source_has_none` (D3: a Verification column read as a trace). No engine change. |
@@ -125,23 +124,19 @@ Kept as verified; this round re-runs only what changed:
 - **9c** skip approval (needs an indexed synthetic item: an Azure DevOps write, your decision), **9d** live compare panel, the second
   pods check, the Settings threshold, and F-M1 step 1 (Open WebUI admin) remain with the operator.
 
-## Model qualification
+## Models: no list to maintain
 
-Separate questions, separate mechanisms:
+Owner decision (2026-12-01): no model is limited or marked by name. What is decided where:
 
 | Question | Where it is decided |
 |---|---|
 | Is the model available and authorised for this user? | The user's own connection, `LLM_MODEL_HIDE_PATTERNS`, `LLM_MODEL_PRESET_ALLOW`; checked at preview and again at submit |
 | Is it compatible with the request contract? | Model health (`model-health:*` verdicts); an incompatible model is hidden |
-| Is it qualified for structure? | `STRUCTURE_QUALIFIED_MODELS` (ingestion) from probe C |
-| ... for the duplicate judge? | `DUPLICATE_JUDGE_QUALIFIED_MODELS` from probe D2 (and D3) |
-| ... for the within-document conflict judge? | `CONFLICT_JUDGE_QUALIFIED_MODELS` from probe D2 |
-| ... for KB scoring? | `KB_SCORING_QUALIFIED_MODELS` from probe E |
+| How well does it read structure, judge duplicates and conflicts, score? | Probes C, D2, D3 and E: per-release data for the owner, not settings |
 
-All four lists are JSON lists, empty by default. A model failing one probe is unqualified for that feature only. An unqualified model
-still runs; its output is marked: structure needs a person's counted confirmation before writing (`structure_model_unqualified`); scores
-and judge verdicts carry a Check notice (`scoring_model_unqualified`, `judge_model_unqualified`). From the 12-01 results: Opus passed C and
-E; GPT-5 failed E's insufficient-evidence check and has F-C3 open; `OpenAI/gpt-5.4` passes C but is a preset (below).
+Every model's output goes through the same model-independent safeguards: the engine's blocking findings, the canonical guard (enrichment
+cannot change the reading), the identity and duplicate holds, conflict acknowledgement and the Write gate. Known from the 12-01 run:
+GPT-5 rated a category it had no evidence for (probe E) and misses TV-twin uncoded #52 (F-C3, D10 pending).
 
 ### Approving a gateway preset
 
@@ -157,7 +152,7 @@ orchestrator pods; the catalog line then reads `... kept=<n> preset_allowed=<m>`
 ## Activation blockers
 
 1. Storage authorisation, including the persistence and backup check above.
-2. Probes C, D2, D3 and E on each model to be offered, and the four qualification lists set from their results.
+2. Probes C, D2, D3 and E on the models users will choose, read by the owner (data, not settings).
 3. The browser checklist F on a test project with synthetic files.
 4. Live-service end-to-end validation (F plus CI's golden E2E on the release).
 5. **Controlled re-uploads.** A document written earlier by AI Review on the legacy engine (rewritten text) leaves no identity, Customer
@@ -171,11 +166,10 @@ orchestrator pods; the catalog line then reads `... kept=<n> preset_allowed=<m>`
 
 After deploying the integration release:
 
-    # release, inactive, new settings present with their defaults (expected: legacy False 3600 [] [] [] [])
+    # release, inactive (expected: legacy False 3600)
     kubectl -n <namespace> exec deploy/req2ado-ingestion -c req2ado-ingestion -- sh -c 'cd /app && python -c "
     from app.config import settings as s
-    print(s.structure_engine, s.structure_reading_storage_authorized, s.structure_reading_ttl_seconds, s.structure_qualified_models,
-          s.kb_scoring_qualified_models, s.duplicate_judge_qualified_models, s.conflict_judge_qualified_models)"'
+    print(s.structure_engine, s.structure_reading_storage_authorized, s.structure_reading_ttl_seconds)"'
     # the integration seams: exactly 3 (was 0 before this branch; inactivity is the line above)
     kubectl -n <namespace> exec deploy/req2ado-ingestion -c req2ado-ingestion -- sh -c       'find /app/app -name "*.py" -not -path "/app/app/structure/*" -exec grep -lE "from app\.structure|import app\.structure" {} + | wc -l'
     # the model list is unchanged without LLM_MODEL_PRESET_ALLOW (open New job → AI review → Model once, then):
@@ -244,7 +238,7 @@ In an ingestion pod, from `/app`, per model; Claude Opus and GPT-5 first (`exper
 - Covers D1–D9 (commands 1 and 2), the TV twin, and D7 in 12k windows (command 3).
 - Pass: exit code 0; C recall and precision 1.0 on every independent document; `invented_codes` and `text_not_in_source` 0; the twin and
   D7 complete without `cut_off`.
-- A model that passes goes into `STRUCTURE_QUALIFIED_MODELS`.
+- The results are data for the owner; no setting follows from them.
 
 ### D. Duplicate check, judge and conflict detector
 
@@ -280,7 +274,7 @@ sufficient evidence is never in the breakdown. Record the `na_*` checks per mode
 
 Writes need a separate authorisation and an approved test project. Without it, stop at the dry-run and the Write gate.
 
-1. Upload D5 (`experiments/structure_eval/data`), choose a qualified model. The final step shows "Structure read with `model`: N
+1. Upload D5 (`experiments/structure_eval/data`), choose a model. The final step shows "Structure read with `model`: N
    requirements in M sections".
 2. Switch Standard ↔ AI Review: no new reading (the line stays the same); submit each. Both jobs show the same requirements and hierarchy.
 3. Change the model after the reading: a new reading is made. Change the Settings model while a job runs: the job keeps its model.
@@ -289,7 +283,7 @@ Writes need a separate authorisation and an approved test project. Without it, s
 6. A generated Feature shows the "generated for the Azure DevOps hierarchy" note in its detail panel.
 7. A file with a figure inside a requirement shows the figure on that item; an unattached one appears under "Figures or tables not in any
    item".
-8. A reading by an unqualified model shows "structure_model_unqualified" in Fix; Write stays blocked until it is confirmed.
+8. Any model in the picker reads the structure the same way; no model-specific warning appears.
 9. Upload the same file again into an area path already written (only with an authorised write): items are reused or held ("matched by
    its Customer ID" / "matched by its exact text" / "Imported before, not matched"); Write stays blocked until each is decided.
 10. A near-duplicate conflict needs its acknowledgement; a proposed skip needs its approval; the original and proposal scores show
@@ -297,7 +291,7 @@ Writes need a separate authorisation and an approved test project. Without it, s
 
 ## Activation (after authorisation and A–F, a test project first)
 
-1. Set the four qualification lists (JSON lists) from C, D2, D3 and E; approve presets by exact id only if wanted.
+1. Approve gateway presets by exact id in `LLM_MODEL_PRESET_ALLOW` only if wanted.
 2. Set `STRUCTURE_READING_STORAGE_AUTHORIZED=true` and `STRUCTURE_ENGINE=candidate_c` on the ingestion deployment, through the config map,
    then restart ingestion only. Check the rollout as in `docs/runbook-prod-probe.md`.
 3. Run F on the test project, on an area path with no earlier legacy import. Widen to users only after F passes, and keep re-uploads of
@@ -312,6 +306,6 @@ Writes need a separate authorisation and an approved test project. Without it, s
 
        kubectl -n <namespace> exec <valkey pod> -- sh -c 'valkey-cli -a "$VALKEY_PASSWORD" --no-auth-warning --scan --pattern "structure-reading*" | xargs -r valkey-cli -a "$VALKEY_PASSWORD" --no-auth-warning del'
 
-3. Unset a qualification list or `LLM_MODEL_PRESET_ALLOW` and restart the service that reads it: the marking or the preset goes with it.
+3. Unset `LLM_MODEL_PRESET_ALLOW` and restart the orchestrator: the preset leaves the picker.
 4. No migration, table or index to revert. Items written from a reading carry nothing that the legacy path cannot read. The duplicate
    index's added metadata (title, Customer ID, section path) is ignored by the legacy path.

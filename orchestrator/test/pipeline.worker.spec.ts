@@ -4240,24 +4240,5 @@ describe('runPipelineJob: what the duplicate check compares against', () => {
     const warnings = (prisma.job.update.mock.calls.at(-1)?.[0]?.data?.warnings ?? []) as { kind: string }[];
     expect(warnings.some((w) => w.kind === 'dedup_check_failed')).toBe(false);
   });
-  it.each([
-    [false, true],
-    [true, false],
-    [null, false],
-  ])('marks duplicate verdicts as not validated when the judge model is not qualified (qualified=%s -> notice %s)', async (qualified, notice) => {
-    const { ingestion, dryRun, prisma, run } = build();
-    ingestion.checkDuplicate.mockResolvedValue({ isDuplicate: false, matchedItemId: '9', similarity: 0.93, judgeVerdict: 'distinct', judgeModelQualified: qualified });
-    dryRun.diff.mockImplementation(async (_i: unknown, _d: unknown, check: (...args: string[]) => Promise<unknown>) => {
-      await check('t', 'a', 'Project\\Area1', 'Requirement');
-      return [];
-    });
-
-    await run();
-
-    const warnings = (prisma.job.update.mock.calls.at(-1)?.[0]?.data?.warnings ?? []) as { kind: string; detail?: Record<string, unknown> }[];
-    const found = warnings.find((w) => w.kind === 'judge_model_unqualified');
-    expect(!!found).toBe(notice);
-    if (found) expect(found.detail).toMatchObject({ feature: 'duplicate_judge', count: 1 });
-  });
 });
 

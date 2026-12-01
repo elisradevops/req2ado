@@ -1335,8 +1335,6 @@ export async function runPipelineJob(
     // knowing how long each took. One counts-only summary line below.
     const dedupDurations: number[] = [];
     const dedupObservations: DedupCheckObservation[] = [];
-    // Items whose duplicate verdict came from a model not qualified as the duplicate judge in this deployment (one Check notice below).
-    let judgedByUnqualifiedModel = 0;
     const dedupStartedAt = Date.now();
     const diff = await deps.dryRunService.diff(
       diffInputs,
@@ -1351,7 +1349,6 @@ export async function runPipelineJob(
             ...canonical,
             model,
           });
-          if (checked.judgeModelQualified === false) judgedByUnqualifiedModel += 1;
           // What each check found, for the decision log below (which keeps only the ones that reached the threshold).
           dedupObservations.push({
             localId, itemType: typeCategory, areaPath, title, text,
@@ -1412,15 +1409,6 @@ export async function runPipelineJob(
     // so a stale match is already downgraded to 'create' in what that step
     // (and the Prisma write after it) both operate on.
     const verificationWarnings: WarningRecord[] = [];
-    if (judgedByUnqualifiedModel > 0) {
-      verificationWarnings.push({
-        kind: 'judge_model_unqualified',
-        severity: 'needs_review',
-        nodeIds: [],
-        detail: { model: model ?? 'unknown', feature: 'duplicate_judge', count: judgedByUnqualifiedModel },
-        raw: `${judgedByUnqualifiedModel === 1 ? '1 duplicate verdict' : `${judgedByUnqualifiedModel} duplicate verdicts`} on existing work items came from a model not qualified as the duplicate judge in this deployment (${model ?? 'unknown'}). Each proposed skip still needs your approval.`,
-      });
-    }
     if (dedupChecksFailed > 0) {
       verificationWarnings.push({
         kind: 'dedup_check_failed',

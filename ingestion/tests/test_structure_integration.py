@@ -217,23 +217,16 @@ def test_enrichment_cannot_change_the_canonical_reading(engine_on) -> None:  # n
     assert any(w.kind == WarningKind.CANONICAL_CHANGE_REVERTED for w in tree.warnings)
 
 
-def test_no_model_is_qualified_for_any_feature_until_the_deployment_says_so() -> None:
+def test_no_model_is_gated_by_name_any_model_reads_the_same_way(engine_on) -> None:  # noqa: ANN001
+    # Owner decision (2026-12-01): no list of approved models to maintain. Every model gets the same reading, the same safeguards
+    # (the canonical guard, the engine's findings, the identity holds, the Write gate) and no model-specific warning.
     from app.config import Settings
 
-    defaults = Settings()
-    for feature in ("structure", "kb_scoring", "duplicate_judge", "conflict_judge"):
-        assert getattr(defaults, f"{feature}_qualified_models") == []
-        assert not defaults.qualified_for(feature, "claude-opus-5-5")
-    assert not defaults.qualified_for("structure", None)
-
-
-def test_a_reading_by_an_unqualified_model_waits_for_a_persons_confirmation(engine_on, monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setattr(settings, "structure_qualified_models", ["claude-opus-5-5"])  # this deployment's probe results
+    assert not [name for name in Settings.model_fields if "qualified" in name]
     doc, contract = _doc_and_contract("d5_multi")
-    qualified = build_baseline_tree(_with_reading(doc.model_copy(deep=True), contract, model="claude-opus-5-5"))
-    unqualified = build_baseline_tree(_with_reading(doc.model_copy(deep=True), contract, model="some-new-model"))
-    assert not any(w.kind == WarningKind.STRUCTURE_MODEL_UNQUALIFIED for w in qualified.warnings)
-    assert [w.kind for w in unqualified.warnings if w.kind == WarningKind.STRUCTURE_MODEL_UNQUALIFIED] == [WarningKind.STRUCTURE_MODEL_UNQUALIFIED]
+    trees = [build_baseline_tree(_with_reading(doc.model_copy(deep=True), contract, model=m)) for m in ("claude-opus-5-5", "any-new-model")]
+    assert _shape(trees[0]) == _shape(trees[1])
+    assert [w.kind for w in trees[0].warnings] == [w.kind for w in trees[1].warnings]
 
 
 def test_a_coded_line_that_is_not_a_requirement_still_blocks_the_write(engine_on) -> None:  # noqa: ANN001
@@ -397,9 +390,8 @@ def test_the_whole_flow_builds_every_job_from_the_one_reading_the_preview_showed
     assert _shape(standard) == _shape(review)  # a mode change never rebuilds the source hierarchy
     assert calls["n"] == 1  # the structure was read once, in the preview; neither job read it again
 
-    # A Settings change after submit (engine off, another qualified-model list) never changes the job's structure.
+    # A Settings change after submit (engine off) never changes the job's structure.
     monkeypatch.setattr(settings, "structure_engine", "legacy")
-    monkeypatch.setattr(settings, "structure_qualified_models", [])
     assert _shape(build_baseline_tree(queued.model_copy(deep=True))) == _shape(standard)
     assert calls["n"] == 1
 
@@ -421,32 +413,6 @@ def test_a_model_change_needs_a_new_reading(engine_on, monkeypatch) -> None:  # 
     claim = {"session_id": made.json()["session_id"], "user_id": "u", "file_sha256": "sha", "model": "OpenAI/gpt-5.4", "job_id": "j"}
     refused = client.post("/structure/reading/claim", json=claim)
     assert refused.status_code == 409 and refused.json()["detail"]["field"] == "model"
-
-
-# -- per-feature model qualification: an unqualified model still runs, its output is marked as not validated --------------------------
-
-
-def test_scores_and_conflict_checks_by_an_unqualified_model_are_marked_not_validated(monkeypatch) -> None:  # noqa: ANN001
-    from app.canonical.model import SourceRef
-    from app.leveling.llm_leveling import _unqualified_model_notices
-    from app.workitem.model import WorkItemMode, WorkItemNode
-
-    ref = SourceRef(document_path="x.md", start_offset=0, end_offset=1, section_path=[])
-    node = WorkItemNode(
-        local_id="r", parent_local_id=None, type=WorkItemType.REQUIREMENT, title="t", description="d", source_ref=ref,
-        mode=WorkItemMode.SURVEY, quality_score=80,
-    )  # fmt: skip
-    kinds = [w.kind for w in _unqualified_model_notices([node], "model-x", conflicts_checked=True)]
-    assert kinds == [WarningKind.SCORING_MODEL_UNQUALIFIED, WarningKind.JUDGE_MODEL_UNQUALIFIED]
-
-    # Qualified for scoring only: the conflict notice stays (one feature's result says nothing about another's).
-    monkeypatch.setattr(settings, "kb_scoring_qualified_models", ["model-x"])
-    kinds = [w.kind for w in _unqualified_model_notices([node], "model-x", conflicts_checked=True)]
-    assert kinds == [WarningKind.JUDGE_MODEL_UNQUALIFIED]
-    assert node.quality_score == 80  # nothing is changed or hidden
-
-    unscored = node.model_copy(update={"quality_score": None})
-    assert _unqualified_model_notices([unscored], "model-x", conflicts_checked=False) == []
 
 
 # -- generic wrappers (R4): the canonical hierarchy is the document's; a wrapper exists only where Azure DevOps needs one ---------------

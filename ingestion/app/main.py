@@ -3552,8 +3552,6 @@ def dedup_check(body: DedupCheckRequest) -> DuplicateCheckResult:
             **kwargs,
         )
     )
-    if result.judge_verdict not in (None, "judge_failed"):
-        result.judge_model_qualified = settings.qualified_for("duplicate_judge", body.model)
     total_ms = round((time.monotonic() - check_started) * 1000)
     if (
         total_ms >= _SLOW_DEDUP_CHECK_MS

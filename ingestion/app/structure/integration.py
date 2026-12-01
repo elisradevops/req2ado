@@ -5,8 +5,7 @@
     finalize_canonical(tree, doc)    after enrichment: what enrichment changed in the canonical reading is put back (reported); a changed
                                      description becomes the reviewer's suggestion and the description is the original statement again
                                      (only an accepted rewrite is ever written); the Azure DevOps projection adds the bridge Features the
-                                     hierarchy needs, marked as generated; a reading by an unqualified model waits for a person's
-                                     confirmation before writing
+                                     hierarchy needs, marked as generated
 
 No model call and no second builder here: the reading was made once, in the wizard, and the job never reads the file's structure again.
 """
@@ -14,7 +13,6 @@ No model call and no second builder here: the reading was made once, in the wiza
 from __future__ import annotations
 
 from app.canonical.model import CanonicalDoc
-from app.config import settings
 from app.leveling.hierarchy_rules import ensure_ladder
 from app.leveling.tree_builder import _figure_line, figure_id_by_block_id
 from app.structure.adapter import (
@@ -193,14 +191,4 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
             node.description_suggestion = node.description_suggestion or node.description
             node.description = node.statement
     project_for_ado(tree, _doc_title(doc))
-    model = reading.get("model")
-    if not settings.qualified_for("structure", model):
-        tree.warnings.append(
-            IntegrityWarning.make(
-                WarningKind.STRUCTURE_MODEL_UNQUALIFIED,
-                f"The structure was read by a model not yet qualified for reading structure ({model or 'unknown'}). Check the items and "
-                "their hierarchy against the document, then confirm the structure before writing.",
-                detail={"model": model or "unknown"},
-            )
-        )
     return tree

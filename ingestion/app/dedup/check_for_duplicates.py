@@ -117,9 +117,6 @@ class DuplicateCheckResult(BaseModel):
     # with others) or "contains" (that item's text is part of this statement: it was split). None when no stored text matches.
     content_match_item_id: str | None = None
     content_relation: str | None = None
-    # Whether the model that gave judge_verdict passed this deployment's duplicate-judge probe (settings.qualified_for); None when no judge
-    # was asked. Set by the route, which knows the model.
-    judge_model_qualified: bool | None = None
 
 
 def check_for_duplicates(

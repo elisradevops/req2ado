@@ -25,8 +25,6 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   // decision (reviewed, edited or left out); nothing is resolved automatically. Similarity alone never raises it (an unsure judgment is
   // conflict_judgment_skipped, a "Check" kind).
   'near_duplicate_conflict',
-  // A canonical reading made by a model not yet qualified for structure: one counted confirmation that a person checked the structure.
-  'structure_model_unqualified',
   // A canonical reading's item that could not be checked against Azure DevOps by its Customer ID (reconcileByCustomerId): decided per item.
   'identity_check_failed',
   // A canonical reading's uncoded item that matched nothing written, in a document imported before (holdUnreconciledIdentities).
@@ -35,7 +33,7 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'duplicate_skip_unapproved',
 ]);
 
-export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference', 'structure_model_unqualified']);
+export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference']);
 
 // Kinds decided record by record, only on purpose: a record is open until the reviewer acknowledges it (for a confirmed conflict: keep
 // both items as they are) or leaves one of its items out of the write. Marking an item reviewed is a general progress mark, not a

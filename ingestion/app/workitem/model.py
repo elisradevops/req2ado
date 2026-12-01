@@ -433,17 +433,11 @@ class WarningKind(StrEnum):
     REPARENTED_TO_FEATURE = "reparented_to_feature"
     GROUP_REPARENTED = "group_reparented"
     BRIDGE_FEATURE_SYNTHESIZED = "bridge_feature_synthesized"
-    # Candidate C (app.structure.integration): the reading was made by a model not yet qualified for structure (write waits for a
-    # person's confirmation of the structure), and enrichment tried to change the canonical reading (put back, reported).
-    STRUCTURE_MODEL_UNQUALIFIED = "structure_model_unqualified"
+    # Candidate C (app.structure.integration): enrichment tried to change the canonical reading (put back, reported).
     CANONICAL_CHANGE_REVERTED = "canonical_change_reverted"
     # A canonical reading's figure or table that no requirement's or section's own spans contain (document-level text, left-out
     # material, or an image with no text): kept and listed for the reviewer, never attached by nearness (app.structure.integration).
     ASSETS_UNATTACHED = "assets_unattached"
-    # The job's model ran a feature it has not passed this deployment's probe for (settings.qualified_for): its output stays, marked as not
-    # validated. One notice per feature, no items, never blocking. detail: {"model", "feature"}.
-    SCORING_MODEL_UNQUALIFIED = "scoring_model_unqualified"
-    JUDGE_MODEL_UNQUALIFIED = "judge_model_unqualified"
     ROOTS_REGROUPED = "roots_regrouped"
     CATCHALL_EPIC_WRAP = "catchall_epic_wrap"
     # Items the build left without a parent, placed by the model under the parent it chose among the ones code offered
@@ -636,11 +630,8 @@ class WarningKind(StrEnum):
 WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.REPARENTED_TO_FEATURE: WarningSeverity.AUTO_FIXED,
     WarningKind.GROUP_REPARENTED: WarningSeverity.AUTO_FIXED,
-    WarningKind.STRUCTURE_MODEL_UNQUALIFIED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.CANONICAL_CHANGE_REVERTED: WarningSeverity.AUTO_FIXED,
     WarningKind.ASSETS_UNATTACHED: WarningSeverity.NEEDS_REVIEW,
-    WarningKind.SCORING_MODEL_UNQUALIFIED: WarningSeverity.NEEDS_REVIEW,
-    WarningKind.JUDGE_MODEL_UNQUALIFIED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.BRIDGE_FEATURE_SYNTHESIZED: WarningSeverity.AUTO_FIXED,
     WarningKind.ROOTS_REGROUPED: WarningSeverity.AUTO_FIXED,
     WarningKind.CATCHALL_EPIC_WRAP: WarningSeverity.AUTO_FIXED,

@@ -849,7 +849,6 @@ export class IngestionHttpClient {
     differentCustomerIds: boolean;
     contentMatchItemId: string | null;
     contentRelation: string | null;
-    judgeModelQualified: boolean | null;
   }> {
     const response = await fetch(`${this.baseUrl}/dedup/check`, {
       method: 'POST',
@@ -882,7 +881,6 @@ export class IngestionHttpClient {
       different_customer_ids?: boolean;
       content_match_item_id?: string | null;
       content_relation?: string | null;
-      judge_model_qualified?: boolean | null;
     };
     // The verdict and the matched item's text are only for the decision log (why was this item skipped?); the check itself needs neither.
     return {
@@ -896,8 +894,6 @@ export class IngestionHttpClient {
       // Canonical statement only: a stored item whose text is this statement's, exactly or as a part (never a similarity score).
       contentMatchItemId: body.content_match_item_id ?? null,
       contentRelation: body.content_relation ?? null,
-      // Whether the judge's model passed this deployment's duplicate-judge probe; null when no judge was asked.
-      judgeModelQualified: body.judge_model_qualified ?? null,
     };
   }
 

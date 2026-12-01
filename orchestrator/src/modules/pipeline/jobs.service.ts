@@ -256,7 +256,6 @@ function buildDedupUpsertItem(
 // How a counted acceptance reads on the audit trail, per kind (the kinds are write-gate's COUNTED_ACK_KINDS).
 const COUNTED_ACCEPTANCE_LABELS: Record<string, { singular: string; plural: string; without: string }> = {
   missing_source_reference: { singular: 'requirement', plural: 'requirements', without: 'without a Customer ID' },
-  structure_model_unqualified: { singular: 'structure reading', plural: 'structure readings', without: 'checked by a person (model not yet qualified)' },
 };
 
 // How an acknowledgement of an ACKNOWLEDGE_ONLY_KINDS finding reads on the audit trail (counted in records: one per finding).
