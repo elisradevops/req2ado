@@ -61,5 +61,51 @@ def test_a_failed_judge_call_fails_the_evaluation() -> None:
     assert report["configs"][0]["final_equivalent"]["tp"] == 0  # a failed judgment never proposes a skip
 
 
-def test_the_defaults_are_the_production_point_and_the_sweep_points() -> None:
-    assert ev.DEFAULT_CONFIGS[0] == (0.5, 0.90) and (0.25, 0.787) in ev.DEFAULT_CONFIGS and (0.0, 0.729) in ev.DEFAULT_CONFIGS
+def test_the_defaults_keep_the_stored_title_weight_and_compare_the_description_only_point() -> None:
+    assert ev.DEFAULT_CONFIGS == [(0.5, 0.90), (0.5, 0.85), (0.5, 0.80), (0.5, 0.75), (0.5, 0.70), (0.0, 0.729)]
+
+
+class _Response:
+    def __init__(self, body: dict) -> None:
+        self.body = body
+
+    def json(self) -> dict:
+        return self.body
+
+
+class _RoutedJudge(_Judge):
+    """Answers through _post_chat, as the real client does, with the route's own usage and routing fields."""
+
+    def __init__(self, body: dict) -> None:
+        super().__init__()
+        self._model = "requested-model"
+        self.body = body
+
+    def _post_chat(self, call, params, user_id):  # noqa: ANN001, ANN202
+        return _Response(self.body)
+
+    def judge_duplicate_pair(self, a, b, user_id=None, context=None):  # noqa: ANN001, ANN201
+        self._post_chat(None, None, user_id)
+        return super().judge_duplicate_pair(a, b, user_id, context)
+
+
+def test_token_usage_uses_the_route_field_names_and_names_the_model_that_answered() -> None:
+    body = {"usage": {"promptTokens": 100, "completionTokens": 7}, "routing": {"model": "routed-model"}}
+    judge = ev.run_eval(ROWS, _embed, _RoutedJudge(body), "u", [(0.0, 0.50)])["judge"]
+    assert (judge["tokens"], judge["calls_with_usage"]) == ({"promptTokens": 300, "completionTokens": 21}, 3)
+    assert (judge["requested_model"], judge["routed_models"]) == ("requested-model", ["routed-model"])
+
+
+def test_no_reported_usage_reads_as_unavailable_never_as_zero() -> None:
+    judge = ev.run_eval(ROWS, _embed, _RoutedJudge({}), "u", [(0.0, 0.50)])["judge"]
+    assert (judge["tokens"], judge["calls_with_usage"], judge["routed_models"]) == (None, 0, [])
+
+
+def test_each_pair_s_verdict_is_reported_and_runs_never_share_verdicts() -> None:
+    first, second = _Judge(), _Judge()
+    one = ev.run_eval(ROWS, _embed, first, "u", [(0.0, 0.50)])
+    ev.run_eval(ROWS, _embed, second, "u", [(0.0, 0.50)])
+    assert first.calls == second.calls == 3  # the second run (another model) asked its own judge for every pair
+    pairs = {p["pair"]: p for p in one["configs"][0]["pairs"]}
+    assert (pairs[1]["verdict"], pairs[1]["decided_by"]) == ("contradictory", "quantities")
+    assert (pairs[0]["verdict"], pairs[0]["decided_by"], pairs[0]["proposed_skip"]) == ("equivalent", "judge", True)
