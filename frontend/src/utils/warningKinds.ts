@@ -262,6 +262,15 @@ export const KIND_META: Record<string, KindMeta> = {
     chip: 'Put back',
     unit: ['change', 'changes'],
   },
+  near_duplicate_kept: {
+    title: 'Same as an existing item, but another Customer ID or section',
+    group: 'review',
+    short: 'The duplicate check found these items equivalent to existing work items, but their Customer IDs or sections differ.',
+    means: 'Both are kept: the same wording can be a different requirement in another part of the system. Nothing was skipped.',
+    todo: 'Compare each item with the existing one. Keep it, or exclude it if it really is the same requirement.',
+    chip: 'Kept: context differs',
+    unit: ['item', 'items'],
+  },
   assets_unattached: {
     title: 'Figures or tables not in any item',
     group: 'review',

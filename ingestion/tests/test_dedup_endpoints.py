@@ -520,7 +520,7 @@ def test_dedup_check_response_carries_the_matched_text_so_the_caller_can_log_the
     body = _check("job-9")
 
     assert body["matched_text"] == "The unit shall survive a drop."
-    assert set(body) == {"is_duplicate", "matched_item_id", "similarity", "judge_verdict", "matched_text", "numeric_comparison", "different_customer_ids", "content_match_item_id", "content_relation"}
+    assert set(body) == {"is_duplicate", "matched_item_id", "similarity", "judge_verdict", "matched_text", "numeric_comparison", "different_customer_ids", "content_match_item_id", "content_relation", "different_section_paths", "skip_withheld_reason"}
 
 
 def test_dedup_check_with_no_match_has_no_matched_text(tmp_path, monkeypatch) -> None:

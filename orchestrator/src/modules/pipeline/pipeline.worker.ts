@@ -1335,6 +1335,9 @@ export async function runPipelineJob(
     // knowing how long each took. One counts-only summary line below.
     const dedupDurations: number[] = [];
     const dedupObservations: DedupCheckObservation[] = [];
+    // Items the judge found equivalent to an existing one whose skip was withheld (different known Customer IDs or section paths): both
+    // are kept, and one Check notice lists them so the reviewer sees the match and its reason.
+    const skipsWithheld: { localId: string; existingAdoId: number | null; reason: string }[] = [];
     const dedupStartedAt = Date.now();
     const diff = await deps.dryRunService.diff(
       diffInputs,
@@ -1349,6 +1352,10 @@ export async function runPipelineJob(
             ...canonical,
             model,
           });
+          if (checked.skipWithheldReason) {
+            const existing = checked.matchedItemId !== null ? Number(checked.matchedItemId) : null;
+            skipsWithheld.push({ localId, existingAdoId: existing !== null && Number.isFinite(existing) ? existing : null, reason: checked.skipWithheldReason });
+          }
           // What each check found, for the decision log below (which keeps only the ones that reached the threshold).
           dedupObservations.push({
             localId, itemType: typeCategory, areaPath, title, text,
@@ -1409,6 +1416,16 @@ export async function runPipelineJob(
     // so a stale match is already downgraded to 'create' in what that step
     // (and the Prisma write after it) both operate on.
     const verificationWarnings: WarningRecord[] = [];
+    if (skipsWithheld.length > 0) {
+      const count = skipsWithheld.length;
+      verificationWarnings.push({
+        kind: 'near_duplicate_kept',
+        severity: 'needs_review',
+        nodeIds: skipsWithheld.map((item) => item.localId),
+        detail: { count, items: skipsWithheld },
+        raw: `${count === 1 ? '1 item reads' : `${count} items read`} the same as an existing work item, but their Customer IDs or sections differ, so nothing was skipped. Check each one.`,
+      });
+    }
     if (dedupChecksFailed > 0) {
       verificationWarnings.push({
         kind: 'dedup_check_failed',

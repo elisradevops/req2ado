@@ -847,6 +847,8 @@ export class IngestionHttpClient {
     matchedText: string | null;
     numericComparison: string | null;
     differentCustomerIds: boolean;
+    differentSectionPaths: boolean;
+    skipWithheldReason: 'different_customer_ids' | 'different_section_paths' | null;
     contentMatchItemId: string | null;
     contentRelation: string | null;
   }> {
@@ -879,6 +881,8 @@ export class IngestionHttpClient {
       matched_text?: string | null;
       numeric_comparison?: string | null;
       different_customer_ids?: boolean;
+      different_section_paths?: boolean;
+      skip_withheld_reason?: string | null;
       content_match_item_id?: string | null;
       content_relation?: string | null;
     };
@@ -891,6 +895,12 @@ export class IngestionHttpClient {
       matchedText: body.matched_text ?? null,
       numericComparison: body.numeric_comparison ?? null,
       differentCustomerIds: body.different_customer_ids === true,
+      // The judge's verdict alone would have proposed a skip, but the items' known Customer IDs or section paths differ: kept, reported.
+      differentSectionPaths: body.different_section_paths === true,
+      skipWithheldReason:
+        body.skip_withheld_reason === 'different_customer_ids' || body.skip_withheld_reason === 'different_section_paths'
+          ? body.skip_withheld_reason
+          : null,
       // Canonical statement only: a stored item whose text is this statement's, exactly or as a part (never a similarity score).
       contentMatchItemId: body.content_match_item_id ?? null,
       contentRelation: body.content_relation ?? null,

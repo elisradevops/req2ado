@@ -68,6 +68,15 @@ def _content_match(statement: str, matches) -> tuple[str, str] | None:  # noqa: 
     return None
 
 
+def _different_section_paths(parent_path: list[str] | None, match) -> bool:  # noqa: ANN001
+    """Both section paths are known (the stored one as indexed, " > "-joined) and differ, compared without case or spacing."""
+    stored = (match.metadata or {}).get("parent_path")
+    if not parent_path or not stored:
+        return False
+    own = " > ".join(parent_path)
+    return " ".join(own.split()).casefold() != " ".join(str(stored).split()).casefold()
+
+
 def _judge_context(title: str, customer_id: str | None, parent_path: list[str] | None, match) -> dict:
     """What the judge reads beside the two statements. The existing item's metadata is what its index entry stored; an entry indexed
     before metadata was kept says "unknown", never a guess."""
@@ -111,6 +120,14 @@ class DuplicateCheckResult(BaseModel):
     # Both items carry a known Customer ID and they differ: never skipped automatically (not proof of a different meaning, so the match is
     # still reported for the reviewer).
     different_customer_ids: bool = False
+    # Both items' section paths are known and differ. Not proof of a different meaning (the same obligation can apply to two parts), so
+    # the match stays visible for the reviewer, but an "equivalent" verdict alone never proposes a skip across two known contexts. An
+    # unknown path (an entry indexed before paths were stored, or an item with none) is never treated as different.
+    different_section_paths: bool = False
+    # Why a skippable verdict did not become a proposed skip: "different_customer_ids" or "different_section_paths" (the first that
+    # applies), None otherwise. judge_verdict is the model's raw verdict; is_duplicate is the effective decision after these rules, and the
+    # only thing that makes an item eligible for a proposed skip (which still needs the reviewer's approval).
+    skip_withheld_reason: str | None = None
     # Canonical reading only (a statement was given): an item among the nearest stored ones whose stored text and this statement are the
     # same text, or one contains the other, after normalising whitespace and case. Exact text, never a similarity score: identity evidence
     # for a re-upload by another engine or model. "same", "contained" (this statement is part of that item's text: that item merged it
@@ -226,9 +243,14 @@ def check_for_duplicates(
     def result_for(match, duplicate: bool, verdict: str | None) -> DuplicateCheckResult:
         known = customer_id and (match.metadata or {}).get("customer_id")
         different_ids = bool(known and known != customer_id)
+        different_paths = _different_section_paths(parent_path, match)
+        withheld = "different_customer_ids" if different_ids else "different_section_paths" if different_paths else None
         return DuplicateCheckResult(
-            # Two different known Customer IDs: never suppressed automatically, whatever the similarity or the judge said.
-            is_duplicate=duplicate and not different_ids,
+            # Two different known Customer IDs, or two different known section paths: never suppressed automatically, whatever the
+            # similarity or the judge said. The match is still reported (skip_withheld_reason) for the reviewer.
+            is_duplicate=duplicate and withheld is None,
+            different_section_paths=different_paths,
+            skip_withheld_reason=withheld if duplicate else None,
             judge_verdict=verdict,
             matched_item_id=match.item_id,
             similarity=match.similarity,
