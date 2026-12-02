@@ -47,9 +47,9 @@ describe('a Candidate C job as Azure DevOps receives it', () => {
     }
   });
 
-  it('uploads each figure with the items that own it: one a requirement refers to is shared with its section', () => {
-    expect(figures('PSU-1')).toEqual(['f2']);
-    expect(figures('Layout')).toEqual(['f2']);
+  it('uploads each figure with the items that own it; a section with no requirement is not an item', () => {
+    expect(figures('PSU-1')).toEqual(['f2']); // the figure PSU-1 refers to
+    expect(vector.items.some((candidate) => candidate.title === 'Layout')).toBe(false); // no requirement in it: not written
     expect(figures('Power')).toEqual(['f0']);
     expect(figures('BAT-3')).toEqual(['f1']); // the image in the table row that is BAT-3's statement
   });
