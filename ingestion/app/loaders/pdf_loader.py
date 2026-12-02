@@ -32,7 +32,7 @@ from app.canonical.model import (
 from app.leveling.code_shape import CodeShape, learn_code_shape
 from app.leveling.customer_id import opens_a_requirement
 from app.leveling.numbering import numbering_depth, parse_numbering
-from app.loaders.figure_utils import append_figure, extract_figure_title
+from app.loaders.figure_utils import append_figure, caption_label_text, extract_figure_title
 from app.loaders.plain_headings import promote_numbered_headings
 
 logger = logging.getLogger(__name__)
@@ -2350,6 +2350,7 @@ def load_pdf(
             # block -- same "link, don't duplicate" contract as the table
             # caption above.
             figure_name_by_merged_index: dict[int, str] = {}
+            figure_label_by_merged_index: dict[int, str | None] = {}
             consumed_figure_caption_indices: set[int] = set()
             for i, (kind, _top, item) in enumerate(merged):
                 if kind != "image" or i + 1 >= len(merged):
@@ -2374,6 +2375,7 @@ def load_pdf(
                 if not (-5.0 <= gap <= _FIGURE_CAPTION_MAX_GAP_POINTS):
                     continue
                 figure_name_by_merged_index[i] = title
+                figure_label_by_merged_index[i] = caption_label_text(stripped_next_text)
                 consumed_figure_caption_indices.add(i + 1)
 
             for i, (kind, _top, item) in enumerate(merged):
@@ -2568,6 +2570,7 @@ def load_pdf(
                         end_offset=end,
                         page=page_number,
                         name=figure_name_by_merged_index.get(i),
+                        label=figure_label_by_merged_index.get(i),
                     )
                     if caption is None and describe_figure is None:
                         harvested_title = figure_name_by_merged_index.get(i)

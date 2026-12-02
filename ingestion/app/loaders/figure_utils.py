@@ -5,6 +5,25 @@ import re
 from app.canonical.model import Block, BlockKind, Figure, SourceRef
 
 _FIGURE_CAPTION_PATTERN = re.compile(r"^Figure\s+[\w.]+[:.]?\s*(.*)$", re.IGNORECASE)
+# The label a caption line opens with ("Figure 7", "Fig. 3-2", "Table 4", "איור 2"): the word and the number, nothing after them.
+_CAPTION_LABEL_PATTERN = re.compile(r"^\s*(Figure|Fig\.?|Table|איור|טבלה)\s*(\d+(?:[.\-]\d+)*)[a-zA-Z]?(?=[\s:.\-–—)]|$)", re.IGNORECASE)
+
+
+def caption_label(text: str) -> tuple[str, str] | None:
+    """("figure" | "table", number) for a line that opens with a numbered caption label, else None. "Fig." and the Hebrew words are
+    the same kinds; the number keeps its own dots and dashes ("3-2")."""
+    match = _CAPTION_LABEL_PATTERN.match(text or "")
+    if match is None:
+        return None
+    word = match.group(1).lower().rstrip(".")
+    kind = "table" if word in {"table", "טבלה"} else "figure"
+    return kind, match.group(2)
+
+
+def caption_label_text(text: str) -> str | None:
+    """The label a caption line opens with, as printed ("Figure 7"), or None."""
+    match = _CAPTION_LABEL_PATTERN.match(text or "")
+    return match.group(0).strip() if match else None
 
 
 def extract_figure_title(text: str) -> str | None:
@@ -34,6 +53,7 @@ def append_figure(
     end_offset: int,
     page: int | None = None,
     name: str | None = None,
+    label: str | None = None,
 ) -> None:
     """Emits the matching Figure+Block pair every visual loader (pdf/docx/
     pptx) produces for one detected image -- same id scheme, same
@@ -44,7 +64,7 @@ def append_figure(
     source_ref = SourceRef(
         document_path=document_path, start_offset=start_offset, end_offset=end_offset, page=page
     )
-    figures.append(Figure(id=figure_id, caption=caption, name=name, source_ref=source_ref))
+    figures.append(Figure(id=figure_id, caption=caption, name=name, label=label, source_ref=source_ref))
     blocks.append(
         Block(
             id=block_id,

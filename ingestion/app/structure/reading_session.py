@@ -27,7 +27,10 @@ from dataclasses import asdict, dataclass
 from app.prompts import load_prompt
 from app.request_identity import user_scope
 
-SCHEMA_VERSION = "structure-contract-1"
+# 2: stated fields of a table that states its own structure (type, title, description, tags), the rule's notices, explicit_tables. A
+# session made under 1 is refused at claim ("read the file again"); a job that already claimed a version-1 reading builds from it unchanged
+# (every new field is optional in app.structure.adapter).
+SCHEMA_VERSION = "structure-contract-2"
 _KEY = "structure-reading:"
 _CLAIM = "structure-reading-claim:"
 

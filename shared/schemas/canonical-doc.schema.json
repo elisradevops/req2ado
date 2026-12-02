@@ -90,6 +90,11 @@
         "text": { "type": "string" },
         "heading_level": { "type": ["integer", "null"], "minimum": 1 },
         "number_label": { "type": ["string", "null"], "description": "e.g. '1.1.1', '1.1.1.a'" },
+        "hints": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Formatting evidence the file gives about this block, as facts: 'bold' (every run of its text is bold) and 'style:<name>' (a paragraph style other than the plain body styles). Nothing decides by them alone."
+        },
         "source_ref": { "$ref": "#/definitions/SourceRef" }
       }
     },
@@ -138,6 +143,8 @@
         "border_style": { "type": ["string", "null"], "enum": ["none", "grid", "outer", null], "description": "Deliberately coarse -- not a full per-side border spec." },
         "style_provenance": { "type": ["string", "null"], "description": "Null = read from explicit source markup. 'heuristic' = geometrically/heuristically inferred (PDF only). Mirrors SourceRef.page_provenance's precedent." },
         "caption": { "type": ["string", "null"] },
+        "hidden": { "type": "boolean", "description": "A spreadsheet sheet its author hid: read and kept like any other, marked." },
+        "hidden_rows": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Rows of a spreadsheet its author hid (indexes into cells): read and kept, marked." },
         "source_ref": { "$ref": "#/definitions/SourceRef" }
       }
     },
@@ -161,7 +168,13 @@
         "caption_reason": {
           "type": ["string", "null"],
           "description": "The vision model's own one-line reason when it judged the figure not significant ('A company logo.'), kept so a reloaded job can say why a figure has no description. Set beside caption_status 'insignificant'; null otherwise."
-        }
+        },
+        "label": {
+          "type": ["string", "null"],
+          "description": "The author's own label for the figure as printed on its caption line ('Figure 7'), so a reference to it ('see Figure 7') can be matched. Null when the document gives no numbered caption."
+        },
+        "table_id": { "type": ["string", "null"], "description": "A figure printed inside a table cell: that table's id. Null for a figure in running text." },
+        "table_row": { "type": ["integer", "null"], "minimum": 0, "description": "A figure printed inside a table cell: the row it is in (index into the table's cells)." }
       }
     }
   }

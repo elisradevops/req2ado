@@ -20,6 +20,7 @@ from typing import Protocol
 from app.distillation.title import SHORTENED
 from app.leveling.bounded_chunks import run_chunks_bounded
 from app.leveling.grounding import significant_words
+from app.leveling.rule_builder import is_rule_built
 from app.workitem.model import IntegrityWarning, WarningKind, WorkItemNode, WorkItemType
 
 logger = logging.getLogger(__name__)
@@ -122,7 +123,9 @@ def write_requirement_titles(
     targets = [
         n
         for n in nodes
-        if n.verbatim and n.type == WorkItemType.REQUIREMENT and (grammar_requirements or _is_sentence(n.title)) or was_shortened(n)
+        # A title a table states for its row (is_rule_built) is the file's own: only shortened ones are written (R6).
+        if n.verbatim and n.type == WorkItemType.REQUIREMENT and not is_rule_built(n.local_id) and (grammar_requirements or _is_sentence(n.title))
+        or was_shortened(n)
     ]
     if not targets:
         return 0

@@ -12,8 +12,12 @@ No model call and no second builder here: the reading was made once, in the wiza
 
 from __future__ import annotations
 
-from app.canonical.model import CanonicalDoc
-from app.leveling.hierarchy_rules import ensure_ladder
+import re
+from dataclasses import dataclass, field
+
+from app.canonical.model import Block, CanonicalDoc, DocumentFormat, Table
+from app.leveling.hierarchy_rules import ensure_ladder, scope_with_ancestors
+from app.leveling.rule_builder import is_rule_built
 from app.leveling.tree_builder import _figure_line, figure_id_by_block_id
 from app.structure.adapter import (
     _local_id,
@@ -43,18 +47,19 @@ def _doc_title(doc: CanonicalDoc) -> str:
     return _derive_doc_title(doc)
 
 
-def _refs_by_node(contract: dict) -> dict[str, list[dict]]:
-    """Each canonical node's own spans: a requirement's Customer ID, statement, notes and trace; a section's title and the context
-    the reading gave that section. Document-level context and left-out units belong to no node."""
-    refs: dict[str, list[dict]] = {}
+def _refs_by_node(contract: dict) -> dict[str, list[tuple[str, dict]]]:
+    """Each canonical node's own spans, with their role: a requirement's Customer ID, statement, notes and trace; a section's title and
+    the context the reading gave that section. Document-level context and left-out units belong to no node."""
+    refs: dict[str, list[tuple[str, dict]]] = {}
     for section in contract.get("sections", []):
-        refs.setdefault(_local_id(section["key"]), []).append(section["title_ref"])
+        refs.setdefault(_local_id(section["key"]), []).append(("title", section["title_ref"]))
     for entry in contract.get("context", []):
         if entry.get("section") is not None:
-            refs.setdefault(_local_id(entry["section"]), []).append(entry)
+            refs.setdefault(_local_id(entry["section"]), []).append(("context", entry))
     for requirement in contract.get("requirements", []):
-        own = [requirement["customer_id_ref"]] if requirement.get("customer_id_ref") else []
-        own += [*(requirement.get("statement_refs") or []), *(requirement.get("notes") or []), *(requirement.get("trace") or [])]
+        own = [("customer_id", requirement["customer_id_ref"])] if requirement.get("customer_id_ref") else []
+        own += [("statement", r) for r in requirement.get("statement_refs") or []]
+        own += [("note", r) for r in requirement.get("notes") or []] + [("trace", r) for r in requirement.get("trace") or []]
         refs.setdefault(_local_id(requirement["key"]), []).extend(own)
     return refs
 
@@ -66,68 +71,341 @@ def _table_of(source: str) -> str | None:
     return source[len("table:") : source.rindex(":row:")]
 
 
-def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) -> IntegrityWarning | None:
-    """Figures and tables on the canonical nodes, by containment only: a figure's block or a table's row inside a node's own spans is
-    that node's, through the existing fields (figure_ids for a captioned figure, uncaptioned_figure_ids and insignificant_figure_ids
-    otherwise, table_ids), so write-back, previews and attachments work as on every other path. A figure or table no node contains is
-    never attached by nearness and never dropped: it is listed in one review notice (assets_unattached), with where it was."""
+def _row_of(source: str) -> int:
+    return int(source[source.rindex(":row:") + len(":row:") :])
+
+
+# An explicit reference to a numbered figure or table: a cue ("see", "refer to", "shown in", "defined in", "per", "according to", ...) or
+# parentheses, then the label. A bare mention ("Table 3 lists the modes" in a caption, "the figure") is not a reference.
+_CUE = (
+    r"(?:see|refer(?:s|red)?\s+to|reference(?:d)?\s+in|(?:as\s+)?(?:shown|described|defined|specified|given|listed|depicted|"
+    r"illustrated|detailed|presented|stated)\s+in|in\s+accordance\s+with|according\s+to|per|ראה|ראו|כמתואר\s+ב|מפורט\s+ב|בהתאם\s+ל)"
+)
+_LABEL = r"(Figure|Fig\.?|Table|איור|טבלה)\s*(\d+(?:[.\-]\d+)*)"
+_REFERENCE = re.compile(rf"(?:\b{_CUE}\s+(?:the\s+)?{_LABEL}|\(\s*(?:see\s+)?{_LABEL}\s*\))", re.IGNORECASE)
+
+
+def references_in(text: str) -> list[tuple[str, str]]:
+    """The (kind, number) of every explicit figure/table reference in `text`, in order, each once."""
+    out: list[tuple[str, str]] = []
+    for match in _REFERENCE.finditer(text or ""):
+        word, number = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
+        kind = "table" if word.lower().rstrip(".") in {"table", "טבלה"} else "figure"
+        if (kind, number) not in out:
+            out.append((kind, number))
+    return out
+
+
+def _labels(doc: CanonicalDoc) -> dict[tuple[str, str], list[str]]:
+    """(kind, number) -> the asset ids whose own caption carries that label: a figure's caption the loader read (Figure.label), a
+    table's caption, or a caption line printed right before or after the figure or table (in reading order)."""
+    from app.loaders.figure_utils import caption_label
+    from app.structure.engine import units_of
+
+    units = units_of(doc, margin_marks=False)
     figure_of_block = figure_id_by_block_id(doc)
+    found: dict[str, tuple[str, str]] = {}
+    for figure in doc.figures:
+        if figure.label and (label := caption_label(figure.label)) and label[0] == "figure":
+            found[figure.id] = label
+    for table in doc.tables:
+        if table.caption and (label := caption_label(table.caption)) and label[0] == "table":
+            found[table.id] = label
+    positions: dict[str, list[int]] = {}
+    for i, unit in enumerate(units):
+        asset = _table_of(unit.source) or (figure_of_block.get(unit.source[len("block:") :]) if unit.source.startswith("block:") else None)
+        if asset:
+            positions.setdefault(asset, []).append(i)
+    for asset, at in positions.items():
+        if asset in found:
+            continue
+        kind = "table" if asset in {t.id for t in doc.tables} else "figure"
+        near = [units[j].text for j in (at[0] - 1, at[-1] + 1) if 0 <= j < len(units)]
+        labels = {label for text in near if (label := caption_label(text)) and label[0] == kind}
+        if len(labels) == 1:
+            found[asset] = labels.pop()
+    by_label: dict[tuple[str, str], list[str]] = {}
+    for asset, label in found.items():
+        by_label.setdefault(label, []).append(asset)
+    return by_label
+
+
+@dataclass
+class AssetResult:
+    warnings: list[IntegrityWarning] = field(default_factory=list)
+    rendered: dict[str, list[str]] = field(default_factory=dict)  # local_id -> the table HTML appended to its written description
+    by_table: dict[str, dict[str, str]] = field(default_factory=dict)  # local_id -> table id -> that table's HTML in its description
+
+    def add(self, local_id: str, table_id: str, html: str) -> None:
+        self.rendered.setdefault(local_id, []).append(html)
+        self.by_table.setdefault(local_id, {}).setdefault(table_id, html)
+
+
+def _position_unknown(doc: CanonicalDoc, block: Block) -> bool:
+    """A figure the loader could not place (a document's end-of-file fallback for an image it found no anchor for: offset 0..0). Its
+    place in the reading says nothing about where it belongs, so it is never attached by position."""
+    return doc.document.format != DocumentFormat.IMAGE and block.source_ref.start_offset == 0 and block.source_ref.end_offset == 0
+
+
+def _attach_figure(node: WorkItemNode, figure_id: str, block: Block | None, figures: dict) -> None:
+    if block is not None and _figure_line(block) is not None:
+        if figure_id not in node.figure_ids:
+            node.figure_ids.append(figure_id)
+    elif figure_id not in node.uncaptioned_figure_ids:
+        node.uncaptioned_figure_ids.append(figure_id)
+        figure = figures.get(figure_id)
+        # The document's own caption ("Figure 2: Board layout") is evidence the figure carries content: a vision model's "decorative" never
+        # outweighs it, so such a figure is always attached (the judgement stays in the job's figure descriptions).
+        if (
+            figure is not None
+            and figure.caption_status == "insignificant"
+            and not figure.label
+            and figure_id not in node.insignificant_figure_ids
+        ):
+            node.insignificant_figure_ids.append(figure_id)
+
+
+def _heads_columns(table: Table, row: int, header: set[int]) -> bool:
+    """Whether a row heads columns of its own: two or more filled cells, all bold, and not the same words as the table's header."""
+    cells = [c for c in table.cells[row] if c is not None and c.text.strip()]
+    if len(cells) < 2 or not all(c.bold for c in cells):
+        return False
+    words = [c.text.strip() for c in cells]
+    return all(words != [c.text.strip() for c in table.cells[h] if c is not None and c.text.strip()] for h in header)
+
+
+def _render_table(table: Table, rows: list[int] | None) -> str:
+    from app.leveling.tree_builder import _table_to_html
+
+    if rows is None:
+        return _table_to_html(table)
+    keep = sorted(set(rows))
+    cells = [[c.model_copy(update={"rowspan": 1}) if c is not None else None for c in table.cells[r]] for r in keep]
+    return _table_to_html(table.model_copy(update={"cells": cells}))
+
+
+def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) -> AssetResult:
+    """Figures and tables on the canonical nodes, by evidence only, through the existing fields (figure_ids for a captioned figure,
+    uncaptioned_figure_ids and insignificant_figure_ids otherwise, table_ids), so write-back, previews and attachments work as on every
+    other path:
+    - containment: a figure's block or a table's row inside a node's own spans is that node's;
+    - a figure printed in a table cell belongs where that row belongs (the requirement whose statement is the row, else its holder);
+    - an explicit reference ("see Figure 7", "as defined in Table 3") in a node's own text attaches the one asset whose caption carries
+      that label; none, or several, is a finding (asset_reference_unresolved), never a guess. An asset can belong to several nodes;
+    - a figure the loader could not place is never attached by its position.
+    A figure or table nothing attaches is never dropped: it is listed in one review notice (assets_unattached), with why. A table that
+    states the document's structure (explicit structure) is the items' source, not an asset of theirs.
+
+    A table that supplements a node (in its notes or context, or referenced by it) is written into that node's description as the table
+    itself; a table whose rows are requirements' statements is not repeated into each of them -- only its rows that are no requirement's
+    statement (parameters, conditions) are written, with its header rows, into the node that holds them."""
+    figure_of_block = figure_id_by_block_id(doc)
+    block_of_figure = {figure_id: block_id for block_id, figure_id in figure_of_block.items()}
     blocks = {b.id: b for b in doc.blocks}
     figures = {f.id: f for f in doc.figures}
+    tables = {t.id: t for t in doc.tables}
+    explicit = set(contract.get("explicit_tables") or [])
     by_id = {n.local_id: n for n in nodes}
+    order = {n.local_id: i for i, n in enumerate(nodes)}
+    refs_by_node = _refs_by_node(contract)
     attached: set[str] = set()
-    for local_id, refs in _refs_by_node(contract).items():
+    # (table, row) -> [(local_id, role)]
+    row_owner: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    statement_rows: dict[str, set[int]] = {}
+    held_rows: dict[str, dict[str, set[int]]] = {}  # table -> local_id -> rows it holds as notes/context/trace
+    position_unknown: set[str] = set()
+
+    for local_id, refs in refs_by_node.items():
         node = by_id.get(local_id)
         if node is None:
             continue
-        for ref in refs:
+        for role, ref in refs:
             source = ref.get("source") or ""
             table_id = _table_of(source)
             if table_id is not None:
-                if table_id not in node.table_ids:
-                    node.table_ids.append(table_id)
-                attached.add(table_id)
+                row = _row_of(source)
+                row_owner.setdefault((table_id, row), []).append((local_id, role))
+                if table_id in explicit:
+                    continue
+                if role in ("statement", "customer_id"):
+                    statement_rows.setdefault(table_id, set()).add(row)
+                    if table_id not in node.table_ids:
+                        node.table_ids.append(table_id)
+                    attached.add(table_id)
+                elif role in ("note", "trace", "context") and (ref.get("text") or "").replace("|", "").strip():
+                    # Attached below, once its kind is known. The empty rest of a row whose category cell is a section's title holds nothing.
+                    held_rows.setdefault(table_id, {}).setdefault(local_id, set()).add(row)
                 continue
             block_id = source[len("block:") :] if source.startswith("block:") else None
             figure_id = figure_of_block.get(block_id) if block_id else None
             if figure_id is None:
                 continue
+            figure = figures.get(figure_id)
+            if figure is not None and figure.table_id:
+                continue  # placed by its table row below, not by where its block landed
+            if _position_unknown(doc, blocks[block_id]):
+                position_unknown.add(figure_id)
+                continue
             attached.add(figure_id)
-            if _figure_line(blocks[block_id]) is not None:
-                if figure_id not in node.figure_ids:
-                    node.figure_ids.append(figure_id)
-            elif figure_id not in node.uncaptioned_figure_ids:
-                node.uncaptioned_figure_ids.append(figure_id)
-                figure = figures.get(figure_id)
-                if figure is not None and figure.caption_status == "insignificant":
-                    node.insignificant_figure_ids.append(figure_id)
+            _attach_figure(node, figure_id, blocks[block_id], figures)
+
+    # A node that holds rows of a table as its notes or context carries that table, unless the table is one of requirements and the
+    # node holds only its header (the rows before its first requirement): a header names the columns, it does not make an owner.
+    for table_id, holders in held_rows.items():
+        header = set(range(min(statement_rows[table_id]))) if statement_rows.get(table_id) else set()
+        for local_id, rows in holders.items():
+            if rows - header - statement_rows.get(table_id, set()) or not statement_rows.get(table_id):
+                node = by_id[local_id]
+                if table_id not in node.table_ids:
+                    node.table_ids.append(table_id)
+                attached.add(table_id)
+
+    in_table_unowned: set[str] = set()
+    for figure in doc.figures:
+        if not figure.table_id:
+            continue
+        owners = row_owner.get((figure.table_id, figure.table_row if figure.table_row is not None else -1), [])
+        chosen = [o for o, role in owners if role in ("statement", "customer_id")] or [o for o, _ in owners]
+        if not chosen:
+            in_table_unowned.add(figure.id)
+            continue
+        attached.add(figure.id)
+        for local_id in dict.fromkeys(chosen):
+            _attach_figure(by_id[local_id], figure.id, blocks.get(block_of_figure.get(figure.id, "")), figures)
+
+    # Explicit references, in each node's own text.
+    by_label = _labels(doc)
+    referenced_tables: dict[str, list[str]] = {}  # local_id -> tables it refers to
+    unresolved: list[dict] = []
+    texts: dict[str, list[str]] = {}
+    for local_id, refs in refs_by_node.items():
+        texts[local_id] = [ref.get("text") or "" for role, ref in refs if role in ("statement", "note", "trace", "context")]
+    for local_id, own in texts.items():
+        node = by_id.get(local_id)
+        if node is None:
+            continue
+        for kind, number in references_in("\n".join(own)):
+            candidates = [a for a in by_label.get((kind, number), []) if a not in explicit]
+            if len(candidates) != 1:
+                unresolved.append({"node": local_id, "label": f"{kind} {number}", "candidates": candidates,
+                                   "reason": "no_caption" if not candidates else "several_captions"})  # fmt: skip
+                continue
+            asset = candidates[0]
+            attached.add(asset)
+            if asset in tables:
+                if asset not in node.table_ids:
+                    node.table_ids.append(asset)
+                referenced_tables.setdefault(local_id, []).append(asset)
+            else:
+                _attach_figure(node, asset, blocks.get(block_of_figure.get(asset, "")), figures)
+
+    # The tables written into descriptions.
+    result = AssetResult()
+    for table_id, holders in held_rows.items():
+        table = tables[table_id]
+        if statement_rows.get(table_id):
+            # A table of requirements: the rows before its first requirement are its header; only the other rows that are no
+            # requirement's statement (a parameter, a condition) are written, with the header, into the node that holds them.
+            header = set(range(min(statement_rows[table_id])))
+            for local_id, rows in holders.items():
+                extra = sorted(rows - statement_rows[table_id] - header)
+                if extra:
+                    # Rows that start with a heading row of their own (a parameter table under a requirements table, with no empty row
+                    # between them) are written under that row, never under the requirement table's headings.
+                    own = _heads_columns(table, extra[0], header)
+                    result.add(local_id, table_id, _render_table(table, extra if own else sorted(header | set(extra))))
+        else:
+            first = min(holders, key=lambda local_id: order.get(local_id, 0))
+            result.add(first, table_id, _render_table(table, None))
+    for local_id, table_ids in referenced_tables.items():
+        for table_id in table_ids:
+            if statement_rows.get(table_id):
+                continue  # a table of requirements is not copied into the requirement that refers to it
+            html = _render_table(tables[table_id], None)
+            if html not in result.rendered.get(local_id, []):
+                result.add(local_id, table_id, html)
+    for local_id, parts in result.rendered.items():
+        node = by_id[local_id]
+        node.description = "\n\n".join([node.description or "", *parts]).strip()
+        # Which table each written table is, so a reviewer can move one table to another item (and back) exactly.
+        node.table_html = dict(result.by_table.get(local_id, {}))
 
     where: dict[str, str] = {}
-    block_of_figure = {figure_id: block_id for block_id, figure_id in figure_of_block.items()}
     for label, entries in (("left_out", contract.get("left_out", [])), ("document_context", [c for c in contract.get("context", []) if c.get("section") is None])):
         for entry in entries:
             source = entry.get("source") or ""
             key = _table_of(source) or figure_of_block.get(source[len("block:") :] if source.startswith("block:") else "")
             if key:
                 where.setdefault(key, label)
+    where.update({figure_id: "position_unknown" for figure_id in position_unknown})
+    where.update({figure_id: "in_table_unowned" for figure_id in in_table_unowned})
     figure_ids = [f.id for f in doc.figures if f.id not in attached]
-    table_ids = [t.id for t in doc.tables if t.id not in attached]
-    if not figure_ids and not table_ids:
-        return None
-    reasons = {asset_id: where.get(asset_id, "not_in_reading") for asset_id in [*figure_ids, *table_ids]}
-    parts = [f"{len(figure_ids)} figure{'s' if len(figure_ids) != 1 else ''}"] if figure_ids else []
-    parts += [f"{len(table_ids)} table{'s' if len(table_ids) != 1 else ''}"] if table_ids else []
-    return IntegrityWarning.make(
-        WarningKind.ASSETS_UNATTACHED,
-        f"{' and '.join(parts)} of the document are not inside any requirement or section, so they are not attached to an item. They "
-        "were kept: check whether one belongs to an item before writing.",
-        detail={
-            "figure_ids": figure_ids,
-            "table_ids": table_ids,
-            "where": reasons,
-            "figure_blocks": {figure_id: block_of_figure.get(figure_id) for figure_id in figure_ids},
-        },
-    )
+    table_ids = [t.id for t in doc.tables if t.id not in attached and t.id not in explicit]
+    if figure_ids or table_ids:
+        reasons = {asset_id: where.get(asset_id, "not_in_reading") for asset_id in [*figure_ids, *table_ids]}
+        parts = [f"{len(figure_ids)} figure{'s' if len(figure_ids) != 1 else ''}"] if figure_ids else []
+        parts += [f"{len(table_ids)} table{'s' if len(table_ids) != 1 else ''}"] if table_ids else []
+        result.warnings.append(
+            IntegrityWarning.make(
+                WarningKind.ASSETS_UNATTACHED,
+                f"{' and '.join(parts)} of the document are not inside any requirement or section, so they are not attached to an item. They "
+                "were kept: attach each one to the item it belongs to, or mark it not needed, before writing.",
+                detail={
+                    "figure_ids": figure_ids,
+                    "table_ids": table_ids,
+                    "where": reasons,
+                    "figure_blocks": {figure_id: block_of_figure.get(figure_id) for figure_id in figure_ids},
+                    "table_captions": {t: tables[t].caption for t in table_ids if tables[t].caption},
+                    # Whether each one can matter to an item. "decorative" only for a figure the vision model judged not technical (a
+                    # logo): listed, kept, never a Write blocker. Every other one is "uncertain": it may hold requirement content, so the
+                    # reviewer decides it (attach it, or mark it not needed) before writing.
+                    "relevance": {
+                        asset_id: "decorative"
+                        if asset_id in figures and figures[asset_id].caption_status == "insignificant" and not figures[asset_id].label
+                        else "uncertain"
+                        for asset_id in [*figure_ids, *table_ids]
+                    },
+                    # What attaching it by hand needs: whether a figure has a caption line (figure_ids vs uncaptioned_figure_ids), and a
+                    # table as the table itself (written into the description of the item it is attached to).
+                    "figure_captioned": {
+                        figure_id: (block := blocks.get(block_of_figure.get(figure_id, ""))) is not None and _figure_line(block) is not None
+                        for figure_id in figure_ids
+                    },
+                    "table_html": {t: _render_table(tables[t], None) for t in table_ids},
+                },
+            )
+        )
+    if unresolved:
+        result.warnings.append(
+            IntegrityWarning.make(
+                WarningKind.ASSET_REFERENCE_UNRESOLVED,
+                f"{len(unresolved)} reference(s) to a figure or table could not be matched to exactly one numbered caption, so nothing was "
+                "attached for them. Check each one against the document.",
+                node_ids=list(dict.fromkeys(u["node"] for u in unresolved)),
+                detail={"references": unresolved},
+            )
+        )
+    return result
+
+
+def asset_summary(doc: CanonicalDoc, contract: dict) -> dict:
+    """What the wizard's preview says about the reading's figures and tables, from the same attachment the job will make (no model): how
+    many there are, how many an item carries, how many no item carries and need a decision before writing, how many references found no
+    single caption, and how many tables were read by code as the document's own structure."""
+    nodes, _ = nodes_from_contract(contract, document_path=doc.document.path, doc_title=_doc_title(doc), mode=WorkItemMode.BASELINE)
+    result = attach_assets(nodes, contract, doc)
+    unattached = next((w.detail for w in result.warnings if w.kind == WarningKind.ASSETS_UNATTACHED), {})
+    references = next((w.detail.get("references", []) for w in result.warnings if w.kind == WarningKind.ASSET_REFERENCE_UNRESOLVED), [])
+    explicit = set(contract.get("explicit_tables") or [])
+    left = [*unattached.get("figure_ids", []), *unattached.get("table_ids", [])]
+    return {
+        "figures": len(doc.figures),
+        "tables": len([t for t in doc.tables if t.id not in explicit]),
+        "unattached": len(left),
+        "to_decide": sum(1 for asset in left if unattached.get("relevance", {}).get(asset) != "decorative"),
+        "references_unresolved": len(references),
+        "tables_read_by_code": len(explicit),
+    }
 
 
 def canonical_tree(doc: CanonicalDoc, mode: WorkItemMode) -> WorkItemTree:
@@ -135,13 +413,47 @@ def canonical_tree(doc: CanonicalDoc, mode: WorkItemMode) -> WorkItemTree:
     nodes, warnings = nodes_from_contract(
         reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode
     )
-    unattached = attach_assets(nodes, reading["contract"], doc)
-    if unattached is not None:
-        warnings.append(unattached)
+    warnings += attach_assets(nodes, reading["contract"], doc).warnings
+    warnings += _reader_notices(nodes, doc)
     return WorkItemTree(nodes=nodes, warnings=warnings)
 
 
+def _reader_notices(nodes: list[WorkItemNode], doc: CanonicalDoc) -> list[IntegrityWarning]:
+    """What the file's reader could not extract, said as on every other path: footnotes, endnotes, comments, an embedded document (the
+    reader's "[UNSUPPORTED: ...]" notes, which are not part of the reading), a table nested in a cell that was dropped, and a table whose
+    text was recovered by OCR (to check against the source)."""
+    from app.leveling.tree_builder import (
+        _is_unsupported_content_note,
+        _nested_table_dropped_warning,
+        _ocr_recovered_table_warning,
+        _unsupported_content_note_warning,
+    )
+
+    notices = [_unsupported_content_note_warning(block) for block in doc.blocks if _is_unsupported_content_note(block)]
+    for table in doc.tables:
+        holders = [n.local_id for n in nodes if table.id in n.table_ids]
+        for warning in (_nested_table_dropped_warning(table, holders), _ocr_recovered_table_warning(table, holders)):
+            if warning is not None:
+                notices.append(warning)
+    return notices
+
+
 _ASSET_FIELDS = ("figure_ids", "uncaptioned_figure_ids", "insignificant_figure_ids", "table_ids")
+# What the legacy structure passes report about changes they made to the tree (regrouped roots, a section left out or folded, a bridge
+# Feature). On a canonical reading those changes are put back (finalize_canonical), so the reports no longer describe the tree; the
+# projection's own changes are reported again by project_for_ado.
+_STRUCTURE_PASS_KINDS = frozenset(
+    {
+        WarningKind.REPARENTED_TO_FEATURE,
+        WarningKind.GROUP_REPARENTED,
+        WarningKind.BRIDGE_FEATURE_SYNTHESIZED,
+        WarningKind.ROOTS_REGROUPED,
+        WarningKind.CATCHALL_EPIC_WRAP,
+        WarningKind.FRONT_MATTER_FOLDED,
+        WarningKind.FRONT_MATTER_LEFT_OUT,
+        WarningKind.INFORMATIONAL_SECTION_FOLDED,
+    }
+)
 
 
 def project_for_ado(tree: WorkItemTree, doc_title: str) -> WorkItemTree:
@@ -149,7 +461,12 @@ def project_for_ado(tree: WorkItemTree, doc_title: str) -> WorkItemTree:
     other path. A node it adds is marked a mapping artifact; a node it moves keeps its canonical parent. Its identity is derived from its
     position (stable across uploads of the same document) by that same rule."""
     before = {n.local_id: n.parent_local_id for n in tree.nodes}
-    ensure_ladder(tree.nodes, doc_title, tree.warnings)
+    # A type and parent the file states (explicit structure) are final, as on the legacy path (leveling.tree_rules.apply_tree_rules): the
+    # ladder is completed around them, never by moving them; a stated structure the ladder does not allow stays as stated and is reported
+    # (source_structure_violation).
+    stated = {n.local_id for n in tree.nodes if is_rule_built(n.local_id)}
+    scope = scope_with_ancestors([n for n in tree.nodes if n.local_id not in stated], tree.nodes) - stated if stated else None
+    ensure_ladder(tree.nodes, doc_title, tree.warnings, scope=scope)
     for node in tree.nodes:
         if node.local_id not in before:
             node.mapping_artifact = True
@@ -162,14 +479,15 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     reading = doc.structure_reading or {}
     mode = tree.nodes[0].mode if tree.nodes else WorkItemMode.BASELINE
     original, _ = nodes_from_contract(reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode)
-    attach_assets(original, reading["contract"], doc)
+    assets = attach_assets(original, reading["contract"], doc)
     nodes, reverted = restore_canonical(tree.nodes, snapshot_canonical(original))
     # Which figures and tables a node has is the reading's (containment), not enrichment's.
-    assets = {n.local_id: n for n in original}
+    by_original = {n.local_id: n for n in original}
     for node in nodes:
-        if node.local_id in assets:
-            for field in _ASSET_FIELDS:
-                setattr(node, field, list(getattr(assets[node.local_id], field)))
+        if node.local_id in by_original:
+            for name in _ASSET_FIELDS:
+                setattr(node, name, list(getattr(by_original[node.local_id], name)))
+            node.table_html = dict(by_original[node.local_id].table_html)
     # A canonical node a pass removed (an empty section, say) is put back from the reading itself: the requirement set and the
     # hierarchy are the document's, not enrichment's.
     present = {n.local_id for n in nodes}
@@ -186,9 +504,28 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
             )
         )
     for node in tree.nodes:
-        if node.type == WorkItemType.REQUIREMENT and node.statement is not None and node.description != node.statement:
-            # The original statement is what is written unless the reviewer accepts the rewrite (the existing suggestion flow).
-            node.description_suggestion = node.description_suggestion or node.description
-            node.description = node.statement
+        source = by_original.get(node.local_id)
+        if source is None:
+            continue
+        if node.type == WorkItemType.REQUIREMENT and node.statement is not None and node.description != source.description:
+            # The document's own description (the statement, its notes and trace, the tables that belong to it) is what is written
+            # unless the reviewer accepts the rewrite (the existing suggestion flow). A rewrite of the statement keeps what follows the
+            # statement, so accepting it never drops a note, a trace line or a table.
+            proposal = node.description_suggestion or node.description
+            tail = source.description[len(node.statement) :] if source.description.startswith(node.statement) else ""
+            if tail.strip() and tail.strip() not in (proposal or ""):
+                proposal = (proposal or "").rstrip() + tail
+            node.description_suggestion = proposal
+            node.description = source.description
+        elif node.type != WorkItemType.REQUIREMENT:
+            # A section with text of its own in the document keeps that text as its description; a summary enrichment wrote is proposed
+            # instead (accepting it is the reviewer's choice). One with no text of its own may be summarised. Its tables stay in it.
+            if source.description != source.title and node.description != source.description:
+                node.description_suggestion = node.description_suggestion or node.description
+                node.description = source.description
+            for html in assets.rendered.get(node.local_id, []):
+                if html not in (node.description or ""):
+                    node.description = "\n\n".join([node.description or "", html]).strip()
+    tree.warnings = [w for w in tree.warnings if w.kind not in _STRUCTURE_PASS_KINDS]
     project_for_ado(tree, _doc_title(doc))
     return tree

@@ -105,6 +105,9 @@ class Block(BaseModel):
     text: str
     heading_level: int | None = Field(default=None, ge=1)
     number_label: str | None = None
+    # Formatting evidence the file gives about this block, as facts, not decisions: "bold" (every run of its text is bold) and
+    # "style:<name>" (a paragraph style other than the plain body styles). A reader may weigh them; nothing decides by them alone.
+    hints: list[str] = Field(default_factory=list)
     source_ref: SourceRef
 
 
@@ -189,6 +192,10 @@ class Table(BaseModel):
     # confidence as a real, explicitly-authored value.
     style_provenance: str | None = None
     caption: str | None = None
+    # A spreadsheet's hidden content, read and kept (never dropped silently), marked so a reader knows the author hid it: the whole sheet
+    # hidden, and the hidden rows (indexes into `cells`).
+    hidden: bool = False
+    hidden_rows: list[int] = Field(default_factory=list)
     source_ref: SourceRef
 
     @model_validator(mode="after")
@@ -254,6 +261,13 @@ class Figure(BaseModel):
     # The vision model's own one-line reason when it judged this figure not significant ("A company logo."), so the job page can say
     # why a figure has no description after a reload, not only while it ran. Set beside caption_status; None otherwise.
     caption_reason: str | None = None
+    # The author's own label for this figure ("Figure 7"), read from its caption line by the loader, so a requirement that refers to it
+    # ("see Figure 7") can be matched to it (app.structure.integration). None when the document gives no numbered caption.
+    label: str | None = None
+    # A figure printed inside a table cell: that table and the row it is in (index into Table.cells), so it belongs where that row
+    # belongs. None for a figure in running text.
+    table_id: str | None = None
+    table_row: int | None = None
 
 
 class CanonicalDoc(BaseModel):

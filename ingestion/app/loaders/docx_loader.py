@@ -31,7 +31,7 @@ from app.canonical.model import (
     TableCell,
 )
 from app.leveling.numbering import parse_numbering
-from app.loaders.figure_utils import append_figure, extract_figure_title
+from app.loaders.figure_utils import append_figure, caption_label_text, extract_figure_title
 
 logger = logging.getLogger(__name__)
 
@@ -793,6 +793,61 @@ def _numbered_by_word(paragraph: DocxParagraph) -> bool:
     return False
 
 
+def _tracked_changes(p_element) -> int:  # noqa: ANN001
+    """Tracked insertions and deletions in a paragraph (outside its text boxes), as the file records them."""
+    return sum(
+        1
+        for tag in ("w:ins", "w:del")
+        for element in p_element.iter(qn(tag))
+        if not any(a.tag in (qn("w:txbxContent"), _MC_FALLBACK_TAG) for a in element.iterancestors())
+    )
+
+
+def _text_with_insertions(p_element) -> str:  # noqa: ANN001
+    """A paragraph's text with its tracked insertions, without its deletions: every w:t (a w:delText is never read), tab and break in
+    order, outside text boxes (read separately) and legacy fallback copies."""
+    parts: list[str] = []
+    for element in p_element.iter(qn("w:t"), qn("w:tab"), qn("w:br"), qn("w:cr")):
+        if any(a.tag in (qn("w:txbxContent"), qn("w:del"), _MC_FALLBACK_TAG) for a in element.iterancestors()):
+            continue
+        if element.tag == qn("w:t"):
+            parts.append(element.text or "")
+        else:
+            parts.append("\t" if element.tag == qn("w:tab") else "\n")
+    return "".join(parts)
+
+
+_PLAIN_STYLES = {"normal", "body text", "default paragraph font", "list paragraph", "no spacing", ""}
+
+
+def _paragraph_hints(paragraph: DocxParagraph) -> list[str]:
+    """The formatting evidence of a body paragraph (Block.hints): "bold" when every run that has text is bold (directly, or through
+    its character or paragraph style), and its style name when it is not one of the plain body styles. Facts only: a bold line can be a
+    heading a writer did not style as one, or an emphasised sentence; the reader decides with the numbering and the meaning."""
+    hints: list[str] = []
+    style = paragraph.style
+    style_bold = bool(style is not None and style.font is not None and style.font.bold)
+    runs = [run for run in paragraph.runs if run.text.strip()]
+
+    def bold(run) -> bool:  # noqa: ANN001
+        if run.bold is not None:
+            return bool(run.bold)
+        if run.style is not None and run.style.font is not None and run.style.font.bold is not None:
+            return bool(run.style.font.bold)
+        return style_bold
+
+    if runs and all(bold(run) for run in runs):
+        hints.append("bold")
+    name = style.name if style is not None else ""
+    if name.strip().lower() not in _PLAIN_STYLES:
+        hints.append(f"style:{name.strip()}")
+    if _tracked_changes(paragraph._p):
+        hints.append("tracked_changes")
+    if any(run.font is not None and run.font.hidden for run in runs):
+        hints.append("hidden_text")  # read like any other text (kept, never dropped silently), marked
+    return hints
+
+
 def _heading_level_for_paragraph(paragraph: DocxParagraph) -> int | None:
     """Heading level via whichever signal is present, in order of
     reliability: (1) an explicit outlineLvl override on THIS paragraph's
@@ -903,10 +958,15 @@ def load_docx(
                 )
                 block_id += 1
 
+    tracked_changes = 0
+
     def _handle_paragraph(child) -> None:
-        nonlocal block_id, figure_index, offset, heading_counters
+        nonlocal block_id, figure_index, offset, heading_counters, tracked_changes
         paragraph = DocxParagraph(child, docx_doc)
-        content = paragraph.text.strip()
+        changes = _tracked_changes(child)
+        tracked_changes += changes
+        # A tracked insertion is part of the text as the file shows it; paragraph.text skips it (its runs sit inside <w:ins>).
+        content = (_text_with_insertions(child) if changes else paragraph.text).strip()
         # Inline drawings (a pasted image, or a converted EMF/WMF
         # diagram) embedded directly in this paragraph -- resolved via
         # the DrawingML <a:blip r:embed="..."> reference to the actual
@@ -964,6 +1024,8 @@ def load_docx(
                 # real author-written title just because it doesn't start with the
                 # word "Figure".
                 figures[-1].name = extract_figure_title(content) or content
+                # Its printed label ("Figure 7"), so a requirement that says "see Figure 7" can be matched to it.
+                figures[-1].label = caption_label_text(content)
                 if describe_figure is None:
                     # Vision was never wired up for this load at all
                     # (BASELINE mode, or vision disabled) -- the author's own
@@ -1059,6 +1121,7 @@ def load_docx(
                             id=f"b{block_id}",
                             kind=BlockKind.LIST_ITEM if is_list_item else BlockKind.PARAGRAPH,
                             text=content,
+                            hints=_paragraph_hints(paragraph),
                             source_ref=SourceRef(
                                 document_path=path, start_offset=start, end_offset=end
                             ),
@@ -1160,6 +1223,36 @@ def load_docx(
             )
         )
         table_index += 1
+        _table_figures(child, tables[-1].id)
+
+    def _table_figures(tbl, table_id: str) -> None:
+        """An image printed in a table cell, placed right after its table with the table and row it is in (Figure.table_id/table_row),
+        so it belongs where that row belongs. Without this it was left for the end-of-document fallback with no position at all."""
+        nonlocal block_id, figure_index, offset
+        for row_index, tr in enumerate(tbl.findall(qn("w:tr"))):
+            for blip in tr.findall(f".//{qn('a:blip')}"):
+                embed_id = blip.get(qn("r:embed"))
+                rel = docx_doc.part.rels.get(embed_id) if embed_id else None
+                if rel is None or _IMAGE_RELTYPE_MARKER not in rel.reltype or embed_id in consumed_rel_ids:
+                    continue
+                consumed_rel_ids.add(embed_id)
+                image_bytes = rel.target_part.blob
+                if _is_degenerate_image_bytes(image_bytes):
+                    continue
+                image_hash = hashlib.sha256(image_bytes).hexdigest()
+                if image_hash in seen_figure_hashes:
+                    continue
+                caption = _describe_one_figure(rel, describe_figure, on_figure_bytes)
+                start = offset
+                offset = start + 1
+                append_figure(
+                    figures, blocks, figure_id=f"f{figure_index}", block_id=f"b{block_id}", caption=caption,
+                    document_path=path, start_offset=start, end_offset=start + 1,
+                )  # fmt: skip
+                figures[-1].table_id, figures[-1].table_row = table_id, row_index
+                block_id += 1
+                figure_index += 1
+                seen_figure_hashes.add(image_hash)
 
     _walk_body_elements(docx_doc.element.body.iterchildren())
 
@@ -1195,6 +1288,22 @@ def load_docx(
         block_id += 1
         figure_index += 1
         seen_figure_hashes.add(image_hash)
+
+    if tracked_changes:
+        # The file holds changes nobody accepted: the text was read as it shows them (insertions in, deletions out). Said once, through
+        # the reader's diagnostic note, so a reviewer checks it against the source instead of a version being chosen silently.
+        start = offset
+        offset = start + 1
+        blocks.append(
+            Block(
+                id=f"b{block_id}",
+                kind=BlockKind.NOTE,
+                text=f"[UNSUPPORTED: {tracked_changes} tracked change(s) not accepted in the file -- read with insertions and without "
+                "deletions; check them against the source]",
+                source_ref=SourceRef(document_path=path, start_offset=start, end_offset=start + 1),
+            )
+        )
+        block_id += 1
 
     # Footnotes/endnotes/comments are read by NO pass above -- their content
     # is silently absent from the canonical doc with zero trace today. Full

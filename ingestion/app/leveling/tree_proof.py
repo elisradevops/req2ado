@@ -90,7 +90,7 @@ def proof_warnings(
     found = [
         _holds_others(doc, requirements, spans, own, rulebook),
         _crosses_heading(doc, tree.nodes, spans, own),
-        _unaccounted(doc, tree, spans),
+        *_unaccounted(doc, tree, spans),
         _oversized(doc, requirements, spans),
     ]
     return [w for w in found if w is not None]
@@ -146,26 +146,47 @@ def _crosses_heading(doc, nodes, spans, own) -> IntegrityWarning | None:  # noqa
 
 def _unaccounted(
     doc: CanonicalDoc, tree: WorkItemTree, spans: dict[str, range]
-) -> IntegrityWarning | None:
-    held = {i for span in spans.values() for i in span} | _left_out(doc, tree)
+) -> list[IntegrityWarning]:
+    held = (
+        {i for span in spans.values() for i in span} | _left_out(doc, tree) | _section_context(doc)
+    )
     missing = [
         b for i, b in enumerate(doc.blocks) if b.kind in _BODY and b.text.strip() and i not in held
     ]
+    # A canonical reading keeps the document's text outside every section as its context (front matter), never as an item. A paragraph
+    # of it that states an obligation may be a requirement the reading missed: each is its own record, decided on its own, so it is
+    # never waved through with the rest.
+    obligations = [b for b in missing if doc.structure_reading and _OBLIGATION.search(b.text)]
+    warnings = [
+        IntegrityWarning.make(
+            WarningKind.OBLIGATION_UNACCOUNTED,
+            f"A paragraph that states an obligation is in no item{f' (page {b.source_ref.page})' if b.source_ref.page else ''}: "
+            f"\"{' '.join(b.text.split())[:200]}\". Check it against the document: if it is a requirement, read the file again or add it; "
+            "if it is not, acknowledge it.",
+            node_ids=[],
+            detail={"blockIds": [b.id], "page": b.source_ref.page},
+        )
+        for b in obligations
+    ]
+    missing = [b for b in missing if b not in obligations]
     if not missing:
-        return None
+        return warnings
     pages = sorted({b.source_ref.page for b in missing if b.source_ref.page is not None})
     where = (
         f" (page{'s' if len(pages) > 1 else ''} {', '.join(map(str, pages[:_NAMED]))}{' ...' if len(pages) > _NAMED else ''})"
         if pages
         else ""
     )
-    return IntegrityWarning.make(
-        WarningKind.TEXT_UNACCOUNTED,
-        f"{len(missing)} paragraph(s) of the document are in no item and were not reported as left out{where}. Their text would not be "
-        "written.",
-        node_ids=[],
-        detail={"count": len(missing), "pages": pages, "blockIds": [b.id for b in missing]},
-    )
+    return [
+        *warnings,
+        IntegrityWarning.make(
+            WarningKind.TEXT_UNACCOUNTED,
+            f"{len(missing)} paragraph(s) of the document are in no item and were not reported as left out{where}. Their text would not "
+            "be written.",
+            node_ids=[],
+            detail={"count": len(missing), "pages": pages, "blockIds": [b.id for b in missing]},
+        ),
+    ]
 
 
 def _left_out(doc: CanonicalDoc, tree: WorkItemTree) -> set[int]:
@@ -183,6 +204,20 @@ def _left_out(doc: CanonicalDoc, tree: WorkItemTree) -> set[int]:
             for title in detail.get("sections", []):
                 out |= _section_of(doc, title, None)
     return out
+
+
+def _section_context(doc: CanonicalDoc) -> set[int]:
+    """The blocks a canonical reading gives a section as its own text (CanonicalDoc.structure_reading): they are written in that section's
+    description (app.structure.adapter.section_context), so they are in an item."""
+    contract = (doc.structure_reading or {}).get("contract") or {}
+    index_of_id = {b.id: i for i, b in enumerate(doc.blocks)}
+    return {
+        index_of_id[entry["source"][len("block:") :]]
+        for entry in contract.get("context", [])
+        if entry.get("section") is not None
+        and str(entry.get("source", "")).startswith("block:")
+        and entry["source"][len("block:") :] in index_of_id
+    }
 
 
 def _norm(text: str) -> str:

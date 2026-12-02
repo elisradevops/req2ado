@@ -3491,20 +3491,29 @@ def structure_reading(body: StructureReadingRequest) -> dict:
     """The wizard's preview: read the file's structure once, with the job's model, and keep the reading for the job (a session)."""
     _structure_engine_available()
     from app.structure import engine as structure_engine
+    from app.structure.explicit import explicit_preset
 
     client = OrchestratorLlmClient(settings.orchestrator_url, settings.llm_proxy_bearer, model=body.model)
+    units = structure_engine.units_of(body.doc)
     try:
-        structure = structure_engine.read_structure(structure_engine.units_of(body.doc), structure_engine.client_ask(client, body.user_id))
+        # A table that states its own structure (a tracker export) is read by code, never by the model; the model reads the rest.
+        structure = structure_engine.read_structure(
+            units, structure_engine.client_ask(client, body.user_id), preset=explicit_preset(body.doc, units)
+        )
     except structure_engine.StructureReadFailed as exc:
         # An invalid reading has no structure, so nothing can be previewed or written; never a fallback to another model or engine.
         raise HTTPException(status_code=422, detail={"code": "read_failed", "problems": exc.problems[:10]}) from exc
     contract = structure.contract()
     session_id, expires_at = _reading_sessions.create(body.user_id, body.file_sha256, body.model, contract)
     logger.info(
-        "structure reading: %d requirement(s), %d section(s), %d finding(s), %d window(s)",
-        len(contract["requirements"]), len(contract["sections"]), len(contract["findings"]), structure.windows,
+        "structure reading: %d requirement(s), %d section(s), %d finding(s), %d window(s), %d model call(s), %d table(s) read by code",
+        len(contract["requirements"]), len(contract["sections"]), len(contract["findings"]), structure.windows, structure.calls,
+        len(structure.explicit_tables),
     )  # counts only, never text
-    return {"session_id": session_id, "expires_at": expires_at, "model": body.model, "contract": contract}
+    from app.structure.integration import asset_summary
+
+    summary = {**asset_summary(body.doc, contract), "model_calls": structure.calls}
+    return {"session_id": session_id, "expires_at": expires_at, "model": body.model, "contract": contract, "assets": summary}
 
 
 @app.post("/structure/reading/claim")

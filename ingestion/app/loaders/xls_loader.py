@@ -3,7 +3,8 @@
 
 xlrd reads the old BIFF format; the sheets are written into a temporary .xlsx (values, merged cells and the frozen header, which is what
 xlsx_loader reads for a table's header rows) and that file goes through load_xlsx, so there is one place that turns a spreadsheet into
-tables. Cell styling (fills, fonts) is not carried over: it is not text, and nothing downstream needs it for a sheet of requirements.
+tables. What the reading uses as structure evidence is carried over as well, as the .xlsx loader reads it: bold cells (a category or
+heading row), hidden rows and hidden sheets (read and marked, never dropped). Other styling (fills, colours) is not.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import xlrd
 from openpyxl import Workbook
+from openpyxl.styles import Font
 from openpyxl.utils.exceptions import IllegalCharacterError
 
 from app.canonical.model import CanonicalDoc
@@ -41,21 +43,38 @@ def _value(book: xlrd.Book, cell: xlrd.sheet.Cell) -> object:
     return cell.value
 
 
+def _bold(book: xlrd.Book, cell: xlrd.sheet.Cell) -> bool:
+    try:
+        return bool(book.font_list[book.xf_list[cell.xf_index].font_index].bold)
+    except (IndexError, AttributeError, TypeError):
+        return False  # no formatting record for the cell: nothing to carry over
+
+
+_SHEET_STATE = {1: "hidden", 2: "veryHidden"}
+
+
 def _read_workbook(path: str) -> Workbook:
     book = xlrd.open_workbook(path, formatting_info=True)
     workbook = Workbook()
     workbook.remove(workbook.active)
     for sheet in book.sheets():
         target = workbook.create_sheet(title=sheet.name[:31] or "Sheet")
+        target.sheet_state = _SHEET_STATE.get(sheet.visibility, "visible")
         for row_index in range(sheet.nrows):
+            info = sheet.rowinfo_map.get(row_index)
+            if info is not None and info.hidden:
+                target.row_dimensions[row_index + 1].hidden = True
             for column_index in range(sheet.ncols):
-                value = _value(book, sheet.cell(row_index, column_index))
+                cell = sheet.cell(row_index, column_index)
+                value = _value(book, cell)
                 if value is None:
                     continue
                 try:
-                    target.cell(row=row_index + 1, column=column_index + 1, value=value)
+                    written = target.cell(row=row_index + 1, column=column_index + 1, value=value)
                 except (IllegalCharacterError, ValueError):
-                    target.cell(row=row_index + 1, column=column_index + 1, value=str(value).encode("unicode_escape").decode())
+                    written = target.cell(row=row_index + 1, column=column_index + 1, value=str(value).encode("unicode_escape").decode())
+                if _bold(book, cell):
+                    written.font = Font(bold=True)
         for row_low, row_high, column_low, column_high in sheet.merged_cells:
             target.merge_cells(start_row=row_low + 1, end_row=row_high, start_column=column_low + 1, end_column=column_high)
         if sheet.panes_are_frozen and sheet.horz_split_pos:
