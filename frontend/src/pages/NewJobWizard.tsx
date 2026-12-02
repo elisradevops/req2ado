@@ -372,6 +372,11 @@ function assetsLine(assets: StructureAssets | undefined): string {
         : `${kept}, each with its item.`,
     );
   }
+  if (assets.sections_not_items) {
+    parts.push(
+      `${assets.sections_not_items} ${assets.sections_not_items === 1 ? 'section holds' : 'sections hold'} no requirement (front matter, lists, matrices): kept as the document's context, not written as items.`,
+    );
+  }
   if (assets.references_unresolved > 0) {
     parts.push(`${assets.references_unresolved} ${assets.references_unresolved === 1 ? 'reference to a figure or table matches' : 'references to figures or tables match'} no single caption.`);
   }
@@ -499,14 +504,77 @@ export function NewJobWizard(): React.ReactElement {
   const [structure, setStructure] = useState<StructureState>({ status: 'off' });
   const [structureRun, setStructureRun] = useState(0);
   const structureSessionRef = useRef<string | null>(null);
+  // A reading past its expiry cannot be taken by a job: shown as expired (Read again) the moment it lapses, not only after a refused Start.
+  useEffect(() => {
+    if (structure.status !== 'ready') return undefined;
+    const left = structure.expiresAt * 1000 - Date.now();
+    if (left <= 0) {
+      setStructure({ status: 'expired' });
+      return undefined;
+    }
+    // setTimeout fires at once beyond 2^31-1 ms: wait at most that long, then check again (the expiry re-reads the clock).
+    const timer = setTimeout(
+      () => setStructure((current) => (current.status === 'ready' && current.expiresAt * 1000 <= Date.now() ? { status: 'expired' } : { ...current })),
+      Math.min(left, 2_147_000_000),
+    );
+    return () => clearTimeout(timer);
+  }, [structure]);
+  // Leaving with a finished reading: kept in the in-memory draft for the same file and model choice (never written to browser storage).
+  const keepReading = (forFile: File, forModel: string, ready: Extract<StructureState, { status: 'ready' }>): void => {
+    // A reading a submitted job has taken is no longer the wizard's (submit clears the ref): nothing to keep.
+    if (structureSessionRef.current !== ready.sessionId) return;
+    structureSessionRef.current = null;
+    useNewJobDraftStore.getState().patch({
+      reading: {
+        file: forFile,
+        model: forModel,
+        sessionId: ready.sessionId,
+        expiresAt: ready.expiresAt,
+        readModel: ready.model,
+        requirements: ready.requirements,
+        sections: ready.sections,
+        assets: ready.assets,
+      },
+    });
+  };
   const dropStructureSession = useCallback((): void => {
     const sessionId = structureSessionRef.current;
     structureSessionRef.current = null;
     if (sessionId) void cancelStructure(sessionId).catch(() => undefined); // best effort: it expires anyway
   }, []);
-  // A new file or model makes a new reading; the old one is deleted, and so is the last one when the wizard is left.
+  // Set when the wizard unmounts (declared before the reading effect, so its cleanup runs first): leaving keeps a finished reading.
+  const leavingRef = useRef(false);
+  useEffect(() => () => {
+    leavingRef.current = true;
+  }, []);
+  const readyStructureRef = useRef<Extract<StructureState, { status: 'ready' }> | null>(null);
+  readyStructureRef.current = structure.status === 'ready' ? structure : null;
+  // A new file or model makes a new reading and the old one is deleted. Leaving the wizard keeps a finished reading in the draft (its id
+  // and counts), and coming back to the same file and model choice takes it back instead of reading again (F-SSE2), until it expires.
   useEffect(() => {
     if (!file) return undefined;
+    const kept = useNewJobDraftStore.getState().draft.reading;
+    if (kept && structureRun === 0 && kept.file === file && kept.model === model && kept.expiresAt * 1000 > Date.now()) {
+      useNewJobDraftStore.getState().patch({ reading: undefined });
+      structureSessionRef.current = kept.sessionId;
+      setStructure({
+        status: 'ready',
+        sessionId: kept.sessionId,
+        expiresAt: kept.expiresAt,
+        model: kept.readModel,
+        requirements: kept.requirements,
+        sections: kept.sections,
+        assets: kept.assets as StructureAssets | undefined,
+      });
+      return () => {
+        if (leavingRef.current && readyStructureRef.current) keepReading(file, model, readyStructureRef.current);
+        else dropStructureSession();
+      };
+    }
+    if (kept) {
+      useNewJobDraftStore.getState().patch({ reading: undefined });
+      if (kept.sessionId) void cancelStructure(kept.sessionId).catch(() => undefined); // another file or model: not reused
+    }
     const controller = new AbortController();
     setStructure((current) => (current.status === 'off' && structureRun === 0 ? current : { status: 'loading' }));
     previewStructure(file, model || undefined, controller.signal)
@@ -538,7 +606,8 @@ export function NewJobWizard(): React.ReactElement {
       });
     return () => {
       controller.abort();
-      dropStructureSession();
+      if (leavingRef.current && readyStructureRef.current) keepReading(file, model, readyStructureRef.current);
+      else dropStructureSession();
     };
   }, [file, model, structureRun, dropStructureSession]);
   // Mirror the user's work into the draft store so it survives a visit to another page (cleared on submit, replace and logout).
@@ -867,6 +936,10 @@ export function NewJobWizard(): React.ReactElement {
     return () => controller.abort();
   }, [studyKey, file, mode, studyModel, studyRulebookId]);
   const studyBusy = study.status === 'waiting' || study.status === 'reading';
+  // A job the Semantic Structure Engine builds takes the reading made here, for this file and model: Start waits until it is ready (in
+  // flight, failed, expired or refused, it is not). The server refuses such a job without a reading anyway (structure_reading_required).
+  const sseJob = effectiveEngine?.engine === 'candidate_c';
+  const structureNotReady = sseJob && structure.status !== 'ready';
 
   async function handleFileSelected(selected: File): Promise<void> {
     const seq = ++previewRequestSeq.current;
@@ -1221,6 +1294,13 @@ export function NewJobWizard(): React.ReactElement {
               </Button>
             </p>
           )}
+          {structureNotReady && !rulesBusy && !studyBusy && (
+            <p className="text-xs text-ink-2" data-testid="start-waits-structure">
+              {structure.status === 'loading' || structure.status === 'off'
+                ? 'Start waits for the Semantic Structure Engine (SSE) to finish reading the document.'
+                : 'Start waits for a valid structure reading: read the file again above.'}
+            </p>
+          )}
           {studyFailed && (
             <p className="text-xs text-ink-2" data-testid="start-study-failed">
               Start waits for the file study. Try again above.
@@ -1228,9 +1308,15 @@ export function NewJobWizard(): React.ReactElement {
           )}
           <SafetyLine variant="wizard" />
           </div>
-          <Button onClick={requestStart} disabled={isSubmitting || rulesBusy || studyBusy || destinationMissing || noModel || studyFailed} className="ml-auto">
+          <Button onClick={requestStart} disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || noModel || studyFailed} className="ml-auto">
             {isSubmitting ? <Spinner /> : <Activity className="h-3.5 w-3.5" />}
-            {isSubmitting ? 'Starting…' : rulesBusy ? 'Reading the file…' : studyBusy ? 'Reading the document…' : 'Looks right — start job'}
+            {isSubmitting
+              ? 'Starting…'
+              : rulesBusy
+                ? 'Reading the file…'
+                : studyBusy || (structureNotReady && (structure.status === 'loading' || structure.status === 'off'))
+                  ? 'Reading the document…'
+                  : 'Looks right — start job'}
           </Button>
         </div>
   );

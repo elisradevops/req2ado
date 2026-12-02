@@ -29,6 +29,7 @@ const WHY: Record<string, string> = {
   not_in_reading: 'No requirement or section of the reading contains it.',
   position_unknown: 'The file does not say where it is placed (a floating or unanchored image).',
   in_table_unowned: 'It is inside a table row that no item contains.',
+  container_left_out: 'Its section holds no requirement, so it is not written as an item (front matter, a reference list, a matrix).',
 };
 
 interface AssetRow {

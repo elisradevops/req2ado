@@ -2136,21 +2136,59 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     expect(vi.mocked(jobsApi.previewStructure).mock.calls[0][1]).toBeUndefined();
   });
 
-  it('deletes the reading when the wizard is left before submit', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+  it('keeps a finished reading when the wizard is left, and takes it back for the same file instead of reading again (F-SSE2)', async () => {
+    // Production, 2026-12-02: three readings of the same file in two minutes, one per visit to New job.
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({ ...reading, expiresAt: Math.floor(Date.now() / 1000) + 600 });
     const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
-    const { unmount } = renderWizardForStructure();
+    const first = renderWizardForStructure();
     await waitForPreviewCall();
     await waitFor(() => expect(vi.mocked(jobsApi.previewStructure).mock.results[0]?.type).toBe('return'));
+    await waitFor(() => expect(useNewJobDraftStore.getState().draft.parseStatus).toBe('parsed'));
     await Promise.resolve();
-    unmount();
+    first.unmount();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(useNewJobDraftStore.getState().draft.reading?.sessionId).toBe('session-1');
+    // Back to New job with the same file: the reading is taken back, no second reading.
+    const second = render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await waitFor(() => expect(useNewJobDraftStore.getState().draft.reading).toBeUndefined());
+    expect(jobsApi.previewStructure).toHaveBeenCalledTimes(1);
+    second.unmount();
+    expect(cancel).not.toHaveBeenCalled(); // left again: kept again
+    expect(useNewJobDraftStore.getState().draft.reading?.sessionId).toBe('session-1');
+  });
+
+  it('never takes back a kept reading that has expired: it reads the file again and deletes the old one', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({ ...reading, expiresAt: Math.floor(Date.now() / 1000) + 600 });
+    const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
+    const first = renderWizardForStructure();
+    await waitForPreviewCall();
+    await waitFor(() => expect(vi.mocked(jobsApi.previewStructure).mock.results[0]?.type).toBe('return'));
+    await waitFor(() => expect(useNewJobDraftStore.getState().draft.parseStatus).toBe('parsed'));
+    await Promise.resolve();
+    first.unmount();
+    const kept = useNewJobDraftStore.getState().draft.reading!;
+    useNewJobDraftStore.getState().patch({ reading: { ...kept, expiresAt: Math.floor(Date.now() / 1000) - 1 } });
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await waitFor(() => expect(jobsApi.previewStructure).toHaveBeenCalledTimes(2));
     expect(cancel).toHaveBeenCalledWith('session-1');
   });
 
   it('says what the reading kept of the figures and tables, which need a decision, and a table read as the file states it', async () => {
     vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({
       ...reading,
-      assets: { figures: 3, tables: 2, unattached: 2, to_decide: 1, references_unresolved: 1, tables_read_by_code: 1, model_calls: 0 },
+      assets: { figures: 3, tables: 2, unattached: 2, to_decide: 1, references_unresolved: 1, tables_read_by_code: 1, model_calls: 0, sections_not_items: 2 },
     });
     vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
     render(
@@ -2167,6 +2205,7 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     expect(line).toHaveTextContent('1 table states its own work items and was read as the file states it, without AI.');
     expect(line).toHaveTextContent('3 figures and 2 tables kept; 1 is in no item, and you decide where it goes before writing.');
     expect(line).toHaveTextContent('1 reference to a figure or table matches no single caption.');
+    expect(line).toHaveTextContent('2 sections hold no requirement (front matter, lists, matrices): kept as the document\'s context, not written as items.');
   });
 
   it('never names what the legacy preview tree leaves out as left out of a job that takes the reading', async () => {
@@ -2190,6 +2229,40 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
     await screen.findByTestId('structure-reading');
     expect(screen.queryByText(/Left out: not requirements/)).toBeNull();
+  });
+
+  it('keeps Start disabled until the reading of this file is ready, and again when it fails or expires (F-SSE1)', async () => {
+    // Production, 2026-12-02: Start was enabled while the reading was still running; the job was refused (409 structure_reading_required).
+    let finish: (value: typeof reading) => void = () => undefined;
+    vi.spyOn(jobsApi, 'previewStructure').mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
+    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    await userEvent.click(screen.getByLabelText(/team project/i));
+    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
+    await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
+    // Reading in flight: Start stays disabled and says why.
+    expect(await screen.findByTestId('start-waits-structure')).toHaveTextContent('to finish reading the document');
+    expect(screen.getByRole('button', { name: /reading the document|looks right/i })).toBeDisabled();
+    // Ready: Start is enabled.
+    await act(async () => finish({ ...reading, expiresAt: Math.floor(Date.now() / 1000) + 2 }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
+    // Expired: disabled again, with Read again.
+    await waitFor(() => expect(screen.getByRole('button', { name: /looks right|reading the document/i })).toBeDisabled(), { timeout: 4000 });
+    expect(screen.getByTestId('start-waits-structure')).toHaveTextContent('read the file again');
   });
 
   it('submits the job with the reading it showed, and keeps the reading for the job (no cancel after submit)', async () => {
