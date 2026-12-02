@@ -26,18 +26,6 @@
       "table_ids": []
     },
     {
-      "title": "Layout",
-      "type": "Epic",
-      "customer_id": null,
-      "statement": null,
-      "description": "The board layout is shown below.",
-      "figure_ids": [
-        "f2"
-      ],
-      "uncaptioned_figure_ids": [],
-      "table_ids": []
-    },
-    {
       "title": "The PSU shall deliver 28 V DC (see Figure 2).",
       "type": "Requirement",
       "customer_id": "PSU-1",

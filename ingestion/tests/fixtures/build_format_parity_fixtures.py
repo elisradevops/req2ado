@@ -283,3 +283,52 @@ def two_table_sheet(folder: Path) -> Path:
     path = folder / "two_table_sheet.xlsx"
     workbook.save(path)
     return path
+
+
+def d11_front_matter_docx(folder: Path) -> Path:
+    """A specification shaped like the production report (F-SSE3): a front-matter chapter (identification, reference documents,
+    abbreviations), requirement chapters with nested containers, empty "None" / "Not applicable" sections, a genuine requirement under an
+    informational heading, a technical-data section with a table and a figure but no requirement, and a traceability matrix that repeats
+    the requirement codes. Expected (from the source): the reading keeps every section; Azure DevOps gets items only for 2, 2.1, 2.2, 2.2.1
+    and 3 with their four requirements; the other sections are left out by name, and their tables and figure wait for a decision."""
+    from docx import Document
+    from docx.shared import Inches
+
+    document = Document()
+
+    def table(rows: list[tuple[str, str]]) -> None:
+        t = document.add_table(rows=len(rows), cols=2)
+        for r, (a, b) in enumerate(rows):
+            t.cell(r, 0).text, t.cell(r, 1).text = a, b
+
+    document.add_heading("1 Introduction", level=1)
+    document.add_heading("1.1 Identification", level=2)
+    document.add_paragraph("This document specifies the XR-9 controller.")
+    document.add_heading("1.2 Reference documents", level=2)
+    table([("Document", "Title"), ("RD-1", "System specification"), ("RD-2", "Interface control document")])
+    document.add_heading("1.3 Abbreviations", level=2)
+    table([("Term", "Meaning"), ("PSU", "Power supply unit"), ("RS-422", "Serial interface standard")])
+    document.add_heading("2 Requirements", level=1)
+    document.add_heading("2.1 Power", level=2)
+    document.add_paragraph("PWR-001 The controller shall draw less than 5 W.")
+    document.add_paragraph("PWR-002 The controller shall start within 3 s.")
+    document.add_heading("2.2 Interfaces", level=2)
+    document.add_heading("2.2.1 Serial", level=3)
+    document.add_paragraph("IFC-001 The controller shall provide one RS-422 port.")
+    document.add_paragraph("Satisfies: SYS-12")
+    document.add_heading("2.3 Environmental", level=2)
+    document.add_paragraph("None.")
+    document.add_heading("2.4 Maintenance", level=2)
+    document.add_paragraph("Not applicable.")
+    document.add_heading("3 Scope", level=1)
+    document.add_paragraph("The controller shall survive a 1 m drop onto concrete.")
+    document.add_heading("4 Technical data", level=1)
+    document.add_paragraph("Supporting parameters follow.")
+    table([("Parameter", "Value"), ("Mass", "1.2 kg")])
+    document.add_paragraph().add_run().add_picture(str(_png(folder, "block_diagram", (90, 160, 90))), width=Inches(1))
+    document.add_paragraph("Figure 1: Block diagram", style="Caption")
+    document.add_heading("5 Traceability matrix", level=1)
+    table([("Requirement", "Verification"), ("PWR-001", "Test"), ("PWR-002", "Test"), ("IFC-001", "Inspection")])
+    path = folder / "d11_front_matter.docx"
+    document.save(path)
+    return path

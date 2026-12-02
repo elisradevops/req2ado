@@ -242,7 +242,10 @@ def test_figures_and_tables_belong_where_the_evidence_puts_them(tmp_path, engine
     # A figure printed after a requirement, in the same section, with nothing tying it to that requirement: the section's.
     assert figure["Figure 1"] in sec["Power"].figure_ids and figure["Figure 1"] not in req["PSU-1"].figure_ids
     # A figure the requirement refers to ("see Figure 2"), printed in another section: shared by both, the bytes once.
-    assert figure["Figure 2"] in req["PSU-1"].figure_ids and figure["Figure 2"] in sec["Layout"].figure_ids
+    # Layout holds no requirement: it is not an Azure DevOps item (the projection), but the canonical reading keeps it with its figure.
+    assert figure["Figure 2"] in req["PSU-1"].figure_ids and "Layout" not in sec
+    canonical = {n.title: n for n in I.canonical_tree(_with(doc, _read_assets(doc)), WorkItemMode.BASELINE).nodes}
+    assert figure["Figure 2"] in canonical["Layout"].figure_ids
     # An image in a table cell belongs to the requirement whose statement is that row.
     in_cell = figure[f"in {requirement_rows}"]
     assert in_cell in req["BAT-3"].uncaptioned_figure_ids and not any(in_cell in n.uncaptioned_figure_ids for n in tree.nodes if n is not req["BAT-3"])
@@ -290,17 +293,18 @@ def test_a_sections_own_text_is_written_in_its_description_and_kept_over_a_summa
 
     doc, tree, _, sec = _asset_tree(tmp_path)
     assert sec["Power"].description.startswith("Operating limits are listed below.\n\n<table")
-    assert sec["Layout"].description == "The board layout is shown below."
+    canonical = {n.title: n for n in I.canonical_tree(_with(doc, _read_assets(doc)), WorkItemMode.BASELINE).nodes}
+    assert canonical["Layout"].description == "The board layout is shown below."  # kept in the reading; Layout is not an item
     assert sec["Battery"].description == "Battery"  # no text of its own: its title, as before
     read = _with(doc, _read_assets(doc))
     assert WarningKind.TEXT_UNACCOUNTED not in {w.kind for w in proof_warnings(read, tree)}
 
-    summarised = tree.model_copy(deep=True)
+    summarised = I.canonical_tree(read, WorkItemMode.SURVEY)
     for node in summarised.nodes:
-        if node.title == "Layout":
-            node.description = "A summary of the layout section."
-    layout = next(n for n in I.finalize_canonical(summarised, read).nodes if n.title == "Layout" and not n.mapping_artifact)
-    assert (layout.description, layout.description_suggestion) == ("The board layout is shown below.", "A summary of the layout section.")
+        if node.title == "Power":
+            node.description = "A summary of the power section."
+    power = next(n for n in I.finalize_canonical(summarised, read).nodes if n.title == "Power" and not n.mapping_artifact)
+    assert power.description.startswith("Operating limits are listed below.") and power.description_suggestion == "A summary of the power section."
 
 
 def _read_assets(doc: CanonicalDoc) -> dict:
@@ -518,6 +522,7 @@ def test_the_preview_says_what_the_job_will_attach_with_no_model_call(tmp_path) 
     contract = E.read_structure(units, _scripted(units, ASSET_SECTIONS, ASSET_REQUIREMENTS)).contract()
     assert I.asset_summary(doc, contract) == {
         "figures": 3, "tables": 2, "unattached": 0, "to_decide": 0, "references_unresolved": 1, "tables_read_by_code": 0,
+        "sections_not_items": 1,  # Layout: no requirement in it (its figure stays with PSU-1, which refers to it)
     }  # fmt: skip
     tracker = _load(F.tracker_csv(tmp_path))
     assert I.asset_summary(tracker, _read(tracker))["tables_read_by_code"] == 1
@@ -591,10 +596,12 @@ def test_ai_review_never_reports_a_structure_change_the_reading_put_back(tmp_pat
     ]
     final = I.finalize_canonical(tree, read)
     kinds = [w.kind for w in final.warnings]
-    assert WarningKind.ROOTS_REGROUPED not in kinds and WarningKind.FRONT_MATTER_LEFT_OUT not in kinds
+    assert WarningKind.ROOTS_REGROUPED not in kinds
+    # The only left-out notice is the projection's own (Layout holds no requirement), never the reverted pass's.
+    assert [w.detail.get("source") for w in final.warnings if w.kind == WarningKind.FRONT_MATTER_LEFT_OUT] == ["projection"]
     epics_with_bridges = {n.parent_local_id for n in final.nodes if n.mapping_artifact}
     assert kinds.count(WarningKind.BRIDGE_FEATURE_SYNTHESIZED) == len(epics_with_bridges)
-    assert any(n.title == "Layout" and not n.mapping_artifact for n in final.nodes)
+    assert not any(n.title == "Layout" for n in final.nodes)
 
 
 def test_an_answer_that_places_text_twice_is_asked_again_and_then_fails_explicitly_never_a_crash(tmp_path) -> None:  # noqa: ANN001
@@ -893,3 +900,107 @@ def test_a_tracked_change_is_read_as_the_file_shows_it_and_reported_never_chosen
     contract = E.read_structure(units, _scripted(units, [], [("r1", "PSU-1 The PSU", "28 V DC.", "PSU-1", None)])).contract()
     notes = [w for w in I.canonical_tree(_with(doc, contract), WorkItemMode.BASELINE).warnings if w.kind == WarningKind.UNSUPPORTED_CONTENT_NOTE]
     assert any("2 tracked change(s) not accepted" in w.detail["text"] for w in notes)
+
+
+# -- F-SSE3: what Azure DevOps receives is the requirements' hierarchy, never the document's empty or informational sections -------------
+
+D11_SECTIONS = [
+    ("s1", "1 Introduction", None), ("s11", "1.1 Identification", "s1"), ("s12", "1.2 Reference documents", "s1"),
+    ("s13", "1.3 Abbreviations", "s1"), ("s2", "2 Requirements", None), ("s21", "2.1 Power", "s2"), ("s22", "2.2 Interfaces", "s2"),
+    ("s221", "2.2.1 Serial", "s22"), ("s23", "2.3 Environmental", "s2"), ("s24", "2.4 Maintenance", "s2"), ("s3", "3 Scope", None),
+    ("s4", "4 Technical data", None), ("s5", "5 Traceability matrix", None),
+]  # fmt: skip
+D11_REQUIREMENTS = [
+    ("r1", "PWR-001 The controller", "less than 5 W.", "PWR-001", "s21"), ("r2", "PWR-002 The controller", "within 3 s.", "PWR-002", "s21"),
+    ("r3", "IFC-001 The controller", "one RS-422 port.", "IFC-001", "s221"), ("r4", "The controller shall survive", "onto concrete.", None, "s3"),
+]  # fmt: skip
+D11_ITEMS = {"2 Requirements", "2.1 Power", "2.2 Interfaces", "2.2.1 Serial", "3 Scope"}
+D11_LEFT_OUT = {"1 Introduction", "1.1 Identification", "1.2 Reference documents", "1.3 Abbreviations", "2.3 Environmental",
+                "2.4 Maintenance", "4 Technical data", "5 Traceability matrix"}  # fmt: skip
+
+
+def _d11(tmp_path: Path, requirements: list[tuple] = D11_REQUIREMENTS):  # noqa: ANN202
+    doc = _load(F.d11_front_matter_docx(tmp_path))
+    units = E.units_of(doc)
+    answer = _scripted(units, D11_SECTIONS, requirements)(None, "", None)[0]
+    trace = next(u for u in units if u.text == "Satisfies: SYS-12")
+    # The trace line a correct reading attaches to IFC-001.
+    answer["attachments"] = [{"unit": trace.id, "start": "Satisfies:", "end": "SYS-12", "kind": "trace", "owner": "r3"}]
+    return doc, _with(doc, E.read_structure(units, lambda *_: (answer, {})).contract())
+
+
+def test_d11_the_reading_keeps_every_section_and_azure_devops_gets_only_the_requirements_hierarchy(tmp_path, engine_on) -> None:  # noqa: ANN001
+    """Production (F-SSE3): all 121 requirements were read, but front matter, a traceability matrix and empty sections became Epics and
+    Features. The reading keeps the document whole; the projection makes items only of sections with a requirement below them. The other
+    sections are named in one notice, their text stays the document's, and their tables and figure wait for the reviewer's decision."""
+    from app.leveling.tree_proof import proof_warnings
+
+    doc, read = _d11(tmp_path)
+    canonical = I.canonical_tree(read, WorkItemMode.BASELINE)
+    assert {n.title for n in canonical.nodes if n.type != WorkItemType.REQUIREMENT} == D11_ITEMS | D11_LEFT_OUT
+    for mode in ("baseline", "survey"):
+        tree = build_baseline_tree(read) if mode == "baseline" else build_survey_tree(read, object(), _NoScores())
+        items = [n for n in tree.nodes if not n.mapping_artifact]
+        assert {n.title for n in items if n.type != WorkItemType.REQUIREMENT} == D11_ITEMS, mode
+        requirements = {n.customer_id or n.statement: n for n in items if n.type == WorkItemType.REQUIREMENT}
+        assert set(requirements) == {"PWR-001", "PWR-002", "IFC-001", "The controller shall survive a 1 m drop onto concrete."}, mode
+        assert requirements["IFC-001"].trace_refs == ["Satisfies: SYS-12"] and "Satisfies: SYS-12" in requirements["IFC-001"].description
+        by_id = {n.local_id: n for n in tree.nodes}
+        scope = requirements["The controller shall survive a 1 m drop onto concrete."]
+        assert by_id[scope.canonical_parent_local_id or scope.parent_local_id].title == "3 Scope"  # a requirement under "Scope" stays
+        [left] = [w for w in tree.warnings if w.kind == WarningKind.FRONT_MATTER_LEFT_OUT]
+        assert {part["text"] for part in left.detail["parts"]} == D11_LEFT_OUT
+        [assets] = [w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED]
+        assert len(assets.detail["table_ids"]) == 4 and len(assets.detail["figure_ids"]) == 1
+        assert set(assets.detail["where"].values()) == {"container_left_out"}
+        assert set(assets.detail["relevance"].values()) == {"uncertain"}  # each one blocks Write until the reviewer decides it
+        assert all(html.startswith("<table") for html in assets.detail["table_html"].values())
+        kinds = {w.kind for w in proof_warnings(read, tree)}
+        assert WarningKind.TEXT_UNACCOUNTED not in kinds and WarningKind.OBLIGATION_UNACCOUNTED not in kinds
+        # Left-out text is never excluded without a decision: the sections that still hold text of their own block Write until handled
+        # (a limit stated without "shall" is a requirement too); "None." and "Not applicable." hold nothing to decide.
+        [own] = [w for w in tree.warnings if w.kind == WarningKind.TEXT_UNACCOUNTED and w.detail.get("source") == "projection"]
+        assert own.detail["sections"] == ["1.1 Identification", "4 Technical data"]
+
+
+def test_a_section_with_no_requirement_but_an_obligation_in_its_text_stays_an_item(tmp_path, engine_on) -> None:  # noqa: ANN001
+    """When it is not certain a section holds nothing to plan, it stays an item: here the reading missed the requirement under "3 Scope",
+    so its text (which states an obligation) is the section's own, and "3 Scope" is still written."""
+    _, read = _d11(tmp_path, D11_REQUIREMENTS[:3])
+    tree = build_baseline_tree(read)
+    scope = next(n for n in tree.nodes if n.title == "3 Scope")
+    assert "shall survive a 1 m drop" in scope.description
+
+
+
+# -- F-SSE5: the section tree follows the document's own numbering when a reading contradicts it --------------------------------------
+
+def test_a_numbered_chapter_is_never_read_inside_another_numbered_chapter() -> None:
+    """On the local model the PDF's "2 Power" was read inside "1 General" (2026-12-02); requirement parents were all right, so only the
+    section tree was wrong. Numbers decide only between numbered titles: "2.1 Input" stays in "2 Power", the unnumbered "Thermal" keeps the
+    parent the reading gave it, and "3.1 Serial" (its chapter 3 has no heading) moves to the top level rather than into "2.3 Output"."""
+    from experiments.structure_eval.run import load
+
+    units = E.units_of(load(Path(__file__).parent.parent / "experiments" / "structure_eval" / "data" / "d2_hierarchy.pdf"))
+    answer = _scripted(units, [
+        ("g", "1 General", None), ("p", "2 Power", "g"), ("i", "2.1 Input", "p"), ("t", "2.1.1 Transients", "i"), ("o", "2.3 Output", "p"),
+        ("h", "Thermal", "p"), ("s", "3.1 Serial", "o"), ("d", "3.2 Discrete", None),
+    ], [])(None, "", None)[0]  # fmt: skip
+    contract = E.read_structure(units, lambda *_: (answer, {})).contract()
+    title = {sec["key"]: sec["title"] for sec in contract["sections"]}
+    parent = {sec["title"]: title.get(sec["parent"]) for sec in contract["sections"]}
+    assert parent == {"1 General": None, "2 Power": None, "2.1 Input": "2 Power", "2.1.1 Transients": "2.1 Input", "2.3 Output": "2 Power",
+                      "Thermal": "2 Power", "3.1 Serial": None, "3.2 Discrete": None}  # fmt: skip
+
+def test_a_hebrew_obligation_in_a_section_with_no_requirement_keeps_it_an_item_and_the_preview_counts_the_rest(tmp_path, engine_on) -> None:  # noqa: ANN001
+    """Obligations are not only English: "יש לבצע ..." in a section the reading gave no requirement keeps that section for the reviewer.
+    The preview says how many sections are context only, the same count the job leaves out."""
+    _, read = _d11(tmp_path)
+    contract = read.structure_reading["contract"]
+    assert I.asset_summary(read, contract)["sections_not_items"] == len(D11_LEFT_OUT)
+    tree = I.canonical_tree(read, WorkItemMode.BASELINE)
+    for node in tree.nodes:
+        if node.title == "4 Technical data":
+            node.description = "יש לבצע את הבדיקה לפי הטבלה."
+    projected = I.project_for_ado(tree, "d11", read)
+    assert "4 Technical data" in {n.title for n in projected.nodes}
