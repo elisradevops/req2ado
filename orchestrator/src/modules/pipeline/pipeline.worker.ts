@@ -458,6 +458,8 @@ interface LeveledNode {
   // into `description`. Optional for the same backward-compat reason as
   // figure_ids above.
   table_ids?: string[];
+  // Each table a canonical reading wrote into `description`, by table id (ingestion's WorkItemNode.table_html).
+  table_html?: Record<string, string>;
   // Figures that folded into this node's span but produced no caption --
   // disjoint from figure_ids, a figure id appears in exactly one of the two
   // lists (see ingestion's WorkItemNode.uncaptioned_figure_ids docstring).
@@ -1207,6 +1209,7 @@ export async function runPipelineJob(
         traceLinks: traceLinksByLocalId.get(node.local_id) ?? [],
         figureIds: node.figure_ids ?? [],
         tableIds: node.table_ids ?? [],
+        ...(node.table_html && Object.keys(node.table_html).length > 0 ? { tableHtml: node.table_html } : {}),
         uncaptionedFigureIds: node.uncaptioned_figure_ids ?? [],
         insignificantFigureIds: node.insignificant_figure_ids ?? [],
       };

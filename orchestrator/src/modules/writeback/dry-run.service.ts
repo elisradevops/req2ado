@@ -201,6 +201,9 @@ export interface DryRunTreeNode {
   // consumed for attachment like figureIds -- table content has nothing to
   // attach separately, it's purely informational for the diff view.
   tableIds?: string[];
+  // Carried from ingestion's WorkItemNode.table_html (a canonical reading): each table written into `description`, by table id, as the
+  // exact HTML there, so a reviewer can move one table to another item and back (JobsService.moveTable).
+  tableHtml?: Record<string, string>;
   // Carried from ingestion's WorkItemNode.uncaptioned_figure_ids -- figures
   // that folded into this node's span but produced no caption. Disjoint
   // from figureIds: a figure id appears in exactly one of the two lists.
@@ -386,6 +389,10 @@ export interface DryRunDiffEntry {
   // -- see that field's own doc comment for the exact bug this guards
   // against.
   tableIds?: string[];
+  // Carried through like tableIds (see DryRunTreeNode.tableHtml): what moveTable moves.
+  tableHtml?: Record<string, string>;
+  // Set by moveTable on the item a table was moved to: table id -> the item it came from, which alone may take it back (Undo).
+  tableMovedFrom?: Record<string, string>;
   uncaptionedFigureIds?: string[];
   insignificantFigureIds?: string[];
   // Figures the reviewer chose not to attach (still listed above, so the choice is undoable).
@@ -870,7 +877,7 @@ export class DryRunService {
           qualityConfidence: node.qualityConfidence,
           sourceRef: node.sourceRef, childType: node.childType,
           traceLinks: node.traceLinks, figureIds: node.figureIds,
-          tableIds: node.tableIds, uncaptionedFigureIds: node.uncaptionedFigureIds,
+          tableIds: node.tableIds, ...(node.tableHtml ? { tableHtml: node.tableHtml } : {}), uncaptionedFigureIds: node.uncaptionedFigureIds,
           insignificantFigureIds: node.insignificantFigureIds,
         };
       }
@@ -928,7 +935,7 @@ export class DryRunService {
               qualityConfidence: node.qualityConfidence,
               sourceRef: node.sourceRef, childType: node.childType, traceLinks: node.traceLinks,
               figureIds: node.figureIds,
-              tableIds: node.tableIds, uncaptionedFigureIds: node.uncaptionedFigureIds,
+              tableIds: node.tableIds, ...(node.tableHtml ? { tableHtml: node.tableHtml } : {}), uncaptionedFigureIds: node.uncaptionedFigureIds,
               insignificantFigureIds: node.insignificantFigureIds,
             };
           }
@@ -949,7 +956,7 @@ export class DryRunService {
         qualityConfidence: node.qualityConfidence,
         sourceRef: node.sourceRef, childType: node.childType,
         traceLinks: node.traceLinks, figureIds: node.figureIds,
-        tableIds: node.tableIds, uncaptionedFigureIds: node.uncaptionedFigureIds,
+        tableIds: node.tableIds, ...(node.tableHtml ? { tableHtml: node.tableHtml } : {}), uncaptionedFigureIds: node.uncaptionedFigureIds,
         insignificantFigureIds: node.insignificantFigureIds,
       };
     }

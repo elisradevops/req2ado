@@ -25,7 +25,14 @@ import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
 import { buildExclusionChecker, filterExcludedDiffEntries, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
 import { attachableFigureIds, buildWritePreview, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
-import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, needsSkipApproval, openFixItems } from './write-gate';
+import {
+  ACKNOWLEDGE_ONLY_KINDS,
+  COUNTED_ACK_KINDS,
+  type AssetResolution,
+  needsSkipApproval,
+  openFixItems,
+  UNATTACHED_ASSETS_KIND,
+} from './write-gate';
 import { DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES } from '../../config/customer-id-fields';
 import {
   DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
@@ -1051,6 +1058,100 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // takes its insignificant marker along). A null target marks it detached on the source entry (`detachedFigureIds`, the lists stay as they are),
   // so it is never attached automatically and the choice is undoable: a target equal to the source re-attaches a detached figure. Moving a detached
   // figure elsewhere clears the marker. The stored bytes are not touched. Entry descriptions are not edited.
+  // The reviewer's decision about a figure or table of a canonical reading that no item carries (an 'assets_unattached' record): attach it
+  // to an item (a figure to its figure list, uploaded at the write like any other; a table written into the item's description as the table
+  // itself), mark it not needed (kept, not written), or undo either. The decision is stored on the record (detail.resolutions), so it
+  // survives reopening the job and the Write gate counts it (write-gate.ts UNRESOLVED_ASSET); undo reopens it. Attaching an asset that is
+  // already attached moves it. The record and the review tree change in one versioned write, so neither can be left half-done.
+  async resolveAsset(
+    id: string,
+    assetId: string,
+    decision: 'attach' | 'not_needed' | 'undo',
+    targetLocalId: string | null,
+  ): Promise<{ warnings: (WarningRecord | string)[]; dryRunDiff: DryRunDiffEntry[] }> {
+    if (decision === 'attach') {
+      if (!targetLocalId) throw new BadRequestException('targetLocalId is required to attach an asset');
+      await this.assertNotWritten(id, targetLocalId);
+    }
+    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
+      const job = await this.prisma.job.findUnique({ where: { id } });
+      if (!job) throw new NotFoundException(`Job ${id} not found`);
+      if (job.status !== 'diff_ready') throw new ConflictException(`Job ${id} is not in a diff-editable state`);
+      const warnings = (job.warnings as (WarningRecord | string)[] | null) ?? [];
+      const diff = [...((job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [])];
+      const index = warnings.findIndex((warning) => {
+        if (typeof warning === 'string' || warning.kind !== UNATTACHED_ASSETS_KIND) return false;
+        const ids = [...((warning.detail?.figure_ids as unknown[]) ?? []), ...((warning.detail?.table_ids as unknown[]) ?? [])];
+        return ids.includes(assetId);
+      });
+      if (index === -1) throw new NotFoundException(`No figure or table ${assetId} is waiting for a decision on job ${id}`);
+      const record = warnings[index] as WarningRecord;
+      const detail = record.detail ?? {};
+      const isTable = ((detail.table_ids as unknown[]) ?? []).includes(assetId);
+      const resolutions = { ...((detail.resolutions ?? {}) as Record<string, AssetResolution>) };
+      const current = resolutions[assetId];
+
+      const detachFrom = (resolution: AssetResolution | undefined): void => {
+        if (resolution?.decision !== 'attached' || !resolution.targetLocalId) return;
+        const at = diff.findIndex((entry) => entry.localId === resolution.targetLocalId);
+        if (at === -1) return; // the item is gone from the tree: nothing carries the asset any more
+        const entry = diff[at];
+        const without = (ids: string[] | undefined): string[] | undefined => (ids ? ids.filter((candidate) => candidate !== assetId) : ids);
+        diff[at] = isTable
+          ? {
+              ...entry,
+              tableIds: without(entry.tableIds),
+              description: resolution.appended ? entry.description.replace(`\n\n${resolution.appended}`, '').replace(resolution.appended, '') : entry.description,
+            }
+          : {
+              ...entry,
+              figureIds: without(entry.figureIds),
+              uncaptionedFigureIds: without(entry.uncaptionedFigureIds),
+              insignificantFigureIds: without(entry.insignificantFigureIds),
+            };
+      };
+
+      if (decision === 'undo') {
+        if (!current) throw new BadRequestException(`${assetId} has no decision to undo`);
+        detachFrom(current);
+        delete resolutions[assetId];
+      } else if (decision === 'not_needed') {
+        detachFrom(current);
+        resolutions[assetId] = { decision: 'not_needed' };
+      } else {
+        const at = diff.findIndex((entry) => entry.localId === targetLocalId);
+        if (at === -1) throw new NotFoundException(`Diff entry ${targetLocalId} not found`);
+        if (buildExclusionChecker(diff)(diff[at])) throw new BadRequestException(`Diff entry ${targetLocalId} is excluded, so it cannot take a figure or table`);
+        if (diff[at].action === 'reuse' || diff[at].action === 'dedup_skip') {
+          throw new BadRequestException('Figures and tables are not attached to items that already exist');
+        }
+        detachFrom(current);
+        const target = diff[at];
+        const withId = (ids: string[] | undefined): string[] => [...new Set([...(ids ?? []), assetId])];
+        if (isTable) {
+          const html = ((detail.table_html ?? {}) as Record<string, unknown>)[assetId];
+          if (typeof html !== 'string' || !html) throw new BadRequestException(`The content of table ${assetId} is not available, so it cannot be written`);
+          diff[at] = { ...target, tableIds: withId(target.tableIds), description: [target.description, html].filter(Boolean).join('\n\n') };
+          resolutions[assetId] = { decision: 'attached', targetLocalId: targetLocalId as string, appended: html };
+        } else {
+          const captioned = ((detail.figure_captioned ?? {}) as Record<string, unknown>)[assetId] === true;
+          diff[at] = captioned
+            ? { ...target, figureIds: withId(target.figureIds) }
+            : { ...target, uncaptionedFigureIds: withId(target.uncaptionedFigureIds) };
+          resolutions[assetId] = { decision: 'attached', targetLocalId: targetLocalId as string };
+        }
+      }
+      const nextWarnings = [...warnings];
+      nextWarnings[index] = { ...record, detail: { ...detail, resolutions } };
+      const written = await this.prisma.job.updateMany({
+        where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
+        data: { warnings: nextWarnings as any, dryRunDiff: diff as any, diffVersion: { increment: 1 } },
+      });
+      if (written.count === 1) return { warnings: nextWarnings, dryRunDiff: diff };
+    }
+    throw new ConflictException(`Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`);
+  }
+
   async moveFigure(id: string, sourceLocalId: string, figureId: string, targetLocalId: string | null): Promise<DryRunDiffEntry[]> {
     await this.assertNotWritten(id, sourceLocalId);
     if (targetLocalId !== null) await this.assertNotWritten(id, targetLocalId);
@@ -1099,6 +1200,57 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         ...(uncaptioned && wasInsignificant ? { insignificantFigureIds: withFigure(target.insignificantFigureIds) } : {}),
         // Arriving here is an explicit attach: a stale marker on the target must not hide it.
         ...(target.detachedFigureIds ? { detachedFigureIds: without(target.detachedFigureIds) } : {}),
+      };
+      return diff;
+    });
+  }
+
+  // A table the reading attached to one item, moved by the reviewer to another (and back, the same way): its id, and its exact HTML in the
+  // written description, go with it, so what Azure DevOps receives follows the decision. Only items this job creates take a table.
+  async moveTable(id: string, sourceLocalId: string, tableId: string, targetLocalId: string): Promise<DryRunDiffEntry[]> {
+    if (targetLocalId === sourceLocalId) throw new BadRequestException('the table is already on this entry');
+    await this.assertNotWritten(id, sourceLocalId);
+    await this.assertNotWritten(id, targetLocalId);
+    return this.mutateDiffVersioned(id, (diff) => {
+      const sourceIndex = diff.findIndex((entry) => entry.localId === sourceLocalId);
+      if (sourceIndex === -1) throw new NotFoundException(`Diff entry ${sourceLocalId} not found`);
+      const source = diff[sourceIndex];
+      const html = source.tableHtml?.[tableId];
+      if (!(source.tableIds ?? []).includes(tableId) || !html) {
+        throw new BadRequestException('this table is not written in this entry, so it cannot be moved');
+      }
+      if (!source.description.includes(html)) {
+        throw new ConflictException('this entry\'s description was edited and no longer holds the table as written: move it by editing the text');
+      }
+      const targetIndex = diff.findIndex((entry) => entry.localId === targetLocalId);
+      if (targetIndex === -1) throw new NotFoundException(`Diff entry ${targetLocalId} not found`);
+      const target = diff[targetIndex];
+      if (buildExclusionChecker(diff)(target)) throw new BadRequestException(`Diff entry ${targetLocalId} is excluded, so it cannot take a table`);
+      // An item that already exists is not written, so a table moved there would never reach Azure DevOps: only the item a table was
+      // moved away from takes it back (Undo).
+      const movingBack = source.tableMovedFrom?.[tableId] === targetLocalId;
+      if ((target.action === 'reuse' || target.action === 'dedup_skip') && !movingBack) {
+        throw new BadRequestException('Tables are not written into items that already exist');
+      }
+      if ((target.tableIds ?? []).includes(tableId)) throw new BadRequestException('the target entry already has this table');
+      const { [tableId]: _moved, ...rest } = source.tableHtml ?? {};
+      const { [tableId]: _origin, ...sourceOrigins } = source.tableMovedFrom ?? {};
+      const withoutTable = source.description.includes(`\n\n${html}`) ? source.description.replace(`\n\n${html}`, '') : source.description.replace(html, '');
+      diff[sourceIndex] = {
+        ...source,
+        tableIds: (source.tableIds ?? []).filter((candidate) => candidate !== tableId),
+        tableHtml: rest,
+        tableMovedFrom: sourceOrigins,
+        description: withoutTable.trim(),
+      };
+      const { [tableId]: _stale, ...targetOrigins } = target.tableMovedFrom ?? {};
+      diff[targetIndex] = {
+        ...target,
+        tableIds: [...(target.tableIds ?? []), tableId],
+        tableHtml: { ...(target.tableHtml ?? {}), [tableId]: html },
+        // Where the table came from, so Undo can take it back there; a table moved back home has no origin left.
+        tableMovedFrom: movingBack ? targetOrigins : { ...targetOrigins, [tableId]: sourceLocalId },
+        description: [target.description, html].filter(Boolean).join('\n\n'),
       };
       return diff;
     });

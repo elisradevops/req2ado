@@ -930,9 +930,21 @@ export class IngestionHttpClient {
    */
   // Candidate C reading sessions (ingestion's /structure/reading*). A refusal keeps ingestion's code: "disabled", "expired",
   // "mismatch" (with the field), "claimed" (with the job id) or "read_failed".
-  async readStructure(doc: CanonicalDoc, fileSha256: string, model: string, userId: string): Promise<{ sessionId: string; expiresAt: number; model: string; contract: Record<string, unknown> }> {
+  async readStructure(
+    doc: CanonicalDoc,
+    fileSha256: string,
+    model: string,
+    userId: string,
+  ): Promise<{ sessionId: string; expiresAt: number; model: string; contract: Record<string, unknown>; assets?: Record<string, number> }> {
     const body = await this.structureCall('/structure/reading', { doc, file_sha256: fileSha256, model, user_id: userId });
-    return { sessionId: body.session_id as string, expiresAt: body.expires_at as number, model: body.model as string, contract: body.contract as Record<string, unknown> };
+    return {
+      sessionId: body.session_id as string,
+      expiresAt: body.expires_at as number,
+      model: body.model as string,
+      contract: body.contract as Record<string, unknown>,
+      // What the preview says about the reading's figures and tables (counts only): absent from an older ingestion.
+      ...(body.assets && typeof body.assets === 'object' ? { assets: body.assets as Record<string, number> } : {}),
+    };
   }
 
   async claimReading(sessionId: string, userId: string, fileSha256: string, model: string, jobId: string): Promise<Record<string, unknown>> {

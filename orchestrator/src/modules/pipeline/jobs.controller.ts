@@ -37,7 +37,7 @@ import { engineFor, type EngineDecision, type StructureStatus } from './structur
 
 // What an administrator does when Candidate C cannot keep its reading (ingestion's own message says the same).
 const READING_STORAGE_NOT_AUTHORIZED =
-  'Candidate C needs reading storage, which is not authorised on this deployment. An administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback).';
+  'The Semantic Structure Engine (SSE) needs reading storage, which is not authorised on this deployment. An administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback).';
 import { WorkItemTypeCatalogService, type WorkItemTypeCatalogEntry } from './work-item-type-catalog.service';
 import { jobFigureFileUploadSchema } from './job-figure-file.dto';
 import { etaEstimateQuerySchema } from './eta-estimate.dto';
@@ -377,13 +377,13 @@ export class JobsController {
     if (engine.engine === 'candidate_c' && !readingSessionId) {
       throw new ConflictException({
         code: 'structure_reading_required',
-        message: 'This job is built by Candidate C from a structure reading. Read the file in New job, then submit it.',
+        message: 'This job is built by the Semantic Structure Engine (SSE) from a structure reading. Read the file in New job, then submit it.',
       });
     }
     if (engine.engine === 'legacy' && readingSessionId) {
       throw new ConflictException(
         engine.reason === 'outside_scope'
-          ? { code: 'outside_activation_scope', message: 'This area path is outside the Candidate C activation scope: the job is built by the legacy engine, without the reading.' }
+          ? { code: 'outside_activation_scope', message: 'This area path is outside the Semantic Structure Engine (SSE) activation scope: the job is built by the legacy engine, without the reading.' }
           : { code: 'structure_engine_disabled', message: 'The legacy engine is selected (emergency rollback): the reading cannot be used.' },
       );
     }
@@ -487,7 +487,7 @@ export class JobsController {
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,
     @Body('model') model: string | undefined,
-  ): Promise<{ readingSessionId: string; expiresAt: number; model: string; contract: Record<string, unknown> }> {
+  ): Promise<{ readingSessionId: string; expiresAt: number; model: string; contract: Record<string, unknown>; assets?: Record<string, number> }> {
     const upload = this.checkedUpload(file);
     const effectiveModel = model || (await this.connectionModelOf(user.userId));
     if (!effectiveModel) throw new BadRequestException('Choose a model to read the structure with.');
@@ -496,7 +496,13 @@ export class JobsController {
     const fileSha256 = createHash('sha256').update(upload.buffer).digest('hex');
     try {
       const reading = await this.ingestionClient.readStructure(doc, fileSha256, effectiveModel, user.userId);
-      return { readingSessionId: reading.sessionId, expiresAt: reading.expiresAt, model: reading.model, contract: reading.contract };
+      return {
+        readingSessionId: reading.sessionId,
+        expiresAt: reading.expiresAt,
+        model: reading.model,
+        contract: reading.contract,
+        ...(reading.assets ? { assets: reading.assets } : {}),
+      };
     } catch (err) {
       if (err instanceof StructureReadingError && err.code === 'disabled') {
         throw new ConflictException({ code: 'structure_engine_disabled', message: 'The structure engine is not enabled.' });
@@ -1294,6 +1300,44 @@ export class JobsController {
     return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
   }
 
+  // A table the reading attached to one item, moved to another (Undo is the same move back). Owner-checked here; the rules are the service's.
+  @Patch(':id/diff/:localId/tables/:tableId')
+  async moveTable(
+    @Param('id') id: string,
+    @Param('localId') localId: string,
+    @Param('tableId') tableId: string,
+    @CurrentUser() user: SessionUser,
+    @Body('targetLocalId') targetLocalId: unknown,
+  ): Promise<{ dryRunDiff: unknown }> {
+    if (typeof targetLocalId !== 'string' || targetLocalId.length === 0) {
+      throw new BadRequestException('targetLocalId must be the entry id to move the table to');
+    }
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const dryRunDiff = await this.jobsService.moveTable(id, localId, tableId, targetLocalId);
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
+  }
+
+  // The reviewer's decision about a figure or table no item carries (an 'assets_unattached' record): attach it to an item, mark it not
+  // needed, or undo. Owner-checked here; every rule about the target (exists, not left out, not already in Azure DevOps) is the service's.
+  @Patch(':id/assets/:assetId')
+  async resolveAsset(
+    @Param('id') id: string,
+    @Param('assetId') assetId: string,
+    @CurrentUser() user: SessionUser,
+    @Body('decision') decision: unknown,
+    @Body('targetLocalId') targetLocalId: unknown,
+  ): Promise<{ warnings: unknown; dryRunDiff: unknown }> {
+    if (decision !== 'attach' && decision !== 'not_needed' && decision !== 'undo') {
+      throw new BadRequestException("decision must be 'attach', 'not_needed' or 'undo'");
+    }
+    if (decision === 'attach' && (typeof targetLocalId !== 'string' || targetLocalId.length === 0)) {
+      throw new BadRequestException('targetLocalId must be an entry id to attach the asset to');
+    }
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const result = await this.jobsService.resolveAsset(id, assetId, decision, decision === 'attach' ? (targetLocalId as string) : null);
+    return { warnings: result.warnings, dryRunDiff: decorateStoredDiff(result.dryRunDiff, writtenLocalIds) };
+  }
+
   @Post(':id/diff')
   async addDiffEntry(
     @Param('id') id: string,
@@ -1403,14 +1447,14 @@ export class JobsController {
     if (engine.engine === 'candidate_c') {
       throw new ConflictException({
         code: 'structure_reading_required',
-        message: 'Candidate C reads the structure again for a new run: start New job with this file.',
+        message: 'SSE reads the structure again for a new run: start New job with this file.',
       });
     }
     const builtByCandidateC = ((job.dryRunDiff as { statement?: unknown }[] | null) ?? []).some((entry) => typeof entry.statement === 'string');
     if (builtByCandidateC) {
       throw new ConflictException({
         code: 'canonical_job_not_rebuildable',
-        message: 'This job was built by Candidate C; the legacy engine never rebuilds it. Start New job with this file once Candidate C is back.',
+        message: 'This job was built by the Semantic Structure Engine (SSE); the legacy engine never rebuilds it. Start New job with this file once SSE is back.',
       });
     }
     return this.jobsService.resubmit(id);
