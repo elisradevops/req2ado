@@ -126,6 +126,7 @@ export function NodeDetailPanel({
   onRemoveDiscussion,
   onAttachFigure,
   onMoveFigure,
+  onMoveTable,
   figureMoveTargets,
   onRetryTraceLink,
   descendantCounts,
@@ -247,7 +248,9 @@ export function NodeDetailPanel({
   // Moves one figure of this item to another item (before the write), or detaches it when targetLocalId is null.
   // Rejects on failure; the card shows the reason and keeps the figure where it is.
   onMoveFigure?: (figureId: string, targetLocalId: string | null) => Promise<void>;
-  // Items a figure may be moved to (the current item is left out here). Only the picker needs them.
+  // Moves one table the reading attached to this item to another item. Rejects on failure; the reason is shown under the table.
+  onMoveTable?: (tableId: string, targetLocalId: string) => Promise<void>;
+  // Items a figure (or a table) may be moved to (the current item is left out here). Only the picker needs them.
   figureMoveTargets?: MoveToPickerCandidate[];
   // Task 4: manual retry for a trace link (identified by its own
   // JobTraceLinkFailure row id) that failed to write to Azure DevOps during
@@ -335,6 +338,7 @@ export function NodeDetailPanel({
   const refocusAfterFigureChangeRef = useRef(false);
   // Per-figureId move/detach state, same synchronous-guard-ref pattern as the upload status above.
   const [figureMoveStatus, setFigureMoveStatus] = useState<Record<string, { pending: boolean; error: string | null }>>({});
+  const [tableMoveError, setTableMoveError] = useState<Record<string, string | null>>({});
   const movingFigureIdsRef = useRef<Set<string>>(new Set());
 
   // Exit edit mode whenever the selected node changes so a stale draft from
@@ -509,6 +513,23 @@ export function NodeDetailPanel({
       setFigureAttachStatus((prev) => ({ ...prev, [figureId]: 'failed' }));
     } finally {
       attachingFigureIdsRef.current.delete(figureId);
+    }
+  }
+
+  // Per table: null while its move is saving, the server's reason when it failed, absent otherwise.
+  async function handleMoveTableClick(tableId: string, targetLocalId: string): Promise<void> {
+    if (!onMoveTable || tableMoveError[tableId] === null) return;
+    setTableMoveError((prev) => ({ ...prev, [tableId]: null }));
+    try {
+      await onMoveTable(tableId, targetLocalId);
+      setTableMoveError((prev) => {
+        const next = { ...prev };
+        delete next[tableId];
+        return next;
+      });
+    } catch (err) {
+      const reason = getServerMessage(err) ?? (err instanceof Error && err.message ? err.message : null);
+      setTableMoveError((prev) => ({ ...prev, [tableId]: reason ? `Could not move the table: ${reason}` : 'Could not move the table. Please try again.' }));
     }
   }
 
@@ -1280,9 +1301,29 @@ export function NodeDetailPanel({
           <span className="text-xs font-semibold text-ink-2">Tables</span>
           <div className="mt-1 flex flex-wrap gap-1.5">
             {entry.tableIds.map((tableId) => (
-              <Chip key={tableId} className="border border-hairline-strong bg-surface-alt text-ink-2">
-                {tableChipLabel(tableId, captionByTableId?.[tableId])}
-              </Chip>
+              <div key={tableId} className="flex flex-wrap items-center gap-1.5">
+                <Chip className="border border-hairline-strong bg-surface-alt text-ink-2">{tableChipLabel(tableId, captionByTableId?.[tableId])}</Chip>
+                {/* A table the reading wrote into this item's description can be moved to the item it belongs to (also out of an item
+                    matched to an existing one, which is not written); Undo is the move back. */}
+                {onMoveTable && (editability.editable || editability.reason === 'matched') && entry.tableHtml?.[tableId] && (
+                  <MoveToPicker
+                    triggerLabel="Move to…"
+                    triggerAriaLabel={`Move to…, ${tableChipLabel(tableId, captionByTableId?.[tableId])}`}
+                    popoverLabel="Move this table to…"
+                    candidates={(figureMoveTargets ?? []).filter((c) => c.localId !== entry.localId)}
+                    emptyText="No other item can take this table."
+                    disabled={tableMoveError[tableId] === null}
+                    onSelect={(targetLocalId) => {
+                      if (targetLocalId != null) void handleMoveTableClick(tableId, targetLocalId);
+                    }}
+                  />
+                )}
+                {tableMoveError[tableId] && (
+                  <p role="alert" className="w-full text-xs text-danger-ink">
+                    {tableMoveError[tableId]}
+                  </p>
+                )}
+              </div>
             ))}
           </div>
         </div>

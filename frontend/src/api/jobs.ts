@@ -419,6 +419,18 @@ export interface StructurePreview {
   expiresAt: number;
   model: string;
   contract: { sections: unknown[]; requirements: unknown[]; findings: unknown[] };
+  // The reading's figures and tables, from the same attachment the job makes (counts only). Absent from an older server.
+  assets?: StructureAssets;
+}
+
+export interface StructureAssets {
+  figures: number;
+  tables: number;
+  unattached: number;
+  to_decide: number;
+  references_unresolved: number;
+  tables_read_by_code: number;
+  model_calls: number;
 }
 
 export async function previewStructure(file: File, model: string | undefined, signal?: AbortSignal): Promise<StructurePreview> {
@@ -723,6 +735,12 @@ export async function moveDiffEntry(jobId: string, localId: string, input: MoveD
 // Moves one figure of an entry to another entry before the write (same list kind), or detaches it when targetLocalId is null
 // (the image stays stored but is no longer attached). Returns the updated diff; the server refuses written, excluded or
 // identical targets and a figure that is not on the source. See JobsService for the rules.
+// Moves a table the reading attached to this entry to another entry (Undo is the same move back); the server moves its HTML with it.
+export async function moveTable(jobId: string, sourceLocalId: string, tableId: string, targetLocalId: string): Promise<{ dryRunDiff: unknown }> {
+  const response = await httpClient.patch(`/jobs/${jobId}/diff/${sourceLocalId}/tables/${tableId}`, { targetLocalId });
+  return response.data;
+}
+
 export async function moveFigure(
   jobId: string,
   sourceLocalId: string,
@@ -730,6 +748,17 @@ export async function moveFigure(
   targetLocalId: string | null,
 ): Promise<{ dryRunDiff: unknown }> {
   const response = await httpClient.patch(`/jobs/${jobId}/diff/${sourceLocalId}/figures/${figureId}`, { targetLocalId });
+  return response.data;
+}
+
+// The reviewer's decision about a figure or table no item carries: attach it to an item, mark it not needed, or undo (JobsService.resolveAsset).
+export async function resolveAsset(
+  jobId: string,
+  assetId: string,
+  decision: 'attach' | 'not_needed' | 'undo',
+  targetLocalId: string | null,
+): Promise<{ warnings: unknown; dryRunDiff: unknown }> {
+  const response = await httpClient.patch(`/jobs/${jobId}/assets/${encodeURIComponent(assetId)}`, { decision, targetLocalId });
   return response.data;
 }
 

@@ -37,6 +37,8 @@ export function computeWriteGate(
   // Items left out of the write; an `acknowledge` kind (a confirmed conflict) is decided by an acknowledgement or by one of its items
   // left out, never by the reviewed mark.
   leftOutIds: ReadonlySet<string> = new Set(),
+  // Figures and tables no item carries that still need a decision (unresolvedAssetCount): counted like records, not items.
+  unresolvedAssets = 0,
 ): WriteGate {
   const blockers: WriteBlocker[] = [];
   let remaining = 0;
@@ -76,6 +78,17 @@ export function computeWriteGate(
     });
     remaining += unapprovedSkipIds.length;
   }
+  if (unresolvedAssets > 0) {
+    blockers.push({
+      kind: UNRESOLVED_ASSET,
+      title: kindMeta(UNRESOLVED_ASSET).title,
+      ackPolicy: 'per_item',
+      nodeIds: [],
+      remaining: unresolvedAssets,
+      total: unresolvedAssets,
+    });
+    remaining += unresolvedAssets;
+  }
   const items = new Set<string>();
   let itemlessRecords = 0;
   let openConflicts = 0;
@@ -110,6 +123,36 @@ export function blockedSummary(gate: Pick<WriteGate, 'openItems' | 'openConflict
 }
 
 export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
+
+// A figure or table of a canonical reading that no item carries ('assets_unattached'), may hold requirement content, and has no reviewer
+// decision yet (attach it, or mark it not needed). Counted from the record's own detail, as the server counts it (write-gate.ts
+// unresolvedAssetIds); a figure judged decorative is listed but never blocks.
+export const UNRESOLVED_ASSET = 'asset_unresolved';
+export const UNATTACHED_ASSETS_KIND = 'assets_unattached';
+
+export interface AssetResolution {
+  decision: 'attached' | 'not_needed';
+  targetLocalId?: string;
+  appended?: string;
+}
+
+export function unresolvedAssetIds(record: { detail?: Record<string, unknown> }): string[] {
+  const detail = record.detail ?? {};
+  const ids = [
+    ...(Array.isArray(detail.figure_ids) ? (detail.figure_ids as unknown[]) : []),
+    ...(Array.isArray(detail.table_ids) ? (detail.table_ids as unknown[]) : []),
+  ].filter((id): id is string => typeof id === 'string');
+  const relevance = (detail.relevance ?? {}) as Record<string, unknown>;
+  const resolutions = (detail.resolutions ?? {}) as Record<string, AssetResolution | undefined>;
+  return ids.filter((id) => relevance[id] !== 'decorative' && !resolutions[id]);
+}
+
+export function unresolvedAssetCount(warnings: ReadonlyArray<{ kind: string; detail?: Record<string, unknown> } | string>): number {
+  return warnings.reduce(
+    (sum, warning) => sum + (typeof warning !== 'string' && warning.kind === UNATTACHED_ASSETS_KIND ? unresolvedAssetIds(warning).length : 0),
+    0,
+  );
+}
 
 interface SkipEntry {
   localId: string;

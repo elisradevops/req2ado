@@ -29,6 +29,7 @@ import {
   cancelStructure,
   getStructureStatus,
   type StructureEngineStatus,
+  type StructureAssets,
   previewStudy,
   previewSummary,
   getCachedResult,
@@ -352,7 +353,30 @@ function RunFacts({
 
 type StructureState =
   | { status: 'off' | 'loading' | 'error' | 'expired' | 'not_offered' | 'not_authorized' }
-  | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number };
+  | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number; assets?: StructureAssets };
+
+// What the preview says about the reading's figures and tables, and about a table read by code: one short sentence, or nothing.
+function assetsLine(assets: StructureAssets | undefined): string {
+  if (!assets) return '';
+  const parts: string[] = [];
+  if (assets.tables_read_by_code > 0) {
+    parts.push(
+      `${assets.tables_read_by_code} ${assets.tables_read_by_code === 1 ? 'table states' : 'tables state'} its own work items and was read as the file states it${assets.model_calls === 0 ? ', without AI' : ''}.`,
+    );
+  }
+  if (assets.figures + assets.tables > 0) {
+    const kept = `${assets.figures} ${assets.figures === 1 ? 'figure' : 'figures'} and ${assets.tables} ${assets.tables === 1 ? 'table' : 'tables'} kept`;
+    parts.push(
+      assets.to_decide > 0
+        ? `${kept}; ${assets.to_decide} ${assets.to_decide === 1 ? 'is' : 'are'} in no item, and you decide where ${assets.to_decide === 1 ? 'it goes' : 'they go'} before writing.`
+        : `${kept}, each with its item.`,
+    );
+  }
+  if (assets.references_unresolved > 0) {
+    parts.push(`${assets.references_unresolved} ${assets.references_unresolved === 1 ? 'reference to a figure or table matches' : 'references to figures or tables match'} no single caption.`);
+  }
+  return parts.join(' ');
+}
 
 // The server's code for a refused structure call (`code` in the response body), or null for a network failure or another answer.
 function structureErrorCode(err: unknown): string | null {
@@ -496,6 +520,7 @@ export function NewJobWizard(): React.ReactElement {
           model: reading.model,
           requirements: reading.contract.requirements.length,
           sections: reading.contract.sections.length,
+          assets: reading.assets,
         });
       })
       .catch((err: unknown) => {
@@ -699,6 +724,10 @@ export function NewJobWizard(): React.ReactElement {
     });
     return () => controller.abort();
   }, [areaPath]);
+  // A Candidate C job takes the structure reading, not the legacy baseline tree the parse preview builds: what that tree leaves out is not what
+  // the job will leave out (a tracker row the reading keeps was named "left out"), so it is not shown as such then.
+  const effectiveEngine = areaEngine ?? (deploymentEngine === 'loading' ? null : deploymentEngine);
+  const previewLeftOut = effectiveEngine?.engine === 'candidate_c' ? undefined : preview?.leftOut;
   const rulesRequestSeq = useRef(0);
   const rulesAbort = useRef<AbortController | null>(null);
   // The file the study was asked for, so returning to step 3 does not ask again.
@@ -932,11 +961,11 @@ export function NewJobWizard(): React.ReactElement {
           err,
         );
       } else if (code === 'reading_storage_not_authorized') {
-        showErrorToast('Candidate C cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator.', err);
+        showErrorToast('The Semantic Structure Engine (SSE) cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator.', err);
       } else if (code === 'structure_reading_required') {
-        showErrorToast('This job is built by Candidate C from the structure reading. Wait for it, or read the file again, then start.', err);
+        showErrorToast('This job is built by the Semantic Structure Engine (SSE) from the structure reading. Wait for it, or read the file again, then start.', err);
       } else if (code === 'outside_activation_scope') {
-        showErrorToast('This area path is outside the Candidate C activation scope. Start again: the legacy engine builds it.', err);
+        showErrorToast('This area path is outside the Semantic Structure Engine (SSE) activation scope. Start again: the legacy engine builds it.', err);
       } else if (code === 'model_not_offered') {
         structureSessionRef.current = null;
         setStructure({ status: 'not_offered' });
@@ -1070,7 +1099,7 @@ export function NewJobWizard(): React.ReactElement {
             {/* Never renders empty -- with no file it states what will
                 eventually fill this space, never a blank card. */}
             <SectionCard title="Worth knowing before you run it">
-              <WorthKnowingCard preview={preview} parsing={parseStatus === 'parsing'} previousRuns={previousRuns} />
+              <WorthKnowingCard preview={preview && { ...preview, leftOut: previewLeftOut }} parsing={parseStatus === 'parsing'} previousRuns={previousRuns} />
             </SectionCard>
             {file && (
               <div className="mt-auto flex flex-wrap items-center gap-3">
@@ -1141,7 +1170,7 @@ export function NewJobWizard(): React.ReactElement {
   const understanding = studyPanel ?? (
     <FileReadingCard
       overview={documentOverview ?? undefined}
-      leftOut={preview?.leftOut}
+      leftOut={previewLeftOut}
       aiSummary={mode === 'survey' ? aiSummary : { status: 'idle' }}
       onRewriteSummary={() => setSummaryRun((n) => n + 1)}
       rules={{
@@ -1377,9 +1406,9 @@ export function NewJobWizard(): React.ReactElement {
           {areaEngine && (
             <p className="text-xs text-ink-2" data-testid="structure-engine">
               {areaEngine.engine === 'candidate_c'
-                ? 'Structure engine: Candidate C.'
+                ? 'Structure engine: Semantic Structure Engine (SSE).'
                 : areaEngine.reason === 'outside_scope'
-                  ? 'Structure engine: legacy. This area path is outside the Candidate C activation scope.'
+                  ? 'Structure engine: legacy. This area path is outside the Semantic Structure Engine (SSE) activation scope.'
                   : 'Structure engine: legacy (emergency rollback selected by an administrator).'}
             </p>
           )}
@@ -1387,11 +1416,11 @@ export function NewJobWizard(): React.ReactElement {
             <p className="text-xs text-ink-2" data-testid="structure-reading" role="status">
               {structure.status === 'loading' && 'Reading the structure…'}
               {structure.status === 'ready' &&
-                `Structure read with ${structure.model}: ${structure.requirements} ${structure.requirements === 1 ? 'requirement' : 'requirements'} in ${structure.sections} ${structure.sections === 1 ? 'section' : 'sections'}. The job takes exactly this reading; it is kept until ${new Date(structure.expiresAt * 1000).toLocaleTimeString()}.`}
+                `Structure read with ${structure.model}: ${structure.requirements} ${structure.requirements === 1 ? 'requirement' : 'requirements'} in ${structure.sections} ${structure.sections === 1 ? 'section' : 'sections'}. The job takes exactly this reading; it is kept until ${new Date(structure.expiresAt * 1000).toLocaleTimeString()}.${assetsLine(structure.assets) ? ` ${assetsLine(structure.assets)}` : ''}`}
               {structure.status === 'error' && 'The structure could not be read. Nothing was kept.'}
               {structure.status === 'not_offered' && 'This model is not available to you, so the structure was not read. Choose another model.'}
               {structure.status === 'not_authorized' &&
-                'Candidate C cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator; no job can be built by Candidate C until then.'}
+                'The Semantic Structure Engine (SSE) cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator; no job can be built by SSE until then.'}
               {structure.status === 'expired' && (
                 <>
                   The structure reading expired or no longer fits this file and model.{' '}

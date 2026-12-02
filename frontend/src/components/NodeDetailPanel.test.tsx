@@ -1588,3 +1588,49 @@ describe('NodeDetailPanel: a node the Azure DevOps projection generated', () => 
     expect(screen.getByTestId('mapping-artifact')).toHaveTextContent('in the document it sits directly under its section');
   });
 });
+
+describe('NodeDetailPanel table move', () => {
+  const html = '<table><tbody><tr><td>Mode</td><td>Limit</td></tr></tbody></table>';
+  const tableEntry = (patch: Partial<DryRunDiffEntry> = {}): DryRunDiffEntry => ({
+    localId: 'e1', parentLocalId: null, type: 'Epic', title: 'Power', description: `Power\n\n${html}`,
+    action: 'create', customerId: null, tags: [], tableIds: ['t0'], tableHtml: { t0: html },
+    ...patch,
+  });
+  const targets = [
+    { localId: 'e1', type: 'Epic', title: 'Power', customerId: null },
+    { localId: 'e2', type: 'Requirement', title: 'Other item', customerId: null },
+  ];
+
+  it('moves a table the reading wrote into this item to the item chosen', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const onMoveTable = vi.fn().mockResolvedValue(undefined);
+    renderPanel(<NodeDetailPanel entry={tableEntry()} jobId="job-1" jobStatus="diff_ready" onMoveTable={onMoveTable} figureMoveTargets={targets} />);
+    await userEvent.click(screen.getByRole('button', { name: /^Move to…, / }));
+    await userEvent.click(await screen.findByRole('button', { name: /Other item/ }));
+    expect(onMoveTable).toHaveBeenCalledWith('t0', 'e2');
+  });
+
+  it('offers no move for a table it does not write, a written item or a finished job, and says why a move failed', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const { unmount } = renderPanel(<NodeDetailPanel entry={tableEntry({ tableHtml: {} })} jobId="job-1" jobStatus="diff_ready" onMoveTable={vi.fn()} figureMoveTargets={targets} />);
+    expect(screen.queryByRole('button', { name: /^Move to…, / })).not.toBeInTheDocument();
+    unmount();
+    const second = renderPanel(<NodeDetailPanel entry={tableEntry()} jobId="job-1" jobStatus="diff_ready" written onMoveTable={vi.fn()} figureMoveTargets={targets} />);
+    expect(screen.queryByRole('button', { name: /^Move to…, / })).not.toBeInTheDocument();
+    second.unmount();
+    const onMoveTable = vi.fn().mockRejectedValue(new Error('the target entry already has this table'));
+    renderPanel(<NodeDetailPanel entry={tableEntry()} jobId="job-1" jobStatus="diff_ready" onMoveTable={onMoveTable} figureMoveTargets={targets} />);
+    await userEvent.click(screen.getByRole('button', { name: /^Move to…, / }));
+    await userEvent.click(await screen.findByRole('button', { name: /Other item/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not move the table: the target entry already has this table');
+  });
+
+  it('moves a table out of an item matched to an existing one (which is not written), so its content still reaches Azure DevOps', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const onMoveTable = vi.fn().mockResolvedValue(undefined);
+    renderPanel(<NodeDetailPanel entry={tableEntry({ action: 'dedup_skip', existingAdoId: 1 })} jobId="job-1" jobStatus="diff_ready" onMoveTable={onMoveTable} figureMoveTargets={targets} />);
+    await userEvent.click(screen.getByRole('button', { name: /^Move to…, / }));
+    await userEvent.click(await screen.findByRole('button', { name: /Other item/ }));
+    expect(onMoveTable).toHaveBeenCalledWith('t0', 'e2');
+  });
+});

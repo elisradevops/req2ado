@@ -128,6 +128,7 @@ export function NodeDetailDialog({
   onRemoveDiscussion,
   onAttachFigure,
   onMoveFigure,
+  onMoveTable,
   figureMoveTargets,
   onRetryTraceLink,
   onAddChild,
@@ -212,6 +213,8 @@ export function NodeDetailDialog({
   onAttachFigure?: (localId: string, figureId: string) => Promise<void>;
   // Pass-through to NodeDetailPanel: move one of this entry's figures to another item, or detach it (null).
   onMoveFigure?: (figureId: string, targetLocalId: string | null) => Promise<void>;
+  // Pass-through to NodeDetailPanel: move one of this entry's tables to another item.
+  onMoveTable?: (tableId: string, targetLocalId: string) => Promise<void>;
   figureMoveTargets?: MoveToPickerCandidate[];
   // Task 4: manual retry for a trace link that failed to write to Azure
   // DevOps -- see NodeDetailPanel's own doc comment.
@@ -644,6 +647,7 @@ export function NodeDetailDialog({
       onAddDiscussion={onAddDiscussion}
       onAttachFigure={onAttachFigure}
       onMoveFigure={onMoveFigure}
+      onMoveTable={onMoveTable}
       figureMoveTargets={figureMoveTargets}
       onRetryTraceLink={onRetryTraceLink}
       descendantCounts={descendantCountsByLocalId?.[entry.localId]}
