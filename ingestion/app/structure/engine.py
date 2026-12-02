@@ -645,6 +645,41 @@ def _open_chains(
     return sections, requirements
 
 
+_SECTION_NUMBER = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,3})*)\.?\s+\S")
+
+
+def _section_number(section: dict, by_id: dict[int, Unit]) -> tuple[int, ...] | None:
+    """A section title's own number ("2", "2.1.3"), or None (no number, a letter, a year: "2024 edition" has four digits)."""
+    unit = by_id.get(section.get("title_unit"))
+    text = str(section.get("title") or (unit.text if unit is not None else ""))
+    match = _SECTION_NUMBER.match(text)
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def _numbered_section_parents(sections: list[dict], by_id: dict[int, Unit], stated: set[str]) -> None:
+    """Section numbering is evidence a reading cannot contradict: a section numbered "2" is never inside "1", and "3.1" is inside "3",
+    not "2.4". When a section and the parent a reading gave it are both numbered and the child's number does not extend the parent's, the
+    section moves up to the nearest ancestor whose number it extends (the top level when none does), in place. Only numbered titles are
+    compared; an unnumbered ancestor ends the walk (the reading's own judgement stands there), and sections a table states are never moved.
+    Requirements keep their sections; only the section tree changes."""
+    number = {str(s["key"]): _section_number(s, by_id) for s in sections}
+    parent_of = {str(s["key"]): s.get("parent") for s in sections}
+
+    def extends(child: tuple[int, ...], parent: tuple[int, ...]) -> bool:
+        return len(child) > len(parent) and child[: len(parent)] == parent
+
+    for s in sections:
+        key, parent = str(s["key"]), s.get("parent")
+        child = number.get(key)
+        if key in stated or child is None or parent is None or number.get(str(parent)) is None or extends(child, number[str(parent)]):
+            continue
+        up = parent_of.get(str(parent))
+        while up is not None and number.get(str(up)) is not None and not extends(child, number[str(up)]):
+            up = parent_of.get(str(up))
+        s["parent"] = up
+        parent_of[key] = up
+
+
 def read_structure(
     units: list[Unit],
     ask: Ask,
@@ -730,6 +765,7 @@ def read_structure(
         # Document order, whoever read each part (both lists were already in order on their own).
         merged["sections"].sort(key=lambda sec: sec["title_unit"])
         merged["requirements"].sort(key=lambda req: req["unit"])
+    _numbered_section_parents(merged["sections"], by_id, set(preset.explicit) if preset is not None else set())
     try:
         structure = assemble(units, merged)
     except AssertionError as exc:

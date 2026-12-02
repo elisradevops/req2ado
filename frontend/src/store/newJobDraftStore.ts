@@ -21,6 +21,10 @@ export interface NewJobDraft {
   iterationPath: string;
   // How wide the duplicate check looks.
   dedupScope: 'area_path' | 'project';
+  // A finished structure reading (Semantic Structure Engine) left behind when the user went to another page: its session id and counts
+  // only, never the document's content. The wizard takes it back for the same file and the same model choice while it has not expired, so
+  // coming back does not read the file again; the server checks user, file, model and expiry again when a job claims it.
+  reading?: { file: File; model: string; sessionId: string; expiresAt: number; readModel: string; requirements: number; sections: number; assets?: unknown };
 }
 
 export const EMPTY_DRAFT: NewJobDraft = {

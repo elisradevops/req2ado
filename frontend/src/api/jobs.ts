@@ -430,6 +430,8 @@ export interface StructureAssets {
   to_decide: number;
   references_unresolved: number;
   tables_read_by_code: number;
+  // Sections kept as the document's context that hold no requirement and are not written as items. Absent from an older server.
+  sections_not_items?: number;
   model_calls: number;
 }
 

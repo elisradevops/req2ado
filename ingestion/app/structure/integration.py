@@ -394,7 +394,9 @@ def asset_summary(doc: CanonicalDoc, contract: dict) -> dict:
     single caption, and how many tables were read by code as the document's own structure."""
     nodes, _ = nodes_from_contract(contract, document_path=doc.document.path, doc_title=_doc_title(doc), mode=WorkItemMode.BASELINE)
     result = attach_assets(nodes, contract, doc)
-    unattached = next((w.detail for w in result.warnings if w.kind == WarningKind.ASSETS_UNATTACHED), {})
+    # The same projection the job makes: a section that is not written as an item hands its figures and tables to the reviewer.
+    projected = leave_out_ineligible(WorkItemTree(nodes=nodes, warnings=list(result.warnings)), doc)
+    unattached = next((w.detail for w in projected.warnings if w.kind == WarningKind.ASSETS_UNATTACHED), {})
     references = next((w.detail.get("references", []) for w in result.warnings if w.kind == WarningKind.ASSET_REFERENCE_UNRESOLVED), [])
     explicit = set(contract.get("explicit_tables") or [])
     left = [*unattached.get("figure_ids", []), *unattached.get("table_ids", [])]
@@ -405,6 +407,9 @@ def asset_summary(doc: CanonicalDoc, contract: dict) -> dict:
         "to_decide": sum(1 for asset in left if unattached.get("relevance", {}).get(asset) != "decorative"),
         "references_unresolved": len(references),
         "tables_read_by_code": len(explicit),
+        # Sections kept as the document's context but not written as items (no requirement in them): said in the preview, so its count of
+        # sections and the job's items are not read as a contradiction.
+        "sections_not_items": sum(len(w.detail.get("parts", [])) for w in projected.warnings if w.kind == WarningKind.FRONT_MATTER_LEFT_OUT),
     }
 
 
@@ -456,10 +461,157 @@ _STRUCTURE_PASS_KINDS = frozenset(
 )
 
 
-def project_for_ado(tree: WorkItemTree, doc_title: str) -> WorkItemTree:
+_TAGS = re.compile(r"<[^>]+>")
+_NOTHING = frozenset({"none", "n/a", "na", "not applicable", "-", "—"})
+# Words that state an obligation, in English and Hebrew ("shall", "must", "required", "mandatory"; חייב/ת, נדרש/ת, יש ל..., מחויב/ת). A
+# section whose own text holds one may hold a requirement the reading did not separate: it stays an item, for the reviewer to see.
+_OBLIGATION_WORDS = re.compile(
+    r"\b(shall|must|required|mandatory)\b|(?:^|[\s(\"'])(?:ו?חייב(?:ת|ים|ות)?|ו?נדרש(?:ת|ים|ות)?|ו?מחויב(?:ת|ים|ות)?|יש\s+ל\S+)",
+    re.IGNORECASE,
+)
+
+
+def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkItemTree:
+    """Which canonical sections become Azure DevOps items (the projection; the canonical reading itself is not changed). A section is an
+    item when a requirement is anywhere below it, when the file states it (a tracker export's row), or when its own text states an
+    obligation ("shall", "must": it may hold a requirement the reading did not separate, so it is kept for review). Every other section
+    (front matter, reference and abbreviation lists, a traceability matrix, "None" / "Not applicable") is not made into an item: it is
+    named in one left-out notice (its text stays the document's context, accounted for), and a figure or table only it carried is listed
+    for the reviewer to attach or mark not needed before writing (assets_unattached), never dropped. Titles are never used to decide."""
+    by_id = {n.local_id: n for n in tree.nodes}
+    keep: set[str] = set()
+
+    def keep_with_ancestors(node: WorkItemNode) -> None:
+        current: WorkItemNode | None = node
+        seen: set[str] = set()
+        while current is not None and current.local_id not in seen:
+            seen.add(current.local_id)
+            keep.add(current.local_id)
+            current = by_id.get(current.parent_local_id) if current.parent_local_id else None
+
+    for node in tree.nodes:
+        if node.type == WorkItemType.REQUIREMENT or node.mapping_artifact or is_rule_built(node.local_id):
+            keep_with_ancestors(node)
+        elif _OBLIGATION_WORDS.search(_TAGS.sub(" ", node.description or "")):
+            keep_with_ancestors(node)
+    left = [n for n in tree.nodes if n.local_id not in keep]
+    if not left:
+        return tree
+    tree.nodes[:] = [n for n in tree.nodes if n.local_id in keep]
+
+    # Their text: one left-out notice, as the legacy path reports a section with nothing to plan (proof checks read its block ids).
+    context_blocks: dict[str, list[str]] = {}
+    contract = ((doc.structure_reading or {}).get("contract") or {}) if doc is not None else {}
+    for entry in contract.get("context", []):
+        source = str(entry.get("source", ""))
+        if entry.get("section") is not None and source.startswith("block:"):
+            context_blocks.setdefault(_local_id(entry["section"]), []).append(source[len("block:") :])
+    block_ids = sorted(
+        {b for n in left for b in [n.source_ref.block_id, *context_blocks.get(n.local_id, [])] if b}
+    )
+    names = "; ".join(f'"{n.title}"' for n in left[:8]) + (f", and {len(left) - 8} more" if len(left) > 8 else "")
+    tree.warnings.append(
+        IntegrityWarning.make(
+            WarningKind.FRONT_MATTER_LEFT_OUT,
+            f"Left out, not made into items (no requirement in them; their text stays with the document): {names}.",
+            detail={
+                "blockIds": block_ids,
+                "tableIds": [],
+                "titleBlockId": None,
+                "parts": [{"text": n.title, "page": n.source_ref.page} for n in left],
+                "pages": sorted({n.source_ref.page for n in left if n.source_ref.page is not None}),
+                "source": "projection",
+            },
+        )
+    )
+
+    # Their own text: kept as the document's context, but a reviewer decides before writing (obligation words cannot catch every
+    # requirement: a value or limit stated without "shall"). One Write-blocking record names every left-out section that still holds text
+    # of its own; a section whose whole text is "None" / "N/A" / "Not applicable" holds nothing to decide.
+    def own_text(node: WorkItemNode) -> str:
+        text = node.description or ""
+        for html in node.table_html.values():  # a table is decided as an asset (below), not here
+            text = text.replace(html, " ")
+        return " ".join(_TAGS.sub(" ", text).split())
+
+    with_text = [
+        n for n in left if (own := own_text(n)) and own != n.title and own.lower().rstrip(".") not in _NOTHING
+    ]
+    if with_text:
+        own_blocks = sorted({b for n in with_text for b in context_blocks.get(n.local_id, [])})
+        named = "; ".join(f'"{n.title}"' for n in with_text[:8]) + (f", and {len(with_text) - 8} more" if len(with_text) > 8 else "")
+        tree.warnings.append(
+            IntegrityWarning.make(
+                WarningKind.TEXT_UNACCOUNTED,
+                f"{len(with_text)} section(s) not written as items still hold text of their own: {named}. It is kept with the document "
+                "but not written to Azure DevOps. Check it holds no requirement (a value or limit can be one without \"shall\"), then "
+                "mark this handled.",
+                node_ids=[],
+                detail={
+                    "count": len(with_text),
+                    "sections": [n.title for n in with_text],
+                    "pages": sorted({n.source_ref.page for n in with_text if n.source_ref.page is not None}),
+                    "blockIds": own_blocks,
+                    "source": "projection",
+                },
+            )
+        )
+
+    # Their figures and tables: for the reviewer to decide, unless an item that stays carries them too.
+    carried = {a for n in tree.nodes for a in [*n.figure_ids, *n.uncaptioned_figure_ids, *n.table_ids]}
+    figures = {f.id: f for f in doc.figures} if doc is not None else {}
+    tables = {t.id: t for t in doc.tables} if doc is not None else {}
+    new_figures: list[str] = []
+    new_tables: list[str] = []
+    captioned: dict[str, bool] = {}
+    table_html: dict[str, str] = {}
+    for node in left:
+        for figure_id in [*node.figure_ids, *node.uncaptioned_figure_ids]:
+            if figure_id not in carried and figure_id not in new_figures:
+                new_figures.append(figure_id)
+                captioned[figure_id] = figure_id in node.figure_ids
+        for table_id in node.table_ids:
+            if table_id not in carried and table_id not in new_tables:
+                new_tables.append(table_id)
+                html = node.table_html.get(table_id) or (_render_table(tables[table_id], None) if table_id in tables else None)
+                if html:
+                    table_html[table_id] = html
+    if not (new_figures or new_tables):
+        return tree
+    record = next((w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED), None)
+    detail = dict(record.detail) if record is not None else {}
+    detail["figure_ids"] = [*detail.get("figure_ids", []), *new_figures]
+    detail["table_ids"] = [*detail.get("table_ids", []), *new_tables]
+    detail["where"] = {**detail.get("where", {}), **{a: "container_left_out" for a in [*new_figures, *new_tables]}}
+    detail["relevance"] = {
+        **detail.get("relevance", {}),
+        **{
+            a: "decorative" if a in figures and figures[a].caption_status == "insignificant" and not figures[a].label else "uncertain"
+            for a in [*new_figures, *new_tables]
+        },
+    }
+    detail["figure_captioned"] = {**detail.get("figure_captioned", {}), **captioned}
+    detail["table_html"] = {**detail.get("table_html", {}), **table_html}
+    detail["table_captions"] = {**detail.get("table_captions", {}), **{t: tables[t].caption for t in new_tables if t in tables and tables[t].caption}}
+    figures_n, tables_n = len(detail["figure_ids"]), len(detail["table_ids"])
+    parts = ([f"{figures_n} figure{'s' if figures_n != 1 else ''}"] if figures_n else []) + (
+        [f"{tables_n} table{'s' if tables_n != 1 else ''}"] if tables_n else []
+    )
+    replacement = IntegrityWarning.make(
+        WarningKind.ASSETS_UNATTACHED,
+        f"{' and '.join(parts)} of the document are not in any item written to Azure DevOps, so they are not attached to an item. They "
+        "were kept: attach each one to the item it belongs to, or mark it not needed, before writing.",
+        detail=detail,
+    )
+    tree.warnings = [w for w in tree.warnings if w is not record] + [replacement]
+    return tree
+
+
+def project_for_ado(tree: WorkItemTree, doc_title: str, doc: CanonicalDoc | None = None) -> WorkItemTree:
     """The configured hierarchy's needs (only Epics at the root; Epic -> Feature -> Requirement), applied by the existing rule, as on every
     other path. A node it adds is marked a mapping artifact; a node it moves keeps its canonical parent. Its identity is derived from its
     position (stable across uploads of the same document) by that same rule."""
+    leave_out_ineligible(tree, doc)
     before = {n.local_id: n.parent_local_id for n in tree.nodes}
     # A type and parent the file states (explicit structure) are final, as on the legacy path (leveling.tree_rules.apply_tree_rules): the
     # ladder is completed around them, never by moving them; a stated structure the ladder does not allow stays as stated and is reported
@@ -527,5 +679,5 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
                 if html not in (node.description or ""):
                     node.description = "\n\n".join([node.description or "", html]).strip()
     tree.warnings = [w for w in tree.warnings if w.kind not in _STRUCTURE_PASS_KINDS]
-    project_for_ado(tree, _doc_title(doc))
+    project_for_ado(tree, _doc_title(doc), doc)
     return tree

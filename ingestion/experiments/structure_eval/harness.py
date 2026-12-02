@@ -190,6 +190,52 @@ def _req_match(truth: str, pred: str) -> str | None:
     return None
 
 
+def _section_hierarchy(truth: list[Node], pred: list[Node]) -> dict:
+    """The section tree itself, scored against the truth (requirement parents alone can be right while the tree is wrong: "2 Power"
+    under "1 General"). Sections are matched by title. section_parent_accuracy: matched sections whose parent section is the truth's;
+    section_depth_accuracy: whose depth is; root_accuracy: agreement on which sections are at the top (Jaccard); section_order_accuracy:
+    matched sections in the truth's order; empty_sections: predicted sections with no requirement below (they are not Azure DevOps items)."""
+
+    def info(nodes: list[Node]) -> dict[str, tuple[str | None, int]]:
+        out: dict[str, tuple[str | None, int]] = {}
+        for i, n in enumerate(nodes):
+            if n.kind != "section":
+                continue
+            parent, depth, seen = n.parent, 0, {i}
+            while parent is not None and nodes[parent].kind != "section" and parent not in seen:
+                seen.add(parent)
+                parent = nodes[parent].parent
+            title = _title(nodes[parent].text) if parent is not None and nodes[parent].kind == "section" else None
+            up = parent
+            while up is not None and up not in seen:
+                seen.add(up)
+                depth += 1
+                up = nodes[up].parent
+            out.setdefault(_title(n.text), (title, depth))
+        return out
+
+    t, p = info(truth), info(pred)
+    matched = [k for k in t if k in p]
+    roots_t, roots_p = {k for k in matched if t[k][0] is None}, {k for k in matched if p[k][0] is None}
+    order_t = [k for k in t if k in p]
+    order_p = [k for k in p if k in t]
+    has_req: set[int] = set()
+    for i, n in enumerate(pred):
+        if n.kind == "requirement":
+            up, seen = n.parent, set()
+            while up is not None and up not in seen:
+                seen.add(up)
+                has_req.add(up)
+                up = pred[up].parent
+    return {
+        "section_parent_accuracy": round(sum(t[k][0] == p[k][0] for k in matched) / len(matched), 3) if matched else None,
+        "section_depth_accuracy": round(sum(t[k][1] == p[k][1] for k in matched) / len(matched), 3) if matched else None,
+        "root_accuracy": round(len(roots_t & roots_p) / len(roots_t | roots_p), 3) if roots_t | roots_p else None,
+        "section_order_accuracy": round(sum(a == b for a, b in zip(order_t, order_p)) / len(order_t), 3) if order_t else None,
+        "empty_sections": sum(1 for i, n in enumerate(pred) if n.kind == "section" and i not in has_req),
+    }
+
+
 def score(truth: list[Node], pred: Result, source_text: str) -> dict:
     t_reqs = [i for i, n in enumerate(truth) if n.kind == "requirement"]
     p_reqs = [i for i, n in enumerate(pred.nodes) if n.kind == "requirement"]
@@ -253,11 +299,24 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         for p in p_reqs
         if p not in set(pairs.values())
     ]
+    # Statements read with extra text (a match that is not exact always holds the whole truth): which, and where the extra text is.
+    def extra_where(ti: int, pi: int) -> str:
+        t, pr = _norm(_strip_code(truth[ti].text, truth[ti].code)), _norm(_strip_code(pred.nodes[pi].text, pred.nodes[pi].code))
+        at = pr.find(t)
+        return "after" if at == 0 else "before" if at + len(t) == len(pr) else "before_and_after"
+
+    inexact = [
+        {"id": truth[t].code or f"uncoded#{t_reqs.index(t)}", "extra": extra_where(t, p)}
+        for t, p in pairs.items()
+        if _req_match(_strip_code(truth[t].text, truth[t].code), _strip_code(pred.nodes[p].text, pred.nodes[p].code)) != "exact"
+    ]
     order = [pairs[t] for t in t_reqs if t in pairs]
     in_order = sum(1 for a, b in zip(order, order[1:]) if a < b)
     t_secs = {_title(n.text) for n in truth if n.kind == "section"}
     p_secs = {_title(n.text) for n in pred.nodes if n.kind == "section"}
+    hierarchy = _section_hierarchy(truth, pred.nodes)
     return {
+        **hierarchy,
         "truth_requirements": len(t_reqs),
         "predicted_requirements": len(p_reqs),
         "recall": round(found / len(t_reqs), 3) if t_reqs else None,
@@ -280,6 +339,7 @@ def score(truth: list[Node], pred: Result, source_text: str) -> dict:
         "seconds": round(pred.seconds, 2),
         "windows": pred.windows,
         "missed": missed,
+        "inexact_statements": inexact,
         "extra": extra,
     }
 
