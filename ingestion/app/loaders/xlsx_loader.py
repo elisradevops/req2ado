@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -12,7 +14,17 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from app.canonical.model import CanonicalDoc, Document, DocumentFormat, SourceRef, Table, TableCell
+from app.canonical.model import (
+    CanonicalDoc,
+    Document,
+    DocumentFormat,
+    Figure,
+    SourceRef,
+    Table,
+    TableCell,
+)
+
+logger = logging.getLogger(__name__)
 
 # Excel's own built-in default column width in character units, applied by
 # Excel itself to any column the user never explicitly resized. openpyxl
@@ -303,7 +315,95 @@ def _resolve_column_widths(sheet: Worksheet, min_col: int, max_col: int) -> list
     return [width / total for width in effective_widths]
 
 
-def load_xlsx(path: str) -> CanonicalDoc:
+_REGION_OFFSET = 100_000
+
+
+def _row_blank(row: list[TableCell | None]) -> bool:
+    return all(cell is None or not cell.text.strip() for cell in row)
+
+
+def _row_heads_a_table(row: list[TableCell | None]) -> bool:
+    filled = [cell for cell in row if cell is not None and cell.text.strip()]
+    return len(filled) >= 2 and all(cell.bold for cell in filled)
+
+
+def _table_regions(cells: list[list[TableCell | None]]) -> list[int]:
+    """Where each independent table of a sheet starts (row indexes; the first is 0). A new table starts only where the evidence is clear:
+    after one or more empty rows, a row that heads columns of its own (two or more filled cells, all bold) and names other columns than
+    the table above. An empty row alone, or a bold category row, never splits a table."""
+    starts = [0]
+    texts = lambda row: [(cell.text.strip() if cell is not None else "") for cell in row]  # noqa: E731
+    header = next((texts(row) for row in cells if not _row_blank(row)), [])
+    seen_content = False
+    for index, row in enumerate(cells):
+        if index > 0 and seen_content and _row_blank(cells[index - 1]) and _row_heads_a_table(row) and texts(row) != header:
+            starts.append(index)
+            header = texts(row)
+        seen_content = seen_content or not _row_blank(row)
+    return starts
+
+
+def _region_of(regions: list[tuple[str, int]], index: int) -> tuple[str, int]:
+    """The table and its row for a sheet row index (rows from the sheet's first used row)."""
+    table_id, start = next(((t, s) for t, s in reversed(regions) if s <= index), regions[0])
+    return table_id, index - start
+
+
+def _sheet_images(
+    sheet: Worksheet,
+    regions: list[tuple[str, int]],
+    first_row: int,
+    figures: list[Figure],
+    path: str,
+    describe_figure: Callable[[bytes], str | None] | None,
+    on_figure_bytes: Callable[[bytes], None] | None,
+) -> None:
+    """The images placed on a sheet (openpyxl keeps them with their anchor cell): each one a figure of the sheet's table, on the row its
+    top-left corner is anchored to, so it belongs where that row belongs (Figure.table_id/table_row), named by its sheet and cell. Images
+    were not read at all before: a picture in a workbook was lost without a word. The image bytes go through the same capture (figure
+    storage, vision) as every other loader's, in figure order."""
+    from app.loaders.docx_loader import _is_degenerate_image_bytes
+
+    for image in getattr(sheet, "_images", []):
+        try:
+            image_bytes = image._data()
+        except Exception:  # noqa: BLE001 -- an image openpyxl cannot read back is reported by its absence below, never a crash
+            logger.warning("an image on sheet %r could not be read", sheet.title, exc_info=True)
+            continue
+        if not image_bytes or _is_degenerate_image_bytes(image_bytes):
+            continue
+        marker = getattr(getattr(image, "anchor", None), "_from", None)
+        row = getattr(marker, "row", None)
+        column = getattr(marker, "col", None)
+        if on_figure_bytes is not None:
+            try:
+                on_figure_bytes(image_bytes)
+            except Exception:  # noqa: BLE001 -- byte capture must not abort the whole document
+                logger.warning("on_figure_bytes failed for an image on sheet %r", sheet.title, exc_info=True)
+        caption = None
+        if describe_figure is not None:
+            try:
+                caption = describe_figure(image_bytes)
+            except Exception:  # noqa: BLE001 -- a vision failure must not abort the whole document
+                logger.warning("describe_figure failed for an image on sheet %r", sheet.title, exc_info=True)
+        index = len(figures)
+        figures.append(
+            Figure(
+                id=f"f{index}",
+                caption=caption,
+                name=f"{sheet.title} {get_column_letter(column + 1)}{row + 1}" if row is not None and column is not None else sheet.title,
+                table_id=_region_of(regions, row + 1 - first_row)[0] if row is not None else regions[0][0],
+                table_row=_region_of(regions, row + 1 - first_row)[1] if row is not None and row + 1 >= first_row else None,
+                source_ref=SourceRef(document_path=path, start_offset=10_000 + index, end_offset=10_000 + index + 1),
+            )
+        )
+
+
+def load_xlsx(
+    path: str,
+    describe_figure: Callable[[bytes], str | None] | None = None,
+    on_figure_bytes: Callable[[bytes], None] | None = None,
+) -> CanonicalDoc:
     file_path = Path(path)
     sha256 = hashlib.sha256(file_path.read_bytes()).hexdigest()
     document = Document(path=path, format=DocumentFormat.XLSX, sha256=sha256)
@@ -331,6 +431,7 @@ def load_xlsx(path: str) -> CanonicalDoc:
     # min_row/max_row/min_col/max_col bounding is needed on top of that.
     workbook = load_workbook(filename=path, data_only=True)
     tables: list[Table] = []
+    figures: list[Figure] = []
     for sheet_index, sheet_name in enumerate(workbook.sheetnames):
         sheet = workbook[sheet_name]
         header_row_count = _resolve_frozen_header_row_count(sheet)
@@ -370,8 +471,11 @@ def load_xlsx(path: str) -> CanonicalDoc:
         max_col: int | None = None
 
         cells: list[list[TableCell | None]] = []
+        hidden_rows: list[int] = []
         for row in sheet.iter_rows():
             row_cells: list[TableCell | None] = []
+            if row and sheet.row_dimensions[row[0].row].hidden:
+                hidden_rows.append(len(cells))
             for cell in row:
                 position = (cell.row, cell.column)
                 min_row = cell.row if min_row is None else min(min_row, cell.row)
@@ -431,27 +535,40 @@ def load_xlsx(path: str) -> CanonicalDoc:
         # is always explicit-markup (cell.fill/cell.font/cell.alignment read
         # directly), never geometric/heuristic inference -- the "heuristic"
         # value is reserved for PDF.
-        tables.append(
-            Table(
-                id=f"t{sheet_index}",
-                cells=cells,
-                caption=sheet_name,
-                column_widths=column_widths,
-                border_style=border_style,
-                # start/end_offset=sheet_index -- NOT a hardcoded (0, 0).
-                # Real bug this closes: tree_builder._hash_identity hashes
-                # only document_path+start_offset+end_offset (description is
-                # deliberately excluded, see its own docstring), so every
-                # sheet in a multi-sheet workbook previously hashed
-                # IDENTICALLY -- BASELINE's idempotency lookup (keyed on
-                # this hash) then resolved sheets 2..N to sheet 1's own ADO
-                # work item, silently collapsing an entire workbook into one
-                # item. Same running-offset-per-table convention
-                # pptx_loader.py already uses for the identical reason.
-                source_ref=SourceRef(
-                    document_path=path, start_offset=sheet_index, end_offset=sheet_index + 1
-                ),
+        # One sheet can hold independent tables (a requirements table, then a parameter table with its own columns): each is a table of
+        # its own, so its values are never read or written under another table's headings. The first keeps the sheet's id and name.
+        regions = _table_regions(cells)
+        for k, (start, end) in enumerate(zip(regions, [*regions[1:], len(cells)])):
+            tables.append(
+                Table(
+                    id=f"t{sheet_index}" if k == 0 else f"t{sheet_index}_{k}",
+                    cells=cells[start:end],
+                    # A later table of the same sheet has no caption: the sheet's name is said once, by its first table.
+                    caption=sheet_name if k == 0 else None,
+                    # Hidden content is read like any other (the policy: kept and marked, never dropped silently).
+                    hidden=sheet.sheet_state != "visible",
+                    hidden_rows=[r - start for r in hidden_rows if start <= r < end],
+                    column_widths=column_widths,
+                    border_style=border_style,
+                    # start/end_offset=sheet_index -- NOT a hardcoded (0, 0).
+                    # Real bug this closes: tree_builder._hash_identity hashes
+                    # only document_path+start_offset+end_offset (description is
+                    # deliberately excluded, see its own docstring), so every
+                    # sheet in a multi-sheet workbook previously hashed
+                    # IDENTICALLY -- BASELINE's idempotency lookup (keyed on
+                    # this hash) then resolved sheets 2..N to sheet 1's own ADO
+                    # work item, silently collapsing an entire workbook into one
+                    # item. Same running-offset-per-table convention
+                    # pptx_loader.py already uses for the identical reason. A later table of a sheet gets an offset no sheet can have.
+                    source_ref=SourceRef(
+                        document_path=path,
+                        start_offset=sheet_index if k == 0 else _REGION_OFFSET + sheet_index * 1_000 + k,
+                        end_offset=(sheet_index if k == 0 else _REGION_OFFSET + sheet_index * 1_000 + k) + 1,
+                    ),
+                )
             )
-        )
+        # iter_rows() above yields from the sheet's first used row: table row 0 is sheet row sheet.min_row.
+        region_ids = [(f"t{sheet_index}" if k == 0 else f"t{sheet_index}_{k}", start) for k, start in enumerate(regions)]
+        _sheet_images(sheet, region_ids, sheet.min_row, figures, path, describe_figure, on_figure_bytes)
 
-    return CanonicalDoc(document=document, tables=tables)
+    return CanonicalDoc(document=document, tables=tables, figures=figures)

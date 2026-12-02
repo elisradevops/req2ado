@@ -1,5 +1,7 @@
 # Candidate C integration: storage, activation, validation and rollback (2026-12-01)
 
+> **Name.** The engine this document calls Candidate C is now the **Semantic Structure Engine (SSE), formerly Candidate C**. Internal identifiers keep the old name for this release: `STRUCTURE_ENGINE=candidate_c`, the persisted engine value, reading-session and contract identifiers (`structure-contract-2`), API fields and prompt versions. A separate, backward-compatible rename to `semantic_structure` follows production qualification.
+
 Merged as PR #73 (inactive then). Since PR #74, Candidate C is the **default engine** (owner decision, 2026-12-01; see "Candidate C is the
 default engine" below); it still needs reading storage authorised, and without it a job is refused, never built by the legacy engine.
 
@@ -406,3 +408,41 @@ Writes need a separate authorisation and an approved test project. Without it, s
 3. Unset `LLM_MODEL_PRESET_ALLOW` and restart the orchestrator: the preset leaves the picker.
 4. No migration, table or index to revert. Items written from a reading carry nothing that the legacy path cannot read. The duplicate
    index's added metadata (title, Customer ID, section path) is ignored by the legacy path.
+
+## Format parity: Semantic Structure Engine (SSE), formerly Candidate C (branch `fix/candidate-c-format-parity`, on top of PR #74)
+
+> **Superseded in part (2026-12-02).** The overnight stabilization and the morning release closure changed several points of this section: the prompt, table reassignment, retry feedback, sheet tables and images, and front-matter obligations. The authoritative state, final validation and production plan are in `docs/overnight-release-stabilization-2026-12-02.md`, in its sections "Release closure" and "Final validation".
+
+What a legacy job did per format that a SSE job now does too, and what it adds. Synthetic fixtures:
+`ingestion/tests/fixtures/build_format_parity_fixtures.py`; tests: `ingestion/tests/test_structure_format_parity.py`,
+`orchestrator/test/asset-resolution.spec.ts`, `orchestrator/test/candidate-c-written-descriptions.spec.ts`,
+`frontend/src/components/UnattachedAssets.test.tsx`.
+
+| Area | Change |
+|---|---|
+| Tracker exports (CSV, XLSX, XLS) | A table whose headings the existing detector recognises (`study_table`: a type column of mostly Epic/Feature/Requirement, Title 1..N or ID/Parent) is read by code (`app/structure/explicit.py`) into the same reading, with no model call; the model reads only the rest of the document. Types, titles, descriptions (Markdown), Customer IDs, tags and Requirement Type are the file's. The source ID column links parents only. |
+| Contract | `structure-contract-2`: stated fields, part-of-unit section titles, `notices`, `explicit_tables` (`app/structure/CONTRACT.md`). Version-1 sessions are refused at submit; version-1 jobs build unchanged. |
+| Model answer schema | Sections have a required `title` (null when the whole unit is the title). The prompt names the new hints. Real-model behaviour with these changes is **not yet validated**. |
+| Written descriptions | A requirement's description is its statement, then its notes, then its trace lines (each set apart by a blank line); `statement` itself is unchanged. A supplementary table is written as the table. An accepted rewrite keeps what follows the statement. |
+| Figures and tables | Containment, plus: an image in a table cell goes with its row's owner; "see Figure 7" / "as defined in Table 3" attaches the one asset with that caption label (none or several: `asset_reference_unresolved`); an image the reader could not place is never attached by position. |
+| Unattached assets | Each one that may matter blocks Write until the reviewer attaches it or marks it not needed (`PATCH /jobs/:id/assets/:assetId`, stored on the record, undoable). A figure the vision model judged decorative is listed, never blocking. |
+| Titles (Standard) | The file's title, else the statement's first sentence without the leading Customer ID; never the bare code. |
+| Word evidence | `bold`, `style:<name>`, `tracked_changes`, `hidden_text` hints; tracked insertions are now read (they were dropped), with one notice that unaccepted changes exist; images in table cells are placed. |
+| Spreadsheet evidence | Sheet names (a heading unit in a multi-sheet workbook), bold and header rows, merged cells over rows, hidden rows and sheets (read and marked). |
+| Reader notices | Footnotes/endnotes/comments not extracted, nested tables dropped and OCR-recovered tables are reported on SSE jobs as on legacy ones. |
+| Preview | The wizard says how many figures and tables were kept, how many need a decision, unresolved references, and tables read by code. |
+
+### Production validation (one deployment, together with PR #74's open checks; synthetic files only)
+1. The release checks of PR #74 (engine, storage, scope, model list).
+2. The structure probe again, because the prompt and the answer schema changed: D1–D10 and the TV twin on Opus and GPT-5
+   (`experiments/structure_eval/run.py`, the PR #74 command). It must stay at the PR #74 results.
+3. In the wizard on the test area path, with files made by `build_format_parity_fixtures.py` (`tracker_csv`, `tracker_xlsx`,
+   `general_workbook`, `assets_docx`, `cross_page_pdf`, `slides_pptx`, `tracked_changes_docx`):
+   - tracker export: the preview says the table was read without AI; ingestion logs `0 model call(s), 1 table(s) read by code`;
+   - each other file: the tree matches the expected results in `test_structure_format_parity.py` (sections, parents, codes, assets);
+   - an unattached asset: Write blocked; attach, not needed and undo; reopen the job and check the decisions are still there.
+4. Dry run only: no Azure DevOps write is part of this validation.
+
+### Rollback
+As above (`STRUCTURE_ENGINE=legacy`). Version-2 sessions in Valkey expire within the TTL. Jobs with an `assets_unattached` record keep
+their decisions; the gate applies only to such records, so legacy jobs are unaffected.

@@ -276,12 +276,32 @@ export const KIND_META: Record<string, KindMeta> = {
     group: 'review',
     short: 'These figures or tables are not inside any requirement or section of the reading, so no item carries them.',
     means: 'They were kept, not attached by position: one may belong to an item, or be document-level material such as a logo.',
-    todo: 'Check each one against the source; add it to an item by hand in Azure DevOps if it belongs to one.',
+    todo: 'Look at each one, then attach it to the item it belongs to or mark it not needed. Write waits for a decision on each one that may matter.',
     chip: 'Not attached',
     unit: ['figure or table', 'figures or tables'],
   },
   // Not a warning ingestion sends: an item proposed to be skipped as a duplicate of an existing work item, not yet approved. It is counted
   // from the diff (utils/writeGate.ts), and only approving the skip, creating the item anyway or excluding it decides it.
+  asset_reference_unresolved: {
+    title: 'References to figures or tables not found',
+    group: 'review',
+    short: 'These items refer to a figure or table by its number ("see Figure 7"), but the document has no such caption, or has several.',
+    means: 'Nothing was attached for these references: a guess could put the wrong drawing or table on a requirement.',
+    todo: 'Check each reference against the document. If a figure or table belongs to the item, attach it from "Figures and tables not in any item" or in Azure DevOps.',
+    chip: 'Reference not found',
+    unit: ['item', 'items'],
+  },
+  // Not a warning ingestion sends: a figure or table no item carries ('assets_unattached') that may hold requirement content and has no
+  // decision yet. Counted from that record (utils/writeGate.ts unresolvedAssetCount); only attaching it or marking it not needed decides it.
+  asset_unresolved: {
+    title: 'Figures and tables to place',
+    group: 'fix',
+    short: 'These figures or tables are not in any item, and one may hold requirement content.',
+    means: 'Nothing was attached by guess. Until you decide, Write would leave them out without anyone having looked at them.',
+    todo: 'Open "Figures and tables not in any item", look at each one, then attach it to its item or mark it not needed.',
+    chip: 'To place',
+    unit: ['figure or table', 'figures or tables'],
+  },
   duplicate_skip_unapproved: {
     title: 'Skips to approve: matches existing work items',
     group: 'fix',
@@ -596,6 +616,19 @@ export const KIND_META: Record<string, KindMeta> = {
     todo: 'Check the pages listed in the notice against the document, and add the missing text before you write.',
     chip: 'Not written',
     unit: ['paragraph', 'paragraphs'],
+  },
+  obligation_unaccounted: {
+    title: 'Obligation in no item',
+    // Fix before writing, one paragraph at a time: front matter is kept as the document's context, but a paragraph of it that states an
+    // obligation ("shall", "must") may be a requirement the reading missed, so it is never cleared with the rest of the unplaced text.
+    group: 'fix',
+    short: 'A paragraph that states an obligation is in no item.',
+    means: 'If it is a requirement, it would not be written to Azure DevOps.',
+    todo: 'Read the paragraph in the notice against the document. If it is a requirement, read the file again or add the item. If it is not, press "Acknowledge" on this paragraph: only that unblocks Write.',
+    chip: 'Obligation not written',
+    unit: ['paragraph', 'paragraphs'],
+    ackPolicy: 'acknowledge',
+    countedAckLabel: 'confirming it is not a requirement',
   },
   oversized_requirement: {
     title: 'Requirement much longer than the others',

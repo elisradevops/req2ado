@@ -33,8 +33,9 @@ _CHILD_TYPE = {
     WorkItemType.REQUIREMENT: WorkItemType.REQUIREMENT,
 }
 _MAX_TITLE = 256
-# The ids tree_from_table_rules gives (r<table index>_<item index>); no other builder's ids have this shape.
-_RULE_ID = re.compile(r"r\d+_\d+")
+# The ids tree_from_table_rules gives (r<table index>_<item index>), and the ids the canonical reading gives the rows of a table that states its
+# own structure (app.structure.explicit: c_x<table index>_<row position>); no other builder's ids have these shapes.
+_RULE_ID = re.compile(r"r\d+_\d+|c_x\d+_\d+")
 # The skipped rows a warning's sentence names; its detail lists all of them.
 _NAMED_ROWS = 100
 
@@ -257,7 +258,8 @@ def tree_from_table_rules(
 
 
 def is_rule_built(local_id: str) -> bool:
-    """Whether a node is one tree_from_table_rules built: its type and parent are what the file states, so no repair pass may change them."""
+    """Whether a node is one a table states (tree_from_table_rules, or the canonical reading's explicit structure): its type, parent and title
+    are what the file states, so no repair pass may change them."""
     return _RULE_ID.fullmatch(local_id) is not None
 
 
@@ -284,6 +286,9 @@ def verify_tree_against_rules(doc: CanonicalDoc, tree, rules: dict[str, TableRul
         # so two rows with one title cannot stand in for each other. A stated root must still be a root.
         kept = [p for p, plan in enumerate(rule.rows) if plan.skipped is None and plan.type is not None]
         id_of = {position: f"r{index}_{k}" for k, position in enumerate(kept)}
+        if not any(node_id in by_id for node_id in id_of.values()):
+            # The canonical reading names the same rows by their position in the table (app.structure.explicit).
+            id_of = {position: f"c_x{index}_{position}" for position in kept}
         for position, node_id in id_of.items():
             plan = rule.rows[position]
             node = by_id.get(node_id)

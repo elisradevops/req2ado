@@ -82,7 +82,7 @@ def candidate_c(doc_units, ask_fn, max_chars: int | None = None, answer_budget_t
     index: dict[str, int] = {}
     for sec in st.sections:
         index[sec.key] = len(nodes)
-        nodes.append(Node("section", by_unit[sec.title_unit].text, None, None, unit=sec.title_unit))
+        nodes.append(Node("section", by_unit[sec.title_unit].text[slice(*sec.span(by_unit))], None, None, unit=sec.title_unit))
     for req in st.requirements:
         index[req.key] = len(nodes)
         trace = " ".join(st.text(span) for span in req.trace)

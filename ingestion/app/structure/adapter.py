@@ -33,9 +33,17 @@ def _local_id(key: str) -> str:
     return "c_" + "".join(ch if ch.isalnum() else "_" for ch in key)
 
 
-def _source_ref(refs: list[dict], document_path: str, section_path: list[str]) -> SourceRef:
-    """The node's own position: from its first span to its last (a statement can continue across units or windows)."""
+def _block_of(ref: dict) -> str | None:
+    source = str(ref.get("source", ""))
+    return source[len("block:") :] if source.startswith("block:") else None
+
+
+def _source_ref(refs: list[dict], document_path: str, section_path: list[str], held: list[dict] | None = None) -> SourceRef:
+    """The node's own position: from its first span to its last (a statement can continue across units or windows). The blocks it holds
+    run from its first block to the last block of `held` (its statement, notes and trace: all written in its description), so the
+    document's blocks can be traced to the item that writes them (leveling.tree_proof)."""
     first, last = refs[0], refs[-1]
+    blocks = [b for b in map(_block_of, held or refs) if b is not None]
     return SourceRef(
         document_path=document_path,
         start_offset=max(int(first["start"]), 0),
@@ -43,15 +51,67 @@ def _source_ref(refs: list[dict], document_path: str, section_path: list[str]) -
         page=first.get("page"),
         page_end=last.get("page"),
         section_path=list(section_path),
+        block_id=_block_of(first) or (blocks[0] if blocks else None),
+        last_block_id=blocks[-1] if blocks else None,
     )
 
 
+_LEADING_SEPARATORS = " \t:–—-.)]|"
+
+
 def _requirement_title(requirement: dict) -> str:
-    if requirement.get("customer_id"):
-        return str(requirement["customer_id"])[:TITLE_MAX]
-    words = (requirement.get("statement") or "").split()
-    title = " ".join(words[:TITLE_WORDS]) + (" …" if len(words) > TITLE_WORDS else "")
+    """The title before enrichment (owner rule: a title is never the bare code). A title the file states (explicit structure) is kept as
+    stated; otherwise the statement's first sentence, verbatim, without the Customer ID printed at its front (the code stays in its own
+    field). Deterministic: no model call."""
+    from app.distillation.title import extract_baseline_title, shortened_title
+
+    if requirement.get("title"):
+        return shortened_title(str(requirement["title"]))
+    statement = " ".join((requirement.get("statement") or "").split())
+    code = requirement.get("customer_id")
+    if code and statement.startswith(code):
+        rest = statement[len(code) :].lstrip(_LEADING_SEPARATORS)
+        statement = rest or statement
+    title = extract_baseline_title(statement) if statement else ""
     return title[:TITLE_MAX] or "Requirement"
+
+
+def written_description(requirement: dict) -> str:
+    """What is written as the requirement's description: the description the file states (explicit structure), or the verbatim statement
+    followed by its notes and its trace lines, each set apart by a blank line (owner decision: trace stays in the description, set apart).
+    The statement itself stays in its own field, unchanged."""
+    if requirement.get("origin") == "explicit":
+        return str(requirement.get("description") or "")  # the file's own description; none stays empty, never a title echo
+    parts = [requirement.get("statement") or ""]
+    parts += [n["text"].strip() for n in requirement.get("notes") or [] if n.get("text", "").strip()]
+    trace = [t["text"].strip() for t in requirement.get("trace") or [] if t.get("text", "").strip()]
+    if trace:
+        parts.append("\n".join(trace))
+    return "\n\n".join(p for p in parts if p)
+
+
+_SECTION_TYPES = {"Epic": WorkItemType.EPIC, "Feature": WorkItemType.FEATURE}
+# A reader's placeholder lines are not the document's text: a figure's line (the figure is attached as itself) and a note on content the
+# reader could not extract (reported as a warning).
+_PLACEHOLDER = ("[FIGURE:", "[UNSUPPORTED:")
+
+
+def section_context(contract: dict) -> dict[str, str]:
+    """Each section's own paragraphs (the context the reading gave it), as written in its description: text blocks only, in reading order,
+    each set apart by a blank line. Table rows are not here: a table that belongs to a section is written as the table itself."""
+    out: dict[str, list[str]] = {}
+    for entry in contract.get("context", []):
+        text = (entry.get("text") or "").strip()
+        if entry.get("section") is None or not str(entry.get("source", "")).startswith("block:") or not text or text.startswith(_PLACEHOLDER):
+            continue
+        out.setdefault(entry["section"], []).append(text)
+    return {key: "\n\n".join(texts) for key, texts in out.items()}
+
+
+def _section_title(title: str) -> str:
+    from app.distillation.title import shortened_title
+
+    return shortened_title(title, TITLE_MAX)
 
 
 def nodes_from_contract(
@@ -76,16 +136,24 @@ def nodes_from_contract(
             key = sections[key].get("parent")
         return out
 
+    context = section_context(contract)
     for section in contract.get("sections", []):
         section_paths[section["key"]] = path_of(section["key"])
         ref = _source_ref([section["title_ref"]], document_path, section_paths[section["key"]][:-1])
+        stated_type = _SECTION_TYPES.get(section.get("type") or "")
         nodes.append(
             WorkItemNode(
                 local_id=_local_id(section["key"]),
-                type=WorkItemType.EPIC if section.get("parent") is None else WorkItemType.FEATURE,
+                # The type the file states (explicit structure: an Epic under an Epic stays an Epic); otherwise by depth.
+                type=stated_type or (WorkItemType.EPIC if section.get("parent") is None else WorkItemType.FEATURE),
                 parent_local_id=_local_id(section["parent"]) if section.get("parent") else None,
-                title=section["title"][:TITLE_MAX],
-                description=section["title"],
+                title=_section_title(section["title"]),
+                source_title=section["title"] if stated_type else None,
+                # The file's description (explicit structure), else the section's own text in the document (an introduction, a scope
+                # statement), as the legacy path wrote it; a section with no text of its own keeps its title.
+                description=section["description"] if "description" in section else context.get(section["key"]) or section["title"],
+                file_tags=list(section.get("tags") or []),
+                type_stated=stated_type is not None,
                 source_ref=ref,
                 identity_hash=_hash_identity(section["title"], ref),
                 mode=mode,
@@ -96,7 +164,8 @@ def nodes_from_contract(
         refs = requirement.get("statement_refs") or ([requirement["customer_id_ref"]] if requirement.get("customer_id_ref") else [])
         if not refs:
             continue  # the engine never builds one; a requirement with no position cannot be written or identified
-        ref = _source_ref(refs, document_path, list(requirement.get("section_path") or []))
+        held = [*(requirement.get("statement_refs") or []), *(requirement.get("notes") or []), *(requirement.get("trace") or [])]
+        ref = _source_ref(refs, document_path, list(requirement.get("section_path") or []), held or None)
         statement = requirement.get("statement") or ""
         nodes.append(
             WorkItemNode(
@@ -104,8 +173,12 @@ def nodes_from_contract(
                 type=WorkItemType.REQUIREMENT,
                 parent_local_id=_local_id(requirement["parent"]) if requirement.get("parent") else None,
                 title=_requirement_title(requirement),
-                description=statement,
+                source_title=requirement.get("title"),
+                description=written_description(requirement),
                 statement=statement,
+                file_tags=list(requirement.get("tags") or []),
+                requirement_type=requirement.get("requirement_type"),
+                type_stated=requirement.get("origin") == "explicit",
                 statement_notes=[n["text"] for n in requirement.get("notes") or []],
                 trace_refs=[t["text"] for t in requirement.get("trace") or []],
                 customer_id=requirement.get("customer_id"),
@@ -115,6 +188,8 @@ def nodes_from_contract(
                 verbatim=True,
             )
         )
+    # What the code that read a stated structure reported (rows not imported, a nesting the ladder does not allow), as it reported it.
+    warnings += [IntegrityWarning.model_validate(notice) for notice in contract.get("notices") or []]
     blocking = [f for f in contract.get("findings", []) if f.get("blocks_write")]
     if blocking:
         warnings.append(

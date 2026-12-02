@@ -140,6 +140,11 @@
           "items": { "type": "string" },
           "description": "Ids of tables folded into/relevant to this node -- populated by all 4 node-building paths, not SURVEY-only (see figure_ids' description for the same distinction). A non-empty list means that table's HTML is already embedded into `description` (see _table_to_html)."
         },
+        "table_html": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Each table the canonical reading wrote into `description`, by table id: its exact HTML there, so one table can be moved to another item and back. Empty on the legacy paths."
+        },
         "uncaptioned_figure_ids": {
           "type": "array",
           "items": { "type": "string" },
@@ -288,7 +293,7 @@
             "scoring_failed", "scoring_missing", "scoring_inconsistent_categories", "scoring_single_vote",
             "enhancement_call_failed", "enhancement_response_incomplete", "document_study_incomplete", "dropped_row",
             "front_matter_folded", "front_matter_left_out", "informational_section_folded", "trace_link_inference_failed", "trace_links_partial", "items_lost", "requirements_not_items",
-            "requirement_holds_others", "item_crosses_heading", "text_unaccounted", "oversized_requirement",
+            "requirement_holds_others", "item_crosses_heading", "text_unaccounted", "obligation_unaccounted", "oversized_requirement",
             "heading_id_offset_mismatch",
             "unsupported_content_note", "empty_table_content",
             "vision_captioning_disabled", "invalid_mapping_target", "mapping_call_failed",

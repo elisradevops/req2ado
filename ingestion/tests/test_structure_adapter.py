@@ -33,7 +33,11 @@ def test_every_requirement_keeps_its_verbatim_statement_customer_id_and_parent(n
     for r in contract["requirements"]:
         node = by_id[A._local_id(r["key"])]
         assert node.type == WorkItemType.REQUIREMENT
-        assert node.statement == r["statement"] == node.description  # the description starts as the statement, word for word
+        assert node.statement == r["statement"]
+        # The written description is the statement, word for word, then its notes and its trace lines, each set apart by a blank line:
+        # nothing the document attached to the requirement is left out of what is written.
+        parts = [r["statement"], *(n["text"].strip() for n in r["notes"]), *(["\n".join(t["text"].strip() for t in r["trace"])] if r["trace"] else [])]
+        assert node.description == "\n\n".join(p for p in parts if p)
         assert node.customer_id == r["customer_id"]
         if r["parent"]:
             assert node.parent_local_id == A._local_id(r["parent"])  # exactly the document's own parent

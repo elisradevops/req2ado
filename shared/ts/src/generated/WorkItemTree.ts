@@ -131,6 +131,12 @@ export interface WorkItemNode {
    */
   table_ids?: string[];
   /**
+   * Each table the canonical reading wrote into `description`, by table id: its exact HTML there, so one table can be moved to another item and back. Empty on the legacy paths.
+   */
+  table_html?: {
+    [k: string]: string;
+  };
+  /**
    * Figures that folded into this node's span but produced no caption (vision disabled, the vision call failed, or the model returned the no-technical-content sentinel) -- disjoint from figure_ids, a figure id appears in exactly one of the two lists.
    */
   uncaptioned_figure_ids?: string[];
@@ -261,6 +267,7 @@ export interface IntegrityWarning {
     | 'requirement_holds_others'
     | 'item_crosses_heading'
     | 'text_unaccounted'
+    | 'obligation_unaccounted'
     | 'oversized_requirement'
     | 'heading_id_offset_mismatch'
     | 'unsupported_content_note'

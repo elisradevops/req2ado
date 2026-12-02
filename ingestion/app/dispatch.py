@@ -153,7 +153,7 @@ def dispatch_by_extension(
     elif extension == ".docx":
         doc = load_docx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
     elif extension == ".xlsx":
-        doc = load_xlsx(tmp_path)
+        doc = load_xlsx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
     elif extension == ".pptx":
         doc = load_pptx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
     elif extension in LEGACY_CONVERSIONS:

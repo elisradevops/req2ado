@@ -1,0 +1,14 @@
+# Read by app/structure/engine.py (client_ask) as the user's own text of the one re-ask a read_structure answer gets when code rejected it.
+# __PROBLEMS__ is filled by code with the problem codes validate() found (a comma-separated list of the codes below), never document text.
+# Lines starting with '#' are not part of the prompt sent to the model.
+Your previous answer for these same units could not be used. Problems found by code: __PROBLEMS__. Answer again for the same units, following every rule above, and fix them. What each problem means:
+start_not_found / end_not_found / attachment_not_found: a 'start' or 'end' is not copied exactly, word for word, from the unit it names; copy the words exactly as they are printed, in the original language and script, or choose shorter first or last words that are.
+title_not_found: a section 'title' is not exactly part of its unit's text.
+code_not_in_text: a 'code' is not printed in the unit where its requirement begins.
+unknown_parent: a 'parent' or 'owner' names a key that is not a section or requirement of this answer or of the listed earlier parts; every section you use as a parent must itself be listed in 'sections'.
+duplicate_key: two sections or requirements share a key.
+section_unit_outside_window / requirement_unit_outside_window: a unit id is not one of the units given.
+bad_attachment: an attachment names no unit given or no requirement key.
+overlapping_spans: the same text is placed twice: in two requirements, in a requirement and an attachment, in a section title and anything else, or in a range left out and anything else. Place every piece of text once.
+missing_fields: a required list is missing.
+cut_off: the answer was cut off by the length limit; keep 'start' and 'end' to a few words each so the whole answer fits.

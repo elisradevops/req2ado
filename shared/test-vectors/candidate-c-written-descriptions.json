@@ -1,0 +1,99 @@
+{
+  "source": "tests/fixtures/build_format_parity_fixtures.py assets_docx (synthetic)",
+  "items": [
+    {
+      "title": "Power",
+      "type": "Epic",
+      "customer_id": null,
+      "statement": null,
+      "description": "Operating limits are listed below.\n\n<table style=\"width:100%\"><colgroup><col style=\"width:50%\"><col style=\"width:50%\"></colgroup><tbody><tr><td>Parameter</td><td>Limit</td></tr><tr><td>Input voltage</td><td>18 V to 32 V</td></tr><tr><td>Temperature</td><td>-40 °C to 70 °C</td></tr></tbody></table>",
+      "figure_ids": [
+        "f0"
+      ],
+      "uncaptioned_figure_ids": [],
+      "table_ids": [
+        "t0"
+      ]
+    },
+    {
+      "title": "Battery",
+      "type": "Feature",
+      "customer_id": null,
+      "statement": null,
+      "description": "Battery",
+      "figure_ids": [],
+      "uncaptioned_figure_ids": [],
+      "table_ids": []
+    },
+    {
+      "title": "Layout",
+      "type": "Epic",
+      "customer_id": null,
+      "statement": null,
+      "description": "The board layout is shown below.",
+      "figure_ids": [
+        "f2"
+      ],
+      "uncaptioned_figure_ids": [],
+      "table_ids": []
+    },
+    {
+      "title": "The PSU shall deliver 28 V DC (see Figure 2).",
+      "type": "Requirement",
+      "customer_id": "PSU-1",
+      "statement": "PSU-1 The PSU shall deliver 28 V DC (see Figure 2).",
+      "description": "PSU-1 The PSU shall deliver 28 V DC (see Figure 2).",
+      "figure_ids": [
+        "f2"
+      ],
+      "uncaptioned_figure_ids": [],
+      "table_ids": []
+    },
+    {
+      "title": "The PSU shall limit inrush current as defined in Table 9.",
+      "type": "Requirement",
+      "customer_id": "PSU-2",
+      "statement": "PSU-2 The PSU shall limit inrush current as defined in Table 9.",
+      "description": "PSU-2 The PSU shall limit inrush current as defined in Table 9.",
+      "figure_ids": [],
+      "uncaptioned_figure_ids": [],
+      "table_ids": []
+    },
+    {
+      "title": "The battery shall hold 40 Ah.",
+      "type": "Requirement",
+      "customer_id": "BAT-1",
+      "statement": "BAT-1 The battery shall hold 40 Ah.",
+      "description": "BAT-1 The battery shall hold 40 Ah.",
+      "figure_ids": [],
+      "uncaptioned_figure_ids": [],
+      "table_ids": []
+    },
+    {
+      "title": "The battery shall charge in 2 h.",
+      "type": "Requirement",
+      "customer_id": "BAT-2",
+      "statement": "The battery shall charge in 2 h.",
+      "description": "The battery shall charge in 2 h.",
+      "figure_ids": [],
+      "uncaptioned_figure_ids": [],
+      "table_ids": [
+        "t1"
+      ]
+    },
+    {
+      "title": "The battery connector shall match this drawing.",
+      "type": "Requirement",
+      "customer_id": "BAT-3",
+      "statement": "The battery connector shall match this drawing.",
+      "description": "The battery connector shall match this drawing.",
+      "figure_ids": [],
+      "uncaptioned_figure_ids": [
+        "f1"
+      ],
+      "table_ids": [
+        "t1"
+      ]
+    }
+  ]
+}

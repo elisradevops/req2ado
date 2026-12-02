@@ -51,6 +51,7 @@ class Unit:
     source: str = ""  # "block:<id>" or "table:<id>:row:<n>"
     mark: str | None = None  # a revision bar printed in the margin beside this unit
     offset: int = 0  # characters of the source text before `text` (the removed bar and its spacing)
+    hints: tuple[str, ...] = ()  # the block's formatting evidence (Block.hints): bold, a style name
 
 
 def _margin_lines(path: str) -> dict[int, list[str]]:
@@ -81,16 +82,77 @@ def _margin_lines(path: str) -> dict[int, list[str]]:
     return out
 
 
-def units_of(doc: CanonicalDoc) -> list[Unit]:
-    """Every parsed block in the parser's reading order, each table's rows after the last block that comes before the table."""
+def cell_text(cell) -> str:  # noqa: ANN001 -- a TableCell
+    """A table cell as a unit shows it: its text, with a tracker's rich-text markup read as plain text (the tags are not content and
+    would only cost the model's context). The explicit reader (app.structure.explicit) computes its spans on the same text."""
+    from app.canonical.markup import html_to_plain, looks_like_html
+
+    text = cell.text.strip()
+    return " ".join(html_to_plain(text).split()) if looks_like_html(text) else text
+
+
+def row_text(row: list) -> tuple[str, list[tuple[int, int] | None]]:
+    """A table row as one unit's text (its cells joined by " | ", a merged cell's covered positions left out) and each column's
+    (start, end) in that text, None for a covered position."""
+    parts: list[str] = []
+    spans: list[tuple[int, int] | None] = []
+    at = 0
+    for cell in row:
+        if cell is None:
+            spans.append(None)
+            continue
+        text = cell_text(cell)
+        if parts:
+            at += 3  # " | "
+        spans.append((at, at + len(text)))
+        parts.append(text)
+        at += len(text)
+    return " | ".join(parts), spans
+
+
+def row_hints(table, r: int, first: bool, named_sheets: bool = False) -> tuple[str, ...]:  # noqa: ANN001 -- a Table
+    """A table row's structural evidence, as facts the reader may weigh (a row's text alone loses them): on the table's first row, the
+    sheet or table name and whether the sheet is hidden; "bold" when every filled cell of the row is bold (a heading row in a sheet);
+    "header" for a row the file marks as a header; "spans:<column>x<rows>" for a cell that covers the rows below it (a merged category:
+    its value applies to them); "hidden" for a row its author hid."""
+    hints: list[str] = []
+    if first and t_caption(table) and not named_sheets:
+        hints.append(f"sheet:{t_caption(table)}")
+    if first and getattr(table, "hidden", False):
+        hints.append("hidden_sheet")
+    filled = [c for c in table.cells[r] if c is not None and c.text.strip()]
+    if filled and all(c.bold for c in filled):
+        hints.append("bold")
+    if filled and all(c.is_header for c in filled):
+        hints.append("header")
+    column = 0
+    for cell in table.cells[r]:
+        column += 1
+        if cell is not None and cell.rowspan > 1 and cell.text.strip():
+            hints.append(f"spans:col{column}x{cell.rowspan}")
+    if r in (getattr(table, "hidden_rows", None) or []):
+        hints.append("hidden")
+    return tuple(hints)
+
+
+def t_caption(table) -> str:  # noqa: ANN001
+    return " ".join((table.caption or "").split())
+
+
+def units_of(doc: CanonicalDoc, margin_marks: bool = True) -> list[Unit]:
+    """Every parsed block in the parser's reading order, each table's rows after the last block that comes before the table.
+    `margin_marks=False` skips the PDF layout pass (revision bars) for a caller that needs only the order, not the text."""
     kinds = {
         BlockKind.HEADING: "heading",
         BlockKind.TITLE: "title",
         BlockKind.LIST_ITEM: "list_item",
     }
     blocks = [b for b in doc.blocks if b.kind != BlockKind.NOTE and b.text.strip()]
-    margin = _margin_lines(doc.document.path) if doc.document.format == DocumentFormat.PDF else {}
-    rows_after: dict[int, list[tuple[str, int | None, str]]] = {}
+    # A workbook of several sheets: each sheet's name is a unit of its own ("table:<id>:caption"), before its rows, so a sheet that stands
+    # for a system or subsystem can be a section like any heading. One sheet, or a CSV (its caption is the file's name): a hint only.
+    named_sheets = doc.document.format == DocumentFormat.XLSX and sum(1 for t in doc.tables if t_caption(t)) > 1
+    margin = _margin_lines(doc.document.path) if margin_marks and doc.document.format == DocumentFormat.PDF else {}
+    rows_after: dict[int, list[tuple[str, int | None, str, tuple[str, ...]]]] = {}
     for t in doc.tables:
         key = (t.source_ref.page or 0, t.source_ref.start_offset)
         at = max(
@@ -101,16 +163,20 @@ def units_of(doc: CanonicalDoc) -> list[Unit]:
             ),
             default=-1,
         )
+        first = True
+        if named_sheets and t_caption(t):
+            rows_after.setdefault(at, []).append((t_caption(t), t.source_ref.page, f"table:{t.id}:caption",
+                                                  ("sheet", *(("hidden_sheet",) if t.hidden else ()))))  # fmt: skip
         for r, row in enumerate(t.cells):
-            cells = [c.text.strip() for c in row if c is not None]
-            if any(cells):
-                rows_after.setdefault(at, []).append(
-                    (" | ".join(cells), t.source_ref.page, f"table:{t.id}:row:{r}")
-                )
+            text, _ = row_text(row)
+            if text.replace("|", "").strip():
+                hints = row_hints(t, r, first, named_sheets)
+                first = False
+                rows_after.setdefault(at, []).append((text, t.source_ref.page, f"table:{t.id}:row:{r}", hints))
     out: list[Unit] = []
 
-    def add(kind: str, text: str, level: int | None, page: int | None, source: str) -> None:
-        unit = Unit(len(out), kind, text, level, page, source)
+    def add(kind: str, text: str, level: int | None, page: int | None, source: str, hints: tuple[str, ...] = ()) -> None:
+        unit = Unit(len(out), kind, text, level, page, source, hints=hints)
         found = _LEADING_MARK.match(text) if kind != "table_row" else None
         if found:
             rest = "".join(text[found.end() :].split())
@@ -120,8 +186,11 @@ def units_of(doc: CanonicalDoc) -> list[Unit]:
                 unit.text, unit.mark, unit.offset = text[found.end() :], found.group(1), found.end()
         out.append(unit)
 
-    for text, page, source in rows_after.get(-1, []):
-        add("table_row", text, None, page, source)
+    def kind_of(source: str) -> str:
+        return "heading" if source.endswith(":caption") else "table_row"
+
+    for text, page, source, hints in rows_after.get(-1, []):
+        add(kind_of(source), text, None, page, source, hints)
     for i, b in enumerate(blocks):
         add(
             kinds.get(b.kind, "paragraph"),
@@ -129,9 +198,10 @@ def units_of(doc: CanonicalDoc) -> list[Unit]:
             b.heading_level,
             b.source_ref.page,
             f"block:{b.id}",
+            tuple(b.hints),
         )
-        for text, page, source in rows_after.get(i, []):
-            add("table_row", text, None, page, source)
+        for text, page, source, hints in rows_after.get(i, []):
+            add(kind_of(source), text, None, page, source, hints)
     return out
 
 
@@ -139,6 +209,10 @@ def units_of(doc: CanonicalDoc) -> list[Unit]:
 
 # The instructions live in app/prompts/read_structure.v1.txt (prompt files are the only place prompts are written).
 PROMPT = "read_structure"
+RETRY_PROMPT = "read_structure_retry"
+# Ends the units of a re-ask: what follows is the comma-separated problem codes of the rejected answer (client_ask says them to the model
+# through RETRY_PROMPT; a test double sees them as a last line).
+RETRY_MARKER = "\n#problems: "
 
 
 def _system() -> str:
@@ -158,8 +232,9 @@ SCHEMA = {
         "required": ["sections", "requirements", "attachments", "left_out"],
         "properties": {
             "sections": {"type": "array", "items": {
-                "type": "object", "additionalProperties": False, "required": ["key", "title_unit", "parent"],
-                "properties": {"key": {"type": "string"}, "title_unit": {"type": "integer"}, "parent": {"type": ["string", "null"]}}}},
+                "type": "object", "additionalProperties": False, "required": ["key", "title_unit", "title", "parent"],
+                "properties": {"key": {"type": "string"}, "title_unit": {"type": "integer"}, "title": {"type": ["string", "null"]},
+                               "parent": {"type": ["string", "null"]}}}},
             "requirements": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["key", "unit", "start", "code", "end_unit", "end", "parent"],
@@ -176,7 +251,13 @@ SCHEMA = {
     },
 }  # fmt: skip
 
-PROMPT_VERSION = hashlib.sha256((SYSTEM + repr(SCHEMA)).encode()).hexdigest()[
+def _retry_text() -> str:
+    from app.prompts import load_prompt
+
+    return load_prompt(RETRY_PROMPT, problems="")
+
+
+PROMPT_VERSION = hashlib.sha256((SYSTEM + repr(SCHEMA) + _retry_text()).encode()).hexdigest()[
     :12
 ]  # with the schema, for stored readings
 
@@ -194,7 +275,8 @@ def window_text(
         head += "Open requirements from earlier parts, outermost first (key | first words):\n"
         head += "\n".join(f"{k} | {t}" for k, t in open_requirements) + "\n\n"
     lines = (
-        f"[{u.id}] {u.kind}{f' level={u.level}' if u.level else ''}{' changed' if u.mark else ''}{f' p={u.page}' if u.page else ''}: {u.text}"
+        f"[{u.id}] {u.kind}{f' level={u.level}' if u.level else ''}{''.join(f' {h}' for h in u.hints)}{' changed' if u.mark else ''}"
+        f"{f' p={u.page}' if u.page else ''}: {u.text}"
         for u in units
     )
     return (head + "Units:\n" if head else "") + "\n".join(lines)
@@ -212,12 +294,16 @@ def client_ask(client, user_id: str | None, max_tokens: int | None = None) -> As
         from app.leveling.model_caps import output_token_budget
 
         max_tokens = output_token_budget(getattr(client, "_model", None))
+    from app.prompts import load_prompt
     from app.prompts.assembly import DataBlock, build_call
     from app.survey.orchestrator_llm_client import _parse_json_object, _strip_json_fence
 
     def ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        # A re-ask carries the codes of what was wrong (read_structure): said to the model as the user's own text, from its prompt file.
+        user, _, problems = user.partition(RETRY_MARKER)
+        retry = load_prompt(RETRY_PROMPT, problems=problems.strip()) if problems.strip() else None
         call = build_call(
-            PROMPT, blocks=[DataBlock("source", user)]
+            PROMPT, blocks=[DataBlock("source", user.rstrip())], user_text=retry
         )  # `system` is this same prompt file's text
         response = client._post_chat(
             call, client._params(schema=schema, max_tokens=max_tokens), user_id
@@ -319,6 +405,8 @@ def validate(
     for s in answer["sections"]:
         if s.get("title_unit") not in ids:
             problems.append("section_unit_outside_window")
+        elif s.get("title") and _title_span(ids[s["title_unit"]].text, str(s["title"])) is None:
+            problems.append("title_not_found")
         if s.get("parent") is not None and s.get("parent") not in section_keys:
             problems.append("unknown_parent")
     for r in answer["requirements"]:
@@ -346,7 +434,45 @@ def validate(
         begin = find_start(unit.text, str(a.get("start") or ""))
         if begin < 0 or find_end(unit.text, str(a.get("end") or ""), begin) < 0:
             problems.append("attachment_not_found")
+    if not problems and _overlapping(answer, ids):
+        problems.append("overlapping_spans")
     return sorted(set(problems))
+
+
+def _overlapping(answer: dict, ids: dict[int, Unit]) -> bool:
+    """Whether two places of the answer claim the same characters of a unit (an attachment that repeats its owner's statement, two
+    requirements over one sentence, a section title inside a range left out): text is placed exactly once, so such an answer cannot be
+    assembled. Called on an answer whose places were all found."""
+    claims: dict[int, list[tuple[int, int]]] = {}
+    for s in answer["sections"]:
+        text = ids[s["title_unit"]].text
+        span = _title_span(text, str(s["title"])) if s.get("title") else (0, len(text))
+        if span is not None:
+            claims.setdefault(s["title_unit"], []).append(span)
+    for r in answer["requirements"]:
+        unit, end_unit = ids[r["unit"]], ids[r["end_unit"]]
+        begin = find_start(unit.text, str(r.get("start") or ""))
+        end = find_end(end_unit.text, str(r.get("end") or ""), begin if end_unit.id == unit.id else 0)
+        if unit.id == end_unit.id:
+            claims.setdefault(unit.id, []).append((begin, end))
+        else:
+            claims.setdefault(unit.id, []).append((begin, len(unit.text)))
+            for middle in range(unit.id + 1, end_unit.id):
+                if middle in ids:
+                    claims.setdefault(middle, []).append((0, len(ids[middle].text)))
+            claims.setdefault(end_unit.id, []).append((0, end))
+    for a in answer["attachments"]:
+        unit = ids[a["unit"]]
+        begin = find_start(unit.text, str(a.get("start") or ""))
+        claims.setdefault(unit.id, []).append((begin, find_end(unit.text, str(a.get("end") or ""), begin)))
+    left_out = {u for r in answer["left_out"] for u in range(int(r.get("from_unit", 0)), int(r.get("to_unit", -1)) + 1)}
+    if left_out & set(claims):
+        return True  # a unit left out whole is also a title, a statement or an attachment
+    for spans in claims.values():
+        ordered = sorted(spans)
+        if any(later[0] < earlier[1] for earlier, later in zip(ordered, ordered[1:])):
+            return True
+    return False
 
 
 @dataclass
@@ -361,6 +487,12 @@ class Section:
     key: str
     title_unit: int
     parent: str | None
+    # The title's characters in its unit when it is only part of it (a category cell in a table row that also holds a requirement);
+    # None: the whole unit is the title.
+    title_span: tuple[int, int] | None = None
+
+    def span(self, units_by_id: dict) -> tuple[int, int]:  # noqa: ANN001
+        return self.title_span or (0, len(units_by_id[self.title_unit].text))
 
 
 @dataclass
@@ -393,6 +525,11 @@ class Structure:
     )  # (span, the section it describes; None: the document)
     left_out: list[Span] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
+    # Read by code from a table that states its own structure (app.structure.explicit): per section/requirement key, the fields the
+    # file states (type, title, description, tags, ...); the warnings about that table; and its id (a structure source, not an asset).
+    explicit: dict[str, dict] = field(default_factory=dict)
+    notices: list[dict] = field(default_factory=list)
+    explicit_tables: list[str] = field(default_factory=list)
     windows: int = 0
     calls: int = 0
     input_tokens: int = 0
@@ -414,7 +551,7 @@ class Structure:
             return {"source": u.source, "page": u.page, "start": span.start + u.offset, "end": span.end + u.offset,
                     "text": self.text(span)}  # fmt: skip
 
-        section_title = {s.key: by_unit[s.title_unit].text for s in self.sections}
+        section_title = {s.key: by_unit[s.title_unit].text[slice(*s.span(by_unit))] for s in self.sections}
         parent_of = {s.key: s.parent for s in self.sections} | {
             r.key: r.parent for r in self.requirements
         }
@@ -428,9 +565,21 @@ class Structure:
                 key = parent_of.get(key)
             return path
 
+        def stated(key: str) -> dict:
+            """The fields a table states for this item (explicit structure), with its own title span; {} otherwise."""
+            meta = dict(self.explicit.get(key) or {})
+            span = meta.pop("title_span", None)
+            if span is not None:
+                meta["title_ref"] = ref(Span(*span))
+            return meta
+
+        for key, meta in self.explicit.items():
+            if key in section_title and meta.get("title"):
+                section_title[key] = meta["title"]
         return {
             "sections": [{"key": s.key, "title": section_title[s.key], "parent": s.parent,
-                          "title_ref": ref(Span(s.title_unit, 0, len(by_unit[s.title_unit].text)))} for s in self.sections],
+                          "title_ref": ref(Span(s.title_unit, *s.span(by_unit))), **stated(s.key)}
+                         for s in self.sections],
             "requirements": [
                 {
                     "key": r.key, "customer_id": r.code, "customer_id_ref": ref(r.code_span) if r.code_span else None,
@@ -439,13 +588,35 @@ class Structure:
                     "parent": r.parent,
                     "parent_kind": "requirement" if r.parent in requirement_keys else ("section" if r.parent else None),
                     "section_path": section_path(r.parent),
+                    **stated(r.key),
                 }
                 for r in self.requirements
             ],
             "context": [{"section": key, **ref(span)} for span, key in self.context],
             "left_out": [ref(s) for s in self.left_out],
             "findings": [asdict(f) for f in self.findings],
+            "notices": list(self.notices),
+            "explicit_tables": list(self.explicit_tables),
         }  # fmt: skip
+
+
+def _title_span(text: str, title: str) -> tuple[int, int] | None:
+    """Where a section title the model copied (part of a unit) is in the unit's text: exactly, else by its words."""
+    at = text.find(title)
+    if at >= 0:
+        return at, at + len(title)
+    begin = find_start(text, title)
+    if begin < 0:
+        return None
+    end = find_end(text, title, begin)
+    return (begin, end) if end > begin else None
+
+
+def _section_text(section: dict, text: str) -> str:
+    if "title_start" in section:
+        return text[section["title_start"] : section["title_end"]]
+    span = _title_span(text, section["title"]) if section.get("title") else None
+    return text[slice(*span)] if span else text
 
 
 def _open_chains(
@@ -456,7 +627,7 @@ def _open_chains(
     parents = {s["key"]: s.get("parent") for s in merged["sections"]} | {
         r["key"]: r.get("parent") for r in merged["requirements"]
     }
-    titles = {s["key"]: by_id[s["title_unit"]].text for s in merged["sections"]}
+    titles = {s["key"]: _section_text(s, by_id[s["title_unit"]].text) for s in merged["sections"]}
     firsts = {}
     for r in merged["requirements"]:
         text = by_id[r["unit"]].text
@@ -475,7 +646,11 @@ def _open_chains(
 
 
 def read_structure(
-    units: list[Unit], ask: Ask, max_chars: int | None = None, answer_budget_tokens: int | None = None
+    units: list[Unit],
+    ask: Ask,
+    max_chars: int | None = None,
+    answer_budget_tokens: int | None = None,
+    preset=None,  # noqa: ANN001 -- an app.structure.explicit.Preset: the units code already read, and what it read
 ) -> Structure:
     """Reads the structure window by window; each window gets the active hierarchy (open sections and requirements) as parents.
 
@@ -489,9 +664,13 @@ def read_structure(
         "left_out": [],
     }
     by_id = {u.id: u for u in units}
+    # A table that states its own structure was read by code (explicit structure): the model reads only the rest, and nothing when
+    # there is no rest. Both go through the same assembly below, so there is one builder and one contract.
+    covered: set[int] = set(preset.units) if preset is not None else set()
+    to_read = [u for u in units if u.id not in covered]
     queue: list[tuple[list[Unit], int]] = [
-        (part, 0) for part in windows(units, window_chars_for(max_chars, answer_budget_tokens))
-    ]
+        (part, 0) for part in windows(to_read, window_chars_for(max_chars, answer_budget_tokens))
+    ] if to_read else []
     calls = tokens_in = tokens_out = 0
     w = -1
     while queue:
@@ -503,8 +682,9 @@ def read_structure(
             {k for k, _ in open_requirements},
         )
         problems: list[str] = []
-        for _attempt in range(2):  # asked once more when invalid; never another model
-            answer, usage = ask(SYSTEM, window_text(part, open_sections, open_requirements), SCHEMA)
+        for _attempt in range(2):  # asked once more when invalid, with what was wrong; never another model
+            text = window_text(part, open_sections, open_requirements)
+            answer, usage = ask(SYSTEM, text + (RETRY_MARKER + ", ".join(problems) if problems else ""), SCHEMA)
             calls += 1
             tokens_in += int(usage.get("promptTokens") or 0)
             tokens_out += int(usage.get("completionTokens") or 0)
@@ -537,8 +717,27 @@ def read_structure(
             for r in answer["requirements"]
         ]
         merged["attachments"] += [{**a, "owner": scoped(a["owner"])} for a in answer["attachments"]]
-        merged["left_out"] += answer["left_out"]
-    structure = assemble(units, merged)
+        # A left-out range the model gave never reaches a unit code read (the range is over the model's units only).
+        merged["left_out"] += [
+            {"from_unit": i, "to_unit": i}
+            for r in answer["left_out"]
+            for i in range(int(r["from_unit"]), int(r["to_unit"]) + 1)
+            if i in by_id and i not in covered
+        ]
+    if preset is not None:
+        for name in ("sections", "requirements", "attachments", "left_out"):
+            merged[name] += preset.answer.get(name, [])
+        # Document order, whoever read each part (both lists were already in order on their own).
+        merged["sections"].sort(key=lambda sec: sec["title_unit"])
+        merged["requirements"].sort(key=lambda req: req["unit"])
+    try:
+        structure = assemble(units, merged)
+    except AssertionError as exc:
+        # Answers that each passed validation but do not place every character exactly once together: an explicit failed reading, never
+        # a crash and never a partial structure.
+        raise StructureReadFailed(w, ["placement_conflict"]) from exc
+    if preset is not None:
+        structure.explicit, structure.notices, structure.explicit_tables = dict(preset.explicit), list(preset.notices), list(preset.tables)
     structure.windows, structure.calls, structure.input_tokens, structure.output_tokens = (
         w + 1,
         calls,
@@ -568,19 +767,27 @@ def assemble(units: list[Unit], answer: dict) -> Structure:
         tuple[int, int, int, tuple]
     ] = []  # (unit, offset, order at one place: closing first, then opening, state)
     for sec in answer["sections"]:
-        s.sections.append(Section(sec["key"], sec["title_unit"], sec.get("parent")))
-        markers.append((sec["title_unit"], 0, 1, ("title", sec["key"])))
-        markers.append(
-            (sec["title_unit"], len(by_id[sec["title_unit"]].text), 0, ("context", sec["key"]))
-        )
+        text = by_id[sec["title_unit"]].text
+        if "title_start" in sec:  # read by code (explicit structure): exact offsets
+            span = (sec["title_start"], sec["title_end"])
+        else:
+            span = _title_span(text, sec["title"]) if sec.get("title") else None
+        s.sections.append(Section(sec["key"], sec["title_unit"], sec.get("parent"), span))
+        begin, end = span or (0, len(text))
+        markers.append((sec["title_unit"], begin, 1, ("title", sec["key"])))
+        markers.append((sec["title_unit"], end, 0, ("context", sec["key"])))
     for r in answer["requirements"]:
         unit, end_unit = by_id[r["unit"]], by_id[r["end_unit"]]
-        begin = find_start(unit.text, r["start"])
-        end = find_end(end_unit.text, r["end"], begin if end_unit.id == unit.id else 0)
+        # A requirement read by code (explicit structure) gives exact offsets; a model gives start and end words.
+        begin = r["start_at"] if "start_at" in r else find_start(unit.text, r["start"])
+        end = r["end_at"] if "end_at" in r else find_end(end_unit.text, r["end"], begin if end_unit.id == unit.id else 0)
         req = Requirement(r["key"], unit.id, r.get("code") or None, r.get("parent"))
         reqs[req.key] = req
         s.requirements.append(req)
-        code_at = unit.text.rfind(req.code, 0, begin + len(req.code)) if req.code else -1
+        if "code_at" in r:
+            code_at = r["code_at"] if r["code_at"] is not None else -1
+        else:
+            code_at = unit.text.rfind(req.code, 0, begin + len(req.code)) if req.code else -1
         if (
             0 <= code_at < begin
         ):  # the identifier printed before the statement (another cell, a label)
@@ -591,8 +798,8 @@ def assemble(units: list[Unit], answer: dict) -> Structure:
         markers.append((end_unit.id, end, 0, ("after", req.key)))
     for a in answer["attachments"]:
         unit = by_id[a["unit"]]
-        begin = find_start(unit.text, a["start"])
-        end = find_end(unit.text, a["end"], begin)
+        begin = a["start_at"] if "start_at" in a else find_start(unit.text, a["start"])
+        end = a["end_at"] if "end_at" in a else find_end(unit.text, a["end"], begin)
         markers.append((unit.id, begin, 2, (a["kind"], a["owner"])))
         markers.append((unit.id, end, 0, ("after", a["owner"])))
     markers.sort(key=lambda m: (m[0], m[1], m[2]))
@@ -657,8 +864,9 @@ def _place(
 def _assert_accounted(s: Structure) -> None:
     """Every non-blank character of every unit is in exactly one place (a bug if not)."""
     claims: dict[int, list[tuple[int, int]]] = {}
-    for sec in {sec.title_unit for sec in s.sections}:
-        claims.setdefault(sec, []).append((0, len(s.units[sec].text)))
+    by_id = {u.id: u for u in s.units}
+    for sec in {(sec.title_unit, sec.span(by_id)) for sec in s.sections}:
+        claims.setdefault(sec[0], []).append(sec[1])
     for r in s.requirements:
         if r.code_span:
             first = min(

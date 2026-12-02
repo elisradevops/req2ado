@@ -21,6 +21,7 @@ import {
   setProposalAccepted,
   setDiffEntriesReviewed,
   setWarningsAcknowledged,
+  resolveAsset,
   retryEnhancement,
   addDiffEntry,
   moveDiffEntry,
@@ -37,6 +38,7 @@ import {
   getWritePreview,
   attachFigureToAdo,
   moveFigure,
+  moveTable,
   retryTraceLinkWrite,
   validateCreatedTree,
   type AuditEntry,
@@ -81,9 +83,17 @@ import { cn } from '../lib/cn';
 import { ARRIVE, MOTION, scrollBehavior } from '../ui/motion';
 import { describeJobKbCoverage, type KbCoverage } from '../utils/kbCoverage';
 import { getServerMessage } from '../lib/errorDetails';
-import { blockedSummary, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from '../utils/writeGate';
+import {
+  blockedSummary,
+  computeWriteGate,
+  openReviewRecordCount,
+  UNAPPROVED_DUPLICATE_SKIP,
+  unapprovedSkipIds,
+  unresolvedAssetCount,
+} from '../utils/writeGate';
 import { structureFindingsFor } from '../utils/itemIssues';
 import { DuplicateSkipApprovals } from '../components/DuplicateSkipApprovals';
+import { UnattachedAssets, type AssetDecision } from '../components/UnattachedAssets';
 import { QUEUED_COPY } from '../utils/labels';
 import { describeFailureCause, describeStoredFailure, failureAuditMessage } from '../utils/failureCause';
 import { REVIEW_GROUP_META } from '../components/reviewGroupMeta';
@@ -1878,6 +1888,15 @@ export function JobDetail(): React.ReactElement {
     setConfirmDialogOpen(true);
   }
 
+  // A decision about a figure or table no item carries. The server stores it on the record and changes the tree in one write; both come back.
+  async function handleResolveAsset(assetId: string, decision: AssetDecision, targetLocalId: string | null): Promise<void> {
+    if (!id) return;
+    const result = await resolveAsset(id, assetId, decision, targetLocalId);
+    setWarnings((result.warnings as (WarningRecord | string)[] | null) ?? []);
+    setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
+    showToast(decision === 'undo' ? 'Decision undone.' : decision === 'attach' ? 'Attached.' : 'Marked not needed.', 'success');
+  }
+
   async function handleAcknowledge(kind: string, raws: string[] | undefined, acknowledged: boolean): Promise<void> {
     if (!id) return;
     const matches = (warning: WarningRecord | string): warning is WarningRecord =>
@@ -2250,6 +2269,28 @@ export function JobDetail(): React.ReactElement {
     }
   }
 
+  // Moves one of an entry's tables to another item; the toast's Undo moves it back. Re-throws on failure so the table shows the reason.
+  async function handleMoveTable(sourceLocalId: string, tableId: string, targetLocalId: string): Promise<void> {
+    if (!id) return;
+    if (isDiffMutatingRef.current) throw new Error('Another change is still saving. Try again in a moment.');
+    isDiffMutatingRef.current = true;
+    setIsDiffMutating(true);
+    try {
+      const result = await moveTable(id, sourceLocalId, tableId, targetLocalId);
+      const targetTitle = figureMoveTargets.find((target) => target.localId === targetLocalId)?.title;
+      setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
+      showToast(`Table moved to ${targetTitle ?? 'the other item'}`, 'success', {
+        label: 'Undo',
+        onAction: () => {
+          void handleMoveTable(targetLocalId, tableId, sourceLocalId).catch((err) => showErrorToast(getServerMessage(err) ?? 'Could not undo. Please try again.', err));
+        },
+      });
+    } finally {
+      isDiffMutatingRef.current = false;
+      setIsDiffMutating(false);
+    }
+  }
+
   // Moves one of an entry's figures to another item, or detaches it (target null). Re-throws on failure so the figure
   // card shows the server's reason inline and keeps the figure where it is. The write preview is fetched each time the
   // write dialog opens, so no cached preview needs refreshing here.
@@ -2564,8 +2605,16 @@ export function JobDetail(): React.ReactElement {
     return unapprovedSkipIds(diff, (entry) => isExcludedWithAncestors(entry, byId, cache));
   }, [diff]);
   const writeGate = useMemo(
-    () => computeWriteGate(status === 'diff_ready' ? warningKindGroups : [], handledIds, status === 'diff_ready' ? skipsToApprove : [], leftOutIds),
-    [status, warningKindGroups, handledIds, skipsToApprove, leftOutIds],
+    () =>
+      computeWriteGate(
+        status === 'diff_ready' ? warningKindGroups : [],
+        handledIds,
+        status === 'diff_ready' ? skipsToApprove : [],
+        leftOutIds,
+        // Figures and tables no item carries that still need a decision (the server holds Write to the same count).
+        status === 'diff_ready' ? unresolvedAssetCount(warnings) : 0,
+      ),
+    [status, warningKindGroups, handledIds, skipsToApprove, leftOutIds, warnings],
   );
   // The blocking count comes from the gate (an item the reviewer decided on is not open, whatever its record says), so the dialog
   // and the Write button never disagree.
@@ -3084,6 +3133,9 @@ export function JobDetail(): React.ReactElement {
           onApproveAll={handleApproveAllSkips}
         />
       )}
+      {status === 'diff_ready' && id && (
+        <UnattachedAssets jobId={id} warnings={warnings} diff={diff} onResolve={handleResolveAsset} />
+      )}
       <div id="integrity-warnings" tabIndex={-1} className="outline-none">
         <CollapsibleWarnings
           warnings={mergedWarnings}
@@ -3368,6 +3420,9 @@ export function JobDetail(): React.ReactElement {
                 onAttachFigure={handleAttachFigure}
                 onMoveFigure={
                   selectedEntry ? (figureId, targetLocalId) => handleMoveFigure(selectedEntry.localId, figureId, targetLocalId) : undefined
+                }
+                onMoveTable={
+                  selectedEntry && status === 'diff_ready' ? (tableId, targetLocalId) => handleMoveTable(selectedEntry.localId, tableId, targetLocalId) : undefined
                 }
                 figureMoveTargets={figureMoveTargets}
                 onRetryTraceLink={handleRetryTraceLink}

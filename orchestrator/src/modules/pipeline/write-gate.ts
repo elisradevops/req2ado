@@ -21,6 +21,8 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'requirement_holds_others',
   'item_crosses_heading',
   'text_unaccounted',
+  // A canonical reading's paragraph in no item that states an obligation: one record each, acknowledged one by one (ACKNOWLEDGE_ONLY_KINDS).
+  'obligation_unaccounted',
   // Confirmed conflicts only: two near-duplicate items the judge found state different values for the same parameter. Each item needs a
   // decision (reviewed, edited or left out); nothing is resolved automatically. Similarity alone never raises it (an unsure judgment is
   // conflict_judgment_skipped, a "Check" kind).
@@ -31,6 +33,8 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'identity_unreconciled',
   // An unapproved near-duplicate skip (UNAPPROVED_DUPLICATE_SKIP below).
   'duplicate_skip_unapproved',
+  // A figure or table of a canonical reading that no item carries and the reviewer has not decided (UNRESOLVED_ASSET below).
+  'asset_unresolved',
 ]);
 
 export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference']);
@@ -38,12 +42,38 @@ export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_r
 // Kinds decided record by record, only on purpose: a record is open until the reviewer acknowledges it (for a confirmed conflict: keep
 // both items as they are) or leaves one of its items out of the write. Marking an item reviewed is a general progress mark, not a
 // decision about this finding, so it never clears one. The browser's list is `ackPolicy: 'acknowledge'` in warningKinds.ts.
-export const ACKNOWLEDGE_ONLY_KINDS: ReadonlySet<string> = new Set(['near_duplicate_conflict']);
+export const ACKNOWLEDGE_ONLY_KINDS: ReadonlySet<string> = new Set(['near_duplicate_conflict', 'obligation_unaccounted']);
 
 // Not a warning record: a 'dedup_skip' entry the reviewer has not approved. A skip leaves a requirement uncreated on a similarity match, so
 // it needs an explicit decision -- approve the skip, create the item anyway, or leave it out -- and marking the item reviewed is not one.
 // Counted from the diff itself (openFixItems), so a job whose warnings predate this rule is held to it too.
 export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
+
+// Not a warning record either: a figure or table listed in an 'assets_unattached' record (a canonical reading's asset no item contains)
+// that may hold requirement content and has no reviewer decision yet. Each needs one -- attach it to an item, or mark it not needed --
+// and marking an item reviewed is not one. A figure ingestion marks "decorative" (judged not technical) is listed but never blocks.
+// Counted from the record's own detail (relevance, resolutions), so undoing a decision reopens it.
+export const UNRESOLVED_ASSET = 'asset_unresolved';
+export const UNATTACHED_ASSETS_KIND = 'assets_unattached';
+
+export interface AssetResolution {
+  decision: 'attached' | 'not_needed';
+  targetLocalId?: string;
+  // For a table attached by hand: the table HTML appended to the target's description, so undoing it removes exactly that.
+  appended?: string;
+}
+
+/** The asset ids of an 'assets_unattached' record that still need a reviewer decision. */
+export function unresolvedAssetIds(record: { detail?: Record<string, unknown> }): string[] {
+  const detail = record.detail ?? {};
+  const ids = [
+    ...(Array.isArray(detail.figure_ids) ? (detail.figure_ids as unknown[]) : []),
+    ...(Array.isArray(detail.table_ids) ? (detail.table_ids as unknown[]) : []),
+  ].filter((id): id is string => typeof id === 'string');
+  const relevance = (detail.relevance ?? {}) as Record<string, unknown>;
+  const resolutions = (detail.resolutions ?? {}) as Record<string, AssetResolution | undefined>;
+  return ids.filter((id) => relevance[id] !== 'decorative' && !resolutions[id]);
+}
 
 interface GateWarning {
   kind: string;
@@ -51,6 +81,7 @@ interface GateWarning {
   nodeIds?: string[];
   raw?: string;
   acknowledged?: boolean;
+  detail?: Record<string, unknown>;
 }
 
 interface GateEntry {
@@ -135,5 +166,11 @@ export function openFixItems(
   // decision about it.
   const unapprovedSkips = diff.filter((entry) => needsSkipApproval(entry) && entry.skipApproved !== true && !isExcluded(entry)).length;
   if (unapprovedSkips > 0) blockers.push({ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: unapprovedSkips });
+  // The selection is not consulted either: an asset no item carries is decided on its own, whatever is written.
+  const unresolvedAssets = warnings.reduce(
+    (sum, warning) => sum + (typeof warning !== 'string' && warning.kind === UNATTACHED_ASSETS_KIND ? unresolvedAssetIds(warning).length : 0),
+    0,
+  );
+  if (unresolvedAssets > 0) blockers.push({ kind: UNRESOLVED_ASSET, remaining: unresolvedAssets });
   return { remaining: blockers.reduce((sum, blocker) => sum + blocker.remaining, 0), blockers };
 }

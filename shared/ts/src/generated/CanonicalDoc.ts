@@ -50,6 +50,10 @@ export interface Block {
    * e.g. '1.1.1', '1.1.1.a'
    */
   number_label?: string | null;
+  /**
+   * Formatting evidence the file gives about this block, as facts: 'bold' (every run of its text is bold) and 'style:<name>' (a paragraph style other than the plain body styles). Nothing decides by them alone.
+   */
+  hints?: string[];
   source_ref: SourceRef;
 }
 export interface SourceRef {
@@ -97,6 +101,14 @@ export interface Table {
    */
   style_provenance?: string | null;
   caption?: string | null;
+  /**
+   * A spreadsheet sheet its author hid: read and kept like any other, marked.
+   */
+  hidden?: boolean;
+  /**
+   * Rows of a spreadsheet its author hid (indexes into cells): read and kept, marked.
+   */
+  hidden_rows?: number[];
   source_ref: SourceRef;
 }
 export interface TableCell {
@@ -139,4 +151,16 @@ export interface Figure {
    * The vision model's own one-line reason when it judged the figure not significant ('A company logo.'), kept so a reloaded job can say why a figure has no description. Set beside caption_status 'insignificant'; null otherwise.
    */
   caption_reason?: string | null;
+  /**
+   * The author's own label for the figure as printed on its caption line ('Figure 7'), so a reference to it ('see Figure 7') can be matched. Null when the document gives no numbered caption.
+   */
+  label?: string | null;
+  /**
+   * A figure printed inside a table cell: that table's id. Null for a figure in running text.
+   */
+  table_id?: string | null;
+  /**
+   * A figure printed inside a table cell: the row it is in (index into the table's cells).
+   */
+  table_row?: number | null;
 }

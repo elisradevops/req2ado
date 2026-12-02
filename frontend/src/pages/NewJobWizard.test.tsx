@@ -2147,6 +2147,51 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     expect(cancel).toHaveBeenCalledWith('session-1');
   });
 
+  it('says what the reading kept of the figures and tables, which need a decision, and a table read as the file states it', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({
+      ...reading,
+      assets: { figures: 3, tables: 2, unattached: 2, to_decide: 1, references_unresolved: 1, tables_read_by_code: 1, model_calls: 0 },
+    });
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    const line = await screen.findByTestId('structure-reading');
+    expect(line).toHaveTextContent('1 table states its own work items and was read as the file states it, without AI.');
+    expect(line).toHaveTextContent('3 figures and 2 tables kept; 1 is in no item, and you decide where it goes before writing.');
+    expect(line).toHaveTextContent('1 reference to a figure or table matches no single caption.');
+  });
+
+  it('never names what the legacy preview tree leaves out as left out of a job that takes the reading', async () => {
+    // Browser run, 2026-12-02: a tracker export's row the reading keeps was named "left out, will not become items".
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({
+      blockCount: 20, sectionCount: 3, fileType: 'csv', tableCount: 1, openTbdCount: 0, documentMap: [],
+      leftOut: { parts: [{ text: 'Antennas', page: null }], pages: [], blockIds: ['b1'], tableIds: [], titleBlockId: null },
+    } as any);
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'tracker.csv'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await waitFor(() => expect(jobsApi.getStructureStatus).toHaveBeenCalled());
+    expect(screen.queryByText(/Left out, not requirements/)).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    await screen.findByTestId('structure-reading');
+    expect(screen.queryByText(/Left out: not requirements/)).toBeNull();
+  });
+
   it('submits the job with the reading it showed, and keeps the reading for the job (no cancel after submit)', async () => {
     vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
     const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
@@ -2205,7 +2250,7 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
     const rules = vi.spyOn(jobsApi, 'previewRules');
     await toFinalStepWith('Project');
-    expect(await screen.findByTestId('structure-engine')).toHaveTextContent('Structure engine: Candidate C.');
+    expect(await screen.findByTestId('structure-engine')).toHaveTextContent('Structure engine: Semantic Structure Engine (SSE).');
     await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
     expect(rules).not.toHaveBeenCalled();
   });
@@ -2217,7 +2262,7 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     // (outside_activation_scope, tested in the controller); the wizard says which engine builds it.
     vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'legacy', reason: 'outside_scope', storageAuthorized: true });
     await toFinalStepWith('Project');
-    expect(await screen.findByTestId('structure-engine')).toHaveTextContent('outside the Candidate C activation scope');
+    expect(await screen.findByTestId('structure-engine')).toHaveTextContent('outside the Semantic Structure Engine (SSE) activation scope');
   });
 
   it('says clearly when reading storage is not authorised, instead of a generic failure', async () => {

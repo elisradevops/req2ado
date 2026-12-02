@@ -266,6 +266,8 @@ export interface DryRunDiffEntry {
   // real HTML <table> via DescriptionMarkdown, so there is no image/upload
   // treatment for these, only an id chip (NodeDetailPanel's Sources block).
   tableIds?: string[];
+  // Each table written into `description` by a canonical reading, by table id (its exact HTML): what "Move to…" on a table moves.
+  tableHtml?: Record<string, string>;
   // Figures folded into this node whose caption failed/was dropped (vision
   // disabled, the vision call failed, or the model found no technical
   // content) -- DISJOINT from figureIds: a given figure id appears in

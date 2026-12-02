@@ -303,6 +303,9 @@ class WorkItemNode(BaseModel):
     # piece (d)), it is currently link-only.
     figure_ids: list[str] = Field(default_factory=list)
     table_ids: list[str] = Field(default_factory=list)
+    # Each table written into `description` by the canonical reading, by table id: its exact HTML there, so a reviewer can move one table
+    # to another item and back (orchestrator moveTable). Empty on the legacy paths, which fold tables into the text.
+    table_html: dict[str, str] = Field(default_factory=dict)
     # Figures that folded into this node's span but produced NO caption --
     # vision disabled, the vision call failed/errored, or the model itself
     # judged the figure insignificant (_figure_line returns None
@@ -438,6 +441,9 @@ class WarningKind(StrEnum):
     # A canonical reading's figure or table that no requirement's or section's own spans contain (document-level text, left-out
     # material, or an image with no text): kept and listed for the reviewer, never attached by nearness (app.structure.integration).
     ASSETS_UNATTACHED = "assets_unattached"
+    # A requirement or section that refers to a figure or table by its label ("see Figure 7") when the document has no such numbered
+    # caption, or several: nothing is attached by guess; the reviewer checks it (app.structure.integration).
+    ASSET_REFERENCE_UNRESOLVED = "asset_reference_unresolved"
     ROOTS_REGROUPED = "roots_regrouped"
     CATCHALL_EPIC_WRAP = "catchall_epic_wrap"
     # Items the build left without a parent, placed by the model under the parent it chose among the ones code offered
@@ -511,6 +517,9 @@ class WarningKind(StrEnum):
     REQUIREMENT_HOLDS_OTHERS = "requirement_holds_others"
     ITEM_CROSSES_HEADING = "item_crosses_heading"
     TEXT_UNACCOUNTED = "text_unaccounted"
+    # A canonical reading's paragraph in no item that states an obligation ("shall", "must"): one record per paragraph, decided one by one
+    # (acknowledged as not a requirement), never cleared with the rest of the document's unplaced text.
+    OBLIGATION_UNACCOUNTED = "obligation_unaccounted"
     OVERSIZED_REQUIREMENT = "oversized_requirement"
     HEADING_ID_OFFSET_MISMATCH = "heading_id_offset_mismatch"
     UNSUPPORTED_CONTENT_NOTE = "unsupported_content_note"
@@ -632,6 +641,7 @@ WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.GROUP_REPARENTED: WarningSeverity.AUTO_FIXED,
     WarningKind.CANONICAL_CHANGE_REVERTED: WarningSeverity.AUTO_FIXED,
     WarningKind.ASSETS_UNATTACHED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.ASSET_REFERENCE_UNRESOLVED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.BRIDGE_FEATURE_SYNTHESIZED: WarningSeverity.AUTO_FIXED,
     WarningKind.ROOTS_REGROUPED: WarningSeverity.AUTO_FIXED,
     WarningKind.CATCHALL_EPIC_WRAP: WarningSeverity.AUTO_FIXED,
@@ -676,6 +686,7 @@ WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.REQUIREMENT_HOLDS_OTHERS: WarningSeverity.NEEDS_REVIEW,
     WarningKind.ITEM_CROSSES_HEADING: WarningSeverity.NEEDS_REVIEW,
     WarningKind.TEXT_UNACCOUNTED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.OBLIGATION_UNACCOUNTED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.OVERSIZED_REQUIREMENT: WarningSeverity.NEEDS_REVIEW,
     WarningKind.HEADING_ID_OFFSET_MISMATCH: WarningSeverity.NEEDS_REVIEW,
     WarningKind.UNSUPPORTED_CONTENT_NOTE: WarningSeverity.NEEDS_REVIEW,
