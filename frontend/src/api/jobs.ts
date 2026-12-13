@@ -409,6 +409,8 @@ export interface SubmitJobParams {
   rulebookId?: string;
   // Candidate C: the structure reading the preview made (previewStructure). The job takes exactly that reading.
   readingSessionId?: string;
+  // Optional existing Azure DevOps parent work item id (links the document's single root item under this parent).
+  parentWorkItemId?: number | null;
 }
 
 // Candidate C (inactive unless the server enables it): the structure preview. The server reads the file's structure once with the chosen model
@@ -474,6 +476,7 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.documentOverview) form.append('documentOverview', JSON.stringify(params.documentOverview));
   if (params.rulebookId) form.append('rulebookId', params.rulebookId);
   if (params.readingSessionId) form.append('readingSessionId', params.readingSessionId);
+  if (params.parentWorkItemId != null) form.append('parentWorkItemId', String(params.parentWorkItemId));
   const response = await httpClient.post('/jobs', form);
   return response.data;
 }
@@ -545,6 +548,14 @@ export async function getEventHistory(id: string): Promise<JobEventRecord[]> {
   return response.data;
 }
 
+export async function setRequirementMetadata(
+  jobId: string,
+  patch: { requirementType?: string | null; discipline?: string | null; localIds?: string[] },
+): Promise<{ dryRunDiff: unknown }> {
+  const response = await httpClient.patch(`/jobs/${jobId}/diff/requirement-metadata`, patch);
+  return response.data;
+}
+
 export async function editDiffEntry(
   jobId: string,
   localId: string,
@@ -554,6 +565,8 @@ export async function editDiffEntry(
     customerId?: string | null;
     tags?: string[];
     seCoverageRef?: string | null;
+    requirementType?: string | null;
+    discipline?: string | null;
     // Applying an assistant's suggestion: keep what it replaces (for Undo) and mark that suggestion accepted.
     snapshot?: boolean;
     suggestionId?: string;

@@ -205,7 +205,15 @@ export function NodeDetailPanel({
   duplicateSlot?: React.ReactNode;
   onSave?: (
     localId: string,
-    patch: { title: string; description: string; customerId?: string | null; tags?: string[]; seCoverageRef?: string | null },
+    patch: {
+      title: string;
+      description: string;
+      customerId?: string | null;
+      tags?: string[];
+      seCoverageRef?: string | null;
+      requirementType?: string | null;
+      discipline?: string | null;
+    },
   ) => void;
   // The SAME field JobsService.confirm() will actually write a Requirement's
   // classification to -- undefined/null when there's no diff yet, no
@@ -302,6 +310,8 @@ export function NodeDetailPanel({
   // se_coverage_ref's own docstring). No matching/linking behavior exists
   // for this field -- it is purely a hook to hold a future reference.
   const [draftSeCoverageRef, setDraftSeCoverageRef] = useState('');
+  const [draftRequirementType, setDraftRequirementType] = useState('');
+  const [draftDiscipline, setDraftDiscipline] = useState('');
   const [rescoring, setRescoring] = useState(false);
   const isRescoringRef = useRef(false);
   const [preRescoreSnapshot, setPreRescoreSnapshot] = useState<{
@@ -353,6 +363,8 @@ export function NodeDetailPanel({
     setDraftCustomerId('');
     setDraftTags([]);
     setDraftSeCoverageRef('');
+    setDraftRequirementType('');
+    setDraftDiscipline('');
     setRescoring(false);
     isRescoringRef.current = false;
     setPreRescoreSnapshot(null);
@@ -444,6 +456,8 @@ export function NodeDetailPanel({
     setDraftCustomerId(entry!.customerId ?? '');
     setDraftTags(entry!.tags ?? []);
     setDraftSeCoverageRef(entry!.seCoverageRef ?? '');
+    setDraftRequirementType(entry!.requirementType ?? '');
+    setDraftDiscipline(entry!.discipline ?? '');
     setEditing(true);
   }
 
@@ -455,7 +469,21 @@ export function NodeDetailPanel({
     const customerId = entry!.type === 'Requirement' ? draftCustomerId.trim() || null : undefined;
     const tags = entry!.type === 'Requirement' ? draftTags : undefined;
     const seCoverageRef = entry!.type === 'Requirement' ? draftSeCoverageRef.trim() || null : undefined;
-    onSave?.(entry!.localId, { title: draftTitle, description: draftDescription, customerId, tags, seCoverageRef });
+    const nextRequirementType = entry!.type === 'Requirement' ? draftRequirementType.trim() || null : undefined;
+    const nextDiscipline = entry!.type === 'Requirement' ? draftDiscipline.trim() || null : undefined;
+    const requirementTypeChanged =
+      entry!.type === 'Requirement' && nextRequirementType !== (entry!.requirementType ?? null);
+    const disciplineChanged =
+      entry!.type === 'Requirement' && nextDiscipline !== (entry!.discipline ?? null);
+    onSave?.(entry!.localId, {
+      title: draftTitle,
+      description: draftDescription,
+      customerId,
+      tags,
+      seCoverageRef,
+      ...(requirementTypeChanged ? { requirementType: nextRequirementType } : {}),
+      ...(disciplineChanged ? { discipline: nextDiscipline } : {}),
+    });
     setEditing(false);
   }
 
@@ -773,6 +801,24 @@ export function NodeDetailPanel({
             auto-populated -- see WorkItemNode.se_coverage_ref's own
             docstring (ingestion side): this is a manual-only hook with no
             matching/linking behavior, not a resolved relation. */}
+        {entry.type === 'Requirement' && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <TextField
+              label="Requirement type"
+              helperText="Optional target Requirement Type picklist value."
+              value={draftRequirementType}
+              onChange={(e) => setDraftRequirementType(e.target.value)}
+              fullWidth
+            />
+            <TextField
+              label="Discipline"
+              helperText="Optional target Discipline value."
+              value={draftDiscipline}
+              onChange={(e) => setDraftDiscipline(e.target.value)}
+              fullWidth
+            />
+          </div>
+        )}
         {entry.type === 'Requirement' && (
           <TextField
             label="SE Coverage Reference"
@@ -1229,6 +1275,8 @@ export function NodeDetailPanel({
             <>
               <dt className="text-ink-3">Requirement type</dt>
               <dd className={entry.requirementType ? 'text-ink-1' : 'text-ink-3'}>{entry.requirementType || 'Not stated in the file'}</dd>
+              <dt className="text-ink-3">Discipline</dt>
+              <dd className={entry.discipline ? 'text-ink-1' : 'text-ink-3'}>{entry.discipline || 'Not set'}</dd>
             </>
           )}
           {entry.fileTags && entry.fileTags.length > 0 && (

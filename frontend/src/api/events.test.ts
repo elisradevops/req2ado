@@ -68,6 +68,34 @@ describe('subscribeToJobEvents', () => {
     expect(source.closed).toBe(true);
   });
 
+  it('keeps the stream open when onStage rejects a stale terminal stage, then closes on a valid terminal stage', () => {
+    const onStage = vi.fn((stage: string) => (stage === 'diff_ready' ? false : undefined));
+    const onNarration = vi.fn();
+    subscribeToJobEvents('job-1', 'https://api.example', onStage, onNarration);
+    const source = FakeEventSource.instances[0];
+
+    source.emit('stage', { stage: 'diff_ready' });
+    expect(source.closed).toBe(false);
+
+    source.emit('stage', { stage: 'writing' });
+    source.emit('narration', {
+      phase: 'writing',
+      writeSubPhase: 'create',
+      branchIndex: null,
+      branchCount: 0,
+      blocksDone: 1,
+      blocksTotal: 3,
+      kbGrounded: false,
+      kbCitations: [],
+      message: 'Creating work items -- 1 of 3',
+    });
+    expect(onNarration).toHaveBeenCalledTimes(1);
+    expect(source.closed).toBe(false);
+
+    source.emit('stage', { stage: 'succeeded' });
+    expect(source.closed).toBe(true);
+  });
+
   it('keeps the stream open for every non-final stage', () => {
     subscribeToJobEvents('job-1', 'https://api.example', vi.fn());
     const source = FakeEventSource.instances[0];

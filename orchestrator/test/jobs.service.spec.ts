@@ -1993,6 +1993,35 @@ describe('JobsService.validateCreatedTree', () => {
     expect(getWorkItemsBatch).toHaveBeenCalledWith([100, 101], undefined);
   });
 
+  it('treats standalone duplicateOverride (linkTree: false) and its direct child as unlinked (expected parentId null)', async () => {
+    const getWorkItemsBatch = jest.fn().mockResolvedValue([
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Standalone', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: null },
+      { id: 102, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d2') }, parentId: null },
+    ]);
+    const service = makeService(
+      {
+        id: 'job-1',
+        dryRunDiff: [
+          { localId: 'n0', parentLocalId: null, title: 'Parent', description: 'd0' },
+          { localId: 'n1', parentLocalId: 'n0', title: 'Standalone', description: 'd1', duplicateOverride: { linkTree: false } },
+          { localId: 'n2', parentLocalId: 'n1', title: 'Child', description: 'd2' },
+        ],
+      },
+      [
+        { localId: 'n0', adoWorkItemId: 100 },
+        { localId: 'n1', adoWorkItemId: 101 },
+        { localId: 'n2', adoWorkItemId: 102 },
+      ],
+      getWorkItemsBatch,
+    );
+
+    const result = await service.validateCreatedTree('job-1');
+
+    expect(result?.valid).toBe(true);
+    expect(result?.mismatches).toEqual([]);
+  });
+
   // Real bug found during the reparent/relationship investigation: a
   // 'reuse'/'dedup_skip' entry is never created by this job, so it never
   // gets a CreatedItemMapping row -- only `entry.existingAdoId` (known at
@@ -6250,6 +6279,7 @@ describe('JobsService.getById', () => {
       writtenLocalIds: [],
       writtenItems: [],
       dedupScope: 'area_path',
+      parentWorkItemId: null,
       failedStage: null,
       failureClass: null,
       failureMessage: null,
@@ -8520,5 +8550,177 @@ describe('JobsService approval of a changed identity match', () => {
 
   it('refuses an unchanged reuse: there is nothing to approve', async () => {
     await expect(build([reuse({})]).setDuplicateSkipApproval('job-1', ['a'], true)).rejects.toThrow(BadRequestException);
+  });
+});
+
+describe('JobsService external parent linking, destination reconciliation, and Discipline fields', () => {
+  function makeConfirmService(options: {
+    diff: Record<string, unknown>[];
+    parentWorkItemId?: number | null;
+    mappings?: { localId: string; adoWorkItemId: number; linked: boolean }[];
+    workItemsById?: Record<number, { id: number; type: string; fields: Record<string, string>; parentId: number | null }>;
+    fieldsDetailed?: { referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[];
+    linkParentChild?: jest.Mock;
+    createWorkItem?: jest.Mock;
+  }) {
+    const jobRow = {
+      id: 'job-1',
+      mode: 'baseline',
+      status: 'diff_ready',
+      areaPath: 'Proj\\Tech',
+      adoProject: 'Proj',
+      parentWorkItemId: options.parentWorkItemId ?? 4210,
+      diffVersion: 0,
+      state: '',
+      iterationPath: null,
+      warnings: [],
+      dryRunDiff: options.diff,
+      userId: 'user-1',
+      figureDescriptions: [],
+    };
+    const prisma = {
+      job: {
+        findUnique: jest.fn().mockResolvedValue(jobRow),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue(jobRow),
+      },
+      createdItemMapping: {
+        findMany: jest.fn().mockResolvedValue(options.mappings ?? []),
+        upsert: jest.fn().mockResolvedValue(undefined),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+      dedupDecisionLog: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      jobFigureFile: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const workItems = options.workItemsById ?? {
+      4210: {
+        id: 4210,
+        type: 'Epic',
+        fields: { 'System.Title': '[SUBSYSTEM]', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' },
+        parentId: 10,
+      },
+    };
+    const mcpClient = {
+      discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }),
+      discoverFieldsDetailed: jest.fn().mockResolvedValue(
+        options.fieldsDetailed ?? [
+          { referenceName: 'Microsoft.VSTS.CMMI.RequirementType', allowedValues: ['Functional', 'Mechanical'], alwaysRequired: false },
+          { referenceName: 'Microsoft.VSTS.Common.Discipline', allowedValues: ['Mechanical', 'Electrical'], alwaysRequired: false },
+        ],
+      ),
+      getWorkItemsBatch: jest.fn(async (ids: number[]) => ids.map((id) => workItems[id]).filter(Boolean)),
+      createWorkItem:
+        options.createWorkItem ??
+        jest.fn(async (type: string) => ({ id: type === 'Epic' ? 501 : 502 })),
+      linkParentChild: options.linkParentChild ?? jest.fn().mockResolvedValue(undefined),
+    };
+    const idempotency = { record: jest.fn().mockResolvedValue(undefined), lookupMany: jest.fn().mockResolvedValue(new Map()) };
+    const ingestion = { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) };
+    const service = new JobsService(prisma as any, mcpClient as any, idempotency as any, ingestion as any, 'redis://unused');
+    return { service, prisma, mcpClient };
+  }
+
+  it('rejects confirm with zero writes when multiple top-level roots remain included with an external parent', async () => {
+    const createWorkItem = jest.fn();
+    const { service } = makeConfirmService({
+      diff: [
+        { localId: 'e1', parentLocalId: null, type: 'Epic', title: '1 Scope', description: 's', action: 'create', existingAdoId: null, sourceHash: 'h1', customerId: null },
+        { localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null },
+      ],
+      createWorkItem,
+    });
+    await expect(service.confirm('job-1')).rejects.toThrow(/ambiguous/i);
+    expect(createWorkItem).not.toHaveBeenCalled();
+  });
+
+  it('rejects confirm when the external parent is invalid or belongs to another project', async () => {
+    const createWorkItem = jest.fn();
+    const { service } = makeConfirmService({
+      diff: [{ localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null }],
+      workItemsById: {
+        4210: { id: 4210, type: 'Requirement', fields: { 'System.Title': 'Leaf', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+      },
+      createWorkItem,
+    });
+    await expect(service.confirm('job-1')).rejects.toThrow(/cannot be the parent/i);
+    expect(createWorkItem).not.toHaveBeenCalled();
+  });
+
+  it('links single root to external parent and writes representable Requirement Type and Discipline values', async () => {
+    const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 501 }).mockResolvedValueOnce({ id: 502 });
+    const linkParentChild = jest.fn().mockResolvedValue(undefined);
+    const { service } = makeConfirmService({
+      diff: [
+        { localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null },
+        { localId: 'r1', parentLocalId: 'e2', type: 'Requirement', title: 'Mass', description: 'Mass shall < 5 kg', action: 'create', existingAdoId: null, sourceHash: 'h3', customerId: 'M-1', requirementType: 'mechanical', discipline: 'mechanical' },
+      ],
+      createWorkItem,
+      linkParentChild,
+    });
+    const res = await service.confirm('job-1');
+    expect(res).toMatchObject({ status: 'succeeded', createdCount: 2 });
+    expect(createWorkItem).toHaveBeenNthCalledWith(
+      2,
+      'Requirement',
+      expect.objectContaining({
+        'Microsoft.VSTS.CMMI.RequirementType': 'Mechanical',
+        'Microsoft.VSTS.Common.Discipline': 'Mechanical',
+      }),
+      'Proj',
+      undefined,
+    );
+    expect(linkParentChild).toHaveBeenCalledWith(501, 4210, undefined);
+    expect(linkParentChild).toHaveBeenCalledWith(502, 501, undefined);
+  });
+
+  it('reconciles a lost-response root link without calling linkParentChild again, and stops on a conflicting parent', async () => {
+    const linkParentChild = jest.fn().mockResolvedValue(undefined);
+    // Lost-response: root #501 already has parentId 4210 in ADO even though mapping.linked is false.
+    const { service: lostService, prisma: lostPrisma } = makeConfirmService({
+      diff: [{ localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null }],
+      mappings: [{ localId: 'e2', adoWorkItemId: 501, linked: false }],
+      workItemsById: {
+        4210: { id: 4210, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM]', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+        501: { id: 501, type: 'Epic', fields: { 'System.Title': 'Mechanical_Requirements', 'System.AreaPath': 'Proj\\Tech' }, parentId: 4210 },
+      },
+      linkParentChild,
+    });
+    const ok = await lostService.confirm('job-1');
+    expect(ok).toMatchObject({ status: 'succeeded', createdCount: 0 });
+    expect(linkParentChild).not.toHaveBeenCalled();
+    expect(lostPrisma.createdItemMapping.update).toHaveBeenCalledWith({
+      where: { jobId_localId: { jobId: 'job-1', localId: 'e2' } },
+      data: { linked: true },
+    });
+
+    // Conflict: root #501 already has parentId 9999 instead of 4210.
+    const { service: conflictService } = makeConfirmService({
+      diff: [{ localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null }],
+      mappings: [{ localId: 'e2', adoWorkItemId: 501, linked: false }],
+      workItemsById: {
+        4210: { id: 4210, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM]', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+        501: { id: 501, type: 'Epic', fields: { 'System.Title': 'Mechanical_Requirements', 'System.AreaPath': 'Proj\\Tech' }, parentId: 9999 },
+      },
+      linkParentChild,
+    });
+    await expect(conflictService.confirm('job-1')).rejects.toThrow(/already linked to a different parent \(#9999\)/i);
+    expect(linkParentChild).not.toHaveBeenCalled();
+  });
+
+  it('validateCreatedTree verifies the external parent link on read-back', async () => {
+    const { service } = makeConfirmService({
+      diff: [{ localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null }],
+      mappings: [{ localId: 'e2', adoWorkItemId: 501, linked: true }],
+      workItemsById: {
+        4210: { id: 4210, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM]' }, parentId: null },
+        501: { id: 501, type: 'Epic', fields: { 'System.Title': 'Mechanical_Requirements', 'System.Description': '<p>m</p>' }, parentId: 999 },
+      },
+    });
+    const validation = await service.validateCreatedTree('job-1');
+    expect(validation?.valid).toBe(false);
+    expect(validation?.mismatches).toContainEqual(
+      expect.objectContaining({ localId: 'e2', adoWorkItemId: 501, field: 'parentId', expected: '4210', actual: '999' }),
+    );
   });
 });

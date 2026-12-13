@@ -123,4 +123,17 @@ describe('jobReport', () => {
   it('says so plainly when a job has no items', () => {
     expect(jobReport({ ...base, items: [], warnings: [] })).toContain('The job has no proposed items.');
   });
+
+  it('includes a confirmed parent work item row with ancestry when present', () => {
+    const withParent = jobReport({
+      ...base,
+      parentWorkItem: {
+        id: 4210,
+        title: '[SUBSYSTEM]',
+        areaPath: 'Project\\Sub',
+        ancestry: [{ id: 10, title: 'TECHNICAL DESCRIPTION', type: 'Epic' }],
+      },
+    });
+    expect(withParent).toContain('| Parent work item | #4210 [SUBSYSTEM] (TECHNICAL DESCRIPTION · Project\\Sub) |');
+  });
 });

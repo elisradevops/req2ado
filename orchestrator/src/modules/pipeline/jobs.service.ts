@@ -24,7 +24,7 @@ import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
 import { buildExclusionChecker, filterExcludedDiffEntries, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
-import { attachableFigureIds, buildWritePreview, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
+import { attachableFigureIds, buildWritePreview, checkExternalParentRoots, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
 import {
   ACKNOWLEDGE_ONLY_KINDS,
   COUNTED_ACK_KINDS,
@@ -39,6 +39,8 @@ import {
   REQUIREMENT_TAG_PRIORITY,
   REQUIREMENT_TAG_TO_ADO_VALUE,
 } from '../../config/requirement-type-fields';
+import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
+import { resolveExternalParentById } from './external-parent';
 import { DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES } from '../../config/se-coverage-ref-fields';
 import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, normalizeAdoStoredHtml } from './description-html';
 import type { JobEventsPublisher, JobStage } from './job-events.publisher';
@@ -66,6 +68,7 @@ export interface SubmitJobInput {
   // hard-fails once it reaches confirm()'s actual write path (never
   // silently defaulted there).
   adoProject?: string | null;
+  parentWorkItemId?: number | null;
   // The submitting user's stable ADO identity -- the Knowledge Base scope
   // key ingestion's /level uses for KB grounding, kept separate from
   // areaPath (ADO write-back destination + idempotency key only). Nullable:
@@ -195,6 +198,7 @@ export interface JobDetail {
   // "team project" display value from the real column instead of
   // re-deriving it from areaPath client-side.
   adoProject: string | null;
+  parentWorkItemId: number | null;
   // Real Job columns (schema.prisma) that were fetched here all along
   // (findUnique with no select clause) but silently dropped by this
   // method's own narrow return object -- the frontend's DestinationBar
@@ -319,6 +323,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly seCoverageRefFieldCandidates: string[] = DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES,
     // Trailing, same placement reasoning as above. Absent: delete() leaves the cached results to expire on their own.
     private readonly cachedResults?: { forget(jobId: string): Promise<void> },
+    // Trailing, same placement reasoning as requirementTypeFieldCandidates above.
+    private readonly disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
   ) {
     this.queue = logQueueErrors(new Queue('req2ado-pipeline', { connection: { url: redisUrl } as any }), 'req2ado-pipeline');
   }
@@ -428,6 +434,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         sourceHash: input.sourceHash,
         areaPath: input.areaPath,
         adoProject: input.adoProject ?? null,
+        parentWorkItemId: input.parentWorkItemId ?? null,
         userId: input.userId,
         dedupScope: input.dedupScope ?? 'area_path',
         // '' = the user chose "Default": no state is sent, so every created item starts in ITS OWN type's default state from the project's
@@ -459,6 +466,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         id: job.id,
         areaPath: input.areaPath,
         adoProject: input.adoProject ?? null,
+        parentWorkItemId: input.parentWorkItemId ?? null,
         userId: input.userId,
         dedupScope: input.dedupScope ?? 'area_path',
         mode: input.mode,
@@ -511,6 +519,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       adoProject: job.adoProject,
       userId: job.userId,
       dedupScope: job.dedupScope === 'project' ? 'project' : 'area_path',
+      ...(job.parentWorkItemId != null ? { parentWorkItemId: job.parentWorkItemId } : {}),
       mode: job.mode as 'baseline' | 'survey',
       fileBuffer: Buffer.from(sourceFile.bytes),
       filename: job.originalFilename,
@@ -682,6 +691,22 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
+  private async resolveDisciplineField(
+    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
+    workItemType: string,
+    project: string,
+    credential?: { orgUrl: string; pat: string },
+  ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
+    const fields = await this.fieldsFor(fieldsByType, workItemType, project, credential);
+    for (const candidate of this.disciplineFieldCandidates) {
+      const match = fields.find((f) => f.referenceName === candidate);
+      if (match) {
+        return { referenceName: match.referenceName, allowedValues: match.allowedValues };
+      }
+    }
+    return null;
+  }
+
   // Collapses a Requirement's classification tags (WorkItemNode.tags, up to
   // 11 possible values) into the single value ADO's picklist-constrained
   // field can actually hold. Matched case/whitespace-insensitively against
@@ -778,6 +803,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       createdAt: job.createdAt,
       areaPath: job.areaPath,
       adoProject: job.adoProject,
+      parentWorkItemId: job.parentWorkItemId ?? null,
       iterationPath: job.iterationPath,
       state: job.state,
       originalFilename: job.originalFilename,
@@ -1642,6 +1668,32 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async setRequirementMetadata(
+    id: string,
+    patch: { requirementType?: string | null; discipline?: string | null; localIds?: string[] },
+  ): Promise<DryRunDiffEntry[]> {
+    const written = await this.prisma.createdItemMapping.findMany({ where: { jobId: id }, select: { localId: true } });
+    const writtenSet = new Set(written.map((m) => m.localId));
+    const targetIds = patch.localIds ? new Set(patch.localIds) : null;
+    return this.mutateDiffVersioned(id, (diff) => {
+      const isExcluded = buildExclusionChecker(diff);
+      return diff.map((entry) => {
+        if (entry.type !== 'Requirement' || entry.action !== 'create') return entry;
+        if (writtenSet.has(entry.localId)) return entry;
+        if (targetIds !== null) {
+          if (!targetIds.has(entry.localId)) return entry;
+        } else if (isExcluded(entry)) {
+          return entry;
+        }
+        return {
+          ...entry,
+          ...(patch.requirementType !== undefined ? { requirementType: patch.requirementType } : {}),
+          ...(patch.discipline !== undefined ? { discipline: patch.discipline } : {}),
+        };
+      });
+    });
+  }
+
   async editDiffEntry(
     id: string,
     localId: string,
@@ -1651,6 +1703,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       customerId?: string | null;
       tags?: string[];
       seCoverageRef?: string | null;
+      requirementType?: string | null;
+      discipline?: string | null;
       // Applying an assistant's suggestion: keep what it replaces (scores included) so Undo can put it back, and mark the suggestion accepted.
       snapshot?: boolean;
       suggestionId?: string;
@@ -1672,6 +1726,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         customerId?: string | null;
         tags?: string[];
         seCoverageRef?: string | null;
+        requirementType?: string | null;
+        discipline?: string | null;
       } = {};
       if (patch.title !== undefined) definedPatch.title = patch.title;
       if (patch.description !== undefined) definedPatch.description = patch.description;
@@ -1702,6 +1758,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           throw new BadRequestException('seCoverageRef can only be set on a Requirement entry');
         }
         definedPatch.seCoverageRef = patch.seCoverageRef;
+      }
+      if (patch.requirementType !== undefined) {
+        if (diff[index].type !== 'Requirement') {
+          throw new BadRequestException('requirementType can only be set on a Requirement entry');
+        }
+        definedPatch.requirementType = patch.requirementType;
+      }
+      if (patch.discipline !== undefined) {
+        if (diff[index].type !== 'Requirement') {
+          throw new BadRequestException('discipline can only be set on a Requirement entry');
+        }
+        definedPatch.discipline = patch.discipline;
       }
       // CR-7d rescore: quality scoring judges `description` text only (see
       // ingestion's _apply_quality_scores) -- a title-only edit changes
@@ -2426,6 +2494,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       resumedAdoIdByLocalId: new Map(mappings.map((m) => [m.localId, m.adoWorkItemId] as const)),
       alreadyLinkedLocalIds: new Set(mappings.filter((m) => m.linked).map((m) => m.localId)),
       pendingFigureIds: new Set(figureFiles.map((f) => f.figureId)),
+      externalParentAdoId: job.parentWorkItemId ?? null,
     }, selectedLocalIds);
   }
 
@@ -2474,21 +2543,67 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         | {
             localId: string;
             parentLocalId: string | null;
+            type?: string;
             title: string;
             description: string;
             action: 'create' | 'reuse' | 'dedup_skip';
             existingAdoId: number | null;
+            requirementType?: string | null;
+            discipline?: string | null;
+            duplicateOverride?: { linkTree: boolean };
           }[]
         | null) ?? [];
     const diffByLocalId = new Map(diff.map((entry) => [entry.localId, entry]));
 
-    const items = await this.mcpClient.getWorkItemsBatch(
-      mappings.map((m) => m.adoWorkItemId),
-      credential,
+    const batchIds = Array.from(
+      new Set([
+        ...mappings.map((m) => m.adoWorkItemId),
+        ...(job.parentWorkItemId != null ? [job.parentWorkItemId] : []),
+      ]),
     );
+    const items = await this.mcpClient.getWorkItemsBatch(batchIds, credential);
     const itemById = new Map(items.map((item) => [item.id, item]));
 
+    let resolvedReqTypeField: { referenceName: string; allowedValues: string[] } | null = null;
+    let resolvedDisciplineField: { referenceName: string; allowedValues: string[] } | null = null;
+    const needsFieldCheck =
+      Boolean(job.adoProject) &&
+      mappings.some((m) => {
+        const entry = diffByLocalId.get(m.localId);
+        return entry?.type === 'Requirement' && (Boolean(entry.requirementType) || Boolean(entry.discipline));
+      });
+    if (needsFieldCheck && job.adoProject) {
+      try {
+        const categories = await this.mcpClient.discoverWorkItemTypeCategories(job.adoProject, credential);
+        const reqTypeName = categories.Requirement ?? 'Requirement';
+        const fieldsByType = new Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>();
+        if (mappings.some((m) => Boolean(diffByLocalId.get(m.localId)?.requirementType))) {
+          resolvedReqTypeField = await this.resolveRequirementTypeField(fieldsByType, reqTypeName, job.adoProject, credential);
+        }
+        if (mappings.some((m) => Boolean(diffByLocalId.get(m.localId)?.discipline))) {
+          resolvedDisciplineField = await this.resolveDisciplineField(fieldsByType, reqTypeName, job.adoProject, credential);
+        }
+      } catch {
+        // Best-effort metadata read during tree validation: never masks title/description/parent checks.
+      }
+    }
+
     const mismatches: { localId: string; adoWorkItemId: number; field: string; expected: string; actual: string }[] = [];
+    if (job.parentWorkItemId != null && !itemById.has(job.parentWorkItemId)) {
+      const rootMapping = mappings.find((m) => {
+        const entry = diffByLocalId.get(m.localId);
+        return entry?.parentLocalId === null && entry.duplicateOverride?.linkTree !== false;
+      });
+      if (rootMapping) {
+        mismatches.push({
+          localId: rootMapping.localId,
+          adoWorkItemId: job.parentWorkItemId,
+          field: 'parentWorkItemId',
+          expected: `parent work item #${job.parentWorkItemId} exists in ADO`,
+          actual: 'not found',
+        });
+      }
+    }
     for (const mapping of mappings) {
       const entry = diffByLocalId.get(mapping.localId);
       const item = itemById.get(mapping.adoWorkItemId);
@@ -2506,16 +2621,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           field: 'System.Title', expected: entry.title, actual: item.fields['System.Title'] ?? '',
         });
       }
-      // Compared against the SAME conversion the create call applies (see
-      // toAdoDescriptionHtml's own doc comment) -- ADO actually stores the
-      // converted HTML, not entry.description verbatim, so comparing raw
-      // would false-positive a mismatch on every single audited item.
-      // normalizeAdoStoredHtml additionally undoes ADO's OWN write-time
-      // re-serialization (confirmed via a real round-trip spike, see
-      // docs/superpowers/specs/2026-08-12-table-fidelity-design.md's Phase
-      // 0 findings) -- without it, this comparison false-positived on
-      // EVERY item, table or not (even a plain `<p>text</p>` description
-      // came back as `<p>text </p>`).
       const expectedDescriptionHtml = composeAdoDescriptionHtml(entry);
       const actualDescriptionHtml = normalizeAdoStoredHtml(item.fields['System.Description'] ?? '');
       if (canonicalizeForCompare(actualDescriptionHtml) !== canonicalizeForCompare(expectedDescriptionHtml)) {
@@ -2524,26 +2629,47 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           field: 'System.Description', expected: expectedDescriptionHtml, actual: item.fields['System.Description'] ?? '',
         });
       }
-      // Same two-source resolution attachFigureToAdo's own doc comment
-      // spells out: a reuse/dedup_skip parent's real ADO id is known
-      // directly from existingAdoId (this job never created it, so it has
-      // no CreatedItemMapping row at all) -- adoIdByLocalId alone only
-      // covers a 'create' parent. Real bug this fixes: every created child
-      // of a matched parent previously computed expectedParentAdoId as
-      // null (a miss on adoIdByLocalId, silently defaulted), false-flagging
-      // a correctly-written item as a parentId mismatch on every confirm.
       const parentEntry = entry.parentLocalId !== null ? diffByLocalId.get(entry.parentLocalId) : undefined;
+      // selectEntriesToLink omits parent links for standalone duplicate overrides (`linkTree: false`) and their direct children.
+      const standaloneLinkOmitted =
+        entry.duplicateOverride?.linkTree === false || parentEntry?.duplicateOverride?.linkTree === false;
       const expectedParentAdoId =
-        entry.parentLocalId === null
+        standaloneLinkOmitted
           ? null
-          : parentEntry && (parentEntry.action === 'reuse' || parentEntry.action === 'dedup_skip') && parentEntry.existingAdoId !== null
-            ? parentEntry.existingAdoId
-            : (adoIdByLocalId.get(entry.parentLocalId) ?? null);
+          : entry.parentLocalId === null
+            ? (job.parentWorkItemId ?? null)
+            : parentEntry && (parentEntry.action === 'reuse' || parentEntry.action === 'dedup_skip') && parentEntry.existingAdoId !== null
+              ? parentEntry.existingAdoId
+              : (adoIdByLocalId.get(entry.parentLocalId) ?? null);
       if (expectedParentAdoId !== item.parentId) {
         mismatches.push({
           localId: mapping.localId, adoWorkItemId: mapping.adoWorkItemId,
           field: 'parentId', expected: String(expectedParentAdoId), actual: String(item.parentId),
         });
+      }
+      if (entry.type === 'Requirement' && entry.requirementType && resolvedReqTypeField) {
+        const expectedReqType = JobsService.resolveStatedValue(entry.requirementType, resolvedReqTypeField.allowedValues);
+        if (expectedReqType !== null && item.fields[resolvedReqTypeField.referenceName] !== expectedReqType) {
+          mismatches.push({
+            localId: mapping.localId,
+            adoWorkItemId: mapping.adoWorkItemId,
+            field: resolvedReqTypeField.referenceName,
+            expected: expectedReqType,
+            actual: item.fields[resolvedReqTypeField.referenceName] ?? '',
+          });
+        }
+      }
+      if (entry.type === 'Requirement' && entry.discipline && resolvedDisciplineField) {
+        const expectedDiscipline = JobsService.resolveStatedValue(entry.discipline, resolvedDisciplineField.allowedValues);
+        if (expectedDiscipline !== null && item.fields[resolvedDisciplineField.referenceName] !== expectedDiscipline) {
+          mismatches.push({
+            localId: mapping.localId,
+            adoWorkItemId: mapping.adoWorkItemId,
+            field: resolvedDisciplineField.referenceName,
+            expected: expectedDiscipline,
+            actual: item.fields[resolvedDisciplineField.referenceName] ?? '',
+          });
+        }
       }
     }
 
@@ -2958,14 +3084,63 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         });
       }
     }
-    let plan = buildWritePreview(plannedDiff, { resumedAdoIdByLocalId, alreadyLinkedLocalIds }, selectedLocalIds);
+    if (toConfirm.parentWorkItemId != null) {
+      const targetProject = toConfirm.adoProject ?? toConfirm.areaPath.split('\\')[0];
+      const preCheckExclusion = buildExclusionChecker(plannedDiff);
+      const rootCheck = checkExternalParentRoots(plannedDiff, preCheckExclusion, toConfirm.parentWorkItemId, selectedLocalIds);
+      if (rootCheck.status === 'ambiguous_roots') {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'ambiguous_document_root',
+          message: `Multiple top-level items (${rootCheck.roots.length}: ${rootCheck.roots.map((r) => `"${r.title ?? r.localId}"`).join(', ')}) are included, so it is ambiguous which root attaches to parent #${toConfirm.parentWorkItemId}. Leave out other sections or group them under one root item before writing.`,
+        });
+      }
+      const parentCheck = await resolveExternalParentById(
+        this.mcpClient,
+        toConfirm.parentWorkItemId,
+        targetProject,
+        toConfirm.areaPath,
+        credential,
+        rootCheck.status === 'ok' ? rootCheck.root.type : 'Epic',
+      );
+      if (!parentCheck.item || !parentCheck.item.eligible) {
+        throw new ConflictException(
+          parentCheck.error ??
+            parentCheck.item?.ineligibleReason ??
+            `Parent work item #${toConfirm.parentWorkItemId} could not be verified.`,
+        );
+      }
+      if (
+        rootCheck.status === 'ok' &&
+        (rootCheck.root.action === 'reuse' || rootCheck.root.action === 'dedup_skip') &&
+        rootCheck.root.existingAdoId !== null
+      ) {
+        const existingItems = await this.mcpClient.getWorkItemsBatch([rootCheck.root.existingAdoId], credential);
+        const existingRoot = existingItems.find((item) => item.id === rootCheck.root.existingAdoId);
+        if (existingRoot && existingRoot.parentId !== null && existingRoot.parentId !== toConfirm.parentWorkItemId) {
+          throw new ConflictException(
+            `Existing root "${(rootCheck.root as { title?: string }).title ?? rootCheck.root.localId}" (#${rootCheck.root.existingAdoId}) is already linked to parent #${existingRoot.parentId}, not #${toConfirm.parentWorkItemId}.`,
+          );
+        }
+      }
+    }
+    let plan = buildWritePreview(
+      plannedDiff,
+      { resumedAdoIdByLocalId, alreadyLinkedLocalIds, externalParentAdoId: toConfirm.parentWorkItemId ?? null },
+      selectedLocalIds,
+    );
     // Nothing to create or link, and nothing written before (a resume that only has to finish is allowed): the figure files are the last thing
     // that can still make this a real write, so they are only read when everything else comes up empty.
     if (!planHasWork(plan) && plan.alreadyWritten === 0) {
       const figureFiles = await this.prisma.jobFigureFile.findMany({ where: { jobId: id }, select: { figureId: true } });
       plan = buildWritePreview(
         plannedDiff,
-        { resumedAdoIdByLocalId, alreadyLinkedLocalIds, pendingFigureIds: new Set(figureFiles.map((f) => f.figureId)) },
+        {
+          resumedAdoIdByLocalId,
+          alreadyLinkedLocalIds,
+          pendingFigureIds: new Set(figureFiles.map((f) => f.figureId)),
+          externalParentAdoId: toConfirm.parentWorkItemId ?? null,
+        },
         selectedLocalIds,
       );
       if (!planHasWork(plan)) throw new BadRequestException('Nothing to write: no work item to create, link or attach');
@@ -3067,6 +3242,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // What the file states (see DryRunDiffEntry): written to System.Tags and the Requirement Type field. Absent on older diffs.
       fileTags?: string[];
       requirementType?: string | null;
+      discipline?: string | null;
       excluded?: boolean;
       traceLinks?: {
         sourceLocalId: string;
@@ -3145,12 +3321,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // resolveRequirementTypeField's own doc comment for why this ALSO
     // carries allowedValues, not just a field name.
     const requirementTypeFieldByType = new Map<string, { referenceName: string; allowedValues: string[] } | null>();
+    const disciplineFieldByType = new Map<string, { referenceName: string; allowedValues: string[] } | null>();
     // Requirements whose tags carried at least one category the resolved
     // field's real allowedValues couldn't represent -- collected across the
     // whole create loop into ONE warning below, matching this codebase's
     // established one-per-run dedup convention (see traceLinkFailures'
     // own warning below).
     const unmappableClassificationLocalIds: string[] = [];
+    const unmappableDisciplineLocalIds: string[] = [];
     // Requirements that carried an extracted customerId but whose project
     // exposes no candidate Customer ID field at all (NEW-06 correction):
     // previously dropped silently, same "drop, don't tag" precedent as
@@ -3279,6 +3457,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         // separate mode check.
         if (entry.type === 'Requirement' && ((entry.tags?.length ?? 0) > 0 || entry.requirementType) && !requirementTypeFieldByType.has(entry.type)) {
           requirementTypeFieldByType.set(entry.type, await this.resolveRequirementTypeField(fieldsByType, realType(entry.type), project, credential));
+        }
+        if (entry.type === 'Requirement' && entry.discipline && !disciplineFieldByType.has(entry.type)) {
+          disciplineFieldByType.set(entry.type, await this.resolveDisciplineField(fieldsByType, realType(entry.type), project, credential));
         }
       }
 
@@ -3412,6 +3593,20 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             } else {
               unmappableClassificationLocalIds.push(entry.localId);
             }
+          } else if (entry.requirementType) {
+            unmappableClassificationLocalIds.push(entry.localId);
+          }
+        }
+        if (entry.type === 'Requirement' && entry.discipline) {
+          const disciplineField = disciplineFieldByType.get(entry.type);
+          const value =
+            disciplineField != null
+              ? JobsService.resolveStatedValue(entry.discipline, disciplineField.allowedValues)
+              : null;
+          if (value !== null) {
+            fields[disciplineField!.referenceName] = value;
+          } else {
+            unmappableDisciplineLocalIds.push(entry.localId);
           }
         }
         // The tags the file itself states (an ADO-export Tags column) go to System.Tags, which every work-item type has. Nothing derived is
@@ -3607,7 +3802,40 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // one child work item's parent relation) -- safe to run with the same
       // bounded concurrency as the create phase, once ALL creates above
       // have finished (adoIdByLocalId is fully populated by this point).
-      const toLink = selectEntriesToLink(diff, isExcluded, adoIdByLocalId, alreadyLinkedLocalIds);
+      const toLink = selectEntriesToLink(diff, isExcluded, adoIdByLocalId, alreadyLinkedLocalIds, job.parentWorkItemId ?? null, selectedLocalIds);
+      // Destination-state reconciliation before linking resumed items: if a prior
+      // attempt already committed a link in Azure DevOps whose response was lost,
+      // recognize the existing parentId and reconcile local state without calling
+      // linkParentChild again; if the item already has a different parent, stop
+      // and surface the mismatch before changing anything.
+      const resumedEntriesInToLink = toLink.filter((entry) => resumedAdoIdByLocalId.has(entry.localId));
+      const alreadyLinkedInDestination = new Set<string>();
+      if (resumedEntriesInToLink.length > 0 && typeof this.mcpClient.getWorkItemsBatch === 'function') {
+        const resumedChildIds = resumedEntriesInToLink.map((entry) => adoIdByLocalId.get(entry.localId) as number);
+        const actualChildren = await this.mcpClient.getWorkItemsBatch(resumedChildIds, credential);
+        const actualChildById = new Map(actualChildren.map((item) => [item.id, item]));
+        for (const entry of resumedEntriesInToLink) {
+          const childAdoId = adoIdByLocalId.get(entry.localId) as number;
+          const intendedParentId =
+            entry.parentLocalId === null
+              ? (job.parentWorkItemId as number)
+              : (adoIdByLocalId.get(entry.parentLocalId as string) as number);
+          const actual = actualChildById.get(childAdoId);
+          if (!actual) {
+            throw new ConflictException(
+              `Work item #${childAdoId} ("${entry.title}") from an earlier write attempt was not found in Azure DevOps. Verify the destination before retrying.`,
+            );
+          }
+          if (actual.parentId !== null && actual.parentId !== intendedParentId) {
+            throw new ConflictException(
+              `Cannot link "${entry.title}" (#${childAdoId}) to parent #${intendedParentId}: it is already linked to a different parent (#${actual.parentId}) in Azure DevOps.`,
+            );
+          }
+          if (actual.parentId === intendedParentId) {
+            alreadyLinkedInDestination.add(entry.localId);
+          }
+        }
+      }
       // Unconditional kick-off, even when toLink is empty -- previously
       // nothing published at all for an empty toLink, leaving the ticker
       // frozen on the last 'create' narration for the rest of this phase
@@ -3621,11 +3849,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         message: `Linking parent/child relations -- 0 of ${toLink.length}`,
       });
       const linkResults = await mapWithConcurrency(toLink, this.writeConcurrency, async (entry) => {
-        await this.mcpClient.linkParentChild(
-          adoIdByLocalId.get(entry.localId) as number,
-          adoIdByLocalId.get(entry.parentLocalId as string) as number,
-          credential,
-        );
+        const childAdoId = adoIdByLocalId.get(entry.localId) as number;
+        const parentAdoId =
+          entry.parentLocalId === null
+            ? (job.parentWorkItemId as number)
+            : (adoIdByLocalId.get(entry.parentLocalId as string) as number);
+        if (!alreadyLinkedInDestination.has(entry.localId)) {
+          await this.mcpClient.linkParentChild(childAdoId, parentAdoId, credential);
+        }
         // Durable resume state (P4b): written immediately per successful
         // link, same rationale as the create-phase upsert above.
         await this.prisma.createdItemMapping.update({
@@ -3886,6 +4117,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           nodeIds: Array.from(new Set(unmappableClassificationLocalIds)),
           detail: {},
           raw: `${unmappableClassificationLocalIds.length} Requirement(s) had a classification with no matching value in this project's Requirement Type field -- left at its default; review and set it manually if needed.`,
+        } satisfies WarningRecord,
+      ];
+    }
+    if (unmappableDisciplineLocalIds.length > 0) {
+      updatedWarnings = [
+        ...updatedWarnings,
+        {
+          kind: 'discipline_not_representable',
+          severity: 'needs_review',
+          nodeIds: Array.from(new Set(unmappableDisciplineLocalIds)),
+          detail: {},
+          raw: `${unmappableDisciplineLocalIds.length} Requirement(s) had a Discipline value with no matching field or allowed value in this project -- left unset in Azure DevOps.`,
         } satisfies WarningRecord,
       ];
     }

@@ -69,3 +69,64 @@ export interface WorkItemTypeCatalogEntry {
   // for this at all.
   iconDataUrl: string;
 }
+
+export interface ExternalParentAncestor {
+  id: number;
+  title: string;
+  type: string;
+}
+
+export interface ExternalParentCandidate {
+  id: number;
+  title: string;
+  type: string;
+  category: 'Epic' | 'Feature' | 'Requirement' | 'Other';
+  areaPath: string;
+  teamProject: string;
+  state: string | null;
+  inSelectedAreaPath: boolean;
+  eligible: boolean;
+  ineligibleReason: string | null;
+  ancestry: ExternalParentAncestor[];
+}
+
+export interface ParentLookupResponse {
+  mode: 'id' | 'title';
+  item?: ExternalParentCandidate | null;
+  error?: string | null;
+  candidates?: ExternalParentCandidate[];
+  outOfAreaPathCount?: number;
+  ineligibleInScopeCount?: number;
+}
+
+export async function lookupParentWorkItems(
+  params: { project: string; areaPath?: string; id?: number; title?: string },
+  signal?: AbortSignal,
+): Promise<ParentLookupResponse> {
+  const response = await httpClient.get<ParentLookupResponse>('/ado/parent-lookup', {
+    params: {
+      project: params.project,
+      ...(params.areaPath ? { areaPath: params.areaPath } : {}),
+      ...(params.id !== undefined ? { id: String(params.id) } : {}),
+      ...(params.title !== undefined ? { title: params.title } : {}),
+    },
+    signal,
+  });
+  return response.data;
+}
+
+export interface RequirementFieldDescriptor {
+  referenceName: string;
+  allowedValues: string[];
+}
+
+export async function getRequirementFields(
+  project: string,
+  signal?: AbortSignal,
+): Promise<{ requirementType: RequirementFieldDescriptor | null; discipline: RequirementFieldDescriptor | null }> {
+  const response = await httpClient.get('/ado/requirement-fields', {
+    params: { project },
+    signal,
+  });
+  return response.data;
+}

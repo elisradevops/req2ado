@@ -161,6 +161,7 @@ export interface DryRunTreeNode {
   // wording (offered as the entry's suggestion, never applied). See ingestion's WorkItemNode; absent for an older ingestion result.
   fileTags?: string[];
   requirementType?: string | null;
+  discipline?: string | null;
   derivedMarks?: string[];
   descriptionSuggestion?: string | null;
   // SURVEY-only signals (see ingestion's WorkItemNode) -- null/undefined for
@@ -359,6 +360,7 @@ export interface DryRunDiffEntry {
   // and the marks the review filters by (read from the requirement's text, never written).
   fileTags?: string[];
   requirementType?: string | null;
+  discipline?: string | null;
   derivedMarks?: string[];
   groundingScore?: number | null;
   prompts?: { name: string; version: number; sha256: string }[];
@@ -438,14 +440,13 @@ export interface DryRunDiffEntry {
 export async function resolveCrossJobTraceLinks(
   links: TraceLink[],
   queryByCustomerId: (customerId: string) => Promise<number[]>,
+  concurrency = 8,
 ): Promise<TraceLink[]> {
   // Real perf gap this closes: links sharing the same target customer-id
   // (a real, common case -- several requirements in one document can all
   // reference the same external item) each issued their own sequential
-  // WIQL query. Dedupe the distinct target set first, then resolve all of
-  // them concurrently -- same "collect the distinct set, one batched/
-  // concurrent resolution pass" shape as this module's own existingAdoId
-  // re-verification just below.
+  // WIQL query. Dedupe the distinct target set first, then resolve with
+  // bounded concurrency so large documents never burst unboundedly.
   const distinctCustomerIds = new Set<string>();
   for (const link of links) {
     if (link.targetKind === 'crossJob' && link.targetCustomerId !== undefined) {
@@ -453,15 +454,13 @@ export async function resolveCrossJobTraceLinks(
     }
   }
   const idsByCustomerId = new Map<string, number[] | null>();
-  await Promise.all(
-    Array.from(distinctCustomerIds).map(async (customerId) => {
-      try {
-        idsByCustomerId.set(customerId, await queryByCustomerId(customerId));
-      } catch {
-        idsByCustomerId.set(customerId, null);
-      }
-    }),
-  );
+  await mapWithConcurrency(Array.from(distinctCustomerIds), concurrency, async (customerId) => {
+    try {
+      idsByCustomerId.set(customerId, await queryByCustomerId(customerId));
+    } catch {
+      idsByCustomerId.set(customerId, null);
+    }
+  });
   return links.map((link) => {
     if (link.targetKind !== 'crossJob' || link.targetCustomerId === undefined) return link;
     const ids = idsByCustomerId.get(link.targetCustomerId);
@@ -591,20 +590,38 @@ function normaliseText(text: string): string {
 export async function reconcileByCustomerId(
   diff: DryRunDiffEntry[],
   queryIds: (customerId: string) => Promise<number[]>,
+  concurrency = 8,
 ): Promise<DryRunDiffEntry[]> {
-  return Promise.all(
-    diff.map(async (entry) => {
-      if (!entry.statement || !entry.customerId || entry.action !== 'create' || entry.duplicateOf) return entry;
-      let ids: number[];
-      try {
-        ids = await queryIds(entry.customerId);
-      } catch {
-        return { ...entry, matchedBy: 'lookup_failed' as const, needsIdentityDecision: true };
-      }
-      if (ids.length === 0) return entry;
-      return { ...entry, action: 'dedup_skip' as const, existingAdoId: ids[0], similarity: null, matchedBy: 'customer_id' as const, matchedCandidates: ids.length };
-    }),
-  );
+  const distinctCustomerIds = new Set<string>();
+  for (const entry of diff) {
+    if (entry.statement && entry.customerId && entry.action === 'create' && !entry.duplicateOf) {
+      distinctCustomerIds.add(entry.customerId);
+    }
+  }
+  const idsByCustomerId = new Map<string, number[] | null>();
+  await mapWithConcurrency(Array.from(distinctCustomerIds), concurrency, async (customerId) => {
+    try {
+      idsByCustomerId.set(customerId, await queryIds(customerId));
+    } catch {
+      idsByCustomerId.set(customerId, null);
+    }
+  });
+  return diff.map((entry) => {
+    if (!entry.statement || !entry.customerId || entry.action !== 'create' || entry.duplicateOf) return entry;
+    const ids = idsByCustomerId.get(entry.customerId);
+    if (!ids) {
+      return { ...entry, matchedBy: 'lookup_failed' as const, needsIdentityDecision: true };
+    }
+    if (ids.length === 0) return entry;
+    return {
+      ...entry,
+      action: 'dedup_skip' as const,
+      existingAdoId: ids[0],
+      similarity: null,
+      matchedBy: 'customer_id' as const,
+      matchedCandidates: ids.length,
+    };
+  });
 }
 
 function contentRelationOf(relation: string | null | undefined): 'same' | 'contained' | 'contains' {

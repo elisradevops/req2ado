@@ -454,7 +454,7 @@ function parseJson(event: Event): unknown {
 export function subscribeToJobEvents(
   jobId: string,
   baseUrl: string,
-  onStage: (stage: JobStage) => void,
+  onStage: (stage: JobStage) => boolean | void,
   onNarration?: (narration: NarrationEvent) => void,
   // Real gap this closes: EventSource has no onerror handling at all --
   // an expired session (401) or a dropped connection previously became a
@@ -484,7 +484,8 @@ export function subscribeToJobEvents(
       console.error('Received a malformed SSE stage event, skipping', payload);
       return;
     }
-    onStage(payload.stage);
+    const accepted = onStage(payload.stage);
+    if (accepted === false) return;
     // The server ends the stream on a final stage; closing here stops the browser's automatic reconnect to a finished job.
     if (payload.stage === 'diff_ready' || payload.stage === 'succeeded' || payload.stage === 'failed' || payload.stage === 'cancelled') source.close();
   });

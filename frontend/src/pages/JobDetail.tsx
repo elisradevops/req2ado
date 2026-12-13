@@ -11,6 +11,7 @@ import {
   getEventHistory,
   getDebugCaptures,
   editDiffEntry,
+  setRequirementMetadata,
   addDiscussionEntry,
   removeDiscussionEntry,
   setDiffEntryExcluded,
@@ -134,7 +135,11 @@ import {
 import { matchesDiffFilter } from '../utils/diffFilterMatch';
 import { FigureDescriptions, type FigureDescriptionEntry } from '../components/FigureDescriptions';
 import { SectionResults, type SectionResultEntry } from '../components/SectionResults';
-import type { WorkItemTypeCatalogEntry } from '../api/ado';
+import type {
+  ExternalParentCandidate,
+  RequirementFieldDescriptor,
+  WorkItemTypeCatalogEntry,
+} from '../api/ado';
 import { NotFound } from './NotFound';
 import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar, shouldShowNothingWrittenLine, reviewHeadline, phaseRailOrientation } from './jobDetailLayout';
 import { SafetyLine } from '../components/SafetyLine';
@@ -381,6 +386,9 @@ export function JobDetail(): React.ReactElement {
   const [startedAt, setStartedAt] = useState<string | null>(null);
   const [areaPath, setAreaPath] = useState<string | null>(null);
   const [adoProject, setAdoProject] = useState<string | null>(null);
+  const [parentWorkItemId, setParentWorkItemId] = useState<number | null>(null);
+  const [externalParent, setExternalParent] = useState<ExternalParentCandidate | null>(null);
+  const [externalParentError, setExternalParentError] = useState<string | null>(null);
   // Never wired into DestinationBar before -- iterationPath rendered as
   // permanently "not set" (the hatched pattern) and state as a bare "—"
   // regardless of what the job was actually configured with, since these
@@ -453,6 +461,9 @@ export function JobDetail(): React.ReactElement {
   // The SAME field JobsService.confirm() will actually write a Requirement's
   // classification to -- see jobsStore.ts's own doc comment.
   const [requirementClassificationField, setRequirementClassificationField] = useState<{ referenceName: string; allowedValues: string[] } | null>(null);
+  const [requirementDisciplineField, setRequirementDisciplineField] = useState<RequirementFieldDescriptor | null>(null);
+  const [bulkReqTypeDraft, setBulkReqTypeDraft] = useState('');
+  const [bulkDisciplineDraft, setBulkDisciplineDraft] = useState('');
   // Confirm and Reject are mutually exclusive, job-terminating writes -- a
   // synchronous ref guard (state alone is too slow: clicks before the first
   // re-render read the stale false from closure) prevents a double-submit
@@ -540,6 +551,9 @@ export function JobDetail(): React.ReactElement {
         setStartedAt(job.createdAt);
         setAreaPath(job.areaPath);
         setAdoProject(job.adoProject ?? null);
+        setParentWorkItemId(job.parentWorkItemId ?? null);
+        setExternalParent(job.externalParent ?? null);
+        setExternalParentError(job.externalParentError ?? null);
         setIterationPath(job.iterationPath ?? null);
         setWorkItemState(job.state ?? null);
         setDedupScope(job.dedupScope);
@@ -548,6 +562,7 @@ export function JobDetail(): React.ReactElement {
         setTypeCatalog(job.workItemTypeCatalog ?? null);
         setCategoryLabels(job.workItemTypeCategoryLabels ?? null);
         setRequirementClassificationField(job.requirementClassificationField ?? null);
+        setRequirementDisciplineField(job.requirementDisciplineField ?? null);
         setLoaded(true);
       })
       .catch((err: unknown) => {
@@ -655,21 +670,24 @@ export function JobDetail(): React.ReactElement {
     live.begin(id);
     loadRuntimeConfig().then((config) => {
       if (cancelled) return;
+      let sawWritingStage = false;
       unsubscribe = subscribeToJobEvents(
         id,
         config.apiBaseUrl,
         (nextStage) => {
           hasShownSseErrorRef.current = false;
           live.touch();
-          setStage(nextStage);
-          setStatus((current) => (current === 'pending' ? 'running' : current));
+          if (nextStage === 'writing') sawWritingStage = true;
           // Opening this stream replays the server's last stored stage, which
           // for a job in Diff Ready is 'diff_ready'. While our own confirm is
-          // in flight that replay is stale: acting on it can fetch the job
-          // before the server has marked it 'writing', flip the page back to
-          // the review view, and tear this stream down before the real
-          // 'writing' events arrive.
-          if (nextStage === 'diff_ready' && isMutatingRef.current) return;
+          // in flight and 'writing' has not arrived yet, that replay is stale:
+          // rejecting it with `false` prevents subscribeToJobEvents from closing
+          // the EventSource before the real 'writing' events and terminal stage
+          // arrive, while still honoring a later 'diff_ready' rollback if the
+          // write fails after publishing 'writing'.
+          if (nextStage === 'diff_ready' && isMutatingRef.current && !sawWritingStage) return false;
+          setStage(nextStage);
+          setStatus((current) => (current === 'pending' ? 'running' : current));
           if (nextStage === 'diff_ready' || nextStage === 'succeeded' || nextStage === 'failed' || nextStage === 'cancelled') {
             getJob(id).then((job) => {
               if (cancelled) return;
@@ -689,6 +707,10 @@ export function JobDetail(): React.ReactElement {
               setTypeCatalog(job.workItemTypeCatalog ?? null);
               setCategoryLabels(job.workItemTypeCategoryLabels ?? null);
               setRequirementClassificationField(job.requirementClassificationField ?? null);
+              setRequirementDisciplineField(job.requirementDisciplineField ?? null);
+              setParentWorkItemId(job.parentWorkItemId ?? null);
+              setExternalParent(job.externalParent ?? null);
+              setExternalParentError(job.externalParentError ?? null);
               // Real bug (user-reported): warnings/kbCitations are written
               // to the Job row by this SAME pipeline.worker.ts update that
               // sets status/dryRunDiff/workItemTypeCatalog (all handled
@@ -715,6 +737,8 @@ export function JobDetail(): React.ReactElement {
               // comment) -- this refetch is the only point after the
               // mount-time loadJob() where a freshly-completed job's real
               // captions become available.
+              setWrittenItems(job.writtenItems ?? []);
+              setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
               setTableDescriptions(job.tableDescriptions ?? []);
             }).catch((err) => {
               // Real gap this closes: this is the ONLY path that populates
@@ -1117,8 +1141,12 @@ export function JobDetail(): React.ReactElement {
       const result = await confirmJob(id);
       const job = await getJob(id);
       setStatus(job.status);
+      setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
       setCreatedItemCount(job.createdItemCount ?? 0);
       setWrittenLocalIds(job.writtenLocalIds ?? []);
+      setWrittenItems(job.writtenItems ?? []);
+      setWarnings(job.warnings ?? []);
+      setTraceLinkFailures(job.traceLinkFailures ?? []);
       const linkedInstead = result.linkedInsteadCount ?? 0;
       showToast(
         `Wrote ${plural(result.createdCount, 'work item')} to Azure DevOps${linkedInstead > 0 ? `, linked ${linkedInstead} that ${linkedInstead === 1 ? 'was' : 'were'} already there` : ''}.` +
@@ -1126,8 +1154,8 @@ export function JobDetail(): React.ReactElement {
           (result.startStateNotes?.length ? " Some items started in their type's default state, because the chosen state is not available for it: see the Audit tab." : ''),
         'success',
       );
-    } catch {
-      setMutationError('Confirm failed — the job may be safe to retry. Check the Audit tab for details.');
+    } catch (err) {
+      const serverMsg = getServerMessage(err);
       // Re-sync with the server's actual status rather than leaving the
       // optimistic 'writing' stuck on screen after a failure -- confirm()
       // durably records partial progress (CreatedItemMapping) even on
@@ -1135,8 +1163,21 @@ export function JobDetail(): React.ReactElement {
       const job = await getJob(id).catch(() => null);
       if (job) {
         setStatus(job.status);
+        setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
         setCreatedItemCount(job.createdItemCount ?? 0);
         setWrittenLocalIds(job.writtenLocalIds ?? []);
+        setWrittenItems(job.writtenItems ?? []);
+        setWarnings(job.warnings ?? []);
+        setTraceLinkFailures(job.traceLinkFailures ?? []);
+      }
+      if (job && (job.createdItemCount ?? 0) > 0) {
+        setMutationError(
+          `Write failed after creating ${plural(job.createdItemCount ?? 0, 'work item')} in Azure DevOps${serverMsg ? `: ${serverMsg}` : '.'} Already-written work items are saved and will be skipped when you retry. Check the Audit tab for details.`,
+        );
+      } else if (serverMsg) {
+        setMutationError(`Write failed: ${serverMsg}`);
+      } else {
+        setMutationError('Confirm failed — the job may be safe to retry. Check the Audit tab for details.');
       }
     } finally {
       isMutatingRef.current = false;
@@ -1198,8 +1239,14 @@ export function JobDetail(): React.ReactElement {
       setResubmitDialogOpen(false);
       showToast('Resubmitted as a new job.', 'success');
       navigate(`/jobs/${result.jobId}`);
-    } catch {
-      setMutationError('Resubmit failed — the original file may not have been retained (older jobs, or uploads over the size limit, aren\'t kept). Re-upload it as a new job instead.');
+    } catch (err) {
+      setResubmitDialogOpen(false);
+      const serverMsg = axios.isAxiosError(err) && err.response?.status && err.response.status !== 404 ? getServerMessage(err) : null;
+      setMutationError(
+        serverMsg
+          ? `Resubmit failed: ${serverMsg}`
+          : 'Resubmit failed — the original file may not have been retained (older jobs, or uploads over the size limit, aren\'t kept). Re-upload it as a new job instead.',
+      );
     } finally {
       isMutatingRef.current = false;
       setIsMutating(false);
@@ -1236,6 +1283,8 @@ export function JobDetail(): React.ReactElement {
       createdAt: startedAt,
       project: adoProject,
       areaPath,
+      parentWorkItem:
+        externalParent ?? (parentWorkItemId != null ? { id: parentWorkItemId } : null),
       iterationPath,
       workItemState,
       items: diff,
@@ -2035,7 +2084,15 @@ export function JobDetail(): React.ReactElement {
   // a separate, larger change (SWEEP.md section 9) -- not attempted here.
   async function handleSaveEdit(
     localId: string,
-    patch: { title: string; description: string; customerId?: string | null; tags?: string[]; seCoverageRef?: string | null },
+    patch: {
+      title: string;
+      description: string;
+      customerId?: string | null;
+      tags?: string[];
+      seCoverageRef?: string | null;
+      requirementType?: string | null;
+      discipline?: string | null;
+    },
   ): Promise<void> {
     if (!id) return;
     if (isDiffMutatingRef.current) {
@@ -2577,6 +2634,59 @@ export function JobDetail(): React.ReactElement {
     }
     return { included: diff.length - leftOut, leftOut, nothingToWrite: toCreate === 0 };
   }, [diff]);
+  const activeExternalRoots = useMemo(
+    () =>
+      diff.filter(
+        (entry) =>
+          entry.parentLocalId === null &&
+          entry.duplicateOverride?.linkTree !== false &&
+          !leftOutIds.has(entry.localId),
+      ),
+    [diff, leftOutIds],
+  );
+  const includedRequirementCount = useMemo(
+    () =>
+      diff.filter(
+        (entry) =>
+          entry.type === 'Requirement' &&
+          entry.action === 'create' &&
+          !leftOutIds.has(entry.localId),
+      ).length,
+    [diff, leftOutIds],
+  );
+  const externalParentBlockedReason = useMemo(() => {
+    if (parentWorkItemId == null) return null;
+    if (externalParentError) return externalParentError;
+    if (externalParent && !externalParent.eligible) {
+      return externalParent.ineligibleReason ?? `Parent work item #${parentWorkItemId} is not eligible.`;
+    }
+    if (activeExternalRoots.length > 1) {
+      return `Multiple top-level items (${activeExternalRoots.length}: ${activeExternalRoots.map((r) => `"${r.title}"`).join(', ')}) are included, so which root attaches to parent #${parentWorkItemId} is ambiguous. Exclude out-of-scope sections or group them under one root Epic before writing.`;
+    }
+    return null;
+  }, [parentWorkItemId, externalParentError, externalParent, activeExternalRoots]);
+
+  async function handleApplyRequirementFields(): Promise<void> {
+    if (!id || isDiffMutatingRef.current) return;
+    const requirementType = bulkReqTypeDraft.trim() ? bulkReqTypeDraft.trim() : undefined;
+    const discipline = bulkDisciplineDraft.trim() ? bulkDisciplineDraft.trim() : undefined;
+    if (requirementType === undefined && discipline === undefined) return;
+    isDiffMutatingRef.current = true;
+    setIsDiffMutating(true);
+    try {
+      const result = await setRequirementMetadata(id, {
+        ...(requirementType !== undefined ? { requirementType } : {}),
+        ...(discipline !== undefined ? { discipline } : {}),
+      });
+      setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
+      showToast('Requirement fields updated for included requirements.', 'success');
+    } catch (err) {
+      showErrorToast('Failed to update requirement fields — please try again.', err);
+    } finally {
+      isDiffMutatingRef.current = false;
+      setIsDiffMutating(false);
+    }
+  }
   // "N of M reviewed" in the Write bar: the new items still in the write (not writeCounts.included, which also counts reuse and
   // near-duplicate entries), and how many of them are marked reviewed. The Jobs list shows the same count from the server.
   const reviewCounts = useMemo(() => reviewProgress(diff), [diff]);
@@ -3171,6 +3281,102 @@ export function JobDetail(): React.ReactElement {
           project={teamProject}
         />
       </div>
+      {externalParentBlockedReason && (
+        <Alert severity="warning" data-testid="external-parent-gate-alert">
+          {externalParentBlockedReason}
+        </Alert>
+      )}
+      {status === 'diff_ready' && includedRequirementCount > 0 && (() => {
+        const isValueAllowed = (val: string, field: RequirementFieldDescriptor | null): boolean => {
+          const wanted = val.trim().toLowerCase().replace(/\s+/g, ' ');
+          if (!wanted || !field) return false;
+          return field.allowedValues.some((v) => v.trim().toLowerCase().replace(/\s+/g, ' ') === wanted);
+        };
+        const reqTypeTrimmed = bulkReqTypeDraft.trim();
+        const discTrimmed = bulkDisciplineDraft.trim();
+        const reqTypeUnavailable = Boolean(reqTypeTrimmed) && !isValueAllowed(reqTypeTrimmed, requirementClassificationField);
+        const discUnavailable = Boolean(discTrimmed) && !isValueAllowed(discTrimmed, requirementDisciplineField);
+        return (
+          <div data-testid="requirement-fields-panel">
+            <Disclosure
+              title="Requirement fields (optional)"
+              summary={
+                [
+                  requirementClassificationField ? `Type: ${requirementClassificationField.referenceName}` : 'Type: not configured',
+                  requirementDisciplineField ? `Discipline: ${requirementDisciplineField.referenceName}` : 'Discipline: not configured',
+                ].join(' · ')
+              }
+            >
+            <div className="flex flex-col gap-3 pt-2 text-xs">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex flex-col gap-1.5 rounded-sm border border-hairline bg-surface-alt p-2.5">
+                  <div className="font-semibold text-ink-1">Requirement type field</div>
+                  {requirementClassificationField ? (
+                    <p className="text-ink-2">
+                      Configured (<span className="font-mono">{requirementClassificationField.referenceName}</span>) · Allowed:{' '}
+                      {requirementClassificationField.allowedValues.length > 0
+                        ? requirementClassificationField.allowedValues.join(', ')
+                        : 'none returned'}
+                    </p>
+                  ) : (
+                    <p className="text-warning-ink">Not configured on this project’s Requirement type.</p>
+                  )}
+                  <TextField
+                    label="Requirement type value"
+                    placeholder="e.g. Functional or mechanical"
+                    value={bulkReqTypeDraft}
+                    onChange={(e) => setBulkReqTypeDraft(e.target.value)}
+                    fullWidth
+                  />
+                  {reqTypeUnavailable && (
+                    <p className="text-warning-ink" data-testid="req-type-unavailable-warning">
+                      “{reqTypeTrimmed}” is not available in this project’s Requirement type field and will not be written to Azure DevOps.
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-col gap-1.5 rounded-sm border border-hairline bg-surface-alt p-2.5">
+                  <div className="font-semibold text-ink-1">Discipline field</div>
+                  {requirementDisciplineField ? (
+                    <p className="text-ink-2">
+                      Configured (<span className="font-mono">{requirementDisciplineField.referenceName}</span>) · Allowed:{' '}
+                      {requirementDisciplineField.allowedValues.length > 0
+                        ? requirementDisciplineField.allowedValues.join(', ')
+                        : 'none returned'}
+                    </p>
+                  ) : (
+                    <p className="text-warning-ink">Not configured on this project’s Requirement type.</p>
+                  )}
+                  <TextField
+                    label="Discipline value"
+                    placeholder="e.g. mechanical"
+                    value={bulkDisciplineDraft}
+                    onChange={(e) => setBulkDisciplineDraft(e.target.value)}
+                    fullWidth
+                  />
+                  {discUnavailable && (
+                    <p className="text-warning-ink" data-testid="discipline-unavailable-warning">
+                      “{discTrimmed}” is not available in this project’s Discipline field and will not be written to Azure DevOps.
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isDiffMutating || (!reqTypeTrimmed && !discTrimmed)}
+                  onClick={() => void handleApplyRequirementFields()}
+                  data-testid="apply-requirement-fields-btn"
+                >
+                  Apply to {includedRequirementCount.toLocaleString()} included {includedRequirementCount === 1 ? 'requirement' : 'requirements'}
+                </Button>
+              </div>
+            </div>
+          </Disclosure>
+          </div>
+        );
+      })()}
       {excludedSummaryText && <p className="text-sm text-ink-3">{excludedSummaryText}</p>}
       {showTabs ? (
         <Tabs
@@ -3665,7 +3871,7 @@ export function JobDetail(): React.ReactElement {
             </div>
           </div>
         </div>
-        {(teamProject || areaPath) && (
+        {(teamProject || areaPath || parentWorkItemId != null) && (
           <div className="mt-1">
             <DestinationBar
               compact
@@ -3674,6 +3880,9 @@ export function JobDetail(): React.ReactElement {
               iterationPath={iterationPath}
               state={workItemState}
               dedupScope={dedupScope}
+              parentWorkItem={
+                externalParent ?? (parentWorkItemId != null ? { id: parentWorkItemId } : null)
+              }
               writeState={status === 'succeeded' ? 'written' : status === 'diff_ready' ? (createdItemCount > 0 ? 'partial' : 'proposed') : undefined}
             />
           </div>
@@ -3697,7 +3906,17 @@ export function JobDetail(): React.ReactElement {
             ) : (
               <>This creates{previewedTotal !== null ? ` ${previewedTotal.toLocaleString()} new work item${previewedTotal === 1 ? '' : 's'}` : summary ? ` ${summary.created} new work item${summary.created === 1 ? '' : 's'}` : ' the reviewed work items'} under{' '}</>
             )}
-            <strong><bdi className="[overflow-wrap:anywhere]">{areaPath ?? 'the configured area path'}</bdi></strong>.{' '}
+            <strong><bdi className="[overflow-wrap:anywhere]">{areaPath ?? 'the configured area path'}</bdi></strong>
+            {parentWorkItemId != null && (
+              <>
+                {' '}and linked under parent{' '}
+                <strong>
+                  #{parentWorkItemId}
+                  {externalParent?.title ? ` (${externalParent.title})` : ''}
+                </strong>
+              </>
+            )}
+            .{' '}
             {figuresOnlyWrite
               ? 'This cannot be undone from req2ado. Attachments must be removed directly in Azure DevOps afterward.'
               : 'This cannot be undone from req2ado — items must be deleted directly in Azure DevOps afterward.'}
@@ -3705,8 +3924,8 @@ export function JobDetail(): React.ReactElement {
         }
         // The destination the dialog's own text names: the area path (which starts with the team project), not the project alone.
         confirmLabel={figuresOnlyWrite && teamProject ? `Attach ${figuresToAttach.toLocaleString()} ${figuresToAttach === 1 ? 'figure' : 'figures'} to ${areaPath ?? teamProject}` : finishingLinks && teamProject ? `Finish writing to ${areaPath ?? teamProject}` : previewedTotal !== null && teamProject ? `Write ${previewedTotal.toLocaleString()} ${previewedTotal === 1 ? 'item' : 'items'} to ${areaPath ?? teamProject}` : 'Write to Azure DevOps'}
-        confirmDisabled={writeLoading || nothingToWrite || writeGate.blocked}
-        confirmDisabledReason={writeGate.blocked ? 'Fix the items marked "Fix before writing" first.' : writeLoading ? 'Checking what will be written.' : 'Nothing will be created, so there is nothing to write.'}
+        confirmDisabled={writeLoading || nothingToWrite || writeGate.blocked || Boolean(externalParentBlockedReason)}
+        confirmDisabledReason={externalParentBlockedReason ?? (writeGate.blocked ? 'Fix the items marked "Fix before writing" first.' : writeLoading ? 'Checking what will be written.' : 'Nothing will be created, so there is nothing to write.')}
         onConfirm={handleConfirm}
         isConfirming={isMutating}
         variant="irreversible"

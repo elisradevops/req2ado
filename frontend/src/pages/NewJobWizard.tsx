@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getWorkItemTypes } from '../api/ado';
+import { getWorkItemTypes, type ExternalParentCandidate } from '../api/ado';
 import { Link, useNavigate } from 'react-router-dom';
 import { LayoutGrid, AlignLeft, Image, Layers, Table2, TriangleAlert, ArrowRight, Activity, Info } from 'lucide-react';
+import { ParentWorkItemPicker, type ParentPlacementMode } from '../components/ParentWorkItemPicker';
 import { cn } from '../lib/cn';
 import { leftOutNames, pagesPhrase } from '../utils/leftOut';
 import { restorableDraft, useNewJobDraftStore } from '../store/newJobDraftStore';
@@ -266,6 +267,18 @@ function WorthKnowingCard({ preview, parsing, previousRuns }: { preview: Preview
       ),
     });
   }
+  if (preview.blockCount === 0 && preview.tableCount === 0 && (preview.figureCount ?? 0) === 0) {
+    notes.push({
+      icon: TriangleAlert,
+      tone: 'warning',
+      text: (
+        <>
+          <span className="font-semibold text-ink-1">No readable content found.</span> No readable text, tables, or figures were found in this
+          file. Check that you selected the right document before starting a run.
+        </>
+      ),
+    });
+  }
   if (notes.length === 0) {
     return <p className="text-xs text-ink-3">Nothing unusual found — a straightforward parse.</p>;
   }
@@ -318,6 +331,7 @@ function RunFacts({
   areaPath,
   iterationPath,
   state,
+  parentWorkItem,
 }: {
   mode: 'baseline' | 'survey';
   model: string;
@@ -325,6 +339,7 @@ function RunFacts({
   areaPath: string;
   iterationPath: string;
   state: string;
+  parentWorkItem?: ExternalParentCandidate | null;
 }): React.ReactElement {
   return (
     <>
@@ -346,13 +361,22 @@ function RunFacts({
                     </dd>
                   </div>
                 )}
+                {parentWorkItem && (
+                  <div className="flex gap-2" data-testid="run-facts-parent">
+                    <dt className="w-12 flex-none text-ink-3">Parent</dt>
+                    <dd className="min-w-0 break-words font-mono text-ink-1">
+                      #{parentWorkItem.id} · {parentWorkItem.title}
+                    </dd>
+                  </div>
+                )}
               </dl>
     </>
   );
 }
 
 type StructureState =
-  | { status: 'off' | 'loading' | 'error' | 'expired' | 'not_offered' | 'not_authorized' }
+  | { status: 'off' | 'loading' | 'expired' | 'not_offered' | 'not_authorized' }
+  | { status: 'error'; message?: string }
   | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number; assets?: StructureAssets };
 
 // What the preview says about the reading's figures and tables, and about a table read by code: one short sentence, or nothing.
@@ -495,6 +519,11 @@ export function NewJobWizard(): React.ReactElement {
     };
   }, [project]);
   const [areaPath, setAreaPath] = useState(initial.areaPath);
+  const [parentMode, setParentMode] = useState<ParentPlacementMode>('top_level');
+  const [confirmedParent, setConfirmedParent] = useState<ExternalParentCandidate | null>(null);
+  useEffect(() => {
+    setConfirmedParent(null);
+  }, [project]);
   const [state, setState] = useState(initial.state);
   const [iterationPath, setIterationPath] = useState(initial.iterationPath);
   const [dedupScope, setDedupScope] = useState<'area_path' | 'project'>(initial.dedupScope);
@@ -595,13 +624,13 @@ export function NewJobWizard(): React.ReactElement {
         if (controller.signal.aborted) return;
         const code = structureErrorCode(err);
         setStructure(
-          code === 'structure_engine_disabled' || code === null
+          code === 'structure_engine_disabled'
             ? { status: 'off' }
             : code === 'model_not_offered'
               ? { status: 'not_offered' }
               : code === 'reading_storage_not_authorized'
                 ? { status: 'not_authorized' }
-                : { status: 'error' },
+                : { status: 'error', message: errorReason(err, 'The structure could not be read.') },
         );
       });
     return () => {
@@ -964,7 +993,8 @@ export function NewJobWizard(): React.ReactElement {
       // app refusing to accept the file. Now also a real dropzone state
       // (FileDropzone's own `error` variant), not just an easy-to-miss toast.
       if (seq !== previewRequestSeq.current) return;
-      const message = 'Failed to parse the uploaded file. Please try again.';
+      const detail = errorReason(err, '');
+      const message = detail ? `Failed to parse the uploaded file: ${detail}` : 'Failed to parse the uploaded file. Please try again.';
       setParseStatus('error');
       setParseError(message);
       showErrorToast(message, err);
@@ -1000,10 +1030,12 @@ export function NewJobWizard(): React.ReactElement {
         const view = await editRules(file, edited, rules.model);
         rulebookId = view.id || undefined;
       }
+      const parentWorkItemId = hasAdoSession && parentMode === 'attach' && confirmedParent ? confirmedParent.id : undefined;
       const { jobId } = await submitJob({
         file,
         areaPath,
         adoProject: project || undefined,
+        ...(parentWorkItemId !== undefined ? { parentWorkItemId } : {}),
         mode,
         state: state || undefined,
         iterationPath: iterationPath || undefined,
@@ -1044,7 +1076,7 @@ export function NewJobWizard(): React.ReactElement {
         setStructure({ status: 'not_offered' });
         showErrorToast('This model is no longer available to you. Choose another model and read the file again.', err);
       } else {
-        showErrorToast('Failed to start the job. Please try again.', err);
+        showErrorToast(errorReason(err, 'Failed to start the job. Please try again.'), err);
       }
       isSubmittingRef.current = false;
       setIsSubmitting(false);
@@ -1259,6 +1291,7 @@ export function NewJobWizard(): React.ReactElement {
       onSaveEdit={handleSaveRulesEdit}
     />
   );
+  const parentUnconfirmed = hasAdoSession && parentMode === 'attach' && confirmedParent === null;
   const startBar = (
         // sticky: the list above can be long and a summary can appear or go away above it, and Start must not move out from under the pointer. Styled as the Write bar's dock (own border, shadow, z-10) so the content scrolling under it does not show through.
         <div data-dock className="sticky bottom-0 z-10 flex flex-wrap items-center gap-3 rounded-md border border-hairline-strong bg-surface px-3.5 py-2.5 shadow-dock">
@@ -1278,6 +1311,11 @@ export function NewJobWizard(): React.ReactElement {
           {destinationMissing && (
             <p className="text-xs text-ink-2">
               {hasAdoSession && !project ? 'Choose a team project and an area path to start.' : 'Choose an area path to start.'}
+            </p>
+          )}
+          {parentUnconfirmed && (
+            <p className="text-xs text-warning-ink" data-testid="start-needs-parent">
+              Select and lock a valid parent work item ID, or switch to top-level placement.
             </p>
           )}
           {/* Why Start waits, beside Start at every width (the card above holds the one status region and the timer). */}
@@ -1308,7 +1346,7 @@ export function NewJobWizard(): React.ReactElement {
           )}
           <SafetyLine variant="wizard" />
           </div>
-          <Button onClick={requestStart} disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || noModel || studyFailed} className="ml-auto">
+          <Button onClick={requestStart} disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || parentUnconfirmed || noModel || studyFailed} className="ml-auto">
             {isSubmitting ? <Spinner /> : <Activity className="h-3.5 w-3.5" />}
             {isSubmitting
               ? 'Starting…'
@@ -1375,6 +1413,17 @@ export function NewJobWizard(): React.ReactElement {
                 <TextField label="Area path" value={areaPath} onChange={(event) => setAreaPath(event.target.value)} fullWidth />
               )}
             </div>
+            {hasAdoSession && (
+              <ParentWorkItemPicker
+                project={project}
+                areaPath={areaPath}
+                fileName={file?.name}
+                mode={parentMode}
+                onModeChange={setParentMode}
+                value={confirmedParent}
+                onChange={setConfirmedParent}
+              />
+            )}
           </section>
           {/* Folded, but never unknown: the summary line states what each folded choice currently is. */}
           <details className="rounded-md border border-hairline bg-surface">
@@ -1454,6 +1503,7 @@ export function NewJobWizard(): React.ReactElement {
                 areaPath={areaPath}
                 iterationPath={iterationPath}
                 state={state}
+                parentWorkItem={confirmedParent}
               />
               <PreviousRunLine previousRuns={previousRuns} />
               <div className="flex flex-col gap-2 border-t border-hairline pt-3">
@@ -1498,12 +1548,19 @@ export function NewJobWizard(): React.ReactElement {
                   : 'Structure engine: legacy (emergency rollback selected by an administrator).'}
             </p>
           )}
-          {structure.status !== 'off' && (
+          {structure.status !== 'off' && effectiveEngine?.engine !== 'legacy' && (
             <p className="text-xs text-ink-2" data-testid="structure-reading" role="status">
               {structure.status === 'loading' && 'Reading the structure…'}
               {structure.status === 'ready' &&
                 `Structure read with ${structure.model}: ${structure.requirements} ${structure.requirements === 1 ? 'requirement' : 'requirements'} in ${structure.sections} ${structure.sections === 1 ? 'section' : 'sections'}. The job takes exactly this reading; it is kept until ${new Date(structure.expiresAt * 1000).toLocaleTimeString()}.${assetsLine(structure.assets) ? ` ${assetsLine(structure.assets)}` : ''}`}
-              {structure.status === 'error' && 'The structure could not be read. Nothing was kept.'}
+              {structure.status === 'error' && (
+                <>
+                  {structure.message ?? 'The structure could not be read.'} Nothing was kept.{' '}
+                  <button type="button" className="underline" onClick={() => setStructureRun((run) => run + 1)}>
+                    Read again
+                  </button>
+                </>
+              )}
               {structure.status === 'not_offered' && 'This model is not available to you, so the structure was not read. Choose another model.'}
               {structure.status === 'not_authorized' &&
                 'The Semantic Structure Engine (SSE) cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator; no job can be built by SSE until then.'}

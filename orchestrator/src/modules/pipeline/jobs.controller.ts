@@ -39,6 +39,8 @@ import { engineFor, type EngineDecision, type StructureStatus } from './structur
 const READING_STORAGE_NOT_AUTHORIZED =
   'The Semantic Structure Engine (SSE) needs reading storage, which is not authorised on this deployment. An administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback).';
 import { WorkItemTypeCatalogService, type WorkItemTypeCatalogEntry } from './work-item-type-catalog.service';
+import { McpClient } from './mcp.client';
+import { resolveExternalParentById, type ExternalParentSummary } from './external-parent';
 import { jobFigureFileUploadSchema } from './job-figure-file.dto';
 import { etaEstimateQuerySchema } from './eta-estimate.dto';
 import { CostEstimator, documentTokensOf, type TokenEstimate } from './token-estimate';
@@ -198,6 +200,8 @@ export class JobsController {
     @Optional() private readonly fileRulebooks?: FileRulebookService,
     // The wizard's Study step (POST preview/study); absent, the wizard has none.
     @Optional() private readonly studyPreview?: StudyPreviewService,
+    // Optional so tests constructing JobsController directly continue working; used for parent validation/lookup on submit and read-back.
+    @Optional() private readonly mcpClient?: McpClient,
   ) {}
 
   // The AI summaries already written in this process (P6): a re-upload of the same file gets its summary at once.
@@ -334,6 +338,8 @@ export class JobsController {
     @Body('rulebookId') rulebookId?: string,
     // Candidate C: the reading session the wizard's structure preview made. The job takes exactly that reading, or none.
     @Body('readingSessionId') readingSessionId?: string,
+    // Optional confirmed external ADO parent work item id (e.g. an existing subsystem Epic).
+    @Body('parentWorkItemId') parentWorkItemIdRaw?: string,
   ): Promise<{ jobId: string }> {
     await this.assertModelAllowed(model);
     if (!file) {
@@ -367,6 +373,36 @@ export class JobsController {
     }
     if (dedupScope !== undefined && dedupScope !== 'area_path' && dedupScope !== 'project') {
       throw new BadRequestException(`dedupScope must be 'area_path' or 'project', got: ${dedupScope}`);
+    }
+    let parentWorkItemId: number | null = null;
+    if (parentWorkItemIdRaw !== undefined && parentWorkItemIdRaw.trim() !== '') {
+      if (!/^\d+$/.test(parentWorkItemIdRaw.trim())) {
+        throw new BadRequestException('parentWorkItemId must be a positive integer');
+      }
+      const parsedParentId = Number(parentWorkItemIdRaw.trim());
+      if (!Number.isSafeInteger(parsedParentId) || parsedParentId <= 0) {
+        throw new BadRequestException('parentWorkItemId must be a positive integer');
+      }
+      parentWorkItemId = parsedParentId;
+      if (this.mcpClient) {
+        const targetProject = adoProject ?? areaPath.split('\\')[0];
+        const credential = await this.adoCredentialResolver.resolve(user.userId);
+        const parentCheck = await resolveExternalParentById(
+          this.mcpClient,
+          parentWorkItemId,
+          targetProject,
+          areaPath,
+          credential,
+          'Epic',
+        );
+        if (!parentCheck.item || !parentCheck.item.eligible) {
+          throw new BadRequestException(
+            parentCheck.error ??
+              parentCheck.item?.ineligibleReason ??
+              `Parent work item #${parentWorkItemId} could not be verified.`,
+          );
+        }
+      }
     }
     // The structure engine for this job (structure-engine.ts). Candidate C never falls back: without authorised reading storage, or
     // without the reading the wizard made, the job is refused with what to do. A reading is never taken into a legacy job.
@@ -415,6 +451,7 @@ export class JobsController {
         ...(jobId ? { jobId, structureReading } : {}),
       areaPath,
       adoProject: adoProject ?? null,
+      parentWorkItemId,
       // The submitting user's stable ADO identity (see Job.userId's own doc
       // comment) -- the Knowledge Base scope key, kept separate from
       // areaPath (ADO write-back destination only). Now the session's own
@@ -860,26 +897,15 @@ export class JobsController {
       // fails (best-effort, see WorkItemTypeCatalogService.
       // resolveRequirementClassificationField's own doc comment).
       requirementClassificationField: { referenceName: string; allowedValues: string[] } | null;
+      requirementDisciplineField: { referenceName: string; allowedValues: string[] } | null;
+      externalParent: ExternalParentSummary | null;
+      externalParentError: string | null;
     }
   > {
     // userId is internal (ownership only) -- strip it before returning so
     // the response shape stays exactly what it was before ownership
     // scoping existed.
     const { userId: _userId, ...job } = await this.ownedJob(id, user);
-    // Resolved and embedded HERE (server-side), not as a separate frontend
-    // request the client would otherwise have to make once it had learned
-    // the job's area path -- this endpoint already knows the area path
-    // (job.areaPath) and can derive the team project from it itself
-    // (its own first path segment, same convention every other
-    // project-scoped ADO route already uses), so there's no reason to make
-    // the browser round-trip a second time just to hand that same value
-    // back. Only attempted once there's an actual diff to render types
-    // for (dryRunDiff present) -- a still-running job's page never renders
-    // DiffTree/WorkItemTypeBadge at all, so resolving this earlier would be
-    // a wasted real ADO-backed call. Falls back to {} (no credential, no
-    // area path, or the resolve itself failing) -- WorkItemTypeBadge
-    // already has its own hardcoded color/icon fallback for exactly this
-    // case, so a missing catalog is never a hard failure.
     let workItemTypeCatalog: Record<string, WorkItemTypeCatalogEntry> = {};
     let workItemTypeCategoryLabels: Record<'Epic' | 'Feature' | 'Requirement', string> = {
       Epic: 'Epic',
@@ -887,31 +913,55 @@ export class JobsController {
       Requirement: 'Requirement',
     };
     let requirementClassificationField: { referenceName: string; allowedValues: string[] } | null = null;
-    if (job.dryRunDiff != null && job.areaPath) {
+    let requirementDisciplineField: { referenceName: string; allowedValues: string[] } | null = null;
+    let externalParent: ExternalParentSummary | null = null;
+    let externalParentError: string | null = null;
+    const needsDiffEnrichment = job.dryRunDiff != null && Boolean(job.areaPath);
+    const needsParentLookup = job.parentWorkItemId != null && Boolean(this.mcpClient) && Boolean(job.areaPath);
+    if (needsDiffEnrichment || needsParentLookup) {
       try {
         const credential = await this.adoCredentialResolver.resolve(user.userId);
-        if (credential) {
-          // job.adoProject, falling back to the areaPath derivation only
-          // for a historical row the backfill somehow missed -- this is a
-          // best-effort read (caught below), never the write path, so a
-          // fallback here is correct where a hard-fail would be wrong.
+        if (credential || needsParentLookup) {
           const project = job.adoProject ?? job.areaPath.split('\\')[0];
-          // Started together, each on its own: they used to run one after another and the job fetch waited on their sum. One failing
-          // keeps its fallback without discarding the others (resolveCategoryLabels and the classification field already fail open).
-          const [catalog, labels, field] = await Promise.all([
-            this.workItemTypeCatalogService.resolve(project, credential).catch(() => workItemTypeCatalog),
-            this.workItemTypeCatalogService.resolveCategoryLabels(project, credential),
-            this.workItemTypeCatalogService.resolveRequirementClassificationField(project, credential),
+          const [catalog, labels, classField, discField, parentRes] = await Promise.all([
+            needsDiffEnrichment && credential
+              ? this.workItemTypeCatalogService.resolve(project, credential).catch(() => workItemTypeCatalog)
+              : Promise.resolve(workItemTypeCatalog),
+            needsDiffEnrichment && credential
+              ? this.workItemTypeCatalogService.resolveCategoryLabels(project, credential)
+              : Promise.resolve(workItemTypeCategoryLabels),
+            needsDiffEnrichment && credential
+              ? this.workItemTypeCatalogService.resolveRequirementClassificationField(project, credential)
+              : Promise.resolve(null),
+            needsDiffEnrichment && credential && this.workItemTypeCatalogService.resolveRequirementDisciplineField
+              ? this.workItemTypeCatalogService.resolveRequirementDisciplineField(project, credential)
+              : Promise.resolve(null),
+            needsParentLookup && this.mcpClient
+              ? resolveExternalParentById(this.mcpClient, job.parentWorkItemId as number, project, job.areaPath, credential).catch(
+                  (err: unknown) => ({ item: null, error: err instanceof Error ? err.message : 'Could not verify parent work item.' }),
+                )
+              : Promise.resolve({ item: null, error: null }),
           ]);
           workItemTypeCatalog = catalog;
           workItemTypeCategoryLabels = labels;
-          requirementClassificationField = field;
+          requirementClassificationField = classField;
+          requirementDisciplineField = discField;
+          externalParent = parentRes.item;
+          externalParentError = parentRes.error;
         }
       } catch {
         // Best-effort enrichment -- never fail the whole job fetch over it.
       }
     }
-    return { ...job, workItemTypeCatalog, workItemTypeCategoryLabels, requirementClassificationField };
+    return {
+      ...job,
+      workItemTypeCatalog,
+      workItemTypeCategoryLabels,
+      requirementClassificationField,
+      requirementDisciplineField,
+      externalParent,
+      externalParentError,
+    };
   }
 
   // Re-runs a failed optional enhancement pass for some of the items its
@@ -995,6 +1045,42 @@ export class JobsController {
     return { warnings };
   }
 
+  // Declared BEFORE ':id/diff/:localId' so 'requirement-metadata' is never shadowed.
+  @Patch(':id/diff/requirement-metadata')
+  async setRequirementMetadata(
+    @Param('id') id: string,
+    @CurrentUser() user: SessionUser,
+    @Body('requirementType') requirementType: string | null | undefined,
+    @Body('discipline') discipline: string | null | undefined,
+    @Body('localIds') localIds: unknown,
+  ): Promise<{ dryRunDiff: unknown }> {
+    if (localIds !== undefined && (!Array.isArray(localIds) || !localIds.every((v) => typeof v === 'string' && v.length > 0))) {
+      throw new BadRequestException('localIds, when given, must be an array of strings');
+    }
+    const trimOptional = (val: string | null | undefined, field: string): string | null | undefined => {
+      if (val === undefined) return undefined;
+      if (val === null) return null;
+      if (typeof val !== 'string') throw new BadRequestException(`${field} must be a string or null`);
+      const trimmed = val.trim();
+      if (trimmed.length > MAX_CUSTOMER_ID_LENGTH) {
+        throw new BadRequestException(`${field} exceeds the ${MAX_CUSTOMER_ID_LENGTH}-character limit`);
+      }
+      return trimmed.length > 0 ? trimmed : null;
+    };
+    const trimmedRequirementType = trimOptional(requirementType, 'requirementType');
+    const trimmedDiscipline = trimOptional(discipline, 'discipline');
+    if (trimmedRequirementType === undefined && trimmedDiscipline === undefined) {
+      throw new BadRequestException('requirementType or discipline is required');
+    }
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const dryRunDiff = await this.jobsService.setRequirementMetadata(id, {
+      requirementType: trimmedRequirementType,
+      discipline: trimmedDiscipline,
+      localIds: localIds as string[] | undefined,
+    });
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
+  }
+
   @Patch(':id/diff/:localId')
   async editDiffEntry(
     @Param('id') id: string,
@@ -1008,6 +1094,8 @@ export class JobsController {
     // Applying an assistant's suggestion: keep what it replaces for Undo, and mark that suggestion accepted.
     @Body('snapshot') snapshot?: boolean,
     @Body('suggestionId') suggestionId?: string,
+    @Body('requirementType') requirementType?: string | null,
+    @Body('discipline') discipline?: string | null,
   ): Promise<{ dryRunDiff: unknown }> {
     if (snapshot !== undefined && typeof snapshot !== 'boolean') throw new BadRequestException('snapshot must be a boolean');
     if (suggestionId !== undefined && typeof suggestionId !== 'string') throw new BadRequestException('suggestionId must be a string');
@@ -1051,12 +1139,26 @@ export class JobsController {
       }
       trimmedSeCoverageRef = trimmed.length > 0 ? trimmed : null;
     }
+    const trimOptionalMeta = (val: string | null | undefined, field: string): string | null | undefined => {
+      if (val === undefined) return undefined;
+      if (val === null) return null;
+      if (typeof val !== 'string') throw new BadRequestException(`${field} must be a string`);
+      const trimmed = val.trim();
+      if (trimmed.length > MAX_CUSTOMER_ID_LENGTH) {
+        throw new BadRequestException(`${field} exceeds the ${MAX_CUSTOMER_ID_LENGTH}-character limit`);
+      }
+      return trimmed.length > 0 ? trimmed : null;
+    };
+    const trimmedRequirementType = trimOptionalMeta(requirementType, 'requirementType');
+    const trimmedDiscipline = trimOptionalMeta(discipline, 'discipline');
     const dryRunDiff = await this.jobsService.editDiffEntry(id, localId, {
       title,
       description,
       customerId: trimmedCustomerId,
       tags,
       seCoverageRef: trimmedSeCoverageRef,
+      ...(trimmedRequirementType !== undefined ? { requirementType: trimmedRequirementType } : {}),
+      ...(trimmedDiscipline !== undefined ? { discipline: trimmedDiscipline } : {}),
       ...(snapshot === true ? { snapshot: true } : {}),
       ...(suggestionId ? { suggestionId } : {}),
     });

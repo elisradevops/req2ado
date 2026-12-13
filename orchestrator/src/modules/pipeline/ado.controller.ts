@@ -1,10 +1,15 @@
-import { Controller, DefaultValuePipe, Get, ParseIntPipe, Query } from '@nestjs/common';
+import { BadRequestException, Controller, DefaultValuePipe, Get, ParseIntPipe, Query } from '@nestjs/common';
 import { McpClient, type AdoProject } from './mcp.client';
 import type { AreaPathNode } from './area-path.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
 import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import { WorkItemTypeCatalogService, type WorkItemTypeCatalogEntry } from './work-item-type-catalog.service';
+import {
+  resolveExternalParentById,
+  searchExternalParentCandidates,
+  type ExternalParentSummary,
+} from './external-parent';
 
 type CategoryLabels = Record<'Epic' | 'Feature' | 'Requirement', string>;
 const DEFAULT_LABELS: CategoryLabels = { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' };
@@ -116,6 +121,65 @@ export class AdoController {
   async getProjects(@CurrentUser() user: SessionUser): Promise<AdoProject[]> {
     const credential = await this.adoCredentialResolver.resolve(user.userId);
     return this.mcpClient.discoverProjects(credential);
+  }
+
+  @Get('requirement-fields')
+  async getRequirementFields(
+    @CurrentUser() user: SessionUser,
+    @Query('project') project: string | undefined,
+  ): Promise<{
+    requirementType: { referenceName: string; allowedValues: string[] } | null;
+    discipline: { referenceName: string; allowedValues: string[] } | null;
+  }> {
+    if (!project || !this.workItemTypeCatalogService) {
+      return { requirementType: null, discipline: null };
+    }
+    const credential = await this.adoCredentialResolver.resolve(user.userId);
+    const [requirementType, discipline] = await Promise.all([
+      this.workItemTypeCatalogService.resolveRequirementClassificationField(project, credential),
+      this.workItemTypeCatalogService.resolveRequirementDisciplineField(project, credential),
+    ]);
+    return { requirementType, discipline };
+  }
+
+  @Get('parent-lookup')
+  async lookupParentWorkItem(
+    @CurrentUser() user: SessionUser,
+    @Query('project') project: string | undefined,
+    @Query('areaPath') areaPath: string | undefined,
+    @Query('id') idRaw: string | undefined,
+    @Query('title') title: string | undefined,
+  ): Promise<{
+    mode: 'id' | 'title';
+    item?: ExternalParentSummary | null;
+    error?: string | null;
+    candidates?: ExternalParentSummary[];
+    outOfAreaPathCount?: number;
+    ineligibleInScopeCount?: number;
+  }> {
+    if (!project?.trim()) {
+      throw new BadRequestException('project is required to look up a parent work item');
+    }
+    const credential = await this.adoCredentialResolver.resolve(user.userId);
+    if (idRaw !== undefined && idRaw.trim() !== '') {
+      if (!/^\d+$/.test(idRaw.trim())) {
+        throw new BadRequestException('Parent work item ID must be a positive integer');
+      }
+      const id = Number(idRaw.trim());
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new BadRequestException('Parent work item ID must be a positive integer');
+      }
+      const resolved = await resolveExternalParentById(this.mcpClient, id, project.trim(), areaPath?.trim() || undefined, credential);
+      return { mode: 'id', item: resolved.item, error: resolved.error };
+    }
+    const result = await searchExternalParentCandidates(
+      this.mcpClient,
+      title ?? '',
+      project.trim(),
+      areaPath?.trim() || undefined,
+      credential,
+    );
+    return { mode: 'title', ...result };
   }
 
 }

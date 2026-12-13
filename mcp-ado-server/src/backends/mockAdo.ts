@@ -79,19 +79,29 @@ export class MockAdoBackend implements AdoBackend {
     // has nowhere to record an attachment relation.
   }
 
-  async queryIds(fieldMatch: Record<string, string>, _project?: string): Promise<number[]> {
+  async queryIds(fieldMatch: Record<string, string>, project?: string): Promise<number[]> {
     // System.AreaPath mirrors realAdo.ts's buildWiqlQuery: UNDER (subtree
-    // match), not exact equality -- confirmed real contract divergence
-    // otherwise, since callers (backfillAreaPath) rely on the whole
-    // subtree being returned against either backend.
+    // match), not exact equality; System.Title matches case-insensitively like
+    // ADO WIQL `=`; and when `project` is supplied, results are scoped to that
+    // project via System.TeamProject or the leading segment of System.AreaPath.
     const rows = this.db.prepare('SELECT id, fields FROM work_items').all() as { id: number; fields: string }[];
     return rows
       .filter((row) => {
         const fields = JSON.parse(row.fields) as Record<string, string>;
+        if (project) {
+          const itemProject =
+            fields['System.TeamProject'] ?? (fields['System.AreaPath'] ? fields['System.AreaPath'].split('\\')[0] : undefined);
+          if (itemProject && itemProject.toLowerCase() !== project.toLowerCase()) {
+            return false;
+          }
+        }
         return Object.entries(fieldMatch).every(([key, value]) => {
           if (key === 'System.AreaPath') {
             const actual = fields[key];
             return actual === value || (actual?.startsWith(`${value}\\`) ?? false);
+          }
+          if (key === 'System.Title') {
+            return (fields[key] ?? '').toLowerCase() === value.toLowerCase();
           }
           return fields[key] === value;
         });

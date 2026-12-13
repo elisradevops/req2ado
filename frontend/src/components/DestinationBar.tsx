@@ -1,4 +1,4 @@
-import { Briefcase, MapPin, CalendarRange, CircleCheck, CircleDashed, CircleDot, CircleDotDashed, ChevronRight, type LucideIcon } from 'lucide-react';
+import { Briefcase, MapPin, CalendarRange, CircleCheck, CircleDashed, CircleDot, CircleDotDashed, ChevronRight, FolderTree, type LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { InfoTip, Tooltip } from '../ui/Tooltip';
 import { LABEL_MICRO } from '../utils/labelMicro';
@@ -129,6 +129,13 @@ const WRITE_STATE: Record<'proposed' | 'partial' | 'written', { label: string; i
   written: { label: 'Written to', icon: CircleCheck, color: 'var(--color-job-written)' },
 };
 
+export interface DestinationParentDisplay {
+  id: number;
+  title?: string | null;
+  type?: string | null;
+  ancestry?: { id: number; title: string; type: string }[];
+}
+
 export function DestinationBar({
   label = 'Destination',
   compact = false,
@@ -138,6 +145,7 @@ export function DestinationBar({
   state,
   writeState,
   dedupScope,
+  parentWorkItem,
 }: {
   label?: string;
   // The job page (DESIGN.md §2 job states): whether the items are still proposed for this destination, partly written or written. Replaces
@@ -154,6 +162,8 @@ export function DestinationBar({
   // state (not optional -- StatePicker/getStates always resolve one).
   iterationPath?: string | null;
   state?: string | null;
+  /** Optional confirmed existing parent work item rendered distinctly from Area Path. */
+  parentWorkItem?: DestinationParentDisplay | null;
 }): React.ReactElement | null {
   if (!teamProject && !areaPath) return null;
   // Same prefix strip formatDestinationPreview itself uses (still exported
@@ -186,6 +196,28 @@ export function DestinationBar({
         <PathSegment icon={MapPin} label="Area" value={areaDisplay} />
         <ChevronRight className="h-3 w-3 flex-none text-accent" aria-hidden="true" />
         <PathSegment icon={CalendarRange} label="Iteration" value={iterationDisplay} unsetText="Project default" />
+        {parentWorkItem && (
+          <>
+            <span className="mx-1 h-4 w-px flex-none bg-hairline-strong" aria-hidden="true" />
+            <span className="hoverable-row flex min-w-0 items-center gap-1.5 rounded-sm px-1.5 py-1" data-testid="destination-parent">
+              <FolderTree className="h-3.5 w-3.5 flex-none text-ink-3" />
+              <span className={cn('flex-none', LABEL_MICRO)}>Parent</span>
+              <Tooltip
+                content={
+                  [
+                    ...(parentWorkItem.ancestry ?? []).map((a) => `#${a.id} ${a.title}`),
+                    parentWorkItem.title ? `#${parentWorkItem.id} ${parentWorkItem.title}` : `#${parentWorkItem.id}`,
+                  ].join(' › ')
+                }
+              >
+                <span className="min-w-0 flex-1 truncate font-mono text-sm text-ink-1">
+                  #{parentWorkItem.id}
+                  {parentWorkItem.title ? ` ${parentWorkItem.title}` : ''}
+                </span>
+              </Tooltip>
+            </span>
+          </>
+        )}
         {/* State is a workflow status, not a location -- set apart behind a
             divider and rendered as a filled chip (not another path
             segment) so it reads as a stamp on the route, never a fourth

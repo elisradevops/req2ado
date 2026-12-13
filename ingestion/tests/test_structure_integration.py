@@ -484,3 +484,80 @@ def test_requirements_before_the_first_heading_get_a_wrapper_only_in_the_project
     assert not any(n.mapping_artifact for n in tree.nodes if n.local_id.startswith("c_"))  # no source node is ever marked generated
     again = build_baseline_tree(_with_reading(doc.model_copy(deep=True), contract))
     assert [g.identity_hash for g in generated] == [n.identity_hash for n in again.nodes if n.mapping_artifact]
+
+
+def test_repeated_mid_table_header_in_requirement_table_is_not_written_as_stray_table(engine_on) -> None:  # noqa: ANN001
+    from app.canonical.model import Block, BlockKind, CanonicalDoc, Document, DocumentFormat, SourceRef, Table, TableCell
+    from app.workitem.model import WorkItemMode
+
+    at = lambda n: SourceRef(document_path="sub.docx", start_offset=n * 10, end_offset=n * 10 + 5, page=8)  # noqa: E731
+    hdr = [TableCell(text="Requirement ID", is_header=True), TableCell(text="Requirement", is_header=True), TableCell(text="Status/owner", is_header=True)]
+    row1 = [TableCell(text="004.1-01"), TableCell(text="The housing shall withstand 20 G shock."), TableCell(text="Approved / Mech Lead")]
+    # Simulated repeated header row after a page break (even without is_header=True flag)
+    rep_hdr = [TableCell(text="Requirement ID"), TableCell(text="Requirement"), TableCell(text="Status/owner")]
+    row2 = [TableCell(text="004.1-02"), TableCell(text="The chassis mass shall not exceed 12.5 kg."), TableCell(text="Open / Systems")]
+    doc = CanonicalDoc(
+        document=Document(format=DocumentFormat.DOCX, path="sub.docx", sha256="a" * 64),
+        blocks=[
+            Block(id="h0", kind=BlockKind.HEADING, heading_level=1, text="4 Requirements", source_ref=at(0)),
+            Block(id="h1", kind=BlockKind.HEADING, heading_level=2, text="4.1 Mass and Structure", source_ref=at(1)),
+        ],
+        tables=[Table(id="T1", cells=[hdr, row1, rep_hdr, row2], source_ref=at(2))],
+        figures=[],
+    )
+    ref = lambda source, text: {"source": source, "page": 8, "start": 0, "end": len(text), "text": text}  # noqa: E731
+    contract = {
+        "sections": [
+            {"key": "s4", "title": "4 Requirements", "parent": None, "title_ref": ref("block:h0", "4 Requirements")},
+            {"key": "s41", "title": "4.1 Mass and Structure", "parent": "s4", "title_ref": ref("block:h1", "4.1 Mass and Structure")},
+        ],
+        "requirements": [
+            {
+                "key": "r1", "customer_id": "004.1-01", "customer_id_ref": ref("table:T1:row:1", "004.1-01"),
+                "statement": "The housing shall withstand 20 G shock.",
+                "statement_refs": [ref("table:T1:row:1", "The housing shall withstand 20 G shock.")],
+                "notes": [], "trace": [], "parent": "s41", "parent_kind": "section",
+                "section_path": ["4 Requirements", "4.1 Mass and Structure"],
+            },
+            {
+                "key": "r2", "customer_id": "004.1-02", "customer_id_ref": ref("table:T1:row:3", "004.1-02"),
+                "statement": "The chassis mass shall not exceed 12.5 kg.",
+                "statement_refs": [ref("table:T1:row:3", "The chassis mass shall not exceed 12.5 kg.")],
+                "notes": [], "trace": [], "parent": "s41", "parent_kind": "section",
+                "section_path": ["4 Requirements", "4.1 Mass and Structure"],
+            },
+        ],
+        "context": [
+            {"section": "s41", **ref("table:T1:row:0", "Requirement ID | Requirement | Status/owner")},
+            {"section": "s41", **ref("table:T1:row:2", "Requirement ID | Requirement | Status/owner")},
+        ],
+        "left_out": [],
+        "findings": [],
+    }
+    tree = I.canonical_tree(_with_reading(doc, contract), WorkItemMode.BASELINE)
+    by_id = {n.local_id: n for n in tree.nodes}
+    assert by_id["c_r1"].customer_id == "004.1-01"
+    assert by_id["c_r2"].customer_id == "004.1-02"
+    assert "Approved / Mech Lead" not in by_id["c_r1"].description
+    assert "<table>" not in by_id["c_s41"].description
+    assert "T1" not in by_id["c_s41"].table_ids
+
+
+def test_duplicate_customer_id_in_candidate_c_preserves_both_rows_and_emits_warning() -> None:
+    from app.main import _enforce_requirement_only_fields
+    from app.workitem.model import SourceRef, WorkItemMode, WorkItemNode, WorkItemTree, WorkItemType
+
+    ref = lambda n: SourceRef(document_path="sub.docx", start_offset=n, end_offset=n + 1)  # noqa: E731
+    tree = WorkItemTree(
+        nodes=[
+            WorkItemNode(local_id="c_s1", type=WorkItemType.EPIC, parent_local_id=None, title="4 Requirements", description="4 Requirements", source_ref=ref(0), fidelity_hash="h0", identity_hash="i0", mode=WorkItemMode.SURVEY),
+            WorkItemNode(local_id="c_r1", type=WorkItemType.REQUIREMENT, parent_local_id="c_s1", title="Req 1", description="A", statement="A", customer_id="DUP-01", source_ref=ref(1), fidelity_hash="h1", identity_hash="i1", mode=WorkItemMode.SURVEY),
+            WorkItemNode(local_id="c_r2", type=WorkItemType.REQUIREMENT, parent_local_id="c_s1", title="Req 2", description="B", statement="B", customer_id="DUP-01", source_ref=ref(2), fidelity_hash="h2", identity_hash="i2", mode=WorkItemMode.SURVEY),
+        ],
+    )
+    enforced = _enforce_requirement_only_fields(tree)
+    assert len([n for n in enforced.nodes if n.type == WorkItemType.REQUIREMENT]) == 2
+    assert all(n.customer_id is None for n in enforced.nodes if n.type == WorkItemType.REQUIREMENT)
+    [dup_warning] = [w for w in enforced.warnings if w.kind == WarningKind.DUPLICATE_CUSTOMER_ID]
+    assert dup_warning.detail["duplicateValue"] == "DUP-01"
+    assert sorted(dup_warning.node_ids) == ["c_r1", "c_r2"]

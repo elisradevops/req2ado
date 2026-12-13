@@ -2380,6 +2380,29 @@ describe('JobDetail', () => {
     await waitFor(() => expect(screen.getByText(/resubmit failed/i)).toBeInTheDocument());
   });
 
+  it('surfaces the server 409 message when resubmit is refused under SSE instead of claiming the file was not retained', async () => {
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-16b', status: 'diff_ready', dryRunDiff: [] } as any);
+    const err = new AxiosError('Conflict', '409', undefined, undefined, {
+      status: 409,
+      statusText: 'Conflict',
+      headers: {},
+      config: {} as any,
+      data: { code: 'structure_reading_required', message: 'SSE reads the structure again for a new run: start New job with this file.' },
+    });
+    vi.spyOn(jobsApi, 'resubmitJob').mockRejectedValue(err);
+
+    renderAt('job-16b');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^resubmit$/i })).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^resubmit$/i }));
+    const dialogButtons = screen.getAllByRole('button', { name: /^resubmit$/i });
+    await userEvent.click(dialogButtons[dialogButtons.length - 1]);
+
+    await waitFor(() => expect(screen.getByText(/SSE reads the structure again for a new run/i)).toBeInTheDocument());
+    expect(screen.queryByText(/may not have been retained/i)).not.toBeInTheDocument();
+  });
+
   it('does not offer Delete while a job is pending or running', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-12', status: 'running', dryRunDiff: null } as any);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
@@ -2436,6 +2459,96 @@ describe('JobDetail', () => {
     await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
 
     await waitFor(() => expect(screen.getByText(/wrote 3 work items to azure devops/i)).toBeInTheDocument());
+  });
+
+  it('syncs writtenItems and post-write warnings immediately after confirm succeeds without a reload', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({
+        id: 'job-10sync',
+        status: 'diff_ready',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: 'C1', seCoverageRef: null, tags: [] },
+        ],
+      } as any)
+      .mockResolvedValueOnce({
+        id: 'job-10sync',
+        status: 'succeeded',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        createdItemCount: 1,
+        writtenLocalIds: ['n1'],
+        writtenItems: [{ localId: 'n1', adoId: 777 }],
+        warnings: [{ kind: 'trace_link_write_failed', severity: 'pipeline_issue', nodeIds: ['n1'], detail: {}, raw: '1 trace link failed to write to Azure DevOps.' }],
+        traceLinkFailures: [{ id: 'tl1', sourceLocalId: 'n1', sourceAdoId: 777, targetAdoId: 888, referenceName: 'System.LinkTypes.Related' }],
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: 777, similarity: null, sourceHash: 'h1', customerId: 'C1', seCoverageRef: null, tags: [] },
+        ],
+      } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockResolvedValue({ status: 'succeeded', createdCount: 1 });
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10sync');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+
+    await waitFor(() => expect(screen.getByText('#777')).toBeInTheDocument());
+    expect(screen.getByText('Trace links failed to write to Azure DevOps')).toBeInTheDocument();
+  });
+
+  it('shows exact partial-write count and written item IDs when confirm fails mid-write', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({
+        id: 'job-10partial',
+        status: 'diff_ready',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        createdItemCount: 0,
+        writtenLocalIds: [],
+        writtenItems: [],
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: null, seCoverageRef: null, tags: [] },
+        ],
+      } as any)
+      .mockResolvedValueOnce({
+        id: 'job-10partial',
+        status: 'diff_ready',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        createdItemCount: 1,
+        writtenLocalIds: ['n1'],
+        writtenItems: [{ localId: 'n1', adoId: 654 }],
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: null, seCoverageRef: null, tags: [] },
+        ],
+      } as any);
+    const err = new AxiosError('Bad Gateway', '502', undefined, undefined, {
+      status: 502,
+      statusText: 'Bad Gateway',
+      headers: {},
+      config: {} as any,
+      data: { message: 'Injected fault on 2nd create' },
+    });
+    vi.spyOn(jobsApi, 'confirmJob').mockRejectedValue(err);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10partial');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+
+    await waitFor(() => expect(screen.getByText(/Write failed after creating 1 work item in Azure DevOps: Injected fault on 2nd create/i)).toBeInTheDocument());
+    expect(screen.getByText('#654')).toBeInTheDocument();
   });
 
   it('says when some items started in their type\'s default state because the chosen state is not in its workflow', async () => {
@@ -2512,6 +2625,81 @@ describe('JobDetail', () => {
 
     expect(getJobSpy.mock.calls.length).toBe(callsBeforeReplay);
     expect(screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i })).not.toBeInTheDocument();
+  });
+
+  it('keeps the real EventSource open past a stale replayed diff_ready during Confirm, receives writing progress, and closes only on succeeded', async () => {
+    class FakeConfirmEventSource {
+      static instances: FakeConfirmEventSource[] = [];
+      closed = false;
+      listeners: Record<string, ((event: MessageEvent) => void)[]> = {};
+      constructor() {
+        FakeConfirmEventSource.instances.push(this);
+      }
+      addEventListener(type: string, handler: (event: MessageEvent) => void): void {
+        (this.listeners[type] ??= []).push(handler);
+      }
+      close(): void {
+        this.closed = true;
+      }
+      emit(type: string, data: unknown): void {
+        for (const handler of this.listeners[type] ?? []) {
+          handler({ data: JSON.stringify(data) } as MessageEvent);
+        }
+      }
+    }
+    FakeConfirmEventSource.instances = [];
+    vi.stubGlobal('EventSource', FakeConfirmEventSource);
+    const events = await import('../api/events');
+    const actualEvents = await vi.importActual<typeof import('../api/events')>('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockImplementation(actualEvents.subscribeToJobEvents);
+
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      vi.spyOn(jobsApi, 'getJob')
+        .mockResolvedValueOnce({ id: 'job-10d', status: 'diff_ready', mode: 'baseline', createdAt: new Date().toISOString(), dryRunDiff: [], areaPath: 'Project\\Area1' } as any)
+        .mockResolvedValueOnce({ id: 'job-10d', status: 'succeeded', mode: 'baseline', createdAt: new Date().toISOString(), dryRunDiff: [], areaPath: 'Project\\Area1', createdItemCount: 2, writtenLocalIds: ['l0', 'l1'], writtenItems: [{ localId: 'l0', adoId: 501 }, { localId: 'l1', adoId: 502 }] } as any);
+      const confirmDeferred = deferred<{ status: string; createdCount: number }>();
+      vi.spyOn(jobsApi, 'confirmJob').mockReturnValue(confirmDeferred.promise);
+      useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+      renderAt('job-10d');
+      await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+
+      const { default: userEvent } = await import('@testing-library/user-event');
+      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+
+      await waitFor(() => expect(FakeConfirmEventSource.instances.length).toBe(1));
+      const source = FakeConfirmEventSource.instances[0];
+
+      await act(async () => source.emit('stage', { stage: 'diff_ready' }));
+      expect(source.closed).toBe(false);
+
+      await act(async () => {
+        source.emit('stage', { stage: 'writing' });
+        source.emit('narration', {
+          phase: 'writing',
+          writeSubPhase: 'create',
+          branchIndex: null,
+          branchCount: 0,
+          blocksDone: 1,
+          blocksTotal: 2,
+          kbGrounded: false,
+          kbCitations: [],
+          message: 'Creating work items in ADO -- 1 of 2',
+        });
+      });
+      expect(source.closed).toBe(false);
+      expect(screen.getByText(/1 of 2 written/)).toBeInTheDocument();
+
+      await act(async () => source.emit('stage', { stage: 'succeeded' }));
+      expect(source.closed).toBe(true);
+      await act(async () => confirmDeferred.resolve({ status: 'succeeded', createdCount: 2 }));
+    } finally {
+      vi.mocked(events.subscribeToJobEvents).mockImplementation(() => () => {});
+      vi.unstubAllGlobals();
+    }
   });
 
   it('moves on from writing when the write finishes on the server and this page did not start it', async () => {

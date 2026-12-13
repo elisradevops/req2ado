@@ -210,6 +210,9 @@ describe('JobsController (e2e)', () => {
       workItemTypeCatalog: {},
       workItemTypeCategoryLabels: { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' },
       requirementClassificationField: null,
+      requirementDisciplineField: null,
+      externalParent: null,
+      externalParentError: null,
     });
   });
 

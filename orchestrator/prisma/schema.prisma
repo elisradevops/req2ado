@@ -75,6 +75,11 @@ model Job {
   // predate this column; backfilled by this same migration from areaPath,
   // so only a genuinely inconsistent row should ever be null in practice.
   adoProject       String?
+  // Confirmed existing external ADO parent work item id (optional -- null
+  // creates top-level items in the area path, as before). Set at submit after
+  // validating project and hierarchy eligibility; persisted here so reopen,
+  // preview, confirmation, retry, and Validate all target the same parent.
+  parentWorkItemId Int?
   // The submitting user's stable ADO identity (authenticatedUser.descriptor,
   // see AdoPatProvider) -- threaded into ingestion's /level call as the
   // Knowledge Base scope key (see IngestedDocument below), kept SEPARATE

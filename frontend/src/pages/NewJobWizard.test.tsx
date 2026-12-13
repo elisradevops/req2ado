@@ -2359,6 +2359,43 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
     expect(await screen.findByTestId('structure-reading')).toHaveTextContent('This model is not available to you');
   });
+  it('shows Read again and recovers cleanly when previewStructure fails with a server error (502)', async () => {
+    vi.spyOn(jobsApi, 'previewStructure')
+      .mockRejectedValueOnce({ response: { status: 502, data: { message: 'Upstream model unavailable' } } })
+      .mockResolvedValueOnce(reading);
+    await toFinalStepWith('Project');
+    const readingBox = await screen.findByTestId('structure-reading');
+    expect(readingBox).toHaveTextContent('Upstream model unavailable');
+    expect(screen.getByTestId('start-waits-structure')).toHaveTextContent('read the file again');
+    expect(screen.getByRole('button', { name: /looks right|reading the document/i })).toBeDisabled();
+
+    await userEvent.click(screen.getByRole('button', { name: /read again/i }));
+    await waitFor(() => expect(jobsApi.previewStructure).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
+  });
+
+  it('warns on an empty 0-block document instead of claiming nothing unusual was found', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({
+      blockCount: 0,
+      sectionCount: 0,
+      tableCount: 0,
+      figureCount: 0,
+      fileType: 'txt',
+      openTbdCount: 0,
+      documentMap: [],
+    } as any);
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File([''], 'empty.txt'));
+    expect(await screen.findByText(/No readable text, tables, or figures were found/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing unusual found/i)).not.toBeInTheDocument();
+  });
 });
 
 function renderWizardForStructure() {

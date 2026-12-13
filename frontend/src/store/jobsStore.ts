@@ -4,6 +4,7 @@ import type { FigureDescriptionEntry } from '../components/FigureDescriptions';
 import type { KbCoverage } from '../utils/kbCoverage';
 import type { WarningRecord } from '../utils/warnings';
 import type { DocumentOverview } from '../api/jobs';
+import type { ExternalParentCandidate, RequirementFieldDescriptor } from '../api/ado';
 
 export interface JobSummary {
   id: string;
@@ -88,6 +89,9 @@ export interface JobDetail {
   // areaPath client-side. Optional/nullable: a historical job the backfill
   // migration somehow missed.
   adoProject?: string | null;
+  parentWorkItemId?: number | null;
+  externalParent?: ExternalParentCandidate | null;
+  externalParentError?: string | null;
   // Both real Job columns (schema.prisma), already present on every GET
   // /jobs/:id response body -- were simply never declared here, so
   // JobDetail.tsx had no typed way to read them and never wired them into
@@ -114,6 +118,7 @@ export interface JobDetail {
   // WorkItemTypeCatalogService.resolveRequirementClassificationField's own
   // doc comment. null/undefined in the same cases workItemTypeCatalog is {}.
   requirementClassificationField?: { referenceName: string; allowedValues: string[] } | null;
+  requirementDisciplineField?: RequirementFieldDescriptor | null;
   // Task 4: JobTraceLinkFailure rows (see orchestrator's JobsService.getById
   // own doc comment) -- lets TraceLinkChips render a link whose write to
   // Azure DevOps actually failed distinctly from an ordinary resolved/

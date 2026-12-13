@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import axios from 'axios';
 import { Briefcase, Clock, Plus, RefreshCw, Trash2, RotateCw, Layers, TriangleAlert } from 'lucide-react';
+import { getServerMessage } from '../lib/errorDetails';
 import { listJobs, deleteJob, resubmitJob } from '../api/jobs';
 import { useJobsStore, useJobs, type JobSummary } from '../store/jobsStore';
 import { StatusChip } from '../components/StatusChip';
@@ -160,7 +162,14 @@ export function JobsList(): React.ReactElement {
       showToast('Resubmitted as a new job.', 'success');
       navigate(`/jobs/${result.jobId}`);
     } catch (err) {
-      showErrorToast('Resubmit failed — the original file may not have been retained. Re-upload it as a new job instead.', err);
+      setResubmitTarget(null);
+      const serverMsg = axios.isAxiosError(err) && err.response?.status && err.response.status !== 404 ? getServerMessage(err) : null;
+      showErrorToast(
+        serverMsg
+          ? `Resubmit failed: ${serverMsg}`
+          : 'Resubmit failed — the original file may not have been retained. Re-upload it as a new job instead.',
+        err,
+      );
     } finally {
       setIsResubmitting(false);
     }

@@ -181,7 +181,15 @@ export function NodeDetailDialog({
   captionByTableId?: Record<string, string>;
   onSave?: (
     localId: string,
-    patch: { title: string; description: string; customerId?: string | null; tags?: string[]; seCoverageRef?: string | null },
+    patch: {
+      title: string;
+      description: string;
+      customerId?: string | null;
+      tags?: string[];
+      seCoverageRef?: string | null;
+      requirementType?: string | null;
+      discipline?: string | null;
+    },
   ) => void;
   // The SAME field JobsService.confirm() will actually write a Requirement's
   // classification to -- see NodeDetailPanel's own doc comment.

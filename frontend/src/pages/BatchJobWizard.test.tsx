@@ -109,6 +109,29 @@ describe('BatchJobWizard', () => {
     expect(screen.getByRole('button', { name: /start batch/i })).not.toBeDisabled();
   });
 
+  it('surfaces the server 409 SSE message and shows the area SSE warning when candidate_c is active', async () => {
+    vi.mocked(jobsApi.getStructureStatus).mockResolvedValue({ engine: 'candidate_c', reason: 'default', storageAuthorized: true });
+    vi.spyOn(batchesApi, 'submitBatch').mockRejectedValue({
+      response: {
+        status: 409,
+        data: {
+          code: 'structure_reading_required',
+          message: 'Batch upload is not available when SSE is active. Submit each file through New job instead.',
+        },
+      },
+    });
+    renderWizard();
+
+    await userEvent.upload(screen.getByLabelText(/upload requirements documents/i), new File(['a'], 'a.docx'));
+    await userEvent.type(screen.getByLabelText(/area path/i), 'Project\\Area1');
+
+    expect(await screen.findByText(/Batch upload is not available when the Semantic Structure Engine \(SSE\) is active/i)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: /start batch/i }));
+    await waitFor(() => expect(screen.getByText(/Submit each file through New job instead/i)).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: /start batch/i })).not.toBeDisabled();
+  });
+
   it('shows a SURVEY throttle warning naming the file count once SURVEY mode is selected', async () => {
     renderWizard();
 

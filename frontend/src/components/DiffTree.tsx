@@ -156,6 +156,7 @@ export interface DryRunDiffEntry {
   // only, never written), and the type the reviewer changed it from (Undo goes back to it).
   fileTags?: string[];
   requirementType?: string | null;
+  discipline?: string | null;
   derivedMarks?: string[];
   retypedFrom?: string;
   // A section the run generated (proposed acceptance criteria, or a "Needs author input" note), held apart from `description`: it is

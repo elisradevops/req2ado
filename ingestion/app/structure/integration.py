@@ -174,6 +174,28 @@ def _heads_columns(table: Table, row: int, header: set[int]) -> bool:
     return all(words != [c.text.strip() for c in table.cells[h] if c is not None and c.text.strip()] for h in header)
 
 
+def _table_header_rows(table: Table, first_statement_row: int, statement_row_set: set[int]) -> set[int]:
+    """Header rows of a requirements table: rows before the first statement, plus any repeated mid-table header rows."""
+    header = set(range(first_statement_row))
+    row0_words: list[str] | None = None
+    if first_statement_row > 0 and table.cells:
+        row0 = [" ".join(c.text.split()).lower() if c is not None else "" for c in table.cells[0]]
+        if sum(1 for w in row0 if w) >= 2:
+            row0_words = row0
+    for r, cells in enumerate(table.cells):
+        if r in statement_row_set or r in header:
+            continue
+        filled = [c for c in cells if c is not None and c.text.strip()]
+        if filled and all(c.is_header for c in filled):
+            header.add(r)
+            continue
+        if row0_words is not None:
+            row_words = [" ".join(c.text.split()).lower() if c is not None else "" for c in cells]
+            if row_words == row0_words:
+                header.add(r)
+    return header
+
+
 def _render_table(table: Table, rows: list[int] | None) -> str:
     from app.leveling.tree_builder import _table_to_html
 
@@ -252,9 +274,16 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
     # A node that holds rows of a table as its notes or context carries that table, unless the table is one of requirements and the
     # node holds only its header (the rows before its first requirement): a header names the columns, it does not make an owner.
     for table_id, holders in held_rows.items():
-        header = set(range(min(statement_rows[table_id]))) if statement_rows.get(table_id) else set()
-        for local_id, rows in holders.items():
-            if rows - header - statement_rows.get(table_id, set()) or not statement_rows.get(table_id):
+        if statement_rows.get(table_id):
+            header = _table_header_rows(tables[table_id], min(statement_rows[table_id]), statement_rows[table_id])
+            for local_id, rows in holders.items():
+                if rows - header - statement_rows[table_id]:
+                    node = by_id[local_id]
+                    if table_id not in node.table_ids:
+                        node.table_ids.append(table_id)
+                    attached.add(table_id)
+        else:
+            for local_id in holders:
                 node = by_id[local_id]
                 if table_id not in node.table_ids:
                     node.table_ids.append(table_id)
@@ -304,9 +333,9 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
     for table_id, holders in held_rows.items():
         table = tables[table_id]
         if statement_rows.get(table_id):
-            # A table of requirements: the rows before its first requirement are its header; only the other rows that are no
-            # requirement's statement (a parameter, a condition) are written, with the header, into the node that holds them.
-            header = set(range(min(statement_rows[table_id])))
+            # A table of requirements: its header rows (initial and repeated across page breaks) are skipped; only non-header rows
+            # that are no requirement's statement (a parameter, a condition) are written, with the header, into the node that holds them.
+            header = _table_header_rows(table, min(statement_rows[table_id]), statement_rows[table_id])
             for local_id, rows in holders.items():
                 extra = sorted(rows - statement_rows[table_id] - header)
                 if extra:

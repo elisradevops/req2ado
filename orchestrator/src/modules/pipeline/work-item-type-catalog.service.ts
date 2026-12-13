@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { Injectable } from '@nestjs/common';
 import { McpClient, type AdoRequestCredential } from './mcp.client';
 import { DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES } from '../../config/requirement-type-fields';
+import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
 
 export interface WorkItemTypeCatalogEntry {
   color: string;
@@ -42,6 +43,7 @@ export class WorkItemTypeCatalogService {
     // `new WorkItemTypeCatalogService(mcpClient)` call site (this module's
     // own DI registration, any direct test construction) working unchanged.
     private readonly requirementTypeFieldCandidates: string[] = DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
+    private readonly disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
   ) {}
 
   private static readonly lookupCache = new Map<string, { expiresAt: number; value: Promise<unknown> }>();
@@ -113,8 +115,9 @@ export class WorkItemTypeCatalogService {
   // "best-effort enrichment, never fails the whole job fetch" convention as
   // resolve()/resolveCategoryLabels above and JobsController.getById's own
   // try/catch around this whole enrichment block.
-  async resolveRequirementClassificationField(
+  private async resolveRequirementFieldFromCandidates(
     project: string | undefined,
+    candidates: string[],
     credential?: AdoRequestCredential,
   ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
     try {
@@ -122,7 +125,7 @@ export class WorkItemTypeCatalogService {
       const fields = await this.cachedLookup(`fields:${categoryLabels.Requirement}`, project, credential, () =>
         this.mcpClient.discoverFieldsDetailed(categoryLabels.Requirement, project, credential),
       );
-      for (const candidate of this.requirementTypeFieldCandidates) {
+      for (const candidate of candidates) {
         const match = fields.find((f) => f.referenceName === candidate);
         if (match) {
           return { referenceName: match.referenceName, allowedValues: match.allowedValues };
@@ -132,6 +135,20 @@ export class WorkItemTypeCatalogService {
     } catch {
       return null;
     }
+  }
+
+  async resolveRequirementClassificationField(
+    project: string | undefined,
+    credential?: AdoRequestCredential,
+  ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
+    return this.resolveRequirementFieldFromCandidates(project, this.requirementTypeFieldCandidates, credential);
+  }
+
+  async resolveRequirementDisciplineField(
+    project: string | undefined,
+    credential?: AdoRequestCredential,
+  ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
+    return this.resolveRequirementFieldFromCandidates(project, this.disciplineFieldCandidates, credential);
   }
 
   private async resolveIconDataUrl(iconId: string, color: string, credential?: AdoRequestCredential): Promise<string> {

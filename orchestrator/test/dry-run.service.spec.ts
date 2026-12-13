@@ -1234,6 +1234,32 @@ describe('resolveCrossJobTraceLinks', () => {
     expect(queryByCustomerId).toHaveBeenCalledTimes(1);
     expect(result.every((link) => link.resolvedAdoId === 555 && link.resolutionStatus === 'resolved')).toBe(true);
   });
+
+  it('bounds concurrent customer-id queries to the requested concurrency limit', async () => {
+    const links: TraceLink[] = Array.from({ length: 12 }, (_, i) => ({
+      sourceLocalId: `n${i}`,
+      referenceName: 'Elisra.CoveredBy-Forward',
+      displayName: 'Covers',
+      targetKind: 'crossJob',
+      targetCustomerId: `REQ-${i}`,
+      resolutionStatus: 'pending',
+    }));
+    let inFlight = 0;
+    let peak = 0;
+    const queryByCustomerId = jest.fn(async (customerId: string) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight -= 1;
+      return [Number(customerId.split('-')[1]) + 100];
+    });
+
+    const result = await resolveCrossJobTraceLinks(links, queryByCustomerId, 3);
+
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(queryByCustomerId).toHaveBeenCalledTimes(12);
+    expect(result.every((link) => link.resolutionStatus === 'resolved')).toBe(true);
+  });
 });
 
 function _entry(overrides: Partial<DryRunDiffEntry>): DryRunDiffEntry {
@@ -1584,6 +1610,30 @@ describe('reconcileByCustomerId: re-upload safety for a canonical reading (Candi
   it('reports every item that carries the Customer ID', async () => {
     const [entry] = await reconcileByCustomerId([canonical()], async () => [10, 11]);
     expect(entry.matchedCandidates).toBe(2);
+  });
+
+  it('deduplicates repeated Customer IDs and bounds concurrent WIQL queries', async () => {
+    const entries = [
+      canonical({ localId: 'r1', customerId: 'REQ-DUP' }),
+      canonical({ localId: 'r2', customerId: 'REQ-DUP' }),
+      ...Array.from({ length: 10 }, (_, i) => canonical({ localId: `u${i}`, customerId: `REQ-${i}` })),
+    ];
+    let inFlight = 0;
+    let peak = 0;
+    const query = jest.fn(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight -= 1;
+      return [900];
+    });
+
+    const result = await reconcileByCustomerId(entries, query, 3);
+
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(query).toHaveBeenCalledTimes(11);
+    expect(result[0]).toMatchObject({ action: 'dedup_skip', existingAdoId: 900 });
+    expect(result[1]).toMatchObject({ action: 'dedup_skip', existingAdoId: 900 });
   });
 });
 

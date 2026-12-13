@@ -1,6 +1,7 @@
 import { buildExclusionChecker } from '../src/modules/pipeline/diff-summary';
 import {
   buildWritePreview,
+  checkExternalParentRoots,
   countExclusions,
   existingParentsGettingChildren,
   existingWithoutNewParentLink,
@@ -889,5 +890,44 @@ describe('buildWritePreview figuresOnly', () => {
       [],
     );
     expect(withLink.figuresOnly).toBe(withLink.createdTotal === 0 && withLink.parentLinks === 0 && withLink.traceLinks.planned === 0 && withLink.figuresToAttach > 0);
+  });
+});
+
+describe('external parent attachment in write-plan', () => {
+  it('links a single active created root to the external parent and flags multi-root ambiguity', () => {
+    const diff = [
+      entry({ localId: 'e1', type: 'Epic', title: '1 Scope' }),
+      entry({ localId: 'e2', type: 'Epic', title: '4 Mechanical_Requirements' }),
+      entry({ localId: 'f1', parentLocalId: 'e2', type: 'Feature', title: '4.1 Group' }),
+    ];
+
+    const multi = checkExternalParentRoots(diff, buildExclusionChecker(diff), 4210);
+    expect(multi.status).toBe('ambiguous_roots');
+
+    const scopedDiff = [{ ...diff[0], excluded: true }, diff[1], diff[2]];
+    const single = checkExternalParentRoots(scopedDiff, buildExclusionChecker(scopedDiff), 4210);
+    expect(single.status).toBe('ok');
+    if (single.status === 'ok') expect(single.root.localId).toBe('e2');
+
+    const adoIds = new Map([['e2', 501], ['f1', 502]]);
+    const linked = selectEntriesToLink(scopedDiff, buildExclusionChecker(scopedDiff), adoIds, new Set(), 4210);
+    expect(linked.map((e) => e.localId)).toEqual(['e2', 'f1']);
+
+    const preview = buildWritePreview(scopedDiff, {
+      resumedAdoIdByLocalId: new Map(),
+      alreadyLinkedLocalIds: new Set(),
+      externalParentAdoId: 4210,
+    });
+    expect(preview.parentLinks).toBe(2);
+
+    // Partial resume: both items created, child f1 linked, root e2 link still pending.
+    const partial = buildWritePreview(scopedDiff, {
+      resumedAdoIdByLocalId: new Map([['e2', 501], ['f1', 502]]),
+      alreadyLinkedLocalIds: new Set(['f1']),
+      externalParentAdoId: 4210,
+    });
+    expect(partial.createdTotal).toBe(0);
+    expect(partial.parentLinks).toBe(1);
+    expect(partial.hasWork).toBe(true);
   });
 });

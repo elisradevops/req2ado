@@ -203,6 +203,9 @@ export const configSchema = z.object({
   // previous default list (Microsoft.VSTS.CMMI.RequirementType, then
   // Custom.Requirement_Type).
   REQUIREMENT_TYPE_FIELD_CANDIDATES: z.string().optional(),
+  // Optional override list for Requirement Discipline field ref names
+  // (defaults to Microsoft.VSTS.Common.Discipline, etc.).
+  DISCIPLINE_FIELD_CANDIDATES: z.string().optional(),
   // Tesseract OCR language pack(s) for scanned-PDF OCR fallback (NEW-04),
   // forwarded to ingestion's /ingest?languages=... (e.g. 'heb+eng' for a
   // deployment whose documents mix Hebrew and English). Previously this
