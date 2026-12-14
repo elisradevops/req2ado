@@ -1,4 +1,4 @@
-"""Synthetic documents for the Candidate C format-parity tests (tests/test_structure_format_parity.py). Every name, code and value here is
+"""Synthetic documents for the SSE format-parity tests (tests/test_structure_format_parity.py). Every name, code and value here is
 invented; nothing comes from a customer document. Each builder writes one file into `folder` and returns its path; the expected results
 live in the tests, written from these sources, not from any engine's output."""
 

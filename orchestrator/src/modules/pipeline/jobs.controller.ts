@@ -10,6 +10,7 @@ import {
   Delete,
   Get,
   Inject,
+  HttpException,
   Logger,
   NotFoundException,
   Param,
@@ -32,12 +33,13 @@ import { Body } from '@nestjs/common';
 import type { Response } from 'express';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
 import { decorateStoredDiff, JobsService, JobSummary, type JobDetail } from './jobs.service';
-import { IngestionHttpClient, StructureReadingError, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+import { IngestionHttpClient, StructureReadingError,
+  type StructureProgress, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { engineFor, type EngineDecision, type StructureStatus } from './structure-engine';
 
-// What an administrator does when Candidate C cannot keep its reading (ingestion's own message says the same).
+// What an administrator does when SSE cannot keep its reading (ingestion's own message says the same).
 const READING_STORAGE_NOT_AUTHORIZED =
-  'The Semantic Structure Engine (SSE) needs reading storage, which is not authorised on this deployment. An administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback).';
+  'Keeping a structure reading before Start needs reading storage, which is not authorised on this deployment. Start the job without a reading made in advance (the job reads the structure itself), or an administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true.';
 import { WorkItemTypeCatalogService, type WorkItemTypeCatalogEntry } from './work-item-type-catalog.service';
 import { McpClient } from './mcp.client';
 import { resolveExternalParentById, type ExternalParentSummary } from './external-parent';
@@ -174,6 +176,17 @@ function parseSelectedLocalIds(value: unknown, options: { allowNull?: boolean } 
   throw new BadRequestException('selectedLocalIds must be an array of strings');
 }
 
+type StructurePreviewAnswer = { readingSessionId: string; expiresAt: number; model: string; contract: Record<string, unknown>; assets?: Record<string, number>; outline?: Record<string, unknown> };
+
+/** The review versions a confirm names (plan S2): both whole, non-negative numbers, or the request is refused. */
+export function parseReviewedVersions(body: { diffVersion?: unknown; destinationVersion?: unknown } | undefined): { diffVersion: number; destinationVersion: number } {
+  const ok = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  if (!ok(body?.diffVersion) || !ok(body?.destinationVersion)) {
+    throw new BadRequestException({ code: 'review_version_required', message: 'Confirm must name the reviewed diffVersion and destinationVersion. Reload the review and approve again.' });
+  }
+  return { diffVersion: body!.diffVersion as number, destinationVersion: body!.destinationVersion as number };
+}
+
 @Controller('jobs')
 export class JobsController {
   private readonly logger = new Logger(JobsController.name);
@@ -286,6 +299,13 @@ export class JobsController {
   // offered it (no quality claim, it is the model "Default" already means), and `details` carries what the app can
   // state per model -- whether figures will be described (the same flag the pipeline acts on) and this
   // deployment's own observed speed and finish rate. Any failure in the extras leaves the plain list intact.
+  // Plan S7 (D5): the one configured upload limit (MAX_UPLOAD_SIZE_MB), for the page to state and check before sending a file. The same
+  // value refuses a larger upload here and bounds the kept source file. Declared before @Get(':id').
+  @Get('config')
+  getUploadConfig(): { maxUploadBytes: number } {
+    return { maxUploadBytes: this.maxUploadSizeBytes };
+  }
+
   @Get('models')
   async listModels(@CurrentUser() user: SessionUser): Promise<ModelListing> {
     const client = await this.clientFactory.getClientFor(user.userId);
@@ -336,11 +356,21 @@ export class JobsController {
     @Body('dedupScope') dedupScope?: string,
     // The rulebook the wizard stored for this very file (POST preview/rules): the job is built from exactly it. Refused when it is not this user's or this file's.
     @Body('rulebookId') rulebookId?: string,
-    // Candidate C: the reading session the wizard's structure preview made. The job takes exactly that reading, or none.
+    // SSE: the reading session the wizard's structure preview made. The job takes exactly that reading, or none.
     @Body('readingSessionId') readingSessionId?: string,
     // Optional confirmed external ADO parent work item id (e.g. an existing subsystem Epic).
     @Body('parentWorkItemId') parentWorkItemIdRaw?: string,
+    // Durable Start (plan S1): made by the setup screen when the file was chosen. The same key again returns the same job.
+    @Body('intakeKey') intakeKey?: string,
   ): Promise<{ jobId: string }> {
+    if (intakeKey !== undefined && !/^[A-Za-z0-9-]{8,64}$/.test(intakeKey)) {
+      throw new BadRequestException('intakeKey must be 8 to 64 letters, digits or hyphens');
+    }
+    // A Start sent again (a lost response, a double click) is answered with the job it already made, before anything else runs.
+    if (intakeKey) {
+      const existing = await this.jobsService.findByIntakeKey(user.userId, intakeKey);
+      if (existing) return { jobId: existing };
+    }
     await this.assertModelAllowed(model);
     if (!file) {
       throw new BadRequestException('file is required');
@@ -404,18 +434,14 @@ export class JobsController {
         }
       }
     }
-    // The structure engine for this job (structure-engine.ts). Candidate C never falls back: without authorised reading storage, or
-    // without the reading the wizard made, the job is refused with what to do. A reading is never taken into a legacy job.
+    // The structure engine for this job (structure-engine.ts). SSE never falls back to the legacy engine. Only a reading kept before
+    // Start (a reading session) needs authorised reading storage (owner, 2026-12-14: that authorisation covers stored readings only);
+    // a job without one reads the structure itself and keeps nothing. A reading is never taken into a legacy job.
     const engine = await this.structureEngineFor(areaPath);
-    if (engine.engine === 'candidate_c' && !engine.storageAuthorized) {
+    if (engine.engine === 'sse' && readingSessionId && !engine.storageAuthorized) {
       throw new ConflictException({ code: 'reading_storage_not_authorized', message: READING_STORAGE_NOT_AUTHORIZED });
     }
-    if (engine.engine === 'candidate_c' && !readingSessionId) {
-      throw new ConflictException({
-        code: 'structure_reading_required',
-        message: 'This job is built by the Semantic Structure Engine (SSE) from a structure reading. Read the file in New job, then submit it.',
-      });
-    }
+    // Plan S3: without a reading made in New job, the job reads the structure itself after Start (no reading session is needed).
     if (engine.engine === 'legacy' && readingSessionId) {
       throw new ConflictException(
         engine.reason === 'outside_scope'
@@ -427,7 +453,7 @@ export class JobsController {
     // Parsed defensively: a malformed overview is no overview, and never fails job creation.
     const documentOverview = parseDocumentOverview(documentOverviewRaw);
     let storedRulebook: { rulebook: Record<string, unknown>; hash: string } | undefined;
-    // The file pre-study's rulebook drives the legacy builders only: a Candidate C job never takes it.
+    // The file pre-study's rulebook drives the legacy builders only: an SSE job never takes it.
     if (rulebookId && engine.engine === 'legacy') {
       const row = await this.fileRulebooks?.getFor(user.userId, rulebookId, sourceHash);
       if (!row) throw new BadRequestException('rulebookId does not name a rulebook stored for this file');
@@ -436,7 +462,7 @@ export class JobsController {
     // The job's model is decided here, once, in both modes: the reviewer's choice, or else the user's own connection model as it is now.
     // A later change of the Settings model then never changes a job already submitted (the reading and the job run on the same model).
     const effectiveModel = model || (await this.connectionModelOf(user.userId));
-    // Candidate C: claim the previewed reading for this job's id before the job exists, create the job with it, then delete the temporary
+    // SSE: claim the previewed reading for this job's id before the job exists, create the job with it, then delete the temporary
     // copy. A failed creation releases the claim (the reviewer can submit again); a repeated submit of the same reading is refused.
     const jobId = readingSessionId ? randomUUID() : undefined;
     let structureReading: Record<string, unknown> | undefined;
@@ -468,6 +494,7 @@ export class JobsController {
       documentOverview,
       ...(dedupScope ? { dedupScope } : {}),
       ...(storedRulebook ? { fileRulebook: storedRulebook.rulebook, fileRulebookHash: storedRulebook.hash } : {}),
+      ...(intakeKey ? { intakeKey } : {}),
       });
     } catch (err) {
       if (readingSessionId) await this.ingestionClient.releaseReading(readingSessionId, user.userId, jobId!).catch(() => undefined);
@@ -516,7 +543,7 @@ export class JobsController {
     }
   }
 
-  // Candidate C: the structure preview. The model is resolved and authorised first (the same rule as submit), the file is parsed, and
+  // SSE: the structure preview. The model is resolved and authorised first (the same rule as submit), the file is parsed, and
   // ingestion reads its structure once and keeps the reading for this user for a short time.
   @Post('preview/structure')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
@@ -524,21 +551,80 @@ export class JobsController {
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,
     @Body('model') model: string | undefined,
-  ): Promise<{ readingSessionId: string; expiresAt: number; model: string; contract: Record<string, unknown>; assets?: Record<string, number> }> {
+  ): Promise<StructurePreviewAnswer> {
+    const prepared = await this.prepareStructureReading(file, user, model);
+    return this.readStructureForPreview(prepared, user.userId);
+  }
+
+  // The same reading, streamed for the wizard: `{"type":"progress","done":n,"total":m}` lines as each part of the file is read, then one
+  // `{"type":"result", ...}` line with previewStructure's answer, or one `{"type":"error","status":n,"code":...,"message":...}` line.
+  // A long file takes several model calls of minutes each; the page says how far it is instead of a spinner. The browser leaving
+  // stops the reading (and its model call) on ingestion's side. Problems found before reading (no file, no model) are plain HTTP errors.
+  @Post('preview/structure/stream')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  async previewStructureStream(
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @CurrentUser() user: SessionUser,
+    @Body('model') model: string | undefined,
+    @Res() res: Response,
+  ): Promise<void> {
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort(); // the browser left: stop the reading (and its model calls) too
+    });
+    const prepared = await this.prepareStructureReading(file, user, model, abort.signal);
+    res.status(200).set('Content-Type', 'application/x-ndjson');
+    res.flushHeaders();
+    const write = (line: Record<string, unknown>): void => {
+      if (!res.writableEnded) res.write(`${JSON.stringify(line)}\n`);
+    };
+    try {
+      const answer = await this.readStructureForPreview(prepared, user.userId, {
+        onProgress: (progress) => write({ type: 'progress', ...progress }),
+        signal: abort.signal,
+      });
+      write({ type: 'result', ...answer });
+    } catch (error) {
+      if (abort.signal.aborted) return; // the browser is gone: nothing to tell it
+      if (error instanceof HttpException) {
+        const body = error.getResponse();
+        write({ type: 'error', status: error.getStatus(), ...(typeof body === 'object' ? body : { message: body }) });
+      } else {
+        this.logger.error(`structure reading failed: ${error instanceof Error ? error.message : String(error)}`);
+        write({ type: 'error', status: 502, message: `The reading stopped: ${error instanceof Error ? error.message : 'no answer from the reading service'}.` });
+      }
+    }
+    res.end();
+  }
+
+  private async prepareStructureReading(
+    file: Express.Multer.File | undefined,
+    user: SessionUser,
+    model: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ doc: CanonicalDoc; fileSha256: string; model: string }> {
     const upload = this.checkedUpload(file);
     const effectiveModel = model || (await this.connectionModelOf(user.userId));
     if (!effectiveModel) throw new BadRequestException('Choose a model to read the structure with.');
     await this.assertReadingModelOffered(user.userId, effectiveModel);
-    const doc = await this.ingestionClient.ingest(upload.buffer, upload.originalname, true, 'baseline', undefined, undefined, undefined, user.userId);
-    const fileSha256 = createHash('sha256').update(upload.buffer).digest('hex');
+    const doc = await this.ingestionClient.ingest(upload.buffer, upload.originalname, true, 'baseline', undefined, undefined, undefined, user.userId, undefined, undefined, signal);
+    return { doc, fileSha256: createHash('sha256').update(upload.buffer).digest('hex'), model: effectiveModel };
+  }
+
+  private async readStructureForPreview(
+    prepared: { doc: CanonicalDoc; fileSha256: string; model: string },
+    userId: string,
+    options: { onProgress?: (progress: StructureProgress) => void; signal?: AbortSignal } = {},
+  ): Promise<StructurePreviewAnswer> {
     try {
-      const reading = await this.ingestionClient.readStructure(doc, fileSha256, effectiveModel, user.userId);
+      const reading = await this.ingestionClient.readStructure(prepared.doc, prepared.fileSha256, prepared.model, userId, options);
       return {
         readingSessionId: reading.sessionId,
         expiresAt: reading.expiresAt,
         model: reading.model,
         contract: reading.contract,
         ...(reading.assets ? { assets: reading.assets } : {}),
+        ...(reading.outline ? { outline: reading.outline } : {}),
       };
     } catch (err) {
       if (err instanceof StructureReadingError && err.code === 'disabled') {
@@ -547,8 +633,24 @@ export class JobsController {
       if (err instanceof StructureReadingError && err.code === 'storage_not_authorized') {
         throw new ConflictException({ code: 'reading_storage_not_authorized', message: READING_STORAGE_NOT_AUTHORIZED });
       }
+      if (err instanceof StructureReadingError && err.code === 'part_too_slow') {
+        throw new UnprocessableEntityException({
+          code: 'structure_part_too_slow',
+          message: 'One part of the file takes this model longer than a model call may run, even read in small pieces. Nothing was kept. Choose a faster model, then Read again.',
+        });
+      }
+      if (err instanceof StructureReadingError && err.code === 'overlap_unresolved') {
+        const where = err.part ? `part ${err.part} of the file` : 'part of the file';
+        throw new UnprocessableEntityException({
+          code: 'structure_overlap_unresolved',
+          message: `The model placed the same text twice in ${where}, even when asked again. Nothing was kept. Read again, or choose another model.`,
+        });
+      }
       if (err instanceof StructureReadingError && err.code === 'read_failed') {
-        throw new UnprocessableEntityException({ code: 'structure_read_failed', message: 'The model could not read the structure. Nothing was kept.' });
+        throw new UnprocessableEntityException({
+          code: 'structure_read_failed',
+          message: "The model's answer for part of the file could not be used, even when asked again. Nothing was kept. Read again, or choose another model.",
+        });
       }
       throw err;
     }
@@ -1507,12 +1609,15 @@ export class JobsController {
   async confirm(
     @Param('id') id: string,
     @CurrentUser() user: SessionUser,
-    @Body() body: { selectedLocalIds?: unknown } | undefined,
+    @Body() body: { selectedLocalIds?: unknown; diffVersion?: unknown; destinationVersion?: unknown } | undefined,
   ): Promise<{ status: string; createdCount: number }> {
     await this.ownedJob(id, user);
     const selectedLocalIds = parseSelectedLocalIds(body?.selectedLocalIds);
+    // Plan S2: the write is bound to the review the person saw. Both versions are required: a confirm that does not say what it approved
+    // is refused rather than writing whatever the plan is now.
+    const reviewed = parseReviewedVersions(body);
     const credential = await this.adoCredentialResolver.resolve(user.userId);
-    return this.jobsService.confirm(id, credential, selectedLocalIds);
+    return this.jobsService.confirm(id, credential, selectedLocalIds, reviewed);
   }
 
   @Post(':id/dedup/reindex')
@@ -1539,21 +1644,74 @@ export class JobsController {
     return this.jobsService.delete(id);
   }
 
+  // Plan S6: change the parent (until the write) or the area path (before review), without reading the file again unless the engine
+  // changes. The parent is checked in the destination exactly as at Start.
+  @Patch(':id/destination')
+  async changeDestination(
+    @Param('id') id: string,
+    @CurrentUser() user: SessionUser,
+    @Body() body: { parentWorkItemId?: unknown; areaPath?: unknown; destinationVersion?: unknown } | undefined,
+  ): Promise<{ destinationVersion: number; attempt: number; restarted: boolean }> {
+    const job = await this.ownedJob(id, user);
+    const expected = body?.destinationVersion;
+    if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) {
+      throw new BadRequestException({ code: 'destination_version_required', message: 'Name the destinationVersion you changed from.' });
+    }
+    let parentWorkItemId: number | null | undefined;
+    if (body?.parentWorkItemId === null) parentWorkItemId = null;
+    else if (body?.parentWorkItemId !== undefined) {
+      if (typeof body.parentWorkItemId !== 'number' || !Number.isSafeInteger(body.parentWorkItemId) || body.parentWorkItemId <= 0) {
+        throw new BadRequestException('parentWorkItemId must be a positive integer or null');
+      }
+      parentWorkItemId = body.parentWorkItemId;
+    }
+    let areaPath: string | undefined;
+    if (body?.areaPath !== undefined) {
+      if (typeof body.areaPath !== 'string' || !body.areaPath.trim()) throw new BadRequestException('areaPath must be a non-empty string');
+      areaPath = body.areaPath.trim();
+    }
+    const nextArea = areaPath ?? job.areaPath;
+    const nextParent = parentWorkItemId !== undefined ? parentWorkItemId : job.parentWorkItemId;
+    // The parent is checked whenever it or the area path changes: eligibility depends on the area path (plan section 5).
+    if (nextParent && this.mcpClient && (parentWorkItemId !== undefined || nextArea !== job.areaPath)) {
+      const credential = await this.adoCredentialResolver.resolve(user.userId);
+      const parentCheck = await resolveExternalParentById(this.mcpClient, nextParent, job.adoProject ?? nextArea.split('\\')[0], nextArea, credential, 'Epic');
+      if (!parentCheck.item || !parentCheck.item.eligible) {
+        throw new BadRequestException({
+          code: 'parent_not_eligible',
+          message: parentCheck.error ?? parentCheck.item?.ineligibleReason ?? `#${nextParent} cannot be the parent in this area path.`,
+        });
+      }
+    }
+    const restart =
+      nextArea !== job.areaPath && (await this.structureEngineFor(job.areaPath)).engine !== (await this.structureEngineFor(nextArea)).engine;
+    return this.jobsService.changeDestination(id, { parentWorkItemId, areaPath, expectedVersion: expected, restart });
+  }
+
+  // Plan S3/S4: runs a failed or stopped job again, as a new attempt of the SAME job, from its kept file (optionally on another model).
+  @Post(':id/retry')
+  async retry(@Param('id') id: string, @CurrentUser() user: SessionUser, @Body('model') model?: string): Promise<{ jobId: string; attempt: number }> {
+    await this.ownedJob(id, user);
+    if (model !== undefined && (typeof model !== 'string' || model.length > 200)) throw new BadRequestException('model must be a model name');
+    await this.assertModelAllowed(model || (await this.jobsService.modelOf(id)) || undefined);
+    return this.jobsService.retry(id, model || undefined);
+  }
+
   @Post(':id/resubmit')
   async resubmit(@Param('id') id: string, @CurrentUser() user: SessionUser): Promise<{ jobId: string }> {
     const job = await this.ownedJob(id, user);
     await this.assertModelAllowed(await this.jobsService.modelOf(id));
-    // A resubmit rebuilds from the stored file without a reading: never a Candidate C job through the legacy engine, and never a
-    // silent legacy run where Candidate C applies. Both are refused with what to do.
+    // A resubmit rebuilds from the stored file without a reading: never an SSE job through the legacy engine, and never a
+    // silent legacy run where SSE applies. Both are refused with what to do.
     const engine = await this.structureEngineFor(job.areaPath);
-    if (engine.engine === 'candidate_c') {
+    if (engine.engine === 'sse') {
       throw new ConflictException({
         code: 'structure_reading_required',
         message: 'SSE reads the structure again for a new run: start New job with this file.',
       });
     }
-    const builtByCandidateC = ((job.dryRunDiff as { statement?: unknown }[] | null) ?? []).some((entry) => typeof entry.statement === 'string');
-    if (builtByCandidateC) {
+    const builtBySse = ((job.dryRunDiff as { statement?: unknown }[] | null) ?? []).some((entry) => typeof entry.statement === 'string');
+    if (builtBySse) {
       throw new ConflictException({
         code: 'canonical_job_not_rebuildable',
         message: 'This job was built by the Semantic Structure Engine (SSE); the legacy engine never rebuilds it. Start New job with this file once SSE is back.',

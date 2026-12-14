@@ -1,9 +1,10 @@
 import { categoryLabel, weakestCategory } from '../utils/qualityCategories';
-import { isLowQualityEntry, isScoredType } from '../utils/diffFlagging';
+import { isScoredType } from '../utils/diffFlagging';
 import type { DryRunDiffEntry } from './DiffTree';
 import { SourceProvenance } from './SourceProvenance';
 import { Disclosure } from '../ui/Disclosure';
 import { clampScore } from './QualityGauge';
+import { QualityRow } from './QualityRow';
 import type { KbCitation } from './KbCitationChips';
 import { SOURCE_KIND_LABEL, useEntrySource } from './SourcePane';
 import { Skeleton, useSkeletonCrossfade } from '../ui/Skeleton';
@@ -26,6 +27,7 @@ export function EvidenceStrip({
   collapsible = false,
   quality,
   sourceInPane = false,
+  actions,
 }: {
   entry: DryRunDiffEntry;
   // The item's job: with it, the strip quotes the item's original wording (GET /jobs/:id/diff/:localId/source). Without it, the plain line.
@@ -38,11 +40,14 @@ export function EvidenceStrip({
   // The item's Quality panel (gauge, score explanation, grounding line), folded into the same disclosure after the weakest area. Its
   // actions that change state (Re-check quality, Score this item) are the caller's to keep outside, in view.
   quality?: React.ReactNode;
-  // The dialog shows the location and the quote in its own Source column (SourcePane), so the collapsible strip keeps only the scoring disclosure.
+  // The dialog shows the location in its own Source column (SourcePane), so the collapsible strip keeps only the quality row.
   sourceInPane?: boolean;
+  // The item dialog's score actions (Not scored yet / Score this item, Re-check, Try again), drawn on the quality row.
+  actions?: React.ReactNode;
 }): React.ReactElement | null {
   // Only Requirements are scored: an Epic or Feature never names a weakest area, whatever its stored data holds.
-  const weakest = entry.qualityStale || !isScoredType(entry.type) ? null : weakestCategory(entry.qualityCategoryScores, entry.qualityCategoryChecklist);
+  // Every criterion at its maximum has no weakest area (owner finding 2026-12-13: "Weakest area: …, 100 of 100" read as a problem).
+  const weakest = entry.qualityStale || !isScoredType(entry.type) ? null : weakestCategory(entry.qualityCategoryScores, entry.qualityCategoryChecklist, 100);
   // Knowledge-base references explain a score, so an unscored Epic or Feature has none to show.
   const hasCitations = isScoredType(entry.type) && !!kbCitations && kbCitations.length > 0;
   const noteApplies = jobMode === 'survey' && entry.type === 'Requirement' && entry.action === 'create' &&
@@ -72,7 +77,8 @@ export function EvidenceStrip({
   ) : null;
 
   // The Source column fetches the wording itself; fetching it here too would send every request twice.
-  const source = useEntrySource(sourceInPane ? undefined : jobId, entry);
+  // A Requirement in the dialog shows no quote (owner decision, 2026-12-13: file, section and pages only), so nothing is fetched for it.
+  const source = useEntrySource(sourceInPane || (collapsible && isScoredType(entry.type)) ? undefined : jobId, entry);
   const sourceFade = useSkeletonCrossfade(source === undefined);
   let sourceLine: React.ReactNode = null;
   if (entry.sourceRef && source === undefined) {
@@ -98,16 +104,53 @@ export function EvidenceStrip({
     sourceLine = <p className="text-xs text-ink-3">The original wording is in the source file, at the location above.</p>;
   }
 
+  // A Requirement in the item dialog: its quality is one row with the score, its band and the weakest area, and Details for the rest
+  // (owner decision, 2026-12-13). The location stays above it when the dialog has no Source column for it.
+  if (collapsible && isScoredType(entry.type)) {
+    const why = (noteApplies || hasCitations || weakest?.checklistText || quality) && (
+      <>
+        {weakest?.checklistText && (
+          <p dir="auto" className="max-w-[68ch] text-xs text-ink-2">
+            <span className="font-semibold">Weakest area: </span>
+            {'“'}
+            {weakest.checklistText}
+            {'”'}
+          </p>
+        )}
+        {quality}
+        {(noteApplies || hasCitations) && <SourceProvenance sourceRef={null} showScoringNote={noteApplies} kbCitations={kbCitations} />}
+      </>
+    );
+    const row = (
+      <QualityRow
+        itemKey={entry.localId}
+        score={entry.qualityScore}
+        stale={!!entry.qualityStale}
+        weakest={weakest ? { label: categoryLabel(weakest.key).replace(/[.。]$/, ''), score: weakest.score } : null}
+        actions={actions}
+        details={why || undefined}
+      />
+    );
+    if (sourceInPane) return row;
+    return (
+      <>
+        <section aria-label="Evidence" className="flex flex-col gap-2 text-sm">
+          {entry.sourceRef ? <SourceProvenance sourceRef={entry.sourceRef} showScoringNote={false} /> : <p className="text-xs text-ink-3">No source location recorded.</p>}
+        </section>
+        {row}
+      </>
+    );
+  }
+
   if (collapsible) {
     const hasWhy = !!weakest || hasCitations || noteApplies || !!quality;
-    // The closed line says what is worth knowing without opening it: the score (marked when it predates an edit) and the weakest area.
+    // The closed line is the item's quality summary, read without opening it: the score (marked when it predates an edit) and the weakest
+    // area. It is the score alone: warnings stay in the issues list and the reviewed state in the footer, each said once, apart.
     const summaryParts: string[] = [];
-    // A low score is already said once, in the issues list; the closed line adds it only when it is not.
-    const qualityInIssues = isLowQualityEntry(entry) && !entry.qualityStale;
-    if (quality && entry.qualityScore != null && !qualityInIssues) {
-      summaryParts.push(`Quality ${clampScore(entry.qualityScore)} of 100`);
+    if (quality && entry.qualityScore != null) {
+      summaryParts.push(`Quality ${clampScore(entry.qualityScore)}/100${entry.qualityStale ? ', scored before your last edit' : ''}`);
     }
-    if (weakest && !qualityInIssues) summaryParts.push(`Weakest area: ${categoryLabel(weakest.key).replace(/[.。]$/, '')}, ${weakest.score} of 100`);
+    if (weakest) summaryParts.push(`Weakest area: ${categoryLabel(weakest.key).replace(/[.。]$/, '')}, ${weakest.score}/100`);
     if (sourceInPane && !hasWhy) return null;
     return (
       <section aria-label="Evidence" className="flex flex-col gap-2 rounded-sm border border-hairline bg-surface-alt p-3 text-sm">

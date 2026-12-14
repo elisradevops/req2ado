@@ -109,8 +109,8 @@ describe('BatchJobWizard', () => {
     expect(screen.getByRole('button', { name: /start batch/i })).not.toBeDisabled();
   });
 
-  it('surfaces the server 409 SSE message and shows the area SSE warning when candidate_c is active', async () => {
-    vi.mocked(jobsApi.getStructureStatus).mockResolvedValue({ engine: 'candidate_c', reason: 'default', storageAuthorized: true });
+  it('surfaces the server 409 SSE message and shows the area SSE warning when SSE is active', async () => {
+    vi.mocked(jobsApi.getStructureStatus).mockResolvedValue({ engine: 'sse', reason: 'default', storageAuthorized: true });
     vi.spyOn(batchesApi, 'submitBatch').mockRejectedValue({
       response: {
         status: 409,

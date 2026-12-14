@@ -44,7 +44,7 @@ function EstimateLine({ estimate, cached }: { estimate: EtaEstimate | undefined;
   if (cached) {
     return (
       <>
-        <span className="font-mono text-meta text-ink-3">A few seconds</span>
+        <span className="text-meta tabular-nums text-ink-3">A few seconds</span>
         <span className="basis-full text-meta text-ink-3">this file was already processed</span>
       </>
     );
@@ -53,7 +53,7 @@ function EstimateLine({ estimate, cached }: { estimate: EtaEstimate | undefined;
     // '--' placeholder (not a blank/0) while the estimate hasn't resolved
     // yet -- same "never silently fall through to 0" convention StatTile
     // already uses for preview counts.
-    return <span className="font-mono text-meta text-ink-3">--</span>;
+    return <span className="text-meta tabular-nums text-ink-3">--</span>;
   }
   const { lower, upper } = formatEtaRange(estimate.lowerMinutes, estimate.upperMinutes);
   // DESIGN.md §12: "an estimate is a range with 'typically', never a
@@ -62,7 +62,7 @@ function EstimateLine({ estimate, cached }: { estimate: EtaEstimate | undefined;
   // "typically" framing would falsely imply uncertainty that isn't there.
   return (
     <>
-      <span className="font-mono text-meta text-ink-3">{lower === upper ? lower : `${lower} – ${upper}, typically`}</span>
+      <span className="text-meta tabular-nums text-ink-3">{lower === upper ? lower : `${lower} – ${upper}, typically`}</span>
     </>
   );
 }
@@ -158,8 +158,7 @@ export function ModeCards({
           );
         })}
       </div>
-      <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-2 md:gap-3">
-        <p className="text-xs text-ink-3">Both modes use AI to read the file.</p>
+      <div className="flex flex-col gap-2">
         {/* One model choice for both modes: the file is read, and the job run, on the model chosen here (or the connection's). */}
         {onModelChange && (
           <div className="flex flex-wrap items-center gap-1.5">
@@ -175,7 +174,7 @@ export function ModeCards({
                 </option>
               ))}
             </Select>
-            {modelsError && <span className="basis-full text-micro text-danger">Couldn't load models — Default will be used.</span>}
+            {modelsError && <span className="basis-full text-micro text-danger">Couldn't load models. Default will be used.</span>}
             {shownDetail && <span className="basis-full text-meta text-ink-3">{describeModelFacts(shownDetail).join(' · ')}</span>}
           </div>
         )}

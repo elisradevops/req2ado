@@ -228,7 +228,7 @@ def wrap_scalar_entries(parsed: object, field: str) -> object:
 
 
 def normalize_keyed_result(
-    result: object, requested_ids: list[str], fields: Collection[str] | None = None
+    result: object, requested_ids: list[str], fields: Collection[str] | None = None, lone_answer: bool = False
 ) -> dict:
     """What the model sent back as a plain id -> entry dict, tolerant of the harmless
     deviations seen in practice: the array wire format (`{"items":[{"id":...}]}`, or a
@@ -236,6 +236,10 @@ def normalize_keyed_result(
     extra key, and stray whitespace around ids. A wrapper is only unwrapped when the
     inner object actually contains requested ids, so a genuine one-entry answer is never
     mistaken for one. Anything unusable yields {}."""
+    if fields is not None:
+        flat = _flat_answer(result, requested_ids, fields, lone_answer)
+        if flat is not None:
+            return flat
     entries = _normalize_shapes(result, requested_ids)
     if fields is None:
         return entries
@@ -247,11 +251,41 @@ def normalize_keyed_result(
     # An entry that carries none of the contract's fields is not an answer: a response cut off by the
     # token limit is repaired by the JSON reader into `{"id": "x"}` for the element it stopped in, which
     # would otherwise count as "returned" and never be asked again.
-    return {
+    answers = {
         key: value
         for key, value in entries.items()
         if isinstance(value, dict) and any(f in value for f in fields)
     }
+    # One id asked and one real answer back under another key: it can only be that id's. Seen live (2026-12-13): asked to score one
+    # text, a local model keyed its answer by the customer ID the text starts with ("REQ-SCOPE-01 ...") in every run, and every answer was
+    # dropped. With more ids, or more answers, which answer is whose would be a guess, so nothing is re-keyed then.
+    # Only for a call that asked about that one id alone (`lone_answer`): a retry of one id left out of a larger call can be answered with
+    # another id of that call, and that answer is never this id's.
+    if lone_answer and len(requested_ids) == 1 and len(answers) == 1 and requested_ids[0] not in answers:
+        return {requested_ids[0]: next(iter(answers.values()))}
+    return answers
+
+
+# The fields a flat answer names its item by: the prompts call the ids node_id, the array wire format calls them id.
+_FLAT_ID_FIELDS = ("node_id", "id")
+
+
+def _flat_answer(result: object, requested_ids: list[str], fields: Collection[str], lone_answer: bool) -> dict | None:
+    """One answer sent flat, the id map left out: `{"node_id": "<id>", <answer fields>}`. Seen live (2026-12-13, job 0d149c9f): a second
+    scoring vote asked about one item came back this way on both tries, and was dropped. It is that id's when it names a requested id; with
+    no id, only for a call that asked about one id alone (`lone_answer`), as for an answer under another key. None: not this shape (no
+    answer field at the top, or a requested id is itself a key), read as before; {} when it is this shape but no requested id's."""
+    if not isinstance(result, dict) or not any(field in result for field in fields):
+        return None
+    wanted = set(requested_ids)
+    if wanted & {key.strip() for key in result if isinstance(key, str)}:
+        return None
+    entry = {key: value for key, value in result.items() if key not in _FLAT_ID_FIELDS}
+    named = next((result[key] for key in _FLAT_ID_FIELDS if isinstance(result.get(key), (str, int)) and not isinstance(result.get(key), bool)), None)
+    if named is not None:
+        named = str(named).strip()
+        return {named: entry} if named in wanted else {}
+    return {requested_ids[0]: entry} if lone_answer and len(requested_ids) == 1 else {}
 
 
 def _normalize_shapes(result: object, requested_ids: list[str]) -> dict:
@@ -468,7 +502,7 @@ def run_keyed(
     send = _noting_answering_model(send, model)
     raw = send(dict(payload), mode)
     failed_by = answered_by() or model
-    parsed = normalize_keyed_result(raw, ids, spec.answer_fields)
+    parsed = normalize_keyed_result(raw, ids, spec.answer_fields, lone_answer=True)
     first = _accepted(parsed, accept, label, ids)
     extra_calls = 0
     degraded = False
@@ -476,7 +510,7 @@ def run_keyed(
     if mode == "array" and not _usable(parsed, ids):
         extra_calls += 1
         fallback_raw = send(dict(payload), "none")
-        fallback_parsed = normalize_keyed_result(fallback_raw, ids, spec.answer_fields)
+        fallback_parsed = normalize_keyed_result(fallback_raw, ids, spec.answer_fields, lone_answer=True)
         fallback = _accepted(fallback_parsed, accept, label, ids)
         if _usable(fallback_parsed, ids):
             # Under a router, what failed is the model the schema call was sent to; `Auto` itself is degraded only when the answer

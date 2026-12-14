@@ -52,6 +52,7 @@ describe('live run copy', () => {
   it('names the step count only: the percentage is shown once, in the header', () => {
     expect(describeCountedProgress(progress())).toBe('12 of 36 items in this step');
     expect(describeCountedProgress(progress({ total: 0 }))).toBe('');
+    expect(describeCountedProgress(progress(), 'Score')).toBe('Score: 12 of 36 items'); // named by its phase (finding 2026-12-14)
     expect(describeCountedProgress(progress())).not.toMatch(/%/);
     expect(describeCountedValueText(progress())).toBe('38 percent of the run, estimated');
   });

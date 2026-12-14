@@ -168,6 +168,12 @@ export class JobEventPersistenceService implements OnModuleInit, OnModuleDestroy
     const parsed = this.parsePayload(message);
     if (!parsed) return;
     try {
+      // Plan S1: an event of an older attempt (a run superseded by Retry or an engine change) is not part of this job's story any more.
+      const attempt = attemptOf(message);
+      if (attempt !== undefined) {
+        const row = await this.prisma.job.findUnique({ where: { id: jobId }, select: { attempt: true } });
+        if (row && attempt < row.attempt) return;
+      }
       await this.prisma.jobEvent.create({ data: { jobId, ...parsed } });
     } catch (err) {
       // A job may have been deleted (JobsService.delete) between publish and
@@ -256,5 +262,15 @@ export class JobEventPersistenceService implements OnModuleInit, OnModuleDestroy
       // eslint-disable-next-line no-console -- no structured logger in this module yet
       console.error(`JobEventPersistenceService failed to backfill current stage for job ${jobId}:`, err);
     }
+  }
+}
+
+/** The attempt an event says it belongs to (absent from events of older releases and of ingestion). */
+export function attemptOf(message: string): number | undefined {
+  try {
+    const value = (JSON.parse(message) as { attempt?: unknown }).attempt;
+    return typeof value === 'number' && Number.isInteger(value) ? value : undefined;
+  } catch {
+    return undefined;
   }
 }

@@ -27,6 +27,14 @@ export interface JobSummary {
 
 export interface JobDetail {
   id: string;
+  // Plan S1/S2 (absent on an older server): the attempt shown, the review versions, whether it is queued, and the phases done.
+  attempt?: number;
+  diffVersion?: number;
+  destinationVersion?: number;
+  queued?: boolean;
+  phasesDone?: string[];
+  // Plan S4: the phase started and not finished ('structure' while the file is read), so a reopened page shows it at once.
+  phaseRunning?: string | null;
   // localIds already written to Azure DevOps by an earlier failed attempt; the server refuses changes to their proposal acceptance or text.
   writtenLocalIds?: string[];
   // The Azure DevOps id of each item already written (null before the field existed or when nothing is written).

@@ -121,9 +121,9 @@ describe('BatchController.submit', () => {
     expect(batchService.submitBatch).not.toHaveBeenCalled();
   });
 
-  it('refuses batch submission with 409 structure_reading_required when SSE (candidate_c) is active for the areaPath', async () => {
+  it('refuses batch submission with 409 structure_reading_required when SSE (SSE) is active for the areaPath', async () => {
     const batchService = { submitBatch: jest.fn() };
-    const ingestionClient = { structureStatus: jest.fn().mockResolvedValue({ engine: 'candidate_c', storageAuthorized: true, scope: [] }) };
+    const ingestionClient = { structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: [] }) };
     const controller = new BatchController(batchService as any, 25, ingestionClient as any);
 
     await expect(
@@ -135,7 +135,7 @@ describe('BatchController.submit', () => {
   it('allows batch submission when the areaPath resolves to legacy engine (outside SSE scope or rollback)', async () => {
     const batchService = { submitBatch: jest.fn().mockResolvedValue({ batchId: 'batch-1', filesAccepted: 1, filesRejected: 0 }) };
     const ingestionClient = {
-      structureStatus: jest.fn().mockResolvedValue({ engine: 'candidate_c', storageAuthorized: true, scope: ['Project\\OtherArea'] }),
+      structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: ['Project\\OtherArea'] }),
     };
     const controller = new BatchController(batchService as any, 25, ingestionClient as any);
 

@@ -1126,10 +1126,14 @@ def _stats(
     budget=False,
     seconds=0.0,
     workers=4,
+    queued=None,
 ) -> str:
+    # queued_seconds: until the first call was sent (owner finding 2026-12-14); without a probe that is at once, or the whole run when
+    # no call was ever answered.
+    queued = (seconds if studied == 0 else 0.0) if queued is None else queued
     return (
         f"Document study finished: stopped_by={reason} windows_total={total} studied={studied} cached={cached} retried={retried} split={split} "
-        f"failed={failed} breaker_opened={breaker} budget_stopped={budget} seconds={seconds:.1f} workers_final={workers}"
+        f"failed={failed} breaker_opened={breaker} budget_stopped={budget} seconds={seconds:.1f} queued_seconds={queued:.1f} workers_final={workers}"
     )
 
 
@@ -1707,3 +1711,113 @@ def test_the_unread_report_names_sections_by_a_short_label_even_when_headings_ar
     assert "The Backplane Mezzanine" in message
     assert "independent channels" not in message  # cut to a short label, with an ellipsis
     assert "…" in message
+
+
+# -- the budget is for reading, not for waiting in the model server's queue (owner finding 2026-12-14) ----------------------------------
+# Seen live on a one-at-a-time local model server: the study's first call waited 85 s behind a structure part, the study's 151 s budget ran
+# out 66 s into the reading, and it read nothing. The orchestrator now says where a call stands (GET /llm/calls/{id}); the budget starts
+# when the first call is sent.
+
+
+class _Probe:
+    def __init__(self) -> None:
+        self.answer: dict | None = {"state": "waiting", "waitedMs": 0}
+        self.asked: list[str] = []
+
+    def __call__(self, call_id: str) -> dict | None:
+        self.asked.append(call_id)
+        return self.answer
+
+
+def _until(condition, what: str) -> None:
+    import time
+
+    deadline = time.monotonic() + WAIT
+    while not condition():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.005)
+
+
+def test_reproduction_without_knowing_the_queue_the_wait_spends_the_budget() -> None:
+    clock = _Clock()
+    stub = _Stub(1, hold={0})  # the call is out, waiting behind a structure part
+    handle = _handle(_doc(1), stub, concurrency=4, clock=clock, deadline_seconds=100.0)
+    handle.start()
+    try:
+        _wait(stub.started[0])
+        clock.now = 120.0  # 85 s of it was queue
+        outcome = handle.result(timeout=WAIT)
+    finally:
+        stub.open_all()
+        handle.close()
+    assert outcome.stopped_by == "deadline"
+    assert outcome.study is None or outcome.study.windows_studied == 0
+
+
+def test_the_budget_starts_when_the_first_call_is_sent_and_fits_the_calls_the_server_takes() -> None:
+    clock = _Clock()
+    stub = _Stub(1, hold={0})
+    probe = _Probe()
+    sized: list[int] = []
+    waiting: list[bool] = []
+
+    def budget_for(concurrency: int) -> float:
+        sized.append(concurrency)
+        return 100.0
+
+    handle = _handle(
+        _doc(1), stub, concurrency=4, clock=clock, deadline_seconds=100.0, dispatch_probe=probe, budget_for=budget_for, on_waiting=waiting.append
+    )
+    handle.start()
+    try:
+        _wait(stub.started[0])
+        clock.now = 120.0  # past the budget, but still waiting in the queue: not counted
+        _until(lambda: probe.asked, "the study never asked where its call stands")
+        assert handle.waiting_for_model
+        probe.answer = {"state": "sent", "waitedMs": 85_000, "serverLimit": 1}
+        clock.now = 150.0  # 65 s of reading since it was sent at 85 s
+        _until(lambda: not handle.waiting_for_model, "the study never saw its call sent")
+        stub.open_all()
+        outcome = handle.result(timeout=WAIT)
+    finally:
+        stub.open_all()
+        handle.close()
+    assert outcome.stopped_by == "completed"
+    assert outcome.study.windows_studied == 1
+    assert sized == [1]  # the server takes one call at a time: the budget is for reading the windows one by one
+    assert True in waiting and waiting[-1] is False
+
+
+def test_a_queue_that_never_moves_still_ends_the_study() -> None:
+    clock = _Clock()
+    stub = _Stub(1, hold={0})
+    probe = _Probe()
+    handle = _handle(_doc(1), stub, concurrency=4, clock=clock, deadline_seconds=100.0, dispatch_probe=probe, queue_wait_max_seconds=300.0)
+    handle.start()
+    try:
+        _wait(stub.started[0])
+        clock.now = 299.0
+        _until(lambda: probe.asked, "the study never asked where its call stands")
+        clock.now = 301.0
+        outcome = handle.result(timeout=WAIT)
+    finally:
+        stub.open_all()
+        handle.close()
+    assert outcome.stopped_by == "queue"
+
+
+def test_a_study_without_a_probe_or_with_an_orchestrator_that_cannot_say_keeps_the_old_clock() -> None:
+    clock = _Clock()
+    stub = _Stub(1, hold={0})
+    probe = _Probe()
+    probe.answer = None  # an older orchestrator: it cannot say, so nothing changes until the call answers
+    handle = _handle(_doc(1), stub, concurrency=4, clock=clock, deadline_seconds=100.0, dispatch_probe=probe, queue_wait_max_seconds=300.0)
+    handle.start()
+    try:
+        _wait(stub.started[0])
+        clock.now = 301.0
+        outcome = handle.result(timeout=WAIT)
+    finally:
+        stub.open_all()
+        handle.close()
+    assert outcome.stopped_by == "queue"  # bounded all the same

@@ -81,7 +81,7 @@ export function StudyFindings({ study }: { study: DocumentStudy }): React.ReactE
           <ul className="flex flex-col gap-1 text-sm">
             {study.glossary.map((entry) => (
               <li key={entry.term} className="min-w-0 break-words">
-                <span className="font-semibold">{entry.term}</span> — {entry.definition}
+                <span className="font-semibold">{entry.term}</span>: {entry.definition}
               </li>
             ))}
             {study.placeholder_tokens.length > 0 && (

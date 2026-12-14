@@ -190,3 +190,18 @@ describe('lifecyclePhases', () => {
     expect(phases.find((p) => p.key === 'review')?.pendingLine).toBe('Your review of the proposed items');
   });
 });
+
+// 2026-12-14: a reading that stops is shown on its own step, after a File read that completed (no more "Parse" failing).
+describe('lifecyclePhases with a structure reading', () => {
+  it('marks Sections failed and File read done when the reading stopped the job', async () => {
+    const { lifecyclePhases } = await import('./JobLifecycleSteps');
+    const { phases, liveKey } = lifecyclePhases('baseline', 'failed', null, null, { reads: true, failedStage: 'structure' });
+    expect(liveKey).toBe('structure');
+    expect(phases.map((p) => `${p.label}:${p.state}`)).toEqual(['File read:done', 'Sections:failed', 'Dedup check:pending', 'Review:pending', 'Write:pending']);
+  });
+  it('shows Sections as current while the file is read, and keeps the old steps for a job that reads no structure', async () => {
+    const { lifecyclePhases } = await import('./JobLifecycleSteps');
+    expect(lifecyclePhases('baseline', 'running', 'structure', null, { reads: true }).phases.map((p) => `${p.label}:${p.state}`).slice(0, 2)).toEqual(['File read:done', 'Sections:current']);
+    expect(lifecyclePhases('baseline', 'failed', 'parse', null).phases.map((p) => p.label)).toEqual(['Parse', 'Dedup check', 'Review', 'Write']);
+  });
+});

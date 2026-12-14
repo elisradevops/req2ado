@@ -17,7 +17,8 @@ const FAILED = { bg: 'var(--color-job-failed-soft)', color: 'var(--color-job-fai
 const PARTIAL_DESCRIPTION = 'Some items were written before the write stopped. Writing again resumes from there and does not create duplicates.';
 
 const STATUS_CONFIG: Record<string, { label: string; bg: string; color: string; icon?: LucideIcon }> = {
-  pending: { label: 'Pending', ...NEUTRAL },
+  // Plan S4: the same state words as the job page (Queued, Stopped).
+  pending: { label: 'Queued', ...NEUTRAL },
   running: { label: 'Running', ...LIVE },
   // DESIGN.md §12: sentence case everywhere -- was 'Diff Ready', the one
   // Title Case label among this map's siblings (ActionBadge/KbCitationChips
@@ -27,7 +28,7 @@ const STATUS_CONFIG: Record<string, { label: string; bg: string; color: string; 
   succeeded: { label: 'Written', ...WRITTEN },
   failed: { label: 'Failed', ...FAILED },
   rejected: { label: 'Rejected', ...NEUTRAL },
-  cancelled: { label: 'Cancelled', ...NEUTRAL },
+  cancelled: { label: 'Stopped', ...NEUTRAL },
   // NEW-05 batch/folder ingestion -- JobBatchFile's own pre-submit statuses,
   // reported as a file's "status" on the batch status page alongside every
   // real Job.status above (see BatchService.externalStatusOf).

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import tempfile
 import threading
 import time
@@ -432,9 +433,13 @@ _study_limiter = LeaseLimiter(
 )
 # The Study's whole results (per user and document) and the model's measured seconds per window (its time budget); same client, fail-open.
 _study_result_cache = StudyResultCache(_study_redis, settings.survey_study_cache_ttl_seconds)
-# Candidate C: the reading between the wizard's preview and the job (app.structure.reading_session), on the same user-scoped Redis.
+# SSE: the reading between the wizard's preview and the job (app.structure.reading_session), on the same user-scoped Redis.
 _reading_sessions = ReadingSessionStore(_study_redis, settings.structure_reading_ttl_seconds)
 _study_timings = StudyTimings(_study_redis, settings.study_timing_samples, settings.survey_study_cache_ttl_seconds)
+# The structure reading's seconds per 1,000 characters, per model (no user data): sizes its parts by time and says how long the rest takes.
+_structure_timings = StudyTimings(
+    _study_redis, settings.study_timing_samples, settings.survey_study_cache_ttl_seconds, prefix="structuretime-kchar"
+)
 
 
 def _sniff_image_mime_type(image_bytes: bytes) -> str | None:
@@ -2715,6 +2720,8 @@ async def study_route(
             timings=_study_timings,
             cache=_study_result_cache,
             on_progress=on_progress,
+            # Shown while the study's first call waits in the model server's queue (another reading goes first): not reading yet.
+            on_waiting=lambda waiting: progress.update(waitingForModel=waiting),
         )
 
     if NDJSON in request.headers.get("accept", ""):
@@ -3445,6 +3452,9 @@ class StructureReadingRequest(BaseModel):
     file_sha256: str
     model: str
     user_id: str
+    # Plan S3: the reading a job makes for itself, after Start. No session is kept (nothing is stored here; D1): the job takes the
+    # reading from this answer's `reading` field straight to /level.
+    job_id: str | None = None
 
 
 class StructureReadingRef(BaseModel):
@@ -3456,17 +3466,19 @@ class StructureReadingRef(BaseModel):
 
 
 _STORAGE_NOT_AUTHORIZED = (
-    "Candidate C needs reading storage, which is not authorised on this deployment. An administrator sets "
-    "STRUCTURE_READING_STORAGE_AUTHORIZED=true (or STRUCTURE_ENGINE=legacy for an emergency rollback)."
+    "Keeping a structure reading before Start needs reading storage, which is not authorised on this deployment. Start the job "
+    "without a reading made in advance (the job reads the structure itself), or an administrator sets STRUCTURE_READING_STORAGE_AUTHORIZED=true."
 )
 
 
-def _structure_engine_available() -> None:
-    """A reading is made only with Candidate C selected AND reading storage authorised: without the second, a reading could not be
-    shared with the job, so none is made, and the caller is told why (never a silent switch to the legacy engine)."""
-    if settings.structure_engine != "candidate_c":
+def _structure_engine_available(stores_reading: bool = True) -> None:
+    """A reading is made only with SSE selected; one that is kept (the wizard's preview session, and the claim that hands it to a job)
+    also needs reading storage authorised, and the caller is told why (never a silent switch to the legacy engine). A job's own reading
+    (`job_id` given) is never kept here: it goes back to the job that asked and nowhere else, so the storage authorisation does not
+    apply to it (owner, 2026-12-14: that authorisation covers stored readings only)."""
+    if settings.structure_engine != "sse":
         raise HTTPException(status_code=409, detail={"code": "disabled", "message": "The legacy engine is selected (emergency rollback)."})
-    if not settings.structure_reading_storage_authorized:
+    if stores_reading and not settings.structure_reading_storage_authorized:
         raise HTTPException(status_code=409, detail={"code": "storage_not_authorized", "message": _STORAGE_NOT_AUTHORIZED})
 
 
@@ -3486,10 +3498,61 @@ def _reading_error(exc: ReadingSessionError) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc), "field": exc.field, "jobId": exc.job_id})
 
 
-@app.post("/structure/reading")
-def structure_reading(body: StructureReadingRequest) -> dict:
-    """The wizard's preview: read the file's structure once, with the job's model, and keep the reading for the job (a session)."""
-    _structure_engine_available()
+@app.post("/structure/reading", response_model=None)
+async def structure_reading(request: Request, body: StructureReadingRequest) -> dict | StreamingResponse:
+    """The wizard's preview: read the file's structure once, with the job's model, and keep the reading for the job (a session).
+
+    Asked with `Accept: application/x-ndjson` (the wizard, which shows how far the reading is): streamed as heartbeat lines that carry
+    `partsDone`/`partsTotal`, then one `{"type":"result", ...}` line with the same fields as the plain answer, or an error line;
+    closing the stream cancels the reading (the model call in flight too). Otherwise one JSON answer, the caller going away
+    cancelling the reading (499). A file of many parts takes several model calls of minutes each: a caller must not cut it short."""
+    _structure_engine_available(stores_reading=not body.job_id)
+    progress: dict[str, int | None] = {"partsDone": 0, "partsTotal": 0, "secondsLeft": None, "sectionsFound": 0, "requirementsFound": 0}
+
+    def on_progress(done: int, total: int, seconds_left: float | None = None, found: tuple[int, int] = (0, 0)) -> None:
+        progress.update(
+            partsDone=done,
+            partsTotal=total,
+            secondsLeft=None if seconds_left is None else int(seconds_left),
+            sectionsFound=found[0],
+            requirementsFound=found[1],
+        )
+
+    if NDJSON in request.headers.get("accept", ""):
+        token = job_cancel.CancelToken()
+
+        async def work() -> dict:
+            with job_cancel.cancellation_scope(token):
+                return await run_in_threadpool(_read_structure_for_preview, body, on_progress)
+
+        def describe(exc: Exception) -> tuple[int, object]:
+            if isinstance(exc, HTTPException):
+                return exc.status_code, exc.detail
+            if isinstance(exc, job_cancel.JobCancelled):
+                return 499, "the caller disconnected; the reading was cancelled"
+            logger.exception("Unhandled exception in %s", request.url)
+            return 500, describe_exception(exc)
+
+        return StreamingResponse(
+            ndjson_stream(
+                work, token, heartbeat_seconds=STUDY_HEARTBEAT_SECONDS, describe_failure=describe, status=lambda: dict(progress)
+            ),
+            media_type=NDJSON,
+        )
+    with job_cancel.cancellation_scope() as cancel_token:
+        async with job_cancel.watch_for_disconnect(request, cancel_token):
+            try:
+                return await run_in_threadpool(_read_structure_for_preview, body, on_progress)
+            except job_cancel.JobCancelled:
+                raise HTTPException(status_code=499, detail="the caller disconnected; the reading was cancelled") from None
+
+
+_PROBLEM_CODE = re.compile(r"[a-z][a-z0-9_]{0,40}")
+
+
+def _read_structure_for_preview(body: StructureReadingRequest, on_progress: Callable[..., None]) -> dict:
+    """The structure reading itself (blocking: model calls), with what the preview shows of it. Raises HTTPException(422) when no
+    valid reading came back, and job_cancel.JobCancelled when the caller left."""
     from app.structure import engine as structure_engine
     from app.structure.explicit import explicit_preset
 
@@ -3498,22 +3561,67 @@ def structure_reading(body: StructureReadingRequest) -> dict:
     try:
         # A table that states its own structure (a tracker export) is read by code, never by the model; the model reads the rest.
         structure = structure_engine.read_structure(
-            units, structure_engine.client_ask(client, body.user_id), preset=explicit_preset(body.doc, units)
+            units,
+            structure_engine.client_ask(client, body.user_id),
+            preset=explicit_preset(body.doc, units),
+            on_progress=on_progress,
+            # Parts sized by the model's measured speed, so each fits well inside the time a model call may run (production's proxy cuts
+            # one at about 300 s); what this reading measures is kept for the next.
+            pace=structure_engine.Pace(
+                seconds_per_kchar=_structure_timings.median(body.model),
+                target_seconds=settings.structure_part_target_seconds,
+                record=lambda sample: _structure_timings.record(body.model, [sample]),
+            ),
         )
     except structure_engine.StructureReadFailed as exc:
         # An invalid reading has no structure, so nothing can be previewed or written; never a fallback to another model or engine.
-        raise HTTPException(status_code=422, detail={"code": "read_failed", "problems": exc.problems[:10]}) from exc
+        # A part too slow for the model even at its smallest says so: another model, not another try, is the way out.
+        # The model placed the same text twice in a part, and it was still so when asked again naming the conflict: said as such, with the part.
+        code = "part_too_slow" if "too_slow" in exc.problems else "overlap_unresolved" if "overlapping_spans" in exc.problems else "read_failed"
+        # The category, the part and the problem codes, so a failed reading can be explained afterwards. Never text: a problem that is
+        # not a plain code is logged as "other", and the file is named only by a prefix of its hash.
+        logger.warning(
+            "structure reading failed: category=%s part=%d problems=%s model=%s file=%s",
+            code,
+            exc.window + 1,
+            ",".join(p if _PROBLEM_CODE.fullmatch(p) else "other" for p in exc.problems[:10]) or "none",
+            body.model or "default",
+            (body.file_sha256 or "")[:12] or "unknown",
+        )
+        raise HTTPException(status_code=422, detail={"code": code, "problems": exc.problems[:10], "part": exc.window + 1}) from exc
     contract = structure.contract()
-    session_id, expires_at = _reading_sessions.create(body.user_id, body.file_sha256, body.model, contract)
+    if body.job_id:
+        session_id, expires_at = None, None
+    else:
+        session_id, expires_at = _reading_sessions.create(body.user_id, body.file_sha256, body.model, contract)
     logger.info(
         "structure reading: %d requirement(s), %d section(s), %d finding(s), %d window(s), %d model call(s), %d table(s) read by code",
         len(contract["requirements"]), len(contract["sections"]), len(contract["findings"]), structure.windows, structure.calls,
         len(structure.explicit_tables),
     )  # counts only, never text
-    from app.structure.integration import asset_summary
+    from app.structure.integration import asset_summary, reading_outline
 
     summary = {**asset_summary(body.doc, contract), "model_calls": structure.calls}
-    return {"session_id": session_id, "expires_at": expires_at, "model": body.model, "contract": contract, "assets": summary}
+    # The tree the job builds from this reading, for the page's "What it will build" (no model). A failure leaves the preview without it.
+    try:
+        outline = reading_outline(body.doc, contract)
+    except Exception:  # noqa: BLE001 - display only; the reading itself is valid and kept
+        logger.exception("structure reading: the outline could not be built")
+        outline = None
+    answer = {"session_id": session_id, "expires_at": expires_at, "model": body.model, "contract": contract, "assets": summary, "outline": outline}
+    if body.job_id:
+        from app.structure.reading_session import SCHEMA_VERSION, engine_version
+
+        # The same shape a claimed session gives a job (ClaimedReading.as_doc_field), without a session.
+        answer["reading"] = {
+            "session_id": None,
+            "file_sha256": body.file_sha256,
+            "model": body.model,
+            "engine_version": engine_version(),
+            "schema_version": SCHEMA_VERSION,
+            "contract": contract,
+        }
+    return answer
 
 
 @app.post("/structure/reading/claim")

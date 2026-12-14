@@ -1,6 +1,6 @@
 import { plural } from '../utils/plural';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import axios from 'axios';
 import {
   getJob,
@@ -35,6 +35,8 @@ import {
   cancelJob,
   deleteJob,
   resubmitJob,
+  retryJob,
+  listModels,
   getSummary,
   getWritePreview,
   attachFigureToAdo,
@@ -55,6 +57,8 @@ import {
 } from '../api/jobs';
 import { appendNarration } from '../utils/narrationLog';
 import { outcomeOf, outcomesFromHistory, reasonOf, reasonsFromHistory, type FigureOutcome } from '../utils/figureOutcomes';
+import { JobStateCard, StructureReadingPanel } from '../components/JobStateCard';
+import { DestinationDialog } from '../components/DestinationDialog';
 import { subscribeToJobEvents, isValidNarrationEvent, isValidNotice, type JobStage, type NarrationEvent } from '../api/events';
 import type { Notice } from '../api/liveTypes';
 import { useLiveRunStore, mergeNotice } from '../store/liveRunStore';
@@ -89,6 +93,7 @@ import {
   computeWriteGate,
   openReviewRecordCount,
   UNAPPROVED_DUPLICATE_SKIP,
+  UNRESOLVED_ASSET,
   unapprovedSkipIds,
   unresolvedAssetCount,
 } from '../utils/writeGate';
@@ -157,6 +162,26 @@ import { TokenUsagePanel } from '../components/TokenUsagePanel';
 // spotting WHICH mismatch this is. Collapsed to one readable line, same
 // convention as SourceProvenance/other single-line previews elsewhere in
 // this app.
+const VALIDATION_FIELD_LABELS: Record<string, string> = {
+  parentId: 'Parent link',
+  'System.AreaPath': 'Area path',
+  'System.Title': 'Title',
+  'System.State': 'State',
+  'System.WorkItemType': 'Work item type',
+  'System.Description': 'Description',
+};
+
+function formatValidationField(field: string): string {
+  return VALIDATION_FIELD_LABELS[field] ?? field;
+}
+
+function isDestinationParentConflict(message: string | null): boolean {
+  if (!message) return false;
+  return /already linked to a different parent|parent work item #\d+ was not found|belongs to project|cannot be used as an external parent/i.test(
+    message,
+  );
+}
+
 const VALIDATION_MISMATCH_PREVIEW_LENGTH = 80;
 // How long the final write summary waits for the server's preview before showing "couldn't check".
 const WRITE_PREVIEW_TIMEOUT_MS = 15000;
@@ -215,6 +240,11 @@ export function JobDetail(): React.ReactElement {
   const [writtenLocalIds, setWrittenLocalIds] = useState<string[]>([]);
   const [writtenItems, setWrittenItems] = useState<{ localId: string; adoId: number }[]>([]);
   const writtenAdoIds = useMemo(() => Object.fromEntries(writtenItems.map((item) => [item.localId, item.adoId])), [writtenItems]);
+  // Plan S1/S4: the job's attempt, queue state and finished phases, from the job row (a reopened page shows the same state).
+  const [jobRun, setJobRun] = useState<{ attempt: number; queued: boolean; phasesDone: string[]; phaseRunning?: string | null }>({ attempt: 1, queued: true, phasesDone: [] });
+  const attemptRef = useRef<number | undefined>(undefined);
+  const [destinationOpen, setDestinationOpen] = useState(false);
+  const [destinationVersion, setDestinationVersion] = useState(0);
   const [storedFailure, setStoredFailure] = useState<{ failureClass?: string | null; failureMessage?: string | null; failedStage?: string | null } | null>(null);
   // DESIGN.md §11.3.5: null = follow the live phase; a key = the user is reading that phase and nothing moves the view.
   const [pickedPhase, setPickedPhase] = useState<LifecycleKey | null>(null);
@@ -234,6 +264,10 @@ export function JobDetail(): React.ReactElement {
   // load (a real ADO round-trip per created item, not a free check).
   const [validationResult, setValidationResult] = useState<ValidationResult | null>(null);
   const [isValidating, setIsValidating] = useState(false);
+  const [warningsOpenRequest, setWarningsOpenRequest] = useState(0);
+  const [assetsOpenRequest, setAssetsOpenRequest] = useState(0);
+  const [treeJumpRequest, setTreeJumpRequest] = useState<{ localId: string; seq: number } | null>(null);
+  const treeElementRef = useRef<HTMLDivElement | null>(null);
   // Populated directly from the SSE callback on 'chunk_warning' events --
   // docs/ui-progress-review.md item #3: previously a mid-run chunk failure
   // was invisible until the whole job finished and `warnings` (above) got
@@ -501,6 +535,9 @@ export function JobDetail(): React.ReactElement {
         setWrittenLocalIds(job.writtenLocalIds ?? []);
         setWrittenItems(job.writtenItems ?? []);
         setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+        attemptRef.current = job.attempt;
+        setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
+        setDestinationVersion(job.destinationVersion ?? 0);
         setWarnings(job.warnings ?? []);
         setTraceLinkFailures(job.traceLinkFailures ?? []);
         setCreatedItemCount(job.createdItemCount ?? 0);
@@ -739,6 +776,8 @@ export function JobDetail(): React.ReactElement {
               // captions become available.
               setWrittenItems(job.writtenItems ?? []);
               setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+              attemptRef.current = job.attempt;
+              setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
               setTableDescriptions(job.tableDescriptions ?? []);
             }).catch((err) => {
               // Real gap this closes: this is the ONLY path that populates
@@ -829,6 +868,7 @@ export function JobDetail(): React.ReactElement {
           onHeartbeat: live.ingestHeartbeat,
           onNotice: live.ingestNotice,
         },
+        () => attemptRef.current,
       );
     });
     return () => {
@@ -1117,6 +1157,10 @@ export function JobDetail(): React.ReactElement {
     return noticeIds.size === 0 ? 0 : diff.filter((entry) => entry.excluded && noticeIds.has(entry.localId)).length;
   }, [mergedWarnings, diff]);
   const previewedTotal = writeSummaryState.status === 'ready' ? writeSummaryState.preview.createdTotal : null;
+  // The count the write dialog leads with: the server's preview once ready, else the page's own summary of the diff.
+  const writeCount = previewedTotal ?? (summary ? summary.created : null);
+  // Features the Azure DevOps hierarchy needed, not sections of the document: named in the write confirmation so they are approved knowingly.
+  const generatedToWrite = diff.filter((entry) => entry.mappingArtifact && !entry.excluded && entry.action === 'create').length;
   const writePreviewed = writeSummaryState.status === 'ready' ? writeSummaryState.preview : null;
   const nothingToWrite = writePreviewed !== null && !writeHasWork(writePreviewed);
   const writeLoading = writeSummaryState.status === 'loading';
@@ -1127,6 +1171,16 @@ export function JobDetail(): React.ReactElement {
 
   async function handleConfirm(): Promise<void> {
     if (!id || !orgUrl || isMutatingRef.current) return;
+    // Plan S2: the write names the plan the person approved in this dialog (the summary's versions). Without that summary nothing is sent.
+    const reviewed =
+      writePreviewed && typeof writePreviewed.diffVersion === 'number' && typeof writePreviewed.destinationVersion === 'number'
+        ? { diffVersion: writePreviewed.diffVersion, destinationVersion: writePreviewed.destinationVersion }
+        : null;
+    if (!reviewed) {
+      setMutationError('Could not check what would be written, so nothing was written. Open Write again.');
+      setConfirmDialogOpen(false);
+      return;
+    }
     isMutatingRef.current = true;
     setIsMutating(true);
     setMutationError(null);
@@ -1138,7 +1192,7 @@ export function JobDetail(): React.ReactElement {
     // ProgressBanner never had a chance to render during it at all.
     setStatus('writing');
     try {
-      const result = await confirmJob(id);
+      const result = await confirmJob(id, reviewed);
       const job = await getJob(id);
       setStatus(job.status);
       setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
@@ -1170,19 +1224,67 @@ export function JobDetail(): React.ReactElement {
         setWarnings(job.warnings ?? []);
         setTraceLinkFailures(job.traceLinkFailures ?? []);
       }
+      const conflict = isDestinationParentConflict(serverMsg);
+      const reviewCode = (err as { response?: { status?: number; data?: { code?: unknown; message?: unknown } } } | null)?.response?.data?.code;
+      if (reviewCode === 'review_changed' || reviewCode === 'destination_changed') {
+        // Nothing was written: the plan changed after the summary was shown. Say so, and let them look again.
+        setMutationError(
+          reviewCode === 'destination_changed'
+            ? 'Nothing was written: where the items land changed since you reviewed. Check and approve again.'
+            : 'Nothing was written: the proposed items changed since you reviewed. Check and approve again.',
+        );
+        return;
+      }
       if (job && (job.createdItemCount ?? 0) > 0) {
         setMutationError(
-          `Write failed after creating ${plural(job.createdItemCount ?? 0, 'work item')} in Azure DevOps${serverMsg ? `: ${serverMsg}` : '.'} Already-written work items are saved and will be skipped when you retry. Check the Audit tab for details.`,
+          conflict
+            ? `Write stopped after creating ${plural(job.createdItemCount ?? 0, 'work item')} in Azure DevOps: ${serverMsg} Stop and check the parent work item in Azure DevOps before retrying.`
+            : `Write failed after creating ${plural(job.createdItemCount ?? 0, 'work item')} in Azure DevOps${serverMsg ? `: ${serverMsg}` : '.'} Already-written work items are saved and will be skipped when you retry. Check the Audit tab for details.`,
         );
       } else if (serverMsg) {
-        setMutationError(`Write failed: ${serverMsg}`);
+        setMutationError(
+          conflict
+            ? `Write stopped: ${serverMsg} Check the parent work item in Azure DevOps before retrying.`
+            : `Write failed: ${serverMsg}`,
+        );
       } else {
-        setMutationError('Confirm failed — the job may be safe to retry. Check the Audit tab for details.');
+        setMutationError('Write failed: check the Audit tab for details before retrying.');
       }
     } finally {
       isMutatingRef.current = false;
       setIsMutating(false);
     }
+  }
+
+  // Plan S6: after a destination change the page reloads the job row (the parent, the area path, the versions, a new attempt).
+  async function reloadAfterDestinationChange(restarted: boolean): Promise<void> {
+    if (!id) return;
+    const job = await getJob(id);
+    setAreaPath(job.areaPath);
+    setParentWorkItemId(job.parentWorkItemId ?? null);
+    setExternalParent(job.externalParent ?? null);
+    setExternalParentError(job.externalParentError ?? null);
+    setDestinationVersion(job.destinationVersion ?? 0);
+    attemptRef.current = job.attempt;
+    setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
+    setStatus(job.status);
+    if (restarted) setNarrations([]);
+    showToast(restarted ? 'Destination changed. This area path uses the other engine, so the analysis restarts.' : 'Destination changed. Nothing was read again.', 'success');
+  }
+
+  // Plan S3/S4: Retry runs this same job again as a new attempt; the page follows the new attempt (older events are ignored).
+  async function handleRetry(model?: string): Promise<void> {
+    if (!id) return;
+    const result = await retryJob(id, model);
+    attemptRef.current = result.attempt;
+    setNarrations([]);
+    setStage(null);
+    const job = await getJob(id);
+    attemptRef.current = job.attempt ?? result.attempt;
+    setJobRun({ attempt: job.attempt ?? result.attempt, queued: job.queued ?? false, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
+    setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+    setStatus(job.status);
+    showToast(model ? `Retrying with ${model}.` : 'Retrying the analysis.', 'success');
   }
 
   async function handleReject(): Promise<void> {
@@ -1909,6 +2011,11 @@ export function JobDetail(): React.ReactElement {
 
   // Write while blocked takes the reviewer to the first thing that blocks it, in the same narrowed tree "Fix in tree" gives.
   function handleWriteClick(): void {
+    if (externalParentBlockedReason) {
+      setQueueAnnouncement(`Write is blocked: ${externalParentBlockedReason}`);
+      goAndFocus('external-parent-gate');
+      return;
+    }
     const blocker = writeGate.firstBlocker;
     if (blocker) {
       const entry = warningKindGroups.find((group) => group.kind === blocker.kind);
@@ -1921,8 +2028,14 @@ export function JobDetail(): React.ReactElement {
         goAndFocus('proposed-tree');
         return;
       }
+      if (blocker.kind === UNRESOLVED_ASSET) {
+        setAssetsOpenRequest((count) => count + 1);
+        setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing unattached figures and tables.`);
+        return;
+      }
       if (!entry || entry.nodeIds.length === 0) {
         // A blocker with no items in the tree (a section that produced nothing, say): the warning is the place to go, not an empty tree.
+        setWarningsOpenRequest((count) => count + 1);
         setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing the warning.`);
         goAndFocus('integrity-warnings');
         return;
@@ -3049,12 +3162,26 @@ export function JobDetail(): React.ReactElement {
 
   // DESIGN.md §11.3.5: while a run is in progress the phases are a rail beside one phase view; once it stops, the stepper returns.
   const liveLayout = isLive && !!mode && !!status;
+  // The stage the event stream reported, or, until it replays it (a reopened page), the job row's running phase: the rail, its panel and
+  // the reading view all read this one value, so they never name different phases (finding 2026-12-14).
+  const effectiveStage = stage ?? (jobRun.phaseRunning === 'structure' ? 'structure' : null);
+  const readingStructureNow = status === 'running' && effectiveStage === 'structure';
   const latestPhaseForSteps =
     latestNarrationForSteps?.phase === 'job_failed' ? (latestNarrationForSteps.lastPhase ?? null) : (latestNarrationForSteps?.phase ?? null);
   // The rail also stays after the run stops (DESIGN.md §11.3.5): Review is then the phase in view, and the finished phases stay readable.
   const reviewLayout = !isLive && !!mode && !!status;
   const railOrientation = phaseRailOrientation(status);
-  const phaseModel = liveLayout || reviewLayout ? lifecyclePhases(mode as 'baseline' | 'survey', status as string, stage, latestPhaseForSteps) : null;
+  // Plan S4 / 2026-12-14: a job that reads its file's structure shows that reading as its own step (File read, then Sections).
+  const readsStructure =
+    jobRun.phasesDone.includes('structure') || jobRun.phaseRunning === 'structure' || stage === 'structure' || storedFailure?.failedStage === 'structure' || narrations.some((n) => n.phase === 'structure');
+  const phaseModel =
+    liveLayout || reviewLayout
+      ? lifecyclePhases(mode as 'baseline' | 'survey', status as string, effectiveStage, latestPhaseForSteps, {
+          reads: readsStructure,
+          failedStage: storedFailure?.failedStage,
+          done: jobRun.phasesDone.includes('structure'),
+        })
+      : null;
   const viewKey: LifecycleKey | null = phaseModel
     ? pickedPhase && phaseModel.phases.some((phase) => phase.key === pickedPhase)
       ? pickedPhase
@@ -3243,13 +3370,11 @@ export function JobDetail(): React.ReactElement {
           onApproveAll={handleApproveAllSkips}
         />
       )}
-      {status === 'diff_ready' && id && (
-        <UnattachedAssets jobId={id} warnings={warnings} diff={diff} onResolve={handleResolveAsset} />
-      )}
       <div id="integrity-warnings" tabIndex={-1} className="outline-none">
         <CollapsibleWarnings
           warnings={mergedWarnings}
           foldable={status === 'diff_ready'}
+          openRequest={warningsOpenRequest}
           gateCount={status === 'diff_ready' ? actionableWarningCount : undefined}
           fixGroupTitle={status !== null && ['succeeded', 'failed', 'rejected', 'cancelled'].includes(status) ? 'Flagged before writing' : undefined}
           readOnly={status !== null && status !== 'diff_ready'}
@@ -3282,7 +3407,7 @@ export function JobDetail(): React.ReactElement {
         />
       </div>
       {externalParentBlockedReason && (
-        <Alert severity="warning" data-testid="external-parent-gate-alert">
+        <Alert id="external-parent-gate" tabIndex={-1} severity="warning" data-testid="external-parent-gate-alert">
           {externalParentBlockedReason}
         </Alert>
       )}
@@ -3377,6 +3502,22 @@ export function JobDetail(): React.ReactElement {
           </div>
         );
       })()}
+      {status === 'diff_ready' && id && (
+        <UnattachedAssets
+          jobId={id}
+          warnings={warnings}
+          diff={diff}
+          foldable
+          openRequest={assetsOpenRequest}
+          onResolve={handleResolveAsset}
+          onJumpToNode={(localId) => {
+            setTab('tree');
+            setSelectedId(localId);
+            setTreeJumpRequest((prev) => ({ localId, seq: (prev?.seq ?? 0) + 1 }));
+            goAndFocus('proposed-tree');
+          }}
+        />
+      )}
       {excludedSummaryText && <p className="text-sm text-ink-3">{excludedSummaryText}</p>}
       {showTabs ? (
         <Tabs
@@ -3445,12 +3586,20 @@ export function JobDetail(): React.ReactElement {
                     )}
                     {(showFilterBar || focusWarning) && (
                       <>
-                    <TextField
-                      placeholder="Filter by title…"
-                      value={filterText}
-                      onChange={(e) => setFilterText(e.target.value)}
-                      className="max-w-[240px] flex-1"
-                    />
+                    {/* A visible label, not the placeholder alone: the placeholder goes away as soon as the reviewer types. The hidden
+                        words complete the field's name for a screen reader; the placeholder says the same to a sighted reviewer. */}
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <label htmlFor="proposed-tree-filter" className="text-meta font-semibold text-ink-2">
+                        Filter<span className="sr-only"> by title or customer ID</span>
+                      </label>
+                      <TextField
+                        id="proposed-tree-filter"
+                        placeholder="Title or customer ID…"
+                        value={filterText}
+                        onChange={(e) => setFilterText(e.target.value)}
+                        className="max-w-[240px] flex-1"
+                      />
+                    </div>
                     <Select aria-label="Filter by action" value={filterAction ?? ''} onChange={(e) => setFilterAction(e.target.value || null)} className="max-w-[160px]">
                       <option value="">All actions</option>
                       <option value="create">New</option>
@@ -3589,12 +3738,15 @@ export function JobDetail(): React.ReactElement {
                     writtenAdoIds={writtenAdoIds}
                     onMove={handleMoveEntry}
                     canMove={status === 'diff_ready'}
+                    jumpRequest={treeJumpRequest}
+                    treeElementRef={treeElementRef}
                   />
                 )}
               </Card>
               <NodeDetailDialog
                 open={dialogOpen}
                 onOpenChange={updateDialogOpen}
+                fallbackFocusRef={treeElementRef}
                 jobId={id!}
                 entry={selectedEntry}
                 structureFindings={selectedEntry ? structureFindingsByItem.get(selectedEntry.localId) : undefined}
@@ -3791,6 +3943,21 @@ export function JobDetail(): React.ReactElement {
         reviewedCount={reviewCounts.reviewed}
         reviewableCount={reviewCounts.reviewable}
         destination={areaPath ?? teamProject ?? undefined}
+        parentSummary={
+          parentWorkItemId != null
+            ? externalParent?.title
+              ? `under #${parentWorkItemId} ${externalParent.title}`
+              : `under #${parentWorkItemId}`
+            : undefined
+        }
+        externalBlocker={
+          externalParentBlockedReason
+            ? {
+                buttonLabel: activeExternalRoots.length > 1 ? 'Keep 1 root Epic' : 'Check parent Epic',
+                reason: externalParentBlockedReason,
+              }
+            : null
+        }
       />
     ) : null;
 
@@ -3845,7 +4012,8 @@ export function JobDetail(): React.ReactElement {
                 job's one decision, Cancel run, then a divider, then the tools. */}
             {(status === 'pending' || status === 'running') && (
               <div className="flex items-center gap-2 max-md:w-full">
-                <Button variant="danger" onClick={() => setCancelDialogOpen(true)} disabled={isMutating} className="max-md:min-h-11">
+                {/* Secondary (finding 2026-12-14): stopping is not the page's main action, and it still asks before it stops anything. */}
+                <Button variant="outline" onClick={() => setCancelDialogOpen(true)} disabled={isMutating} className="max-md:min-h-11">
                   <X className="h-3.5 w-3.5" />
                   Cancel run
                 </Button>
@@ -3853,7 +4021,7 @@ export function JobDetail(): React.ReactElement {
                 <span aria-hidden="true" className="ml-1 hidden h-5 w-px bg-hairline-strong md:block" />
               </div>
             )}
-            <div role="group" aria-label="Job tools" className="flex items-center gap-0.5 max-md:w-full">
+            <div role="group" aria-label="Job tools" className="flex flex-wrap items-center gap-0.5 max-md:w-full">
               <IconButton label="Download report" compactLabel="Report" icon={Download} onClick={handleDownloadReport} />
               {diff.length > 0 && <IconButton label="Download items (CSV)" compactLabel="Items CSV" icon={Sheet} onClick={handleDownloadItems} />}
               {status !== 'pending' && status !== 'running' && status !== 'writing' && createdItemCount > 0 && (
@@ -3861,7 +4029,10 @@ export function JobDetail(): React.ReactElement {
               )}
               {status !== 'pending' && status !== 'running' && status !== 'writing' && (
                 <>
-                  <IconButton label="Resubmit" compactLabel="Resubmit" icon={RotateCw} onClick={() => setResubmitDialogOpen(true)} disabled={isMutating} />
+                  {/* Plan S4: a failed or stopped job recovers with Retry (the same job, in the state card); Resubmit (a new job) stays for the rest. */}
+                  {status !== 'failed' && status !== 'cancelled' && (
+                    <IconButton label="Resubmit" compactLabel="Resubmit" icon={RotateCw} onClick={() => setResubmitDialogOpen(true)} disabled={isMutating} />
+                  )}
                   <span aria-hidden="true" className="mx-1 h-5 w-px bg-hairline-strong max-md:hidden" />
                   <span className="max-md:ml-auto">
                     <IconButton label="Delete" compactLabel="Delete" icon={Trash2} tone="danger" onClick={() => setDeleteDialogOpen(true)} disabled={isMutating} />
@@ -3885,6 +4056,46 @@ export function JobDetail(): React.ReactElement {
               }
               writeState={status === 'succeeded' ? 'written' : status === 'diff_ready' ? (createdItemCount > 0 ? 'partial' : 'proposed') : undefined}
             />
+            {/* Plan S8: in review, what the job proposes, by type, beside where it lands. */}
+            {status === 'diff_ready' && diff.length > 0 && (
+              <p className="mt-1 text-sm text-ink-2" data-testid="review-counts">
+                Proposed:{' '}
+                {(['Epic', 'Feature', 'Requirement'] as const)
+                  .map((type) => {
+                    const n = diff.filter((entry) => entry.type === type && !entry.excluded).length;
+                    return `${n.toLocaleString()} ${type}${n === 1 ? '' : 's'}`;
+                  })
+                  .join(' · ')}
+                {diff.some((entry) => entry.excluded) ? ` (${diff.filter((entry) => entry.excluded).length.toLocaleString()} excluded)` : ''}
+              </p>
+            )}
+            {/* Plan S6: where the items land changes here, before the write, without reading the file again. */}
+            {id && teamProject && areaPath && status && ['pending', 'running', 'diff_ready', 'failed', 'cancelled'].includes(status) && createdItemCount === 0 && (
+              <Button size="sm" variant="ghost" className="mt-1 -ml-2.5" onClick={() => setDestinationOpen(true)} data-testid="change-destination">
+                Change where items land
+              </Button>
+            )}
+          </div>
+        )}
+        {id && destinationOpen && teamProject && areaPath && status && (
+          <DestinationDialog
+            open={destinationOpen}
+            onOpenChange={setDestinationOpen}
+            jobId={id}
+            status={status}
+            project={teamProject}
+            areaPath={areaPath}
+            parent={externalParent}
+            fileName={sourceFilename}
+            destinationVersion={destinationVersion}
+            onChanged={({ restarted }) => void reloadAfterDestinationChange(restarted)}
+          />
+        )}
+        {/* While the job runs, the phase rail and its detail panel below are the page's one progress display; this card holds Retry
+            once the job stopped. */}
+        {status && ['failed', 'cancelled'].includes(status) && (
+          <div className="mt-2">
+            <JobStateCard status={status} failure={storedFailure} onRetry={handleRetry} loadModels={async () => (await listModels()).models} />
           </div>
         )}
         {shouldShowNothingWrittenLine(status, Math.max(createdItemCount, writtenLocalIds.length)) && (
@@ -3892,38 +4103,50 @@ export function JobDetail(): React.ReactElement {
             <SafetyLine variant="running" />
           </div>
         )}
+        {/* The run is the server's: the page can be left, and the job keeps its place in the list. */}
+        {(status === 'pending' || status === 'running') && (
+          <p className="mt-1 text-xs text-ink-2" data-testid="leave-while-running">
+            You can leave this page; the run continues.{' '}
+            <Link to="/jobs" className="font-medium text-accent-ink hover:underline">
+              Back to Jobs
+            </Link>
+          </p>
+        )}
       </div>
       <ConfirmDialog
         open={confirmDialogOpen}
         onOpenChange={setConfirmDialogOpen}
-        title={figuresOnlyWrite ? 'Attach figures to Azure DevOps items?' : 'Write these items to Azure DevOps?'}
+        // Finding 2026-12-14: the title says the real count; where the items land is in the summary's own rows; the button is short.
+        title={
+          figuresOnlyWrite
+            ? 'Attach figures to Azure DevOps items?'
+            : finishingLinks
+              ? 'Finish writing to Azure DevOps?'
+              : writeCount !== null
+                ? `Write ${writeCount.toLocaleString()} ${writeCount === 1 ? 'item' : 'items'} to Azure DevOps?`
+                : 'Write these items to Azure DevOps?'
+        }
         description={
           <>
-            {figuresOnlyWrite ? (
-              <>This attaches the figures to their items under{' '}</>
-            ) : finishingLinks ? (
-              figuresToAttach > 0 ? <>This adds the remaining links and attaches the figures under{' '}</> : <>This finishes writing the remaining links under{' '}</>
-            ) : (
-              <>This creates{previewedTotal !== null ? ` ${previewedTotal.toLocaleString()} new work item${previewedTotal === 1 ? '' : 's'}` : summary ? ` ${summary.created} new work item${summary.created === 1 ? '' : 's'}` : ' the reviewed work items'} under{' '}</>
-            )}
-            <strong><bdi className="[overflow-wrap:anywhere]">{areaPath ?? 'the configured area path'}</bdi></strong>
-            {parentWorkItemId != null && (
-              <>
-                {' '}and linked under parent{' '}
-                <strong>
-                  #{parentWorkItemId}
-                  {externalParent?.title ? ` (${externalParent.title})` : ''}
-                </strong>
-              </>
-            )}
-            .{' '}
             {figuresOnlyWrite
-              ? 'This cannot be undone from req2ado. Attachments must be removed directly in Azure DevOps afterward.'
-              : 'This cannot be undone from req2ado — items must be deleted directly in Azure DevOps afterward.'}
+              ? 'This attaches the figures to their items. It cannot be undone from req2ado. Attachments must be removed directly in Azure DevOps afterward.'
+              : finishingLinks
+                ? `This adds the remaining links${figuresToAttach > 0 ? ' and attaches the figures' : ''}. It cannot be undone from req2ado.`
+                : 'This cannot be undone from req2ado: items must be deleted directly in Azure DevOps afterward.'}
+            {parentWorkItemId != null && activeExternalRoots.some((r) => r.type === 'Epic') && (
+              <> Requires your Azure DevOps process to permit Epic parent-child links.</>
+            )}
           </>
         }
-        // The destination the dialog's own text names: the area path (which starts with the team project), not the project alone.
-        confirmLabel={figuresOnlyWrite && teamProject ? `Attach ${figuresToAttach.toLocaleString()} ${figuresToAttach === 1 ? 'figure' : 'figures'} to ${areaPath ?? teamProject}` : finishingLinks && teamProject ? `Finish writing to ${areaPath ?? teamProject}` : previewedTotal !== null && teamProject ? `Write ${previewedTotal.toLocaleString()} ${previewedTotal === 1 ? 'item' : 'items'} to ${areaPath ?? teamProject}` : 'Write to Azure DevOps'}
+        confirmLabel={
+          figuresOnlyWrite
+            ? `Attach ${figuresToAttach.toLocaleString()} ${figuresToAttach === 1 ? 'figure' : 'figures'}`
+            : finishingLinks
+              ? 'Finish writing'
+              : writeCount !== null
+                ? `Write ${writeCount.toLocaleString()} ${writeCount === 1 ? 'item' : 'items'}`
+                : 'Write to Azure DevOps'
+        }
         confirmDisabled={writeLoading || nothingToWrite || writeGate.blocked || Boolean(externalParentBlockedReason)}
         confirmDisabledReason={externalParentBlockedReason ?? (writeGate.blocked ? 'Fix the items marked "Fix before writing" first.' : writeLoading ? 'Checking what will be written.' : 'Nothing will be created, so there is nothing to write.')}
         onConfirm={handleConfirm}
@@ -3936,6 +4159,8 @@ export function JobDetail(): React.ReactElement {
           state={writeSummary}
           warnings={writeWarningCounts}
           noticeCount={noticeExcludedCount}
+          destination={{ areaPath, parent: parentWorkItemId != null ? { id: parentWorkItemId, title: externalParent?.title ?? null } : null }}
+          generatedFeatures={figuresOnlyWrite ? 0 : generatedToWrite}
           onReviewUnreviewed={handleWriteReviewUnreviewed}
           onShowWarnings={handleWriteShowWarnings}
           onShowExcluded={handleWriteShowExcluded}
@@ -4022,12 +4247,42 @@ export function JobDetail(): React.ReactElement {
           wrote, then failed" before this banner. Shown only for a
           diff_ready job with a nonzero createdItemCount -- a fresh,
           never-confirmed job has none. */}
-      {status === 'diff_ready' && createdItemCount > 0 && (
-        <Alert severity="info">
-          {createdItemCount} work item{createdItemCount === 1 ? '' : 's'} from a previous attempt{' '}
-          {createdItemCount === 1 ? 'was' : 'were'} already written to Azure DevOps. Clicking Confirm resumes
-          safely — it will not create duplicates.
-        </Alert>
+      {status === 'diff_ready' && createdItemCount > 0 && (() => {
+        if (isDestinationParentConflict(mutationError)) return null;
+        const conflictDetected = isDestinationParentConflict(externalParentError);
+        const remainingToCreate = writePreviewed?.createdTotal;
+        return conflictDetected ? (
+          <Alert id="partial-write-recovery" data-testid="partial-write-recovery" severity="error">
+            {createdItemCount} work item{createdItemCount === 1 ? ' was' : 's were'} already written to Azure DevOps, and a destination parent conflict was detected. Stop and verify the parent link in Azure DevOps before retrying.
+          </Alert>
+        ) : (
+          <Alert id="partial-write-recovery" data-testid="partial-write-recovery" severity="info">
+            {createdItemCount} work item{createdItemCount === 1 ? ' was' : 's were'} already written to Azure DevOps in an earlier attempt
+            {typeof remainingToCreate === 'number' && remainingToCreate > 0 ? ` (${remainingToCreate} remaining to create)` : ''}. Clicking Write at the bottom of the page resumes this job safely without creating duplicates.
+          </Alert>
+        );
+      })()}
+      {status === 'succeeded' && createdItemCount > 0 && !validationResult && (
+        <div
+          data-testid="post-write-verify-bar"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-ok-border bg-ok-soft px-3.5 py-2.5 text-sm text-ok-ink"
+        >
+          <p className="min-w-0 flex-1">
+            Write completed ({createdItemCount} work {createdItemCount === 1 ? 'item' : 'items'} saved, not yet verified by read-back). Verify saved fields and parent links in Azure DevOps, or use Download report and Download items (CSV) in the toolbar above.
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            onClick={handleValidate}
+            loading={isValidating}
+            disabled={!orgUrl || isValidating}
+            data-testid="post-write-validate-btn"
+            className="max-md:min-h-11"
+          >
+            Verify by read-back
+          </Button>
+        </div>
       )}
       {/* WID 300578: real-ADO-state validation result, shown until the
           reviewer navigates away or runs it again. `field: 'existence'`
@@ -4048,7 +4303,7 @@ export function JobDetail(): React.ReactElement {
               <ul className="flex flex-col gap-1 text-xs">
                 {validationResult.mismatches.map((m, i) => (
                   <li key={`${m.localId}-${m.field}-${i}`} className="font-mono">
-                    WI-{m.adoWorkItemId} ({m.field}): expected{' '}
+                    WI-{m.adoWorkItemId} ({formatValidationField(m.field)}): expected{' '}
                     {m.field === 'existence' ? m.expected : `"${truncateForDisplay(m.expected)}"`}, got{' '}
                     {m.field === 'existence' ? m.actual : `"${truncateForDisplay(m.actual)}"`}
                   </li>
@@ -4058,6 +4313,8 @@ export function JobDetail(): React.ReactElement {
           )}
         </Alert>
       )}
+      {/* The rail and one detail panel from the first update to Review (finding 2026-12-14: a separate card replaced them while the file was
+          read, then stayed beside them). */}
       {liveLayout && phaseModel && viewKey && (
         <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-[17.5rem_minmax(0,1fr)]">
           <PhaseRail
@@ -4076,7 +4333,20 @@ export function JobDetail(): React.ReactElement {
                     </span>
                   </Alert>
                 )}
-                {isRunDetailStatus(status) && stage && mode && startedAt && (
+                {readingStructureNow ? (
+                  <StructureReadingPanel
+                    phaseLabel={phaseModel.phases.find((phase) => phase.key === phaseModel.liveKey)?.label ?? 'Sections'}
+                    // Until the event stream replays the current stage, the job row's running phase says where the job is (a reopened page).
+                    stageFromRow={stage === null && jobRun.phaseRunning === 'structure'}
+                    structure={(() => {
+                      const last = [...narrations].reverse().find((n) => n.phase === 'structure');
+                      return last
+                        ? { done: last.blocksDone, total: last.blocksTotal, sectionsFound: last.sectionsFound, requirementsFound: last.requirementsFound, secondsLeft: last.secondsLeft }
+                        : null;
+                    })()}
+                    startedAt={startedAt}
+                  />
+                ) : isRunDetailStatus(status) && stage && mode && startedAt && (
                   <ProgressBanner
                     stage={stage}
                     status={status}
@@ -4085,6 +4355,7 @@ export function JobDetail(): React.ReactElement {
                     narrations={mergedNarrations}
                     completedSectionIndices={completedSectionIndices}
                     jobId={id}
+                    phaseLabel={phaseModel.phases.find((phase) => phase.key === phaseModel.liveKey)?.label}
                   />
                 )}
                 {phaseBody(viewKey)}

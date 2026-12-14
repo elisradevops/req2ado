@@ -204,9 +204,69 @@ export class StructureReadingError extends Error {
     message: string,
     public readonly field?: string,
     public readonly jobId?: string,
+    /** The part of the file the reading stopped at (1-based), when it says. */
+    public readonly part?: number,
   ) {
     super(message);
   }
+}
+
+/** How far a structure reading is: parts read of the parts known, the time the rest should take at the model's measured speed (absent
+ *  while nothing is measured), and the sections and requirements found so far. */
+export interface StructureProgress {
+  done: number;
+  total: number;
+  secondsLeft?: number;
+  sectionsFound?: number;
+  requirementsFound?: number;
+}
+
+// Ingestion's streamed structure reading: heartbeat lines (`partsDone`/`partsTotal`, `secondsLeft`, `sectionsFound`/`requirementsFound`), then
+// one result line (the plain answer's fields) or one error line (`status`, and `detail` as the plain route's error body gives it).
+async function readStructureStream(response: Response, onProgress?: (progress: StructureProgress) => void): Promise<Record<string, unknown>> {
+  if (!response.body) throw new StructureReadingError(502, 'error', 'The reading ended without an answer.');
+  const decoder = new TextDecoder();
+  let buffered = '';
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    buffered += decoder.decode(chunk, { stream: true });
+    let newline = buffered.indexOf('\n');
+    while (newline >= 0) {
+      const text = buffered.slice(0, newline).trim();
+      buffered = buffered.slice(newline + 1);
+      newline = buffered.indexOf('\n');
+      if (!text) continue;
+      const line = JSON.parse(text) as {
+        type?: string;
+        partsDone?: number;
+        partsTotal?: number;
+        secondsLeft?: number | null;
+        sectionsFound?: number;
+        requirementsFound?: number;
+        status?: number;
+        detail?: unknown;
+      } & Record<string, unknown>;
+      if (line.type === 'heartbeat') {
+        if (typeof line.partsTotal === 'number' && line.partsTotal > 0) {
+          onProgress?.({
+            done: line.partsDone ?? 0,
+            total: line.partsTotal,
+            ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
+            ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
+            ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
+          });
+        }
+      } else if (line.type === 'result') {
+        return line;
+      } else if (line.type === 'error') {
+        const detail = line.detail;
+        const coded = detail && typeof detail === 'object' ? (detail as { code?: string; message?: string; problems?: unknown; part?: unknown }) : undefined;
+        const message = typeof detail === 'string' ? detail : (coded?.message ?? `Ingestion /structure/reading failed: ${line.status ?? 502}`);
+        const part = typeof coded?.part === 'number' && Number.isInteger(coded.part) && coded.part > 0 ? coded.part : undefined;
+        throw new StructureReadingError(line.status ?? 502, coded?.code ?? 'error', message, undefined, undefined, part);
+      }
+    }
+  }
+  throw new StructureReadingError(502, 'error', 'The reading ended without an answer.');
 }
 
 export class IngestionHttpClient {
@@ -928,15 +988,34 @@ export class IngestionHttpClient {
    * run) -- needed so ingestion's /llm/embed call can resolve the
    * submitting user's own Open WebUI connection.
    */
-  // Candidate C reading sessions (ingestion's /structure/reading*). A refusal keeps ingestion's code: "disabled", "expired",
+  // SSE reading sessions (ingestion's /structure/reading*). A refusal keeps ingestion's code: "disabled", "expired",
   // "mismatch" (with the field), "claimed" (with the job id) or "read_failed".
   async readStructure(
     doc: CanonicalDoc,
     fileSha256: string,
     model: string,
     userId: string,
-  ): Promise<{ sessionId: string; expiresAt: number; model: string; contract: Record<string, unknown>; assets?: Record<string, number> }> {
-    const body = await this.structureCall('/structure/reading', { doc, file_sha256: fileSha256, model, user_id: userId });
+    // jobId (plan S3): the job reads the structure itself after Start; no session is kept, and `reading` is what /level takes.
+    options: { onProgress?: (progress: StructureProgress) => void; signal?: AbortSignal; jobId?: string } = {},
+  ): Promise<{ sessionId: string; expiresAt: number; model: string; contract: Record<string, unknown>; assets?: Record<string, number>; outline?: Record<string, unknown>; reading?: Record<string, unknown> }> {
+    // A file of many parts takes several model calls of minutes each. Streamed, ingestion sends a line every few seconds, so the wait
+    // is bounded by silence (levelAgent's idle limit), never by fetch's default 5 minutes for the answer (owner finding 2026-12-13).
+    // Aborting `signal` closes the stream, which cancels the reading on ingestion's side. An older ingestion answers plain JSON.
+    const response = await fetch(`${this.baseUrl}/structure/reading`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+      body: JSON.stringify({ doc, file_sha256: fileSha256, model, user_id: userId, ...(options.jobId ? { job_id: options.jobId } : {}) }),
+      dispatcher: this.levelAgent,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!response.ok) {
+      const detail = ((await response.json().catch(() => ({}))) as { detail?: { code?: string; message?: string; field?: string; jobId?: string; part?: unknown } }).detail;
+      const part = typeof detail?.part === 'number' && Number.isInteger(detail.part) && detail.part > 0 ? detail.part : undefined;
+      throw new StructureReadingError(response.status, detail?.code ?? 'error', detail?.message ?? `Ingestion /structure/reading failed: ${response.status}`, detail?.field, detail?.jobId, part);
+    }
+    const body = (response.headers.get('content-type') ?? '').includes('application/x-ndjson')
+      ? await readStructureStream(response, options.onProgress)
+      : ((await response.json()) as Record<string, unknown>);
     return {
       sessionId: body.session_id as string,
       expiresAt: body.expires_at as number,
@@ -944,6 +1023,9 @@ export class IngestionHttpClient {
       contract: body.contract as Record<string, unknown>,
       // What the preview says about the reading's figures and tables (counts only): absent from an older ingestion.
       ...(body.assets && typeof body.assets === 'object' ? { assets: body.assets as Record<string, number> } : {}),
+      // The tree the job builds from this reading (the page's "What it will build"): absent from an older ingestion or when it failed.
+      ...(body.outline && typeof body.outline === 'object' ? { outline: body.outline as Record<string, unknown> } : {}),
+      ...(body.reading && typeof body.reading === 'object' ? { reading: body.reading as Record<string, unknown> } : {}),
     };
   }
 
@@ -960,13 +1042,13 @@ export class IngestionHttpClient {
   }
 
   // Which engine new jobs use, whether reading storage is authorised, and the activation scope (ingestion's settings, one source).
-  // An unknown engine value reads as Candidate C: never a silent legacy run.
+  // An unknown engine value reads as SSE: never a silent legacy run.
   async structureStatus(): Promise<StructureStatus> {
     const response = await fetch(`${this.baseUrl}/structure/status`);
     if (!response.ok) throw await _ingestionError(response, 'Ingestion /structure/status request failed: ');
     const body = (await response.json()) as { engine?: unknown; storage_authorized?: unknown; scope?: unknown };
     return {
-      engine: body.engine === 'legacy' ? 'legacy' : 'candidate_c',
+      engine: body.engine === 'legacy' ? 'legacy' : 'sse',
       storageAuthorized: body.storage_authorized === true,
       scope: Array.isArray(body.scope) ? body.scope.filter((entry): entry is string => typeof entry === 'string') : [],
     };

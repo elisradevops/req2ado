@@ -553,6 +553,21 @@ describe('RealAdoBackend.queryIds', () => {
     expect(query).toContain(' AND ');
   });
 
+  it('a key ending in "~" asks for the words anywhere in the field (CONTAINS), escaped like every value (2026-12-14)', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const postSpy = vi.spyOn(httpClient, 'post').mockResolvedValueOnce({ status: 200, data: { workItems: [] } });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    await backend.queryIds({ 'System.Title~': "Radar's Subsystem" });
+
+    const query = postSpy.mock.calls[0][1].query;
+    expect(query).toContain("[System.Title] CONTAINS 'Radar''s Subsystem'");
+    expect(query).not.toContain('System.Title~');
+  });
+
   it('returns an empty array when nothing matches', async () => {
     const backend = new RealAdoBackend(testConfig, credential);
     const httpClient = axios.create();

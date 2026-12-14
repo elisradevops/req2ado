@@ -149,6 +149,7 @@ export class AdoController {
     @Query('areaPath') areaPath: string | undefined,
     @Query('id') idRaw: string | undefined,
     @Query('title') title: string | undefined,
+    @Query('match') match: string | undefined,
   ): Promise<{
     mode: 'id' | 'title';
     item?: ExternalParentSummary | null;
@@ -178,6 +179,9 @@ export class AdoController {
       project.trim(),
       areaPath?.trim() || undefined,
       credential,
+      undefined,
+      undefined,
+      match === 'words' ? 'words' : 'exact',
     );
     return { mode: 'title', ...result };
   }

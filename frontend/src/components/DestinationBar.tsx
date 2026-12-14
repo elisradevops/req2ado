@@ -201,7 +201,8 @@ export function DestinationBar({
             <span className="mx-1 h-4 w-px flex-none bg-hairline-strong" aria-hidden="true" />
             <span className="hoverable-row flex min-w-0 items-center gap-1.5 rounded-sm px-1.5 py-1" data-testid="destination-parent">
               <FolderTree className="h-3.5 w-3.5 flex-none text-ink-3" />
-              <span className={cn('flex-none', LABEL_MICRO)}>Parent</span>
+              {/* Plan S8: the same words as setup's build preview, "Under #ID · Title". */}
+              <span className={cn('flex-none', LABEL_MICRO)}>Under</span>{' '}
               <Tooltip
                 content={
                   [
@@ -212,7 +213,7 @@ export function DestinationBar({
               >
                 <span className="min-w-0 flex-1 truncate font-mono text-sm text-ink-1">
                   #{parentWorkItem.id}
-                  {parentWorkItem.title ? ` ${parentWorkItem.title}` : ''}
+                  {parentWorkItem.title ? ` · ${parentWorkItem.title}` : ''}
                 </span>
               </Tooltip>
             </span>

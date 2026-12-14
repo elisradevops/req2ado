@@ -1250,7 +1250,7 @@ def _build_survey_tree(
     from app.workitem.model import WorkItemMode
 
     if uses_canonical_reading(doc):
-        # Candidate C: the claimed reading is the whole structure (the same nodes as Standard); the detectors and the residual builder do
+        # SSE: the claimed reading is the whole structure (the same nodes as Standard); the detectors and the residual builder do
         # not run, and every later pass works on these nodes. finalize_canonical (below) puts back anything they may not change.
         canonical = canonical_tree(doc, WorkItemMode.SURVEY)
         det_nodes, det_warnings = canonical.nodes, canonical.warnings

@@ -580,7 +580,7 @@ function normaliseText(text: string): string {
  * one already in ADO whose content differs. Null when nothing changed.
  */
 /**
- * Re-upload safety for a canonical reading (Candidate C). Its items' identities come from another reading of the document (another engine,
+ * Re-upload safety for a canonical reading (SSE). Its items' identities come from another reading of the document (another engine,
  * model, section path, boundary or split), so an identity hash that does not match proves nothing: the item may already be in Azure DevOps.
  * An item of the reading that no identity matched and that carries a Customer ID is looked up by that ID; if an item with it exists, the
  * entry becomes a proposed skip of that item (matchedBy 'customer_id'), which the write gate holds until the reviewer approves the skip or
@@ -673,10 +673,11 @@ interface IdentityMatch {
  * Type, the review marks, and With AI review's suggested wording as the entry's pending suggestion -- the same slot the item's assistant
  * uses, so the reviewer accepts, discusses or rejects it the same way. Its id is derived from the item, so the same tree gives the same diff.
  */
-function fileReadFieldsOf(node: DryRunTreeNode): Pick<DryRunDiffEntry, 'fileTags' | 'requirementType' | 'derivedMarks' | 'suggestion'> {
+function fileReadFieldsOf(node: DryRunTreeNode): Pick<DryRunDiffEntry, 'fileTags' | 'requirementType' | 'discipline' | 'derivedMarks' | 'suggestion'> {
   return {
     ...(node.fileTags?.length ? { fileTags: node.fileTags } : {}),
     ...(node.requirementType ? { requirementType: node.requirementType } : {}),
+    ...(node.type === 'Requirement' && node.discipline ? { discipline: node.discipline } : {}),
     ...(node.derivedMarks?.length ? { derivedMarks: node.derivedMarks } : {}),
     ...(node.descriptionSuggestion
       ? {

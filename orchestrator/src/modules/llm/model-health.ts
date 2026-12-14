@@ -69,7 +69,7 @@ export function parseVerdict(raw: string | null | undefined): ModelVerdict | und
 /** The slice of the LLM client a probe needs. */
 export interface ProbeClient {
   /** How many calls that are real work run on this client right now; absent means unknown (the probe goes ahead). */
-  activeWorkCalls?(): number;
+  activeWorkCalls?(): number | Promise<number>;
   chat(messages: { role: 'system' | 'user' | 'assistant'; content: string }[], opts?: LlmChatOptions): Promise<LlmChatResult>;
 }
 

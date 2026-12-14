@@ -29,6 +29,9 @@ import { JobsService } from './jobs.service';
 // Bootstrapped exactly once, same reasoning as JobEventPersistenceService:
 // JobsModule only ever loads in the orchestrator HTTP process
 // (pipeline-worker.main.ts is a standalone script, not a Nest application).
+// How long a saved job may wait for its own Start to queue it before the reconciler does (Start queues right after saving).
+export const RECONCILE_AFTER_MS = 30_000;
+
 @Injectable()
 export class StaleJobWatchdogService implements OnModuleInit, OnModuleDestroy {
   private intervalHandle?: NodeJS.Timeout;
@@ -58,8 +61,14 @@ export class StaleJobWatchdogService implements OnModuleInit, OnModuleDestroy {
   }
 
   async sweep(): Promise<void> {
+    // Durable Start (plan S1): a job saved but never queued is queued here, not cancelled as stale. It is failed with "could not
+    // start" only after the stale threshold passes without it ever reaching the queue.
+    await this.jobsService.reconcileUnqueued(RECONCILE_AFTER_MS, this.staleThresholdMs).catch((err) => {
+      // eslint-disable-next-line no-console -- no structured logger in this module yet
+      console.error('Reconciler failed, will retry next interval:', err);
+    });
     const candidates = await this.prisma.job.findMany({
-      where: { status: { in: ['pending', 'running'] } },
+      where: { status: { in: ['pending', 'running'] }, NOT: { status: 'pending', enqueuedAt: null } },
       // Only id/createdAt are ever read below -- selecting every column
       // pulled each in-flight job's full dryRunDiff JSON across the wire
       // on every tick just to compare a timestamp.

@@ -1,4 +1,4 @@
-"""Candidate C in the job pipeline (inactive unless settings.structure_engine == "candidate_c" and a reading was claimed).
+"""The Semantic Structure Engine (SSE) in the job pipeline (inactive unless settings.structure_engine == "sse" and a reading was claimed).
 
     canonical_tree(doc, mode)        the nodes of the reading the job claimed (CanonicalDoc.structure_reading), exactly the document's
                                      hierarchy; both modes get the same nodes; figures and tables attached by containment (attach_assets)
@@ -24,6 +24,7 @@ from app.structure.adapter import (
     nodes_from_contract,
     restore_canonical,
     snapshot_canonical,
+    without_customer_id,
 )
 from app.workitem.model import (
     IntegrityWarning,
@@ -241,6 +242,7 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
         node = by_id.get(local_id)
         if node is None:
             continue
+        own_table = _read_from_one_row(refs)
         for role, ref in refs:
             source = ref.get("source") or ""
             table_id = _table_of(source)
@@ -251,9 +253,12 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
                     continue
                 if role in ("statement", "customer_id"):
                     statement_rows.setdefault(table_id, set()).add(row)
-                    if table_id not in node.table_ids:
-                        node.table_ids.append(table_id)
                     attached.add(table_id)
+                    # A requirement read entirely from one row of a table came from that table: it is not material supporting it (owner
+                    # finding 2026-12-13), so it is accounted for but not attached; the row's cells are its description (_table_row_items).
+                    # A statement that continues from a paragraph into a table (a parameter table) carries that table.
+                    if table_id != own_table and table_id not in node.table_ids:
+                        node.table_ids.append(table_id)
                 elif role in ("note", "trace", "context") and (ref.get("text") or "").replace("|", "").strip():
                     # Attached below, once its kind is known. The empty rest of a row whose category cell is a section's title holds nothing.
                     held_rows.setdefault(table_id, {}).setdefault(local_id, set()).add(row)
@@ -442,14 +447,148 @@ def asset_summary(doc: CanonicalDoc, contract: dict) -> dict:
     }
 
 
+_OUTLINE_ROWS = 300
+
+
+def reading_outline(doc: CanonicalDoc, contract: dict) -> dict:
+    """The new-job page's "What it will build" (owner finding 2026-12-13: lost when this reading became the default): the Epics and Features
+    the job builds from this reading, in tree order, each with its depth and the requirements under it, by the job's own builder (no model).
+    "bridge" marks a Feature the Azure DevOps projection adds over requirements placed directly under an Epic. Capped; "more" counts the
+    rest."""
+    from app.leveling.tree_builder import build_baseline_tree
+
+    nodes = build_baseline_tree(doc.model_copy(update={"structure_reading": {"contract": contract}}, deep=True)).nodes
+    children: dict[str | None, list[WorkItemNode]] = {}
+    for node in nodes:
+        children.setdefault(node.parent_local_id, []).append(node)
+
+    def requirements_under(local_id: str) -> int:
+        return sum(
+            (1 if child.type == WorkItemType.REQUIREMENT else 0) + requirements_under(child.local_id) for child in children.get(local_id, [])
+        )
+
+    rows: list[dict] = []
+
+    def walk(parent: str | None, depth: int) -> None:
+        for node in children.get(parent, []):
+            if node.type == WorkItemType.REQUIREMENT:
+                continue
+            rows.append({"title": node.title, "type": node.type.value, "depth": depth, "requirements": requirements_under(node.local_id),
+                         "bridge": bool(node.mapping_artifact)})  # fmt: skip
+            walk(node.local_id, depth + 1)
+
+    walk(None, 0)
+    known = {n.local_id for n in nodes}
+    for node in nodes:  # a group whose parent is not in the tree still shows, at the top (never silently dropped)
+        if node.type != WorkItemType.REQUIREMENT and node.parent_local_id is not None and node.parent_local_id not in known:
+            walk(node.parent_local_id, 0)
+    return {
+        "rows": rows[:_OUTLINE_ROWS],
+        "more": max(0, len(rows) - _OUTLINE_ROWS),
+        "epics": sum(1 for n in nodes if n.type == WorkItemType.EPIC),
+        "features": sum(1 for n in nodes if n.type == WorkItemType.FEATURE),
+        "requirements": sum(1 for n in nodes if n.type == WorkItemType.REQUIREMENT),
+    }
+
+
 def canonical_tree(doc: CanonicalDoc, mode: WorkItemMode) -> WorkItemTree:
     reading = doc.structure_reading or {}
     nodes, warnings = nodes_from_contract(
         reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode
     )
+    _table_row_items(nodes, reading["contract"], doc)
     warnings += attach_assets(nodes, reading["contract"], doc).warnings
     warnings += _reader_notices(nodes, doc)
     return WorkItemTree(nodes=nodes, warnings=warnings)
+
+
+def _read_from_one_row(refs: list[tuple[str, dict]]) -> str | None:
+    """The table a requirement was read from when its Customer ID and statement all come from one row of it, else None."""
+    own = [str(ref.get("source") or "") for role, ref in refs if role in ("statement", "customer_id")]
+    rows = {(_table_of(source), _row_of(source)) for source in own if _table_of(source)}
+    if not own or len(rows) != 1 or any(not _table_of(source) for source in own):
+        return None
+    return next(iter(rows))[0]
+
+
+_REQUIREMENT_TYPE_LABELS = frozenset({"requirement type", "req type", "req. type"})
+_DISCIPLINE_LABELS = frozenset({"discipline"})
+
+
+def _table_row_items(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) -> None:
+    """A requirement read from one row of a requirements table, as that row says it (owner finding 2026-12-13):
+
+    - its position is its table's: the reading counts a row's positions from the start of that row's own text, which is no position in
+      the document (the review page showed the document's opening paragraphs as such an item's source). With its table's position, the
+      source excerpt shows the table's header and the row whose cell is the item's Customer ID (app.source_excerpt). Placed after its
+      identity hash was made, so the hash does not change;
+    - its description is the row's requirement cell, then each other filled cell as "<column>: <value>" (a verification method, a
+      rationale), never the cells joined by " | " with the Customer ID cell among them. The requirement cell is the first cell the
+      statement covers that is not the Customer ID; the column names are the table's header row (else "Column <n>"). Its notes and trace
+      stay after it. The statement as read is unchanged."""
+    from app.structure.engine import cell_text, row_text
+
+    tables = {t.id: t for t in doc.tables}
+    explicit = set(contract.get("explicit_tables") or [])
+    refs = _refs_by_node(contract)
+    statement_rows: dict[str, set[int]] = {}
+    own_row: dict[str, tuple[str, int, list[dict]]] = {}
+    for node in nodes:
+        if node.type != WorkItemType.REQUIREMENT or node.source_ref is None or node.source_ref.block_id is not None:
+            continue
+        statement = [ref for role, ref in refs.get(node.local_id, []) if role in ("statement", "customer_id")]
+        rows = {(_table_of(str(ref.get("source") or "")), _row_of(str(ref.get("source") or ""))) for ref in statement if _table_of(str(ref.get("source") or ""))}
+        if len(rows) != 1 or len(statement) != sum(1 for ref in statement if _table_of(str(ref.get("source") or ""))):
+            continue
+        ((table_id, row),) = rows
+        if table_id not in tables:
+            continue
+        statement_rows.setdefault(table_id, set()).add(row)
+        own_row[node.local_id] = (table_id, row, [ref for role, ref in refs.get(node.local_id, []) if role == "statement"])
+    for node in nodes:
+        if node.local_id not in own_row:
+            continue
+        table_id, row, spans = own_row[node.local_id]
+        table = tables[table_id]
+        node.source_ref = node.source_ref.model_copy(
+            update={
+                "start_offset": table.source_ref.start_offset,
+                "end_offset": table.source_ref.end_offset,
+                "page": table.source_ref.page,
+                "page_end": table.source_ref.page_end,
+            }
+        )
+        if table_id in explicit or node.type_stated:
+            continue  # a stated structure's description is the file's own
+        cells = table.cells[row]
+        _, columns = row_text(cells)
+        header = _table_header_rows(table, min(statement_rows[table_id]), statement_rows[table_id])
+        labels = table.cells[min(header)] if header else None
+        code = (node.customer_id or "").strip()
+        filled = [
+            (c, cell_text(cell), columns[c]) for c, cell in enumerate(cells) if cell is not None and cell_text(cell) and cell_text(cell) != code
+        ]
+        if not filled:
+            continue
+        covered = [(int(ref["start"]), int(ref["end"])) for ref in spans]
+        main = next((f for f in filled if f[2] is not None and any(f[2][0] < end and start < f[2][1] for start, end in covered)), filled[0])
+
+        def label(column: int) -> str:
+            cell = labels[column] if labels is not None and column < len(labels) else None
+            return (cell_text(cell) if cell is not None else "") or f"Column {column + 1}"
+
+        # A "Requirement Type" or "Discipline" column is what the file states for those fields (owner decision 2026-11-25: a file-stated
+        # Requirement Type wins); the cell also stays in the description, as every other column does.
+        for c, text, _ in filled:
+            name = " ".join(label(c).lower().split())
+            if c != main[0] and name in _REQUIREMENT_TYPE_LABELS:
+                node.requirement_type = text.strip()
+            elif c != main[0] and name in _DISCIPLINE_LABELS:
+                node.discipline = text.strip()
+        written = "\n\n".join([main[1], *(f"{label(c)}: {text}" for c, text, _ in filled if c != main[0])])
+        first = without_customer_id(node.statement or "", node.customer_id)
+        if (node.description or "").startswith(first):
+            node.description = written + (node.description or "")[len(first) :]
 
 
 def _reader_notices(nodes: list[WorkItemNode], doc: CanonicalDoc) -> list[IntegrityWarning]:
@@ -651,6 +790,9 @@ def project_for_ado(tree: WorkItemTree, doc_title: str, doc: CanonicalDoc | None
     for node in tree.nodes:
         if node.local_id not in before:
             node.mapping_artifact = True
+            # Structure only, with no text of its own: no description, rather than its title again (owner finding 2026-12-13).
+            if node.description == node.title:
+                node.description = ""
         elif node.parent_local_id != before[node.local_id]:
             node.canonical_parent_local_id = before[node.local_id]
     return tree
@@ -660,6 +802,8 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     reading = doc.structure_reading or {}
     mode = tree.nodes[0].mode if tree.nodes else WorkItemMode.BASELINE
     original, _ = nodes_from_contract(reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode)
+    # The document's own nodes exactly as canonical_tree builds them: a table-row requirement's description is its row's cells.
+    _table_row_items(original, reading["contract"], doc)
     assets = attach_assets(original, reading["contract"], doc)
     nodes, reverted = restore_canonical(tree.nodes, snapshot_canonical(original))
     # Which figures and tables a node has is the reading's (containment), not enrichment's.
@@ -699,8 +843,8 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
             node.description_suggestion = proposal
             node.description = source.description
         elif node.type != WorkItemType.REQUIREMENT:
-            # A section with text of its own in the document keeps that text as its description; a summary enrichment wrote is proposed
-            # instead (accepting it is the reviewer's choice). One with no text of its own may be summarised. Its tables stay in it.
+            # A section keeps the document's own text as its description, empty when it has none; a summary enrichment wrote is proposed
+            # instead, so accepting it is the reviewer's choice (owner finding 2026-12-13: never written unasked). Its tables stay in it.
             if source.description != source.title and node.description != source.description:
                 node.description_suggestion = node.description_suggestion or node.description
                 node.description = source.description

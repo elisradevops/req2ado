@@ -4,9 +4,18 @@ import userEvent from '@testing-library/user-event';
 import { StatusChip } from './StatusChip';
 
 describe('StatusChip', () => {
-  it.each(['pending', 'running', 'diff_ready', 'writing', 'failed', 'rejected', 'cancelled'])('renders a label for status %s', (status) => {
+  // Plan S4: the Jobs list uses the job page's state words (a pending job is Queued, a cancelled one Stopped).
+  it.each([
+    ['pending', /queued/i],
+    ['running', /running/i],
+    ['diff_ready', /diff ready/i],
+    ['writing', /writing/i],
+    ['failed', /failed/i],
+    ['rejected', /rejected/i],
+    ['cancelled', /stopped/i],
+  ])('renders a label for status %s', (status, word) => {
     render(<StatusChip status={status} />);
-    expect(screen.getByText(new RegExp(status.replace('_', ' '), 'i'))).toBeInTheDocument();
+    expect(screen.getByText(word)).toBeInTheDocument();
   });
 
   it.each(['running', 'writing'])('gives the live state %s a glyph as well as its word, so it never rests on colour alone (DESIGN.md section 13)', (status) => {

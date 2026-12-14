@@ -1,3 +1,4 @@
+import { StructureReadingError } from '../src/modules/pipeline/ingestion-http.client';
 import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { runPipelineJob, DEDUP_INDEX_VERSION } from '../src/modules/pipeline/pipeline.worker';
@@ -327,7 +328,7 @@ describe('runPipelineJob', () => {
     expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [] });
   });
 
-  it('carries the claimed structure reading to /level on the document, so the job builds from exactly it (Candidate C)', async () => {
+  it('carries the claimed structure reading to /level on the document, so the job builds from exactly it (SSE)', async () => {
     fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
     fakeIngestionClient.level.mockResolvedValue({ nodes: [] });
     fakeDryRunService.diff.mockResolvedValue([]);
@@ -346,6 +347,138 @@ describe('runPipelineJob', () => {
     const job = { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline' as const, fileBuffer: Buffer.from(''), filename: 'x.txt' };
     await runPipelineJob({ ...job, structureReading: reading }, deps);
     expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [], structure_reading: reading });
+  });
+
+  // Plan S3: the structure reading inside the job (no reading session from New job).
+  describe('the job reads the structure itself (SSE)', () => {
+    const sseDeps = (readStructure: jest.Mock, prismaOver: Record<string, unknown> = {}) => ({
+      ingestionClient: {
+        ...fakeIngestionClient,
+        structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: [] }),
+        readStructure,
+      } as any,
+      dryRunService: fakeDryRunService as any,
+      idempotencyService: fakeIdempotencyService as any,
+      prisma: { ...fakePrisma, jobPhase: { upsert: jest.fn().mockResolvedValue({}) }, ...prismaOver } as any,
+      jobEventsPublisher: { publish: jest.fn(), publishNarration: jest.fn().mockResolvedValue(undefined), setAttempt: jest.fn() } as any,
+      mcpClient: fakeMcpClient as any,
+      backfillService: fakeBackfillService as any,
+      adoCredentialResolver: fakeAdoCredentialResolver as any,
+      defaultLlmModel: 'gemma4:12b',
+    });
+    const job = { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: 'u', mode: 'baseline' as const, fileBuffer: Buffer.from('f'), filename: 'x.docx', attempt: 1 };
+
+    it('reads after the parse, publishes its progress, marks the phase, and builds from exactly that reading', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [] });
+      fakeDryRunService.diff.mockResolvedValue([]);
+      const reading = { session_id: null, model: 'gemma4:12b', contract: { requirements: [] } };
+      const readStructure = jest.fn(async (_doc, _sha, _model, _user, options: { onProgress: (p: unknown) => void; jobId: string }) => {
+        options.onProgress({ done: 1, total: 3, sectionsFound: 2, requirementsFound: 9 });
+        return { contract: reading.contract, reading };
+      });
+      const deps = sseDeps(readStructure);
+      await runPipelineJob(job, deps);
+      expect(readStructure).toHaveBeenCalledWith({ blocks: [] }, expect.any(String), 'gemma4:12b', 'u', expect.objectContaining({ jobId: 'job-1' }));
+      expect(deps.jobEventsPublisher.publish).toHaveBeenCalledWith('job-1', 'structure');
+      expect(deps.jobEventsPublisher.publishNarration).toHaveBeenCalledWith('job-1', expect.objectContaining({ phase: 'structure', blocksDone: 1, blocksTotal: 3, requirementsFound: 9 }));
+      expect(fakeIngestionClient.level.mock.calls.at(-1)[0]).toEqual({ blocks: [], structure_reading: reading });
+      // The structure phase is marked when it starts (a reopened page knows the file is being read) and again when it is done.
+      const phases = deps.prisma.jobPhase.upsert.mock.calls.map((c: any[]) => `${c[0].create.phase}:${c[0].create.status}`);
+      expect(phases).toEqual(['parse:done', 'structure:running', 'structure:done', 'level:done', 'dedup:done']);
+    });
+
+    it('runs the same with reading storage not authorised: the job keeps no reading, so that switch does not apply (owner, 2026-12-14)', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [] });
+      fakeDryRunService.diff.mockResolvedValue([]);
+      const reading = { session_id: null, model: 'gemma4:12b', contract: { requirements: [] } };
+      const readStructure = jest.fn().mockResolvedValue({ contract: reading.contract, reading });
+      const deps = sseDeps(readStructure);
+      deps.ingestionClient.structureStatus.mockResolvedValue({ engine: 'sse', storageAuthorized: false, scope: [] });
+      await runPipelineJob(job, deps);
+      expect(readStructure).toHaveBeenCalledWith({ blocks: [] }, expect.any(String), 'gemma4:12b', 'u', expect.objectContaining({ jobId: 'job-1' }));
+      expect(fakeIngestionClient.level.mock.calls.at(-1)[0]).toEqual({ blocks: [], structure_reading: reading });
+      const phases = deps.prisma.jobPhase.upsert.mock.calls.map((c: any[]) => `${c[0].create.phase}:${c[0].create.status}`);
+      expect(phases).toEqual(['parse:done', 'structure:running', 'structure:done', 'level:done', 'dedup:done']);
+    });
+
+    it('a part that cannot be read stops the job as Failed with the category and part, and builds no tree', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockClear();
+      const readStructure = jest.fn().mockRejectedValue(new StructureReadingError(422, 'read_failed', 'x', undefined, undefined, 3));
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const deps = sseDeps(readStructure, { job: { ...fakePrisma.job, updateMany } });
+      await expect(runPipelineJob(job, deps)).rejects.toBeInstanceOf(StructureReadingError);
+      expect(fakeIngestionClient.level).not.toHaveBeenCalled();
+      expect(updateMany).toHaveBeenCalledWith({
+        where: { id: 'job-1', status: { not: 'cancelled' }, attempt: 1 },
+        data: { status: 'failed', failedStage: 'structure', failureClass: 'structure_read_failed', failureMessage: "The model's answer for part 3 could not be used, even when asked again." },
+      });
+      expect(deps.jobEventsPublisher.publish).toHaveBeenCalledWith('job-1', 'failed');
+    });
+
+    it('a run whose attempt was superseded (Retry) stops without writing or publishing anything', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockClear();
+      const readStructure = jest.fn().mockResolvedValue({ contract: {}, reading: { contract: {} } });
+      const findUnique = jest.fn().mockResolvedValueOnce({ status: 'running', attempt: 1 }).mockResolvedValue({ status: 'pending', attempt: 2 });
+      const update = jest.fn();
+      const updateMany = jest.fn();
+      const deps = sseDeps(readStructure, { job: { update, updateMany, findUnique } });
+      await expect(runPipelineJob(job, deps)).resolves.toEqual([]);
+      expect(fakeIngestionClient.level).not.toHaveBeenCalled();
+      expect(updateMany).not.toHaveBeenCalled();
+      expect(deps.jobEventsPublisher.publish).not.toHaveBeenCalledWith('job-1', 'failed');
+      expect(deps.jobEventsPublisher.publish).not.toHaveBeenCalledWith('job-1', 'cancelled');
+    });
+
+    it('an area path changed while the job ran is used from the duplicate check on (plan S6), read in the post-analysis checkpoint', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [{ local_id: 'n1', parent_local_id: null, type: 'Epic', title: 'Radar', description: '', identity_hash: 'h1' }] });
+      fakeDryRunService.diff.mockClear();
+      fakeDryRunService.diff.mockResolvedValue([]);
+      const readStructure = jest.fn().mockResolvedValue({ contract: {}, reading: { contract: {} } });
+      const findUnique = jest.fn().mockResolvedValue({ status: 'running', attempt: 1, areaPath: 'Project\\Moved' });
+      const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+      const deps = sseDeps(readStructure, { job: { ...fakePrisma.job, findUnique } });
+      await runPipelineJob({ ...job }, deps);
+      expect(findUnique).toHaveBeenCalledWith({ where: { id: 'job-1' }, select: { status: true, attempt: true, areaPath: true } });
+      expect(info).toHaveBeenCalledWith('Job job-1: the area path changed while it ran; the duplicate check uses the new one');
+      expect(JSON.stringify(fakeDryRunService.diff.mock.calls)).toContain('Project\\\\Moved');
+      expect(JSON.stringify(fakeDryRunService.diff.mock.calls)).not.toContain('Area1');
+      info.mockRestore();
+    });
+
+    it('P0 race: an area path changed after the duplicate check read it fails the job safely instead of offering stale results for review', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [{ local_id: 'n1', parent_local_id: null, type: 'Epic', title: 'Radar', description: '', identity_hash: 'h1' }] });
+      fakeDryRunService.diff.mockResolvedValue([]);
+      const readStructure = jest.fn().mockResolvedValue({ contract: {}, reading: { contract: {} } });
+      // The checkpoint reads Area1; by the final write the row says Moved (a change that landed after the read).
+      const findUnique = jest.fn().mockImplementation(({ select }: any) =>
+        Promise.resolve(select?.areaPath && findUnique.mock.calls.length > 3 ? { status: 'running', attempt: 1, areaPath: 'Project\\Moved' } : { status: 'running', attempt: 1, areaPath: 'Project\\Area1' }),
+      );
+      const notFound = new Prisma.PrismaClientKnownRequestError('No record found', { code: 'P2025', clientVersion: 'test' });
+      const update = jest.fn().mockImplementation(({ where, data }: any) => (data.status === 'diff_ready' ? Promise.reject(notFound) : Promise.resolve({ id: 'job-1', ...where })));
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const deps = sseDeps(readStructure, { job: { ...fakePrisma.job, findUnique, update, updateMany } });
+      await expect(runPipelineJob({ ...job, areaPath: 'Project\\Area1' }, deps)).rejects.toThrow('the area path changed while the duplicate check ran');
+      const finalWrite = update.mock.calls.find(([arg]: any) => arg.data.status === 'diff_ready')![0];
+      expect(finalWrite.where).toMatchObject({ id: 'job-1', areaPath: 'Project\\Area1' });
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'failed', failureClass: 'destination_changed', failedStage: 'dedup_check' }) }));
+    });
+
+    it('a legacy area path never reads the structure', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [] });
+      fakeDryRunService.diff.mockResolvedValue([]);
+      const readStructure = jest.fn();
+      const deps = sseDeps(readStructure);
+      deps.ingestionClient.structureStatus.mockResolvedValue({ engine: 'legacy', storageAuthorized: true, scope: [] });
+      await runPipelineJob(job, deps);
+      expect(readStructure).not.toHaveBeenCalled();
+    });
   });
 
   describe('the pre-study runs for every job that the wizard gave no rulebook', () => {
@@ -478,7 +611,7 @@ describe('runPipelineJob', () => {
     );
 
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: {
         status: 'diff_ready',
         dryRunDiff: [],
@@ -1254,7 +1387,7 @@ describe('runPipelineJob', () => {
       expect.any(Function),
     );
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: {
         status: 'diff_ready',
         dryRunDiff: [],
@@ -1921,7 +2054,7 @@ describe('runPipelineJob', () => {
     );
 
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: {
         status: 'diff_ready',
         dryRunDiff: [],
@@ -1963,7 +2096,7 @@ describe('runPipelineJob', () => {
     fakeIngestionClient.level.mockResolvedValue({ nodes: [], kb_coverage: { files_available: 3, files_cited: 1 } });
     await runPipelineJob(job, deps);
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: expect.objectContaining({ status: 'diff_ready', kbCoverage: { filesAvailable: 3, filesCited: 1 } }),
     });
 
@@ -2003,7 +2136,7 @@ describe('runPipelineJob', () => {
     );
 
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: expect.objectContaining({
         // fig-b (no caption AND no name) is dropped -- nothing to show, same
         // rule live SSE narration already applies. fig-d (a name but no
@@ -2048,7 +2181,7 @@ describe('runPipelineJob', () => {
     );
 
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: expect.objectContaining({
         figureDescriptions: [
           { figureIndex: 1, figureId: 'fig-a', name: null, caption: 'A block diagram.' },
@@ -2123,7 +2256,7 @@ describe('runPipelineJob', () => {
     );
 
     expect(fakePrisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: { not: 'cancelled' } },
+      where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' },
       data: expect.objectContaining({
         // t1 (no real caption) is dropped -- nothing to show, same rule
         // figureDescriptions already applies. Keyed by tableId, not a
@@ -2384,7 +2517,7 @@ describe('runPipelineJob', () => {
       fakeDryRunService.diff.mockResolvedValue([{ localId: 'n0', action: 'create', existingAdoId: null }]);
     });
 
-    it('a job built from a claimed structure reading never reads or stores the result cache (Candidate C)', async () => {
+    it('a job built from a claimed structure reading never reads or stores the result cache (SSE)', async () => {
       const cache = new JobResultCache(cacheStore(), 'code-1');
       const reading = { structureReading: { session_id: 's', model: 'claude-opus-4-8', contract: { requirements: [] } } };
       await runPipelineJob(survey('job-1'), deps(cache)); // a legacy result of the same file is stored
@@ -3078,7 +3211,7 @@ describe('runPipelineJob', () => {
       });
       const result = await runPipelineJob(baselineJob, baselineDeps());
       expect(result).toEqual([]);
-      expect(fakePrisma.job.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'job-1', status: { not: 'cancelled' } }, data: expect.objectContaining({ status: 'diff_ready' }) }));
+      expect(fakePrisma.job.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'job-1', status: { not: 'cancelled' }, areaPath: 'Project\\Area1' }, data: expect.objectContaining({ status: 'diff_ready' }) }));
       expect(fakeJobEventsPublisher.publish).toHaveBeenCalledWith('job-1', 'cancelled');
       expect(fakeJobEventsPublisher.publish).not.toHaveBeenCalledWith('job-1', 'diff_ready');
     });

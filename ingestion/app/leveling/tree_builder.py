@@ -1108,7 +1108,7 @@ def build_baseline_tree(
     from app.structure.integration import canonical_tree, finalize_canonical, uses_canonical_reading
 
     if uses_canonical_reading(doc):
-        # Candidate C: the job is built from the reading its preview approved, exactly; the legacy builders and rules do not run.
+        # SSE: the job is built from the reading its preview approved, exactly; the legacy builders and rules do not run.
         return assign_identity_v2(finalize_canonical(canonical_tree(doc, WorkItemMode.BASELINE), doc), doc)
     front = find_front_matter(doc, learned_front_matter(rulebook)) if leave_out_front_matter else None
     body = without_front_matter(doc, front) if front else doc

@@ -1,4 +1,4 @@
-"""Candidate C: the model names the document's sections and requirements by reference to its units, code assembles one canonical
+"""The Semantic Structure Engine (SSE): the model names the document's sections and requirements by reference to its units, code assembles one canonical
 source structure and checks it. Isolated and inactive (no route, no job step calls it).
 
     units_of(doc)                     every parsed block and table row, verbatim, in reading order, with its source (block or table
@@ -28,8 +28,12 @@ Integrity policy (never delete, invent or re-parent silently):
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import re
+import statistics
+import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
@@ -39,6 +43,8 @@ from app.canonical.model import BlockKind, CanonicalDoc, DocumentFormat
 
 _MARKS = "|¦│‖"
 _LEADING_MARK = re.compile(rf"^\s*([{_MARKS}])\s+")
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -286,6 +292,11 @@ def window_text(
 Ask = Callable[[str, str, dict], tuple[dict, dict]]
 
 
+class CallTimedOut(Exception):
+    """One part's model call ran past the route's time limit (the orchestrator cuts a structure call inside the proxy's cut, about 300 s
+    in production). Not an answer and not a transient failure: the part is read as two smaller ones, never sent again as it was."""
+
+
 def client_ask(client, user_id: str | None, max_tokens: int | None = None) -> Ask:  # noqa: ANN001 -- an OrchestratorLlmClient
     """One structured call through the existing orchestrator client (its model, capability table, negotiation and retries), unchanged.
     `max_tokens` defaults to the model's own answer budget (app.leveling.model_caps.output_token_budget): never above what the model
@@ -305,9 +316,12 @@ def client_ask(client, user_id: str | None, max_tokens: int | None = None) -> As
         call = build_call(
             PROMPT, blocks=[DataBlock("source", user.rstrip())], user_text=retry
         )  # `system` is this same prompt file's text
+        # A structure part is a bounded kind: the orchestrator cuts it inside the proxy's time limit and answers 504, which is not re-sent.
         response = client._post_chat(
-            call, client._params(schema=schema, max_tokens=max_tokens), user_id
+            call, {**client._params(schema=schema, max_tokens=max_tokens), "budgetKind": "structure"}, user_id
         )
+        if getattr(response, "status_code", 200) == 504:
+            raise CallTimedOut()
         response.raise_for_status()
         body = response.json()
         try:
@@ -364,6 +378,36 @@ OUTPUT_TOKENS_PER_CHAR = 1.0
 # A window whose answer was cut off by the length limit is split in half and its halves read in order, at most this many times
 # over (one window becomes at most 4). Bounded: a window still cut off after that stops the reading, as any invalid answer does.
 MAX_SPLIT_DEPTH = 2
+
+
+# Parts sized by time (Pace): a model whose speed is not measured yet reads a small first part, so the first call is quick and measures it;
+# a part is never smaller than MIN_PART_CHARS (a few paragraphs), however slow the model.
+FIRST_PART_CHARS = 3_000
+MIN_PART_CHARS = 1_500
+# The rest is cut again only when the measured speed changes the part size by more than this share (no churn on small changes).
+_REPLAN_SHARE = 0.25
+
+
+@dataclass
+class Pace:
+    """How long the model takes to read, for sizing the parts by time. `seconds_per_kchar` is what was measured before (None: nothing yet);
+    `record` keeps each part's seconds per 1,000 characters for later readings; `target_seconds` is how long one part is meant to take,
+    well inside the time a model call may run."""
+
+    seconds_per_kchar: float | None
+    target_seconds: float
+    record: Callable[[float], None]
+    clock: Callable[[], float] = time.monotonic
+
+
+def _part_chars(base: int, seconds_per_kchar: float | None, target_seconds: float) -> int:
+    if seconds_per_kchar is None:
+        return min(base, FIRST_PART_CHARS)
+    return max(MIN_PART_CHARS, min(base, int(target_seconds / seconds_per_kchar * 1000)))
+
+
+def _chars(part: list[Unit]) -> int:
+    return sum(len(u.text) + 30 for u in part)
 
 
 def window_chars_for(max_chars: int | None, answer_budget_tokens: int | None) -> int:
@@ -439,40 +483,330 @@ def validate(
     return sorted(set(problems))
 
 
-def _overlapping(answer: dict, ids: dict[int, Unit]) -> bool:
-    """Whether two places of the answer claim the same characters of a unit (an attachment that repeats its owner's statement, two
-    requirements over one sentence, a section title inside a range left out): text is placed exactly once, so such an answer cannot be
-    assembled. Called on an answer whose places were all found."""
-    claims: dict[int, list[tuple[int, int]]] = {}
-    for s in answer["sections"]:
+@dataclass(frozen=True)
+class Claim:
+    """One place of an answer that claims characters of a unit: which kind, which item (its index in the answer's list), which range."""
+
+    kind: str  # "title" | "requirement" | "attachment" | "left_out"
+    index: int
+    unit: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Overlap:
+    """Two claims on the same characters of one unit (text is placed exactly once, so the answer cannot be assembled as it is)."""
+
+    first: Claim
+    second: Claim
+
+    def describe(self) -> str:
+        """Text-free, for the log and for the model's second try: unit, ranges and the two places."""
+
+        def place(c: Claim) -> str:
+            return f"{c.kind} {c.index}" + ("" if c.kind == "left_out" else f" (characters {c.start}-{c.end})")
+
+        return f"unit {self.first.unit}: {place(self.first)} and {place(self.second)}"
+
+
+def _claims(answer: dict, ids: dict[int, Unit]) -> list[Claim]:
+    claims: list[Claim] = []
+    for i, s in enumerate(answer["sections"]):
         text = ids[s["title_unit"]].text
         span = _title_span(text, str(s["title"])) if s.get("title") else (0, len(text))
         if span is not None:
-            claims.setdefault(s["title_unit"], []).append(span)
-    for r in answer["requirements"]:
+            claims.append(Claim("title", i, s["title_unit"], *span))
+    for i, r in enumerate(answer["requirements"]):
         unit, end_unit = ids[r["unit"]], ids[r["end_unit"]]
         begin = find_start(unit.text, str(r.get("start") or ""))
         end = find_end(end_unit.text, str(r.get("end") or ""), begin if end_unit.id == unit.id else 0)
         if unit.id == end_unit.id:
-            claims.setdefault(unit.id, []).append((begin, end))
+            claims.append(Claim("requirement", i, unit.id, begin, end))
         else:
-            claims.setdefault(unit.id, []).append((begin, len(unit.text)))
+            claims.append(Claim("requirement", i, unit.id, begin, len(unit.text)))
             for middle in range(unit.id + 1, end_unit.id):
                 if middle in ids:
-                    claims.setdefault(middle, []).append((0, len(ids[middle].text)))
-            claims.setdefault(end_unit.id, []).append((0, end))
-    for a in answer["attachments"]:
+                    claims.append(Claim("requirement", i, middle, 0, len(ids[middle].text)))
+            claims.append(Claim("requirement", i, end_unit.id, 0, end))
+    for i, a in enumerate(answer["attachments"]):
         unit = ids[a["unit"]]
         begin = find_start(unit.text, str(a.get("start") or ""))
-        claims.setdefault(unit.id, []).append((begin, find_end(unit.text, str(a.get("end") or ""), begin)))
-    left_out = {u for r in answer["left_out"] for u in range(int(r.get("from_unit", 0)), int(r.get("to_unit", -1)) + 1)}
-    if left_out & set(claims):
-        return True  # a unit left out whole is also a title, a statement or an attachment
-    for spans in claims.values():
-        ordered = sorted(spans)
-        if any(later[0] < earlier[1] for earlier, later in zip(ordered, ordered[1:])):
+        claims.append(Claim("attachment", i, unit.id, begin, find_end(unit.text, str(a.get("end") or ""), begin)))
+    for i, r in enumerate(answer["left_out"]):
+        for u in range(int(r.get("from_unit", 0)), int(r.get("to_unit", -1)) + 1):
+            if u in ids:
+                claims.append(Claim("left_out", i, u, 0, len(ids[u].text)))
+    return claims
+
+
+def overlaps(answer: dict, ids: dict[int, Unit]) -> list[Overlap]:
+    """Every pair of places of the answer that claim the same characters of a unit (an attachment that repeats its owner's statement, two
+    requirements over one sentence, a section title inside a requirement, a unit left out that something else claims). Called on an answer
+    whose places were all found."""
+    by_unit: dict[int, list[Claim]] = {}
+    for claim in _claims(answer, ids):
+        by_unit.setdefault(claim.unit, []).append(claim)
+    found: list[Overlap] = []
+    for claims in by_unit.values():
+        ordered = sorted(claims, key=lambda c: (c.start, c.end))
+        for i, earlier in enumerate(ordered):
+            for later in ordered[i + 1 :]:
+                kinds = (earlier.kind, later.kind)
+                if kinds == ("left_out", "left_out"):
+                    continue  # the same unit left out twice is still left out once
+                if "left_out" in kinds or later.start < earlier.end:  # a unit left out whole conflicts with any claim on it
+                    found.append(Overlap(earlier, later))
+    return found
+
+
+def overlap_log_detail(o: Overlap, answer: dict, ids: dict[int, Unit]) -> str:
+    """For the log only, text-free: why the resolver left this overlap to the model (the items' keys, parents, codes; the unit's kind)."""
+
+    def item(c: Claim) -> str:
+        if c.kind == "title":
+            x = answer["sections"][c.index]
+            return f"section key={x.get('key')} parent={x.get('parent')} title={'set' if x.get('title') else 'none'}"
+        if c.kind == "requirement":
+            x = answer["requirements"][c.index]
+            return f"requirement key={x.get('key')} parent={x.get('parent')} code={'set' if x.get('code') else 'none'} end_unit={x.get('end_unit')}"
+        if c.kind == "attachment":
+            x = answer["attachments"][c.index]
+            return f"attachment owner={x.get('owner')} kind={x.get('kind')}"
+        return "left_out"
+
+    unit = ids.get(o.first.unit)
+    shape = f"unit kind={unit.kind} level={unit.level} length={len(unit.text)}" if unit else "unit unknown"
+    code_in_text = ""
+    if unit and {o.first.kind, o.second.kind} == {"title", "requirement"}:
+        req = o.first if o.first.kind == "requirement" else o.second
+        code = str(answer["requirements"][req.index].get("code") or "")
+        code_in_text = f" code_in_text={bool(code) and code in unit.text}"
+    return f"[{shape}{code_in_text}: {item(o.first)} | {item(o.second)}]"
+
+
+def keep_headings_given_open_keys(answer: dict, open_sections: set[str], ids: dict[int, Unit]) -> tuple[dict, list[int]]:
+    """A section listed under a key an earlier part opened, titled on a heading of this part that no other section of the answer titles,
+    is a new section the model gave an old key, never a copy (owner run 2026-12-14, the 200-requirement spec on qwen3.6:35b: "2.3 Module
+    Group 2.3" came back as "w1.sec_2_2", the 2.2 left open, and dropping it as a copy lost the heading and left 2.3's requirements under
+    2.2). One heading titles one section, so it keeps its heading under a key of its own, and what the answer placed under the old key
+    after that heading moves under it: a section's text runs from its heading on. Anything before the heading stays where it was put.
+    Answers the answer (a new dict when anything changed) and the heading units kept."""
+    sections = answer.get("sections") if isinstance(answer, dict) else None
+    if not isinstance(sections, list) or not open_sections:
+        return answer, []
+    titled: Counter[object] = Counter(x.get("title_unit") for x in sections if isinstance(x, dict))
+    renamed: list[tuple[str, str, int]] = []  # old key, new key, heading unit
+    out_sections: list[object] = []
+    for x in sections:
+        unit = ids.get(x.get("title_unit")) if isinstance(x, dict) else None
+        if (
+            isinstance(x, dict)
+            and str(x.get("key")) in open_sections
+            and unit is not None
+            and (unit.kind in ("heading", "title") or unit.level is not None)
+            and titled[x.get("title_unit")] == 1
+        ):
+            new_key = f"{x['key']}@u{unit.id}"
+            renamed.append((str(x["key"]), new_key, unit.id))
+            out_sections.append({**x, "key": new_key})
+        else:
+            out_sections.append(x)
+    if not renamed:
+        return answer, []
+
+    def moved(x: object, position: object) -> object:
+        if not isinstance(x, dict) or not isinstance(position, int):
+            return x
+        # The latest kept heading before this item, among those that took the item's parent key.
+        under = [(unit, new) for old, new, unit in renamed if str(x.get("parent")) == old and unit < position]
+        return {**x, "parent": max(under)[1]} if under else x
+
+    out = dict(answer)
+    out["sections"] = [moved(x, x.get("title_unit") if isinstance(x, dict) else None) for x in out_sections]
+    requirements = answer.get("requirements")
+    if isinstance(requirements, list):
+        out["requirements"] = [moved(r, r.get("unit") if isinstance(r, dict) else None) for r in requirements]
+    return out, [unit for _, _, unit in renamed]
+
+
+def drop_redeclared_sections(
+    answer: dict, open_sections: set[str], open_title_units: dict[int, str] | None = None
+) -> tuple[dict, list[str]]:
+    """Drops the sections a part's answer lists again under a key an earlier part opened (owner finding 2026-12-14, run 6 on qwen3.6:35b).
+
+    The earlier part placed that section's title; this part is given the key only as a parent to use. Listed again, it needs a title in
+    this part, and whatever unit it takes belongs to something else (here the part's first requirement, and a heading the part's own new
+    section claimed). The key is the section's identity, so this is certain: the copy goes, and anything naming the key as parent keeps
+    the earlier part's section, as carried keys always do when parts merge. Answers the answer (a new dict when anything was dropped)
+    and the dropped keys.
+
+    The same section listed under a new key, titled on the heading an earlier part already placed for an open section (owner run
+    2026-12-14, the 200-requirement spec, part 5: section_unit_outside_window on both tries): that heading unit is the open section's
+    identity, since one heading titles one section, so the copy goes too, and whatever in this answer names the new key as parent names
+    the open section's key instead. A title unit outside the part that is not an open section's heading stays for the validator."""
+    sections = answer.get("sections") if isinstance(answer, dict) else None
+    if not isinstance(sections, list) or not open_sections:
+        return answer, []  # a malformed answer is the validator's to report, as it was
+    titled = open_title_units or {}
+    renamed: dict[str, str] = {}  # the new key a copy was given -> the open section's key
+    # An open key written without the part prefix the engine gave it ("sec_4" for "w0.sec_4", owner real-model run 2026-12-14, the
+    # customer spec, part 2 retry): the prefix is the engine's own namespace, so the bare key names that open section when exactly one has it.
+    bare: dict[str, list[str]] = {}
+    for key in open_sections:
+        head, dot, rest = key.partition(".")
+        if dot and re.fullmatch(r"w\d+", head):
+            bare.setdefault(rest, []).append(key)
+
+    def redeclared(x: object) -> bool:
+        if not isinstance(x, dict):
+            return False
+        if str(x.get("key")) in open_sections:
             return True
-    return False
+        same = bare.get(str(x.get("key")))
+        if same is not None and len(same) == 1:
+            renamed[str(x.get("key"))] = same[0]
+            return True
+        carried = titled.get(x.get("title_unit")) if isinstance(x.get("title_unit"), int) else None
+        if carried is not None and carried in open_sections:
+            renamed[str(x.get("key"))] = carried
+            return True
+        return False
+
+    dropped = [str(x["key"]) for x in sections if redeclared(x)]
+    if not dropped:
+        return answer, []
+    kept = [x for x in sections if not (isinstance(x, dict) and str(x.get("key")) in dropped)]
+    if renamed:
+
+        def reparent(x: object) -> object:
+            if isinstance(x, dict) and str(x.get("parent")) in renamed:
+                return {**x, "parent": renamed[str(x["parent"])]}
+            return x
+
+        kept = [reparent(x) for x in kept]
+        requirements = answer.get("requirements")
+        if isinstance(requirements, list):
+            return {**answer, "sections": kept, "requirements": [reparent(r) for r in requirements]}, dropped
+    return {**answer, "sections": kept}, dropped
+
+
+def _overlapping(answer: dict, ids: dict[int, Unit]) -> bool:
+    return bool(overlaps(answer, ids))
+
+
+def _same_place(a: Claim, b: Claim) -> bool:
+    return a.unit == b.unit and a.start == b.start and a.end == b.end
+
+
+def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str]]:
+    """Resolves the overlaps whose owner is not in doubt, and only those (owner finding 2026-12-14, seen live on qwen3.6:35b); answers the
+    answer (a new dict when anything changed) and what was resolved, text-free. Anything else stays for the model's second try.
+
+    - The same section (or requirement) listed twice: same unit, same characters, same parent (and code): one is kept, and whatever named
+      the other as parent names the one kept. Nothing is lost: both were the same text.
+    - A section titled with a unit that is not a heading (no heading kind or level), whose whole text a requirement also claims, with the
+      requirement's own code in that text: the text is that requirement's, so the section goes and what it held moves to its parent.
+    - A heading (heading kind or level) that a section titles whole and that the answer also lists as left out (owner run 2026-12-14, the
+      240-requirement fixture, part 10 on both tries): one heading titles one section, so the heading is the section's, and only that
+      unit leaves the left-out range (the rest of the range stays left out).
+    The caller validates the result again: a resolution that breaks any placement rule is not used."""
+    overlaps_found = overlaps(answer, ids)
+    if not overlaps_found:
+        return answer, []
+    sections = [dict(x) for x in answer["sections"]]
+    requirements = [dict(x) for x in answer["requirements"]]
+    drop_sections: set[int] = set()
+    drop_requirements: set[int] = set()
+    renamed: dict[str, str] = {}  # a dropped item's key -> the key its children now name
+    resolved: list[str] = []
+    titled_headings: set[int] = set()  # heading units a section titles whole, listed as left out too
+    for o in overlaps_found:
+        a, b = o.first, o.second
+        if {a.kind, b.kind} == {"title", "left_out"}:
+            title = a if a.kind == "title" else b
+            unit = ids[title.unit]
+            heading = unit.kind in ("heading", "title") or unit.level is not None
+            if heading and title.start == 0 and title.end == len(unit.text) and title.unit not in titled_headings:
+                titled_headings.add(title.unit)
+                resolved.append(f"heading titled by a section and left out on unit {title.unit}")
+            continue
+        if not _same_place(a, b):
+            continue
+        if a.kind == b.kind == "title":
+            first, second = sorted((a.index, b.index))
+            if second in drop_sections or first in drop_sections:
+                continue
+            s1, s2 = sections[first], sections[second]
+            if s1.get("parent") == s2.get("parent") and str(s1.get("title") or "") == str(s2.get("title") or ""):
+                drop_sections.add(second)
+                renamed[str(s2.get("key"))] = str(s1.get("key"))
+                resolved.append(f"duplicate section on unit {a.unit}")
+        elif a.kind == b.kind == "requirement":
+            first, second = sorted((a.index, b.index))
+            if second in drop_requirements or first in drop_requirements:
+                continue
+            r1, r2 = requirements[first], requirements[second]
+            if (r1.get("parent"), r1.get("code"), r1.get("end_unit")) == (r2.get("parent"), r2.get("code"), r2.get("end_unit")):
+                drop_requirements.add(second)
+                renamed[str(r2.get("key"))] = str(r1.get("key"))
+                resolved.append(f"duplicate requirement on unit {a.unit}")
+        elif {a.kind, b.kind} == {"title", "requirement"}:
+            title = a if a.kind == "title" else b
+            req = b if title is a else a
+            unit = ids[title.unit]
+            requirement = requirements[req.index]
+            code = str(requirement.get("code") or "")
+            whole = title.start == 0 and title.end == len(unit.text)
+            if unit.kind in ("heading", "title") or unit.level is not None or not whole or not code or code not in unit.text:
+                continue  # a heading, or no code to say it is a statement: not certain whose it is
+            if title.index in drop_sections:
+                continue
+            section = sections[title.index]
+            drop_sections.add(title.index)
+            renamed[str(section.get("key"))] = section.get("parent")  # its children move up to its parent (None: top level)
+            resolved.append(f"section titled with requirement text on unit {title.unit}")
+    if not resolved:
+        return answer, []
+
+    def follow(key):
+        seen = set()
+        while key is not None and str(key) in renamed and str(key) not in seen:
+            seen.add(str(key))
+            key = renamed[str(key)]
+        return key
+
+    out = dict(answer)
+    out["sections"] = [{**x, "parent": follow(x.get("parent"))} for i, x in enumerate(sections) if i not in drop_sections]
+    out["requirements"] = [{**x, "parent": follow(x.get("parent"))} for i, x in enumerate(requirements) if i not in drop_requirements]
+    out["attachments"] = [{**x, "owner": follow(x.get("owner"))} for x in answer["attachments"]]
+    if titled_headings:
+        # Each left-out range without the headings a section titles: split around them, the rest of the range still left out.
+        left_out: list[dict] = []
+        for r in answer["left_out"]:
+            run: list[int] = []
+            for u in range(int(r["from_unit"]), int(r["to_unit"]) + 1):
+                if u in titled_headings:
+                    if run:
+                        left_out.append({**r, "from_unit": run[0], "to_unit": run[-1]})
+                    run = []
+                else:
+                    run.append(u)
+            if run:
+                left_out.append({**r, "from_unit": run[0], "to_unit": run[-1]})
+        out["left_out"] = left_out
+    return out, resolved
+
+
+def overlap_retry_note(answer: dict, ids: dict[int, Unit]) -> str:
+    """What to tell the model on its second try when places overlap: which, by unit and character range (text-free)."""
+    found = overlaps(answer, ids)
+    if not found:
+        return ""
+    return (
+        " (" + "; ".join(o.describe() for o in found[:8]) + ". Each character is placed once: a unit's text is a section title, a "
+        "requirement, an attachment or left out, never two of them. Do not list an item twice.)"
+    )
 
 
 @dataclass
@@ -656,6 +990,103 @@ def _section_number(section: dict, by_id: dict[int, Unit]) -> tuple[int, ...] | 
     return tuple(int(part) for part in match.group(1).split(".")) if match else None
 
 
+def _heading_level(unit: Unit | None) -> int | None:
+    return unit.level if unit is not None and unit.kind in ("heading", "title") and unit.level else None
+
+
+def _titles_onto_their_headings(merged: dict, by_id: dict[int, Unit]) -> list[int]:
+    """A section titled on a paragraph that directly follows a levelled heading nothing claims is that heading's section, titled one unit
+    late (owner run 2026-12-14, the 240-requirement fixture on qwen3.6:35b: chapter 10 titled on "This chapter specifies subsystem 10:
+    ...", its heading "10 Subsystem 10" left out). The title moves to the heading; the paragraph is left out, as the other chapters'
+    introductions were. A heading some other place claims, or a paragraph not right after a heading, is left as read. Answers the
+    headings now titled."""
+    titled = {sec["title_unit"] for sec in merged["sections"]}
+    claimed = {u for r in merged["requirements"] for u in range(int(r["unit"]), int(r["end_unit"]) + 1)}
+    claimed |= {int(a["unit"]) for a in merged["attachments"] if isinstance(a.get("unit"), int)}
+    moved: list[int] = []
+    for sec in merged["sections"]:
+        unit, heading = by_id.get(sec["title_unit"]), by_id.get(sec["title_unit"] - 1)
+        if (
+            unit is not None
+            and heading is not None
+            and _heading_level(unit) is None
+            and heading.kind == "heading"
+            and heading.level
+            and heading.id not in titled
+            and heading.id not in claimed
+            and unit.id not in claimed
+        ):
+            merged["left_out"] = [r for r in merged["left_out"] if not (int(r["from_unit"]) <= heading.id <= int(r["to_unit"]))]
+            merged["left_out"].append({"from_unit": unit.id, "to_unit": unit.id})
+            sec["title_unit"], sec["title"] = heading.id, None
+            titled.add(heading.id)
+            moved.append(heading.id)
+    return moved
+
+
+def _restore_document_headings(merged: dict, by_id: dict[int, Unit]) -> list[int]:
+    """A heading the document styles with a level is part of the file's own tree (owner rule: the file's tree is the output tree). One
+    the reading left out and no section titles is a section it missed (owner run 2026-12-14, the 200-requirement spec: "4.2 Module Group
+    4.2" left out, its requirements put under the next heading's section). It becomes a section again, under the nearest earlier heading of
+    a higher level (the top level when none). Only with every section titled on a levelled heading: otherwise the levels say nothing
+    certain. Answers the units restored."""
+    sections = merged["sections"]
+    if not sections or any(_heading_level(by_id.get(sec["title_unit"])) is None for sec in sections):
+        return []
+    titled = {sec["title_unit"] for sec in sections}
+    # Claimed by nothing else: no requirement runs over it, nothing is attached on it (left out, or placed nowhere at all).
+    claimed = {u for r in merged["requirements"] for u in range(int(r["unit"]), int(r["end_unit"]) + 1)}
+    claimed |= {int(a["unit"]) for a in merged["attachments"] if isinstance(a.get("unit"), int)}
+    restored = [
+        u for u, unit in sorted(by_id.items())
+        # A Title is no section, nor a heading before the first section (the document's own title, a cover): only one between sections.
+        if unit.kind == "heading" and unit.level and u > min(titled) and u not in titled and u not in claimed and unit.text.strip()
+    ]
+    if not restored:
+        return []
+    merged["left_out"] = [r for r in merged["left_out"] if not (int(r["from_unit"]) == int(r["to_unit"]) and int(r["from_unit"]) in restored)]
+    for u in restored:
+        sections.append({"key": f"doc_heading_{u}", "title_unit": u, "title": None, "parent": None})
+    sections.sort(key=lambda sec: sec["title_unit"])
+    for index, sec in enumerate(sections):
+        if sec["key"].startswith("doc_heading_"):
+            level = _heading_level(by_id[sec["title_unit"]])
+            above = [earlier for earlier in sections[:index] if _heading_level(by_id[earlier["title_unit"]]) < level]
+            sec["parent"] = above[-1]["key"] if above else None
+    return restored
+
+
+def _requirements_in_open_sections(merged: dict, by_id: dict[int, Unit]) -> int:
+    """A section's text runs from its heading to the next heading of its level or higher, so a requirement is in the innermost section
+    open at its place. One put under another section moves there: a section that has not started yet or has closed (owner run 2026-12-14:
+    2.3's requirements under the section titled on the 2.4 heading after them), or an enclosing one (the same run, final code: 1.3.6 to
+    1.3.10 under chapter 1 while "1.3" was open, given as a parent after a part break), or none at all. One under another requirement
+    is not touched, and one before the first heading keeps no section.
+    Only with every section titled on a levelled heading. Answers how many moved."""
+    sections = sorted(merged["sections"], key=lambda sec: sec["title_unit"])
+    if not sections or any(_heading_level(by_id.get(sec["title_unit"])) is None for sec in sections):
+        return 0
+    keys = {sec["key"] for sec in sections}
+    moved = 0
+    for r in merged["requirements"]:
+        # Under another requirement: not touched. Under no section at all while one is open at its place (the same run: chapter 7 listed
+        # again on a requirement, dropped in code, its requirements left with no section): it goes into the one open there too.
+        if r.get("parent") is not None and r.get("parent") not in keys:
+            continue
+        stack: list[dict] = []
+        for sec in sections:
+            if sec["title_unit"] >= r["unit"]:
+                break
+            level = _heading_level(by_id[sec["title_unit"]])
+            while stack and _heading_level(by_id[stack[-1]["title_unit"]]) >= level:
+                stack.pop()
+            stack.append(sec)
+        if stack and r["parent"] != stack[-1]["key"]:
+            r["parent"] = stack[-1]["key"]
+            moved += 1
+    return moved
+
+
 def _numbered_section_parents(sections: list[dict], by_id: dict[int, Unit], stated: set[str]) -> None:
     """Section numbering is evidence a reading cannot contradict: a section numbered "2" is never inside "1", and "3.1" is inside "3",
     not "2.4". When a section and the parent a reading gave it are both numbered and the child's number does not extend the parent's, the
@@ -668,6 +1099,22 @@ def _numbered_section_parents(sections: list[dict], by_id: dict[int, Unit], stat
     def extends(child: tuple[int, ...], parent: tuple[int, ...]) -> bool:
         return len(child) > len(parent) and child[: len(parent)] == parent
 
+    # Too high (owner run 2026-12-14: "3.1" read as a top-level section after "3"): the nearest earlier section numbered as the child's
+    # own prefix ("3" for "3.1", "3.1" for "3.1.2") is its parent when the reading put it at the top level or under a shorter prefix.
+    order = sorted(sections, key=lambda sec: sec.get("title_unit") if isinstance(sec.get("title_unit"), int) else -1)
+    latest: dict[tuple[int, ...], str] = {}  # number -> the key of the latest section with it, in document order
+    for s in order:
+        key, parent = str(s["key"]), s.get("parent")
+        child = number.get(key)
+        if child is not None and key not in stated and len(child) > 1:
+            prefix = next((latest[child[:k]] for k in range(len(child) - 1, 0, -1) if child[:k] in latest), None)
+            given = number.get(str(parent)) if parent is not None else ()
+            too_high = parent is None or (given is not None and extends(child, given) and prefix is not None and len(number[prefix]) > len(given))
+            if prefix is not None and too_high:
+                s["parent"] = prefix
+                parent_of[key] = prefix
+        if child is not None:
+            latest[child] = key
     for s in sections:
         key, parent = str(s["key"]), s.get("parent")
         child = number.get(key)
@@ -686,6 +1133,8 @@ def read_structure(
     max_chars: int | None = None,
     answer_budget_tokens: int | None = None,
     preset=None,  # noqa: ANN001 -- an app.structure.explicit.Preset: the units code already read, and what it read
+    on_progress: Callable[..., None] | None = None,
+    pace: Pace | None = None,
 ) -> Structure:
     """Reads the structure window by window; each window gets the active hierarchy (open sections and requirements) as parents.
 
@@ -703,11 +1152,32 @@ def read_structure(
     # there is no rest. Both go through the same assembly below, so there is one builder and one contract.
     covered: set[int] = set(preset.units) if preset is not None else set()
     to_read = [u for u in units if u.id not in covered]
-    queue: list[tuple[list[Unit], int]] = [
-        (part, 0) for part in windows(to_read, window_chars_for(max_chars, answer_budget_tokens))
-    ] if to_read else []
+    base_chars = window_chars_for(max_chars, answer_budget_tokens)
+    measured: list[float] = []  # this reading's seconds per 1,000 characters, part by part
+
+    def speed() -> float | None:
+        if measured:
+            return statistics.median(measured)
+        return pace.seconds_per_kchar if pace is not None else None
+
+    part_chars = _part_chars(base_chars, speed(), pace.target_seconds) if pace is not None else base_chars
+    queue: list[tuple[list[Unit], int]] = [(part, 0) for part in windows(to_read, part_chars)] if to_read else []
+
+    def seconds_left() -> float | None:
+        known = speed()
+        return None if known is None else round(known * sum(_chars(p) for p, _ in queue) / 1000)
+
+    def report(done: int) -> None:
+        # How far the reading is: parts read of the parts known so far (a part cut off is read as two, so the total can grow), and the
+        # time the rest should take at the measured speed (None while nothing is measured).
+        if on_progress is not None:
+            # The work done so far, in the file's own terms: sections and requirements found up to here.
+            on_progress(done, done + len(queue), seconds_left(), (len(merged["sections"]), len(merged["requirements"])))
+
     calls = tokens_in = tokens_out = 0
     w = -1
+    if queue:
+        report(0)
     while queue:
         part, depth = queue.pop(0)
         w += 1
@@ -716,21 +1186,63 @@ def read_structure(
             {k for k, _ in open_sections},
             {k for k, _ in open_requirements},
         )
+        # The heading unit each open section was titled on: a copy of it under a new key is known by that unit.
+        open_title_units = {s["title_unit"]: s["key"] for s in merged["sections"] if s["key"] in known_sections}
         problems: list[str] = []
+        retry_note = ""  # on the second try: which places overlapped (overlap_retry_note)
         for _attempt in range(2):  # asked once more when invalid, with what was wrong; never another model
             text = window_text(part, open_sections, open_requirements)
-            answer, usage = ask(SYSTEM, text + (RETRY_MARKER + ", ".join(problems) if problems else ""), SCHEMA)
+            started = pace.clock() if pace is not None else 0.0
+            try:
+                answer, usage = ask(SYSTEM, text + (RETRY_MARKER + ", ".join(problems) + retry_note if problems else ""), SCHEMA)
+            except CallTimedOut:
+                calls += 1
+                problems = ["too_slow"]
+                if pace is not None:  # it took at least this long: what the next parts are sized by
+                    measured.append((pace.clock() - started) / max(_chars(part), 1) * 1000)
+                    pace.record(measured[-1])
+                break
             calls += 1
+            if pace is not None:
+                measured.append((pace.clock() - started) / max(_chars(part), 1) * 1000)
+                pace.record(measured[-1])
             tokens_in += int(usage.get("promptTokens") or 0)
             tokens_out += int(usage.get("completionTokens") or 0)
             cut_off = usage.get("finishReason") == "length"
+            answer, kept_headings = keep_headings_given_open_keys(answer, known_sections, {u.id: u for u in part})
+            if kept_headings:
+                logger.info("structure part %d (units %d-%d): headings given an earlier part's key kept as new sections: units %s", w, part[0].id, part[-1].id, ", ".join(map(str, kept_headings)))
+            answer, redeclared = drop_redeclared_sections(answer, known_sections, open_title_units)
+            if redeclared:
+                logger.info("structure part %d (units %d-%d): dropped sections re-declared from earlier parts: %s", w, part[0].id, part[-1].id, ", ".join(redeclared))
             problems = (["cut_off"] if cut_off else []) + validate(
                 answer, part, known_sections, known_requirements
             )
+            retry_note = ""
+            if problems == ["overlapping_spans"]:
+                # The overlaps whose owner is certain are resolved here; the result must pass every placement rule again to be used.
+                fixed, resolved = resolve_overlaps(answer, {u.id: u for u in part})
+                if resolved and not validate(fixed, part, known_sections, known_requirements):
+                    logger.info("structure part %d (units %d-%d): resolved in code: %s", w, part[0].id, part[-1].id, "; ".join(resolved))
+                    answer, problems = fixed, []
+                    break
+            if "overlapping_spans" in problems:
+                # Which places claim the same text: unit ids, character ranges and item kinds, never the text itself.
+                found = overlaps(answer, {u.id: u for u in part})
+                retry_note = overlap_retry_note(answer, {u.id: u for u in part})
+                logger.warning(
+                    "structure part %d (units %d-%d, attempt %d): %d overlap(s): %s",
+                    w,
+                    part[0].id,
+                    part[-1].id,
+                    _attempt + 1,
+                    len(found),
+                    "; ".join(f"{o.describe()} {overlap_log_detail(o, answer, {u.id: u for u in part})}" for o in found[:12]),
+                )
             if not problems or (cut_off and depth < MAX_SPLIT_DEPTH and len(part) > 1):
                 break
-        if problems and "cut_off" in problems and depth < MAX_SPLIT_DEPTH and len(part) > 1:
-            # Too much answer for one window: read it as two, in order, so the second half sees what the first opened.
+        if problems and ("cut_off" in problems or "too_slow" in problems) and depth < MAX_SPLIT_DEPTH and len(part) > 1:
+            # Too much answer, or too much time, for one window: read it as two, in order, so the second half sees what the first opened.
             half = len(part) // 2
             queue[:0] = [(part[:half], depth + 1), (part[half:], depth + 1)]
             continue
@@ -759,13 +1271,32 @@ def read_structure(
             for i in range(int(r["from_unit"]), int(r["to_unit"]) + 1)
             if i in by_id and i not in covered
         ]
+        if pace is not None and queue and all(depth == 0 for _, depth in queue):
+            # The measured speed sizes the rest: cut again when it changes the part size by more than a quarter.
+            wanted = _part_chars(base_chars, speed(), pace.target_seconds)
+            if abs(wanted - part_chars) > _REPLAN_SHARE * part_chars:
+                part_chars = wanted
+                queue = [(p, 0) for p in windows([u for q, _ in queue for u in q], part_chars)]
+        report(w + 1)
     if preset is not None:
         for name in ("sections", "requirements", "attachments", "left_out"):
             merged[name] += preset.answer.get(name, [])
         # Document order, whoever read each part (both lists were already in order on their own).
         merged["sections"].sort(key=lambda sec: sec["title_unit"])
         merged["requirements"].sort(key=lambda req: req["unit"])
+    _header_rows_to_headings(merged, by_id)
+    if preset is None:  # a table that states its structure has no heading levels to go by
+        retitled = _titles_onto_their_headings(merged, by_id)
+        if retitled:
+            logger.info("structure: sections titled one unit after their heading moved onto it: units %s", ", ".join(map(str, retitled)))
+        restored = _restore_document_headings(merged, by_id)
+        if restored:
+            logger.info("structure: headings the reading left out restored as sections: units %s", ", ".join(map(str, restored)))
     _numbered_section_parents(merged["sections"], by_id, set(preset.explicit) if preset is not None else set())
+    if preset is None:
+        moved = _requirements_in_open_sections(merged, by_id)
+        if moved:
+            logger.info("structure: %d requirement(s) moved into the section open at their place", moved)
     try:
         structure = assemble(units, merged)
     except AssertionError as exc:
@@ -781,6 +1312,37 @@ def read_structure(
         tokens_out,
     )
     return structure
+
+
+_HEADER_ROW = re.compile(r"^table:[^:]+:row:0$")
+
+
+def _header_rows_to_headings(merged: dict, by_id: dict[int, Unit]) -> None:
+    """Seen live (2026-12-13, qwen3.6:35b): the model took each table's header row ("Requirement ID | Requirement | Status/owner") as the
+    title of the section above it, so every real heading after it became the previous section's text. A section the model titled with a
+    table's header row is titled by the document's heading just before that table instead, when one stands there that no other section
+    has and that is not left out or a requirement. Without such a heading the model's title stays (a table can name a section). A title
+    read by code (explicit structure) is never changed."""
+    taken = {sec["title_unit"] for sec in merged["sections"]}
+    unavailable = taken | {r["unit"] for r in merged["requirements"]} | {
+        i for r in merged["left_out"] for i in range(int(r["from_unit"]), int(r["to_unit"]) + 1)
+    }
+    ordered = sorted(merged["sections"], key=lambda sec: sec["title_unit"])
+    for index, sec in enumerate(ordered):
+        unit = by_id.get(sec["title_unit"])
+        if "title_start" in sec or unit is None or not _HEADER_ROW.match(unit.source):
+            continue
+        floor = ordered[index - 1]["title_unit"] if index else -1
+        # The nearest heading above the table, after the previous section's title: table rows and paragraphs between them are passed over.
+        for candidate in range(sec["title_unit"] - 1, floor, -1):
+            heading = by_id.get(candidate)
+            if heading is None or heading.kind != "heading":
+                continue
+            if candidate not in unavailable:
+                taken.discard(sec["title_unit"])
+                sec["title_unit"], sec["title"] = candidate, None
+                unavailable.add(candidate)
+            break
 
 
 # --- the one builder ----------------------------------------------------------------------------------------------------------------
@@ -842,10 +1404,17 @@ def assemble(units: list[Unit], answer: dict) -> Structure:
     current_section: str | None = None
     state: tuple = ("context", None)
     k = 0
+    # The section whose opening paragraphs are being read: set at its title, cleared at its first requirement or subsection. A paragraph
+    # the model left out there is that section's own text when the section is written (decided below, once the whole reading is known).
+    intro_of: str | None = None
+    intros: list[tuple[Span, str]] = []
     for u in units:
         if u.id in left:
             if u.text.strip():
-                s.left_out.append(Span(u.id, 0, len(u.text)))
+                if intro_of is not None:
+                    intros.append((Span(u.id, 0, len(u.text)), intro_of))
+                else:
+                    s.left_out.append(Span(u.id, 0, len(u.text)))
             while k < len(markers) and markers[k][0] == u.id:
                 k += 1  # a left-out unit carries no structure
             continue
@@ -861,12 +1430,15 @@ def assemble(units: list[Unit], answer: dict) -> Structure:
             if kind == "title":
                 current_section = key
                 state = ("title", key)
+                intro_of = key
             elif kind == "context":
                 state = ("context", key)
             elif kind == "after":
                 state = ("context", current_section)
             else:
                 state = (kind, key)
+                intro_of = None
+    _keep_written_intros(s, intros)
     for req in s.requirements:
         req.statement = " ".join(t for span in req.statement_spans if (t := s.text(span).strip()))
     _assert_accounted(s)
@@ -897,18 +1469,50 @@ def _place(
         s.context.append((span, key if kind == "context" else current_section))
 
 
+def _keep_written_intros(s: Structure, intros: list[tuple[Span, str]]) -> None:
+    """Seen live (2026-12-13, qwen3.6:35b): the model marked a section's opening paragraph as left out, as it does boilerplate. A section
+    with a requirement under it is written as an item, so that text reached neither the item nor the left-out report. Such a section keeps
+    the paragraphs between its heading and its first requirement or subsection as its own text; a section that is not written leaves them
+    left out, reported as before."""
+    if not intros:
+        return
+    parent = {sec.key: sec.parent for sec in s.sections}
+    requirement_parent = {r.key: r.parent for r in s.requirements}
+    written: set[str] = set()
+    for r in s.requirements:
+        key, seen = r.parent, set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            if key in parent:
+                written.add(key)
+                key = parent[key]
+            else:
+                key = requirement_parent.get(key)
+    for span, key in intros:
+        if key in written:
+            s.context.append((span, key))
+        else:
+            s.left_out.append(span)
+    s.context.sort(key=lambda entry: (entry[0].unit, entry[0].start))
+    s.left_out.sort(key=lambda span: (span.unit, span.start))
+
+
 def _assert_accounted(s: Structure) -> None:
     """Every non-blank character of every unit is in exactly one place (a bug if not)."""
     claims: dict[int, list[tuple[int, int]]] = {}
     by_id = {u.id: u for u in s.units}
     for sec in {(sec.title_unit, sec.span(by_id)) for sec in s.sections}:
         claims.setdefault(sec[0], []).append(sec[1])
+    titles = {(sec.title_unit, sec.span(by_id)) for sec in s.sections}
     for r in s.requirements:
         if r.code_span:
             first = min(
                 (sp.start for sp in r.statement_spans if sp.unit == r.code_span.unit),
                 default=r.code_span.end,
             )
+            # The identifier's part ends where a section title in the same unit begins (a table row "ID | Section | Requirement": the
+            # Section cell is the section's title, read in the marker walk as such, not as part of the identifier).
+            first = min([first, *(span[0] for unit, span in titles if unit == r.code_span.unit and r.code_span.start < span[0] < first)])
             if r.code_span.start < first:
                 claims.setdefault(r.code_span.unit, []).append((r.code_span.start, first))
     for sp in [

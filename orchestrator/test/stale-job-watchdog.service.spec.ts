@@ -14,13 +14,13 @@ describe('StaleJobWatchdogService', () => {
         ]),
       },
     };
-    const jobsService = { cancel: jest.fn().mockResolvedValue({ status: 'cancelled' }) };
+    const jobsService = { reconcileUnqueued: jest.fn().mockResolvedValue([]), cancel: jest.fn().mockResolvedValue({ status: 'cancelled' }) };
     const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
 
     await watchdog.sweep();
 
     expect(prisma.job.findMany).toHaveBeenCalledWith({
-      where: { status: { in: ['pending', 'running'] } },
+      where: { status: { in: ['pending', 'running'] }, NOT: { status: 'pending', enqueuedAt: null } },
       select: { id: true, createdAt: true },
     });
     expect(jobsService.cancel).toHaveBeenCalledTimes(1);
@@ -36,7 +36,7 @@ describe('StaleJobWatchdogService', () => {
       job: { findMany: jest.fn().mockResolvedValue([freshJob]) },
       jobEvent: { groupBy: jest.fn().mockResolvedValue([{ jobId: 'job-fresh', _max: { createdAt: new Date() } }]) },
     };
-    const jobsService = { cancel: jest.fn() };
+    const jobsService = { reconcileUnqueued: jest.fn().mockResolvedValue([]), cancel: jest.fn() };
     const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
 
     await watchdog.sweep();
@@ -55,7 +55,7 @@ describe('StaleJobWatchdogService', () => {
       job: { findMany: jest.fn().mockResolvedValue([staleJob]) },
       jobEvent: { groupBy: jest.fn().mockResolvedValue([]) },
     };
-    const jobsService = { cancel: jest.fn().mockResolvedValue({ status: 'cancelled' }) };
+    const jobsService = { reconcileUnqueued: jest.fn().mockResolvedValue([]), cancel: jest.fn().mockResolvedValue({ status: 'cancelled' }) };
     const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
 
     await watchdog.sweep();
@@ -70,7 +70,7 @@ describe('StaleJobWatchdogService', () => {
       job: { findMany: jest.fn().mockResolvedValue([staleJobA, staleJobB]) },
       jobEvent: { groupBy: jest.fn().mockResolvedValue([]) },
     };
-    const jobsService = {
+    const jobsService = { reconcileUnqueued: jest.fn().mockResolvedValue([]),
       cancel: jest.fn().mockRejectedValueOnce(new Error('already transitioned')).mockResolvedValueOnce({ status: 'cancelled' }),
     };
     const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
@@ -88,7 +88,7 @@ describe('StaleJobWatchdogService', () => {
       job: { findMany: jest.fn().mockResolvedValue(jobs) },
       jobEvent: { groupBy: jest.fn().mockResolvedValue([]) },
     };
-    const jobsService = { cancel: jest.fn().mockResolvedValue({ status: 'cancelled' }) };
+    const jobsService = { reconcileUnqueued: jest.fn().mockResolvedValue([]), cancel: jest.fn().mockResolvedValue({ status: 'cancelled' }) };
     const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
 
     await watchdog.sweep();
@@ -103,7 +103,7 @@ describe('StaleJobWatchdogService', () => {
 
   it('does not query JobEvent at all when there are no candidate jobs', async () => {
     const prisma = { job: { findMany: jest.fn().mockResolvedValue([]) }, jobEvent: { groupBy: jest.fn() } };
-    const jobsService = { cancel: jest.fn() };
+    const jobsService = { reconcileUnqueued: jest.fn().mockResolvedValue([]), cancel: jest.fn() };
     const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
 
     await watchdog.sweep();
@@ -121,7 +121,7 @@ describe('StaleJobWatchdogService', () => {
         },
         jobEvent: { groupBy: jest.fn() },
       };
-      const watchdog = new StaleJobWatchdogService(prisma as any, { cancel: jest.fn() } as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
+      const watchdog = new StaleJobWatchdogService(prisma as any, { cancel: jest.fn(), reconcileUnqueued: jest.fn().mockResolvedValue([]) } as any, CHECK_INTERVAL_MS, STALE_THRESHOLD_MS);
 
       watchdog.onModuleInit();
       await jest.advanceTimersByTimeAsync(CHECK_INTERVAL_MS);
@@ -139,5 +139,24 @@ describe('StaleJobWatchdogService', () => {
       consoleError.mockRestore();
       jest.useRealTimers();
     }
+  });
+});
+
+// Durable Start (plan S1): a saved but unqueued job is the reconciler's, never cancelled as stale.
+describe('StaleJobWatchdogService reconciler', () => {
+  it('runs the reconciler first, and keeps sweeping when it fails', async () => {
+    const prisma = { job: { findMany: jest.fn().mockResolvedValue([]) }, jobEvent: { groupBy: jest.fn() } };
+    const order: string[] = [];
+    const jobsService = {
+      reconcileUnqueued: jest.fn().mockImplementation(async () => { order.push('reconcile'); throw new Error('redis down'); }),
+      cancel: jest.fn(),
+    };
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    prisma.job.findMany.mockImplementation(async () => { order.push('scan'); return []; });
+    const watchdog = new StaleJobWatchdogService(prisma as any, jobsService as any, 60_000, 3_600_000);
+    await watchdog.sweep();
+    expect(order).toEqual(['reconcile', 'scan']);
+    expect(jobsService.reconcileUnqueued).toHaveBeenCalledWith(30_000, 3_600_000);
+    consoleError.mockRestore();
   });
 });

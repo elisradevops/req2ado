@@ -137,8 +137,12 @@ export interface LlmChatOptions {
   // Prompt caching for this call (Claude models only): the system message and each part a caller marked become cache breakpoints.
   // Undefined: the LLM_PROMPT_CACHE setting decides. Lets one request (a probe) turn it on or off without changing the setting.
   promptCache?: boolean;
-  /** `study`: a document-study window. Raised once on a cut-off answer, with its own remembered limit kept apart from other chat calls, and a bounded rung time. */
-  budgetKind?: 'study';
+  /** `study`: a document-study window. Raised once on a cut-off answer, with its own remembered limit kept apart from other chat calls, and a bounded rung time.
+   *  `structure`: a part of the structure reading. Bounded in time like a study rung (inside the proxy's cut), so a part too long for the model
+   *  ends as a clear 504 the caller answers by reading it as two smaller parts, never as a hang or an identical resend. */
+  budgetKind?: 'study' | 'structure';
+  /** The caller's id for this call (X-Req2Ado-Call-Id): whether it still waits for a slot or was sent can be asked (GET /llm/calls/:id). */
+  callId?: string;
   /** Epoch ms by which the call, retries included, should be over; no new attempt starts past it. */
   deadlineAtMs?: number;
   /** Stops the call (and its retries) when the caller goes away or gives up. */

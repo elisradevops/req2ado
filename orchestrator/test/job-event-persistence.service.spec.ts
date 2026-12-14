@@ -1,4 +1,4 @@
-import { JobEventPersistenceService } from '../src/modules/pipeline/job-event-persistence.service';
+import { JobEventPersistenceService, attemptOf } from '../src/modules/pipeline/job-event-persistence.service';
 
 function makeSubscriber() {
   const handlers: Record<string, (...args: any[]) => void> = {};
@@ -399,5 +399,14 @@ describe('JobEventPersistenceService.backfillMissedEvents', () => {
     await service.backfillMissedEvents();
 
     expect(prisma.jobEvent.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Plan S1: events carry their attempt; an older attempt's late event is dropped.
+describe('JobEventPersistenceService attempt guard', () => {
+  it('reads the attempt an event names, and nothing from other events', () => {
+    expect(attemptOf(JSON.stringify({ stage: 'parse', attempt: 2 }))).toBe(2);
+    expect(attemptOf(JSON.stringify({ stage: 'parse' }))).toBeUndefined();
+    expect(attemptOf('not json')).toBeUndefined();
   });
 });

@@ -8,7 +8,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
@@ -195,6 +195,27 @@ _CHECKLIST_MAX_ITEM_CHARS = 60
 # sending that call a third and fourth time multiplied every rate-limited call (up to 3 x 3 sends) and spent a token quota faster.
 # A 429 without the mark was given up on early (no time or attempts left), so it is still retried here.
 _RETRYABLE_CHAT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+# The caller's id for the model call being made on this thread (X-Req2Ado-Call-Id): the orchestrator then answers whether that call still
+# waits for a slot on its model server or was sent (GET /llm/calls/{id}). The study starts its time budget when its first call is sent.
+_CALL_ID: ContextVar[str | None] = ContextVar("llm_call_id", default=None)
+# How long the last answered call on this thread waited for its slot (X-Req2Ado-Queue-Wait-Ms), so a timing excludes it.
+_LAST_QUEUE_WAIT: ContextVar[float] = ContextVar("llm_last_queue_wait", default=0.0)
+
+
+@contextmanager
+def llm_call_id(call_id: str) -> Iterator[None]:
+    """The model calls made inside carry this id."""
+    token = _CALL_ID.set(call_id)
+    try:
+        yield
+    finally:
+        _CALL_ID.reset(token)
+
+
+def last_queue_wait_seconds() -> float:
+    """How long the last call answered on this thread waited for a slot on its model server (0 when not reported)."""
+    return _LAST_QUEUE_WAIT.get()
 # The text the orchestrator puts in front of such a 429 (orchestrator upstream-negotiation.ts RATE_LIMIT_EXHAUSTED_CODE).
 _RATE_LIMIT_RETRIED_CODE = "RATE_LIMIT_RETRIED"
 _MAX_CHAT_RETRY_ATTEMPTS = 3
@@ -215,6 +236,10 @@ _PROGRESS_EVERY_SECONDS = 15.0
 _VOTE_RETRY_SECONDS = 5.0
 # Longest stretch of the orchestrator's error text kept in a log line or a warning (its text names the upstream failure, never the request).
 _FAILURE_TEXT_CHARS = 300
+
+
+# The reason on an entry whose second vote came back without it (see SINGLE_VOTE_KEY); app.leveling.scoring words its warning from it.
+LEFT_OUT_OF_VOTE = "the second vote's answer left this item out"
 
 
 def _failure_summary(error: BaseException) -> str:
@@ -770,11 +795,27 @@ class OrchestratorLlmClient:
         headers = {"Authorization": f"Bearer {self._bearer_token}"}
         if user_id:
             headers["X-Req2Ado-User-Id"] = user_id
+        call_id = _CALL_ID.get()
+        if call_id:
+            headers["X-Req2Ado-Call-Id"] = call_id
         job_id = current_job_id()
         if job_id:
             headers["X-Req2Ado-Job-Id"] = job_id
             headers["X-Req2Ado-Stage"] = _ledger_stage()
         return headers
+
+    def call_state(self, call_id: str) -> dict | None:
+        """Where a model call stands on its server ({"state": "waiting"|"sent"|"done"|"unknown", "waitedMs", "serverLimit"}); None when
+        the orchestrator cannot say (an older one, or it is unreachable): the caller then assumes the call was sent."""
+        try:
+            with httpx.Client(transport=self._transport, timeout=5.0) as client:
+                response = client.get(f"{self._base_url}/llm/calls/{call_id}", headers={"Authorization": f"Bearer {self._bearer_token}"})
+            if response.status_code != 200:
+                return None
+            body = response.json()
+            return body if isinstance(body, dict) and body.get("state") in ("waiting", "sent", "done") else None
+        except Exception:  # noqa: BLE001 -- a status question never fails the study
+            return None
 
     def _post_chat(self, call: PromptCall, params: dict, user_id: str | None) -> httpx.Response:
         """POSTs `call` with `params` to /llm/chat with a short, bounded retry for a transient
@@ -832,6 +873,10 @@ class OrchestratorLlmClient:
                         raise
                     finally:
                         unregister()
+            try:
+                _LAST_QUEUE_WAIT.set(max(0.0, float(response.headers.get("x-req2ado-queue-wait-ms") or 0) / 1000))
+            except ValueError:
+                _LAST_QUEUE_WAIT.set(0.0)
             if response.status_code == 402 and _BUDGET_CODE in response.text:
                 # The provider's token budget is used up (the orchestrator already stopped at the first refusal). Every further call of
                 # this run would be refused too, so the run is stopped: its token is cancelled with this reason and /level answers 402.
@@ -850,6 +895,10 @@ class OrchestratorLlmClient:
                 return response  # already waited out and repeated by the orchestrator: the callers' own rate-limit handling takes it from here
             if payload.get("budgetKind") == "study" and response.status_code == 504:
                 return response  # the study reads a 504 as an overloaded backend and leaves that window unread; another identical request only adds to the load
+            if payload.get("budgetKind") == "structure" and response.status_code == 504:
+                # A structure part that ran out of time: the reading splits it in two (app.structure.engine); the same part again would only run out again.
+                logger.warning("/llm/chat: a structure part ran past its time limit after %.0fs; it is read as two smaller parts", time.monotonic() - started)
+                return response
             elapsed = time.monotonic() - started
             if elapsed >= _SLOW_FAILURE_SECONDS:
                 logger.warning(
@@ -1289,6 +1338,9 @@ class OrchestratorLlmClient:
             # Texts that are compared (a rewrite's before and after) are always read by the same votes, so their scores stay comparable.
             borderline = dict(descriptions_by_node_id)
         single_vote_reason: str | None = None
+        # Items a later vote came back without (it answered, but not for them): they rest on one vote as much as after a lost vote, and
+        # are said the same way. Seen live (2026-12-13, job 0d149c9f): the second vote's answer left its one item out, and nothing said so.
+        left_out_of_vote: set[str] = set()
         for number in range(1, SCORING_VOTES):
             if not borderline:
                 break
@@ -1296,6 +1348,7 @@ class OrchestratorLlmClient:
                 # Announced: the same items read a second time (in reverse order) looked like the step looping.
                 with model_call_pass(f"vote {number + 1} of {SCORING_VOTES}"):
                     votes.append(vote(number, borderline))
+                left_out_of_vote |= {node_id for node_id in borderline if not isinstance(votes[-1].get(node_id), dict)}
                 continue
             except JobCancelled:
                 raise
@@ -1314,6 +1367,7 @@ class OrchestratorLlmClient:
                 try:
                     with model_call_pass(f"vote {number + 1} of {SCORING_VOTES}"):
                         votes.append(vote(number, borderline))
+                    left_out_of_vote |= {node_id for node_id in borderline if not isinstance(votes[-1].get(node_id), dict)}
                     continue
                 except JobCancelled:
                     raise
@@ -1344,6 +1398,8 @@ class OrchestratorLlmClient:
                 if single_vote_reason is not None and node_id in borderline:
                     # The item needed a second vote and did not get one: scoring turns this into a job warning.
                     entry[SINGLE_VOTE_KEY] = single_vote_reason
+                elif node_id in left_out_of_vote:
+                    entry[SINGLE_VOTE_KEY] = LEFT_OUT_OF_VOTE
                 result[node_id] = entry
         _tag_prompt(result, identity, self._model)
         return result

@@ -57,11 +57,12 @@ describe('ModeCards', () => {
     expect(screen.queryByText('Last used')).not.toBeInTheDocument();
   });
 
-  it('names the modes as the owner did and says both read the file with AI (2026-11-25)', () => {
+  it('names the modes as the owner did (2026-11-25)', () => {
     render(<ModeCards value="baseline" onChange={vi.fn()} />);
     expect(screen.getByRole('radio', { name: /Standard/ })).toHaveTextContent("The file's own structure and text, with clean titles.");
     expect(screen.getByRole('radio', { name: /With AI review/ })).toHaveTextContent('plus scoring, acceptance criteria and wording suggestions');
-    expect(screen.getByText('Both modes use AI to read the file.')).toBeInTheDocument();
+    // The lone "Both modes use AI to read the file." line was dropped (owner-approved plan, 2026-12-13): the reading list says so.
+    expect(screen.queryByText('Both modes use AI to read the file.')).not.toBeInTheDocument();
   });
 
   it('renders "--" for a mode whose estimate has not resolved yet, never a locally-computed number', () => {

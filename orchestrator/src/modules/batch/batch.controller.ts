@@ -110,7 +110,7 @@ export class BatchController {
         });
       }
       const engine = engineFor(status, areaPath);
-      if (engine.engine === 'candidate_c') {
+      if (engine.engine === 'sse') {
         throw new ConflictException({
           code: 'structure_reading_required',
           message:

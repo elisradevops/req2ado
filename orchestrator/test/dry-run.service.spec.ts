@@ -1573,7 +1573,7 @@ describe('DryRunService: the canonical context the duplicate check gets (C4)', (
   });
 });
 
-describe('reconcileByCustomerId: re-upload safety for a canonical reading (Candidate C)', () => {
+describe('reconcileByCustomerId: re-upload safety for a canonical reading (SSE)', () => {
   const canonical = (overrides: Record<string, unknown> = {}) => ({
     localId: 'r1', parentLocalId: 'f1', type: 'Requirement', title: 'PSU-001', description: 'The PSU shall deliver 28 V DC.', action: 'create',
     existingAdoId: null, similarity: null, sourceHash: 'h-new', customerId: 'PSU-001', statement: 'The PSU shall deliver 28 V DC.', ...overrides,

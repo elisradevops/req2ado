@@ -3080,6 +3080,24 @@ describe('JobsService.rescoreDiffEntry', () => {
     expect(result[0].qualityStale).toBe(false);
   });
 
+  it('says there is no quality score, before any model call, when the job\'s checklist has no quality category (P0, 2026-12-14)', async () => {
+    const gateOnly = { ...staleEntry, qualityScore: null, qualityCategoryScores: { completeness_as_requirement: 100 } };
+    const prisma = { job: { updateMany: jest.fn(), findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', userId: 'user-1', model: 'm', dryRunDiff: [gateOnly] }), update: jest.fn() } };
+    const scoreItem = jest.fn();
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+    await expect(service.rescoreDiffEntry('job-1', 'n0')).rejects.toMatchObject({ status: 422, response: expect.objectContaining({ code: 'no_quality_categories' }) });
+    expect(scoreItem).not.toHaveBeenCalled();
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
+  it('says the same when the scorer answers with only the completeness check and no score', async () => {
+    const prisma = { job: { updateMany: jest.fn(), findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', userId: 'user-1', model: 'm', dryRunDiff: [{ ...staleEntry, qualityCategoryScores: null }] }), update: jest.fn() } };
+    const scoreItem = jest.fn().mockResolvedValue({ qualityScore: null, qualityIssues: [], qualityCategoryScores: { completeness_as_requirement: 100 } });
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+    await expect(service.rescoreDiffEntry('job-1', 'n0')).rejects.toMatchObject({ status: 422 });
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
   it('persists the fresh qualityConfidence returned by a rescore', async () => {
     // A rescore that comes back low-confidence must re-flag the entry -- the
     // reviewer edited the text, the model is now unsure, and the "Needs
@@ -5826,49 +5844,140 @@ describe('JobsService.submit', () => {
     jest.restoreAllMocks();
   });
 
-  it('persists the uploaded bytes as a JobSourceFile row when under the size cap', async () => {
-    jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
-    const jobSourceFileCreate = jest.fn().mockResolvedValue(undefined);
-    const prisma = {
-      job: { create: jest.fn().mockResolvedValue({ id: 'job-1' }) },
-      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
-      jobSourceFile: { create: jobSourceFileCreate },
-    };
-    const service = new JobsService(
-      prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 1000, // maxStoredSourceBytes
-    );
-
-    await service.submit({
-      areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline',
-      fileBuffer: Buffer.from('small file'), filename: 'doc.txt', sourceHash: 'hash-1',
-    });
-
-    expect(jobSourceFileCreate).toHaveBeenCalledWith({ data: { jobId: 'job-1', bytes: Buffer.from('small file') } });
+  // Plan S1 (durable Start): the job and its file are one write; queued only after it commits.
+  const submitPrisma = (over: Record<string, unknown> = {}) => ({
+    job: { create: jest.fn().mockResolvedValue({ id: 'job-1', attempt: 1 }), updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn().mockResolvedValue(null) },
+    auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+    ...over,
   });
+  const small = { areaPath: 'Project\\Area1', adoProject: 'Project', userId: 'u', mode: 'baseline' as const, fileBuffer: Buffer.from('small file'), filename: 'doc.txt', sourceHash: 'hash-1' };
 
-  it('still submits, and logs, when the uploaded bytes cannot be stored', async () => {
-    jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
-    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const prisma = {
-      job: { create: jest.fn().mockResolvedValue({ id: 'job-1' }) },
-      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
-      jobSourceFile: { create: jest.fn().mockRejectedValue(new Error('disk full')) },
-    };
+  it('saves the job and its file in one write, then queues it and marks it queued', async () => {
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    queueAdd.mockClear();
+    const prisma = submitPrisma();
     const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 1000);
 
-    await expect(service.submit({
-      areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline',
-      fileBuffer: Buffer.from('small file'), filename: 'doc.txt', sourceHash: 'hash-1',
-    })).resolves.toEqual({ jobId: 'job-1' });
+    await expect(service.submit(small)).resolves.toEqual({ jobId: 'job-1' });
 
-    expect(consoleError).toHaveBeenCalledWith(expect.stringContaining('job-1'), expect.any(Error));
+    expect(prisma.job.create.mock.calls[0][0].data.sourceFile).toEqual({ create: { bytes: Buffer.from('small file') } });
+    expect(queueAdd).toHaveBeenCalledTimes(1);
+    expect(queueAdd.mock.calls[0][2]).toEqual({ jobId: 'job-1' });
+    expect(queueAdd.mock.calls[0][1]).toMatchObject({ id: 'job-1', attempt: 1, fileBufferBase64: Buffer.from('small file').toString('base64') });
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', attempt: 1 }, data: { enqueuedAt: expect.any(Date) } });
+  });
+
+  it('creates no job when the file cannot be kept, says "upload again", and queues nothing', async () => {
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    queueAdd.mockClear();
+    const failed = new Prisma.PrismaClientKnownRequestError('disk full', { code: 'P2034', clientVersion: 'x' });
+    const prisma = submitPrisma();
+    prisma.job.create.mockRejectedValue(failed);
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 1000);
+
+    const err = await service.submit(small).catch((x) => x);
+
+    expect(err.getStatus()).toBe(503);
+    expect(err.getResponse()).toMatchObject({ code: 'file_not_kept', message: expect.stringContaining('Upload it again') });
+    expect(queueAdd).not.toHaveBeenCalled();
+    expect(prisma.auditEntry.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a file over the kept-file cap before creating anything', async () => {
+    const prisma = submitPrisma();
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 5);
+
+    await expect(service.submit({ ...small, fileBuffer: Buffer.from('a file bigger than 5 bytes') })).rejects.toMatchObject({ status: 413 });
+    expect(prisma.job.create).not.toHaveBeenCalled();
+  });
+
+  it('a failed enqueue still returns the saved job, leaves it unmarked, and the reconciler queues it exactly once', async () => {
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockRejectedValueOnce(new Error('redis down')).mockResolvedValue(undefined as any);
+    queueAdd.mockClear();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const row = { id: 'job-1', attempt: 1, areaPath: 'Project\\Area1', adoProject: 'Project', parentWorkItemId: null, userId: 'u', dedupScope: 'area_path', mode: 'baseline', originalFilename: 'doc.txt', requestedModel: 'm', documentOverview: null, fileRulebook: null, fileRulebookHash: null, createdAt: new Date(Date.now() - 60_000) };
+    const prisma = submitPrisma({
+      jobSourceFile: { findUnique: jest.fn().mockResolvedValue({ jobId: 'job-1', bytes: Buffer.from('small file') }) },
+    });
+    (prisma.job as any).findMany = jest.fn().mockResolvedValue([row]);
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 1000);
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue(undefined as any);
+
+    await expect(service.submit(small)).resolves.toEqual({ jobId: 'job-1' });
+    expect(prisma.job.updateMany).not.toHaveBeenCalled(); // not marked queued
+
+    await expect(service.reconcileUnqueued(30_000, 3_600_000)).resolves.toEqual(['job-1']);
+    expect(queueAdd).toHaveBeenCalledTimes(2); // the failed add, then the reconciler's
+    expect(queueAdd.mock.calls[1][1]).toMatchObject({ id: 'job-1', model: 'm', fileBufferBase64: Buffer.from('small file').toString('base64') });
+    expect(queueAdd.mock.calls[1][2]).toEqual({ jobId: 'job-1' });
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', attempt: 1 }, data: { enqueuedAt: expect.any(Date) } });
+  });
+
+  it('the reconciler only marks a job that is already in the queue (no second queue entry)', async () => {
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    queueAdd.mockClear();
+    const prisma = submitPrisma();
+    (prisma.job as any).findMany = jest.fn().mockResolvedValue([{ id: 'job-1', createdAt: new Date(0) }]);
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue({ id: 'job-1', getState: jest.fn().mockResolvedValue('waiting') } as any);
+
+    await service.reconcileUnqueued(30_000, 3_600_000);
+
+    expect(queueAdd).not.toHaveBeenCalled();
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', enqueuedAt: null }, data: { enqueuedAt: expect.any(Date) } });
+  });
+
+  it('a job that can never be queued fails with "Could not start" once it is past the give-up time', async () => {
+    jest.spyOn(Queue.prototype, 'add').mockRejectedValue(new Error('redis down'));
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const row = { id: 'job-1', attempt: 1, areaPath: 'P\\A', adoProject: 'P', parentWorkItemId: null, userId: 'u', dedupScope: 'area_path', mode: 'baseline', originalFilename: 'd.txt', requestedModel: null, documentOverview: null, fileRulebook: null, fileRulebookHash: null, createdAt: new Date(Date.now() - 2 * 3_600_000) };
+    const prisma = submitPrisma({ jobSourceFile: { findUnique: jest.fn().mockResolvedValue({ jobId: 'job-1', bytes: Buffer.from('x') }) } });
+    (prisma.job as any).findMany = jest.fn().mockResolvedValue([row]);
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue(undefined as any);
+
+    await expect(service.reconcileUnqueued(30_000, 3_600_000)).resolves.toEqual([]);
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({
+      where: { id: 'job-1', status: 'pending', enqueuedAt: null },
+      data: expect.objectContaining({ status: 'failed', failureClass: 'start_failed', failureMessage: expect.stringContaining('Could not start') }),
+    });
+  });
+
+  it('the same intake key sent again returns the same job: one row, one queue entry', async () => {
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    queueAdd.mockClear();
+    const prisma = submitPrisma();
+    prisma.job.findUnique.mockResolvedValueOnce(null).mockResolvedValue({ id: 'job-1' });
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 1000);
+
+    const first = await service.submit({ ...small, intakeKey: 'key-12345678' });
+    const again = await service.submit({ ...small, intakeKey: 'key-12345678' });
+
+    expect(first).toEqual({ jobId: 'job-1' });
+    expect(again).toEqual({ jobId: 'job-1' });
+    expect(prisma.job.create).toHaveBeenCalledTimes(1);
+    expect(queueAdd).toHaveBeenCalledTimes(1);
+    expect(prisma.job.findUnique).toHaveBeenCalledWith({ where: { userId_intakeKey: { userId: 'u', intakeKey: 'key-12345678' } }, select: { id: true } });
+  });
+
+  it('two Starts with one key at the same instant: the loser of the unique index returns the winner\'s job', async () => {
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    queueAdd.mockClear();
+    const prisma = submitPrisma();
+    prisma.job.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'job-winner' });
+    prisma.job.create.mockRejectedValue(new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' }));
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 1000);
+
+    await expect(service.submit({ ...small, intakeKey: 'key-12345678' })).resolves.toEqual({ jobId: 'job-winner' });
+    expect(queueAdd).not.toHaveBeenCalled();
   });
 
   it('keeps how wide the duplicate check looks on the job and sends it to the worker, defaulting to the area path', async () => {
     const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
     queueAdd.mockClear(); // a spy left by an earlier test keeps its calls
-    const jobCreate = jest.fn().mockResolvedValue({ id: 'job-1' });
-    const prisma = { job: { create: jobCreate }, auditEntry: { create: jest.fn().mockResolvedValue(undefined) }, jobSourceFile: { create: jest.fn() } };
+    const prisma = submitPrisma();
+    const jobCreate = prisma.job.create;
+    jobCreate.mockImplementation(async ({ data }: any) => ({ id: 'job-1', attempt: 1, dedupScope: data.dedupScope, areaPath: data.areaPath, mode: data.mode, originalFilename: data.originalFilename }));
     const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
     const base = { areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline' as const, fileBuffer: Buffer.from('x'), filename: 'doc.txt', sourceHash: 'h' };
 
@@ -5919,43 +6028,6 @@ describe('JobsService.submit', () => {
     });
 
     expect(jobCreate.mock.calls[0][0].data.state).toBe(stored);
-  });
-
-  it('does not persist bytes over the size cap', async () => {
-    jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
-    const jobSourceFileCreate = jest.fn().mockResolvedValue(undefined);
-    const prisma = {
-      job: { create: jest.fn().mockResolvedValue({ id: 'job-1' }) },
-      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
-      jobSourceFile: { create: jobSourceFileCreate },
-    };
-    const service = new JobsService(
-      prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, 5, // maxStoredSourceBytes -- smaller than the test buffer
-    );
-
-    await service.submit({
-      areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline',
-      fileBuffer: Buffer.from('a file bigger than 5 bytes'), filename: 'doc.txt', sourceHash: 'hash-1',
-    });
-
-    expect(jobSourceFileCreate).not.toHaveBeenCalled();
-  });
-
-  it('does not fail submit when persisting the source file throws (best-effort retention)', async () => {
-    jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
-    const prisma = {
-      job: { create: jest.fn().mockResolvedValue({ id: 'job-1' }) },
-      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
-      jobSourceFile: { create: jest.fn().mockRejectedValue(new Error('disk full')) },
-    };
-    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
-
-    const result = await service.submit({
-      areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline',
-      fileBuffer: Buffer.from('small file'), filename: 'doc.txt', sourceHash: 'hash-1',
-    });
-
-    expect(result).toEqual({ jobId: 'job-1' });
   });
 
   it('persists documentOverview on the created job when provided', async () => {
@@ -6283,6 +6355,13 @@ describe('JobsService.getById', () => {
       failedStage: null,
       failureClass: null,
       failureMessage: null,
+      // Plan S1/S2 fields: a historical row has the defaults.
+      attempt: 1,
+      diffVersion: 0,
+      destinationVersion: 0,
+      queued: true,
+      phasesDone: [],
+      phaseRunning: null,
     });
   });
 
@@ -6566,16 +6645,28 @@ describe('JobsService.onModuleInit', () => {
     return { prisma, publisher, service };
   };
 
-  it.each(['pending', 'running'])('orphaned %s jobs still fail', async (status) => {
-    const { prisma, publisher, service } = orphanHarness(status);
+  // Plan S1 (durable Start): an orphaned job is queued again by the reconciler from its row and kept file, never failed for it.
+  it('an orphaned pending job is handed to the reconciler, not failed', async () => {
+    const { prisma, publisher, service } = orphanHarness('pending');
 
     await service.onModuleInit();
 
-    expect(prisma.job.update).toHaveBeenCalledWith({ where: { id: 'job-1' }, data: { status: 'failed' } });
-    expect(prisma.auditEntry.create).toHaveBeenCalledWith({
-      data: { jobId: 'job-1', message: expect.stringContaining('Job marked failed on startup') },
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'pending' }, data: { enqueuedAt: null } });
+    expect(prisma.job.update).not.toHaveBeenCalled();
+    expect(publisher.publish).not.toHaveBeenCalledWith('job-1', 'failed');
+  });
+
+  it('an orphaned running job restarts as a new attempt of the same job, not failed', async () => {
+    const { prisma, publisher, service } = orphanHarness('running');
+
+    await service.onModuleInit();
+
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({
+      where: { id: 'job-1', status: 'running' },
+      data: { status: 'pending', enqueuedAt: null, attempt: { increment: 1 } },
     });
-    expect(publisher.publish).toHaveBeenCalledWith('job-1', 'failed');
+    expect(prisma.auditEntry.create).toHaveBeenCalledWith({ data: { jobId: 'job-1', message: expect.stringContaining('Restarting after an interruption') } });
+    expect(publisher.publish).not.toHaveBeenCalledWith('job-1', 'failed');
   });
 
   it('an orphaned writing job returns to diff_ready with a retry audit entry and event', async () => {
@@ -7111,8 +7202,34 @@ describe('JobsService.confirm — pre-claim validation', () => {
   it('confirm 409s when the diff version changed between validation and claim', async () => {
     const { service, prisma, publish } = setup([e('a')], { claimCount: 0 });
     await expect(service.confirm('job-1')).rejects.toBeInstanceOf(ConflictException);
-    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'diff_ready', diffVersion: 7 }, data: { status: 'writing' } });
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'diff_ready', diffVersion: 7, destinationVersion: 0 }, data: { status: 'writing' } });
     expect(publish).not.toHaveBeenCalled();
+  });
+
+  // Plan S2: the write is bound to the review the person approved.
+  it('refuses a confirm that names an older diff version, writing nothing', async () => {
+    const { service, prisma, createWorkItem, publish } = setup([e('a')]);
+    const err = await service.confirm('job-1', undefined, undefined, { diffVersion: 6, destinationVersion: 0 }).catch((x) => x);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.getResponse()).toMatchObject({ code: 'review_changed', diffVersion: 7 });
+    expect(prisma.job.updateMany).not.toHaveBeenCalled();
+    expect(createWorkItem).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('refuses a confirm whose destination changed since review ("check and approve again")', async () => {
+    const { service, prisma, createWorkItem } = setup([e('a')]);
+    prisma.job.findUnique.mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 7, destinationVersion: 2, dryRunDiff: [e('a')] });
+    const err = await service.confirm('job-1', undefined, undefined, { diffVersion: 7, destinationVersion: 1 }).catch((x) => x);
+    expect(err.getResponse()).toMatchObject({ code: 'destination_changed', message: expect.stringContaining('check and approve again') });
+    expect(createWorkItem).not.toHaveBeenCalled();
+  });
+
+  it('writes when the confirm names the current versions', async () => {
+    const { service, createWorkItem } = setup([e('a')]);
+    const result = await service.confirm('job-1', undefined, undefined, { diffVersion: 7, destinationVersion: 0 });
+    expect(createWorkItem).toHaveBeenCalledTimes(1);
+    expect(result.createdCount).toBe(1);
   });
 
   it('not confirmable state is a 409', async () => {
@@ -8254,6 +8371,64 @@ describe('JobsService.confirm write-time duplicate re-check', () => {
     expect(result).toEqual({ status: 'succeeded', createdCount: 2 });
   });
 
+  it('on a retry, never takes an entry for an item this same job created: the unwritten entry is created (owner acceptance run 2026-12-14)', async () => {
+    // n0 was written by the first, interrupted attempt as #25; n1 shares its position identity and must still be created.
+    const lookupMany = hit('h0', 25);
+    const diff = [entry('n0', 'h0'), entry('n1', 'h0')];
+    const { service, createWorkItem, getWorkItemsBatch } = build({ lookupMany }, { diff, mappings: [{ jobId: 'job-1', localId: 'n0', adoWorkItemId: 25, linked: true }], getWorkItemsBatch: jest.fn().mockResolvedValue([{ id: 25 }]) });
+
+    const result = await service.confirm('job-1');
+
+    expect(createWorkItem).toHaveBeenCalledTimes(1);
+    expect(createWorkItem.mock.calls[0][1]).toMatchObject({ 'System.Title': 'n1' });
+    expect(result).toMatchObject({ status: 'succeeded', createdCount: 1 });
+    expect((result as { linkedInsteadCount?: number }).linkedInsteadCount ?? 0).toBe(0);
+    expect(getWorkItemsBatch).not.toHaveBeenCalledWith([25], expect.anything());
+  });
+
+  it('does not link through an identity two entries of the diff share: neither is taken for another job\'s item', async () => {
+    const lookupMany = hit('h0', 555);
+    const diff = [entry('n0', 'h0'), entry('n1', 'h0')];
+    const { service, createWorkItem } = build({ lookupMany }, { diff });
+
+    const result = await service.confirm('job-1');
+
+    expect(createWorkItem).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ status: 'succeeded', createdCount: 2 });
+    expect((result as { linkedInsteadCount?: number }).linkedInsteadCount ?? 0).toBe(0);
+  });
+
+  describe('an earlier write under an identity two items shared (P0, 2026-12-14)', () => {
+    const ref = { documentPath: 'spec.docx', startOffset: 0, endOffset: 40, page: null, pageEnd: null };
+    const legacy = require('crypto').createHash('sha256').update('spec.docx\u00000\u000040').digest('hex');
+    const diff = () => [entry('n0', 'h0', { sourceRef: ref, type: 'Feature' }), entry('n1', 'h1', { sourceRef: ref, type: 'Feature' })];
+
+    it('refuses the write before anything is claimed, naming the items, when the old identity points at an existing item', async () => {
+      const lookupMany = jest.fn().mockResolvedValue(new Map([[idempotencyKeyFor(legacy, 'Project\\Area1'), 77]]));
+      const { service, prisma, createWorkItem } = build({ lookupMany }, { diff: diff(), getWorkItemsBatch: jest.fn().mockResolvedValue([{ id: 77 }]) });
+      await expect(service.confirm('job-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'ambiguous_earlier_write' }) });
+      expect(createWorkItem).not.toHaveBeenCalled();
+      expect(prisma.job.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('writes as planned when no earlier write holds the old identity', async () => {
+      const lookupMany = jest.fn().mockResolvedValue(new Map());
+      const { service } = build({ lookupMany }, { diff: diff() });
+      // (This fake has no field discovery for the source-reference field the write goes on to need: only the refusal is checked here.)
+      const result = await service.confirm('job-1').catch((error) => error);
+      expect(lookupMany).toHaveBeenCalled();
+      expect(result?.response?.code).not.toBe('ambiguous_earlier_write');
+      expect(result?.response?.code).not.toBe('earlier_write_unchecked');
+    });
+
+    it('refuses, never writes blindly, when the check itself fails', async () => {
+      const lookupMany = jest.fn().mockRejectedValue(new Error('db down'));
+      const { service, createWorkItem } = build({ lookupMany }, { diff: diff() });
+      await expect(service.confirm('job-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'earlier_write_unchecked' }) });
+      expect(createWorkItem).not.toHaveBeenCalled();
+    });
+  });
+
   it('writes everything as before when the re-check itself fails: a lookup error must not block a write', async () => {
     const lookupMany = jest.fn().mockRejectedValue(new Error('db blip'));
     const { service, createWorkItem } = build({ lookupMany });
@@ -8722,5 +8897,123 @@ describe('JobsService external parent linking, destination reconciliation, and D
     expect(validation?.mismatches).toContainEqual(
       expect.objectContaining({ localId: 'e2', adoWorkItemId: 501, field: 'parentId', expected: '4210', actual: '999' }),
     );
+  });
+});
+
+// Plan S3/S4: Retry runs the same job again as a new attempt, from its kept file.
+describe('JobsService.retry', () => {
+  afterEach(() => jest.restoreAllMocks());
+  const failedRow = { id: 'job-1', status: 'failed', attempt: 1, areaPath: 'P\\A', adoProject: 'P', parentWorkItemId: null, userId: 'u', dedupScope: 'area_path', mode: 'baseline', originalFilename: 'd.docx', requestedModel: 'm', documentOverview: null, fileRulebook: null, fileRulebookHash: null };
+  const harness = (row = failedRow, written = 0) => {
+    const prisma = {
+      job: {
+        findUnique: jest.fn().mockResolvedValue(row),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ ...row, status: 'pending', attempt: row.attempt + 1 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      createdItemMapping: { count: jest.fn().mockResolvedValue(written) },
+      jobSourceFile: { findUnique: jest.fn().mockResolvedValue({ jobId: 'job-1', bytes: Buffer.from('f') }) },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
+    return { prisma, service };
+  };
+
+  it('a failed job becomes attempt 2 of the same job, its old queue entry removed, queued again from the kept file', async () => {
+    const remove = jest.fn().mockResolvedValue(undefined);
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue({ getState: jest.fn().mockResolvedValue('failed'), remove } as any);
+    const queueAdd = jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    queueAdd.mockClear(); // a spy left by an earlier describe keeps its calls
+    const { prisma, service } = harness();
+
+    await expect(service.retry('job-1', 'faster-model')).resolves.toEqual({ jobId: 'job-1', attempt: 2 });
+
+    expect(remove).toHaveBeenCalled();
+    expect(prisma.job.updateMany.mock.calls[0][0]).toEqual({
+      where: { id: 'job-1', status: 'failed', attempt: 1 },
+      data: expect.objectContaining({ status: 'pending', attempt: { increment: 1 }, enqueuedAt: null, failureClass: null, requestedModel: 'faster-model' }),
+    });
+    expect(queueAdd.mock.calls[0][1]).toMatchObject({ id: 'job-1', attempt: 2, fileBufferBase64: Buffer.from('f').toString('base64') });
+    expect(queueAdd.mock.calls[0][2]).toEqual({ jobId: 'job-1' });
+  });
+
+  it('refuses a job that already wrote items, one still running, and one whose file is gone', async () => {
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue(undefined as any);
+    await expect(harness(failedRow, 2).service.retry('job-1')).rejects.toMatchObject({ status: 409 });
+    await expect(harness({ ...failedRow, status: 'running' }).service.retry('job-1')).rejects.toMatchObject({ status: 409 });
+    const gone = harness();
+    gone.prisma.jobSourceFile.findUnique.mockResolvedValue(null);
+    await expect(gone.service.retry('job-1')).rejects.toMatchObject({ status: 404, response: expect.objectContaining({ code: 'source_not_kept' }) });
+  });
+
+  it('refuses while the previous run is still stopping', async () => {
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue({ getState: jest.fn().mockResolvedValue('active') } as any);
+    await expect(harness().service.retry('job-1')).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'still_stopping' }) });
+  });
+});
+
+// Plan S6: where the items land changes without reading the file again, and a write approved before the change is refused (S2).
+describe('JobsService.changeDestination', () => {
+  afterEach(() => jest.restoreAllMocks());
+  const row = { id: 'job-1', status: 'diff_ready', attempt: 1, areaPath: 'P\\A', adoProject: 'P', parentWorkItemId: null, destinationVersion: 2 };
+  const harness = (job: Record<string, unknown> = row, levelDone = 0) => {
+    const prisma = {
+      job: { findUnique: jest.fn().mockResolvedValue(job), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      jobPhase: { count: jest.fn().mockResolvedValue(levelDone) },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    return { prisma, service: new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused') };
+  };
+
+  it('in review, a new parent keeps the decisions and bumps both versions, so an earlier approval no longer writes', async () => {
+    const { prisma, service } = harness();
+    await expect(service.changeDestination('job-1', { parentWorkItemId: 4210, expectedVersion: 2 })).resolves.toEqual({ destinationVersion: 3, attempt: 1, restarted: false });
+    expect(prisma.job.updateMany.mock.calls[0][0]).toEqual({
+      where: { id: 'job-1', destinationVersion: 2, status: 'diff_ready' },
+      data: { parentWorkItemId: 4210, destinationVersion: { increment: 1 }, diffVersion: { increment: 1 } },
+    });
+    expect(prisma.auditEntry.create.mock.calls[0][0].data.message).toBe('Destination changed: parent none -> 4210');
+  });
+
+  it('refuses an area path change in review, after the duplicate check started, across projects, and from a stale version', async () => {
+    await expect(harness().service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2 })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'area_path_in_review' }) });
+    await expect(harness({ ...row, status: 'running' }, 1).service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2 })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'area_path_too_late' }) });
+    await expect(harness({ ...row, status: 'running' }).service.changeDestination('job-1', { areaPath: 'Q\\B', expectedVersion: 2 })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'project_fixed' }) });
+    await expect(harness().service.changeDestination('job-1', { parentWorkItemId: 1, expectedVersion: 1 })).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'destination_changed' }) });
+    await expect(harness({ ...row, status: 'writing' }).service.changeDestination('job-1', { parentWorkItemId: 1, expectedVersion: 2 })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'destination_locked' }) });
+  });
+
+  it('while it runs, a same-engine area path change is kept for the duplicate check; another engine restarts it as a new attempt', async () => {
+    const same = harness({ ...row, status: 'running' });
+    await expect(same.service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2 })).resolves.toEqual({ destinationVersion: 3, attempt: 1, restarted: false });
+    expect(same.prisma.job.updateMany.mock.calls[0][0].data).toEqual({ areaPath: 'P\\B', destinationVersion: { increment: 1 } });
+
+    // P0 2026-12-14: "the duplicate check has not started" is part of the write itself.
+    expect(same.prisma.job.updateMany.mock.calls[0][0].where).toEqual({ id: 'job-1', destinationVersion: 2, status: 'running', phases: { none: { phase: 'level', attempt: 1 } } });
+
+    jest.spyOn(Queue.prototype, 'getJob').mockResolvedValue(undefined as any);
+    const other = harness({ ...row, status: 'running' });
+    await expect(other.service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2, restart: true })).resolves.toEqual({ destinationVersion: 3, attempt: 2, restarted: true });
+    expect(other.prisma.job.updateMany.mock.calls[0][0].data).toEqual({ areaPath: 'P\\B', destinationVersion: { increment: 1 }, status: 'pending', attempt: { increment: 1 }, enqueuedAt: null });
+  });
+
+  it('P0 race: the duplicate check starting between the check and the write refuses the change as too late, never lands it', async () => {
+    const { prisma, service } = harness({ ...row, status: 'running' });
+    prisma.jobPhase.count.mockResolvedValueOnce(0).mockResolvedValueOnce(1); // not started at the check; started by the write
+    prisma.job.updateMany.mockResolvedValue({ count: 0 }); // the write's own condition saw the phase
+    await expect(service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2 })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'area_path_too_late' }) });
+    expect(prisma.auditEntry.create).not.toHaveBeenCalled();
+  });
+});
+
+
+// Plan S4: the job row says which phase has started and not finished, so a reopened page shows it before the event stream replays.
+describe('JobsService.getById phases (plan S4)', () => {
+  it('splits finished phases from the one running, for the current attempt', async () => {
+    const service = new JobsService({} as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
+    const findMany = jest.fn().mockResolvedValue([{ phase: 'parse', status: 'done' }, { phase: 'structure', status: 'running' }]);
+    (service as any).prisma = { jobPhase: { findMany } };
+    await expect((service as any).phasesOf('job-1', 2)).resolves.toEqual({ phasesDone: ['parse'], phaseRunning: 'structure' });
+    expect(findMany.mock.calls[0][0].where).toEqual({ jobId: 'job-1', attempt: 2 });
   });
 });

@@ -16,6 +16,17 @@ os.environ.setdefault("OTEL_SDK_DISABLED", "true")
 # developer's shell must not win.
 os.environ["REDIS_URL"] = "redis://127.0.0.1:1/0"
 
+# onnxruntime (loaded by the vector store's embedding function) sends Microsoft telemetry from a background thread. When its HTTP reply
+# arrives while the test process is shutting down, the thread locks a mutex already destroyed and the process aborts after every test
+# has passed ("libc++abi: ... recursive_mutex lock failed"), at random. The tests send nothing anywhere: its telemetry is turned off, by its own environment switch and its call.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # read when onnxruntime starts its telemetry (the library's own switch)
+try:
+    import onnxruntime  # noqa: E402
+
+    onnxruntime.disable_telemetry_events()
+except Exception:  # noqa: BLE001 -- not installed, or no such switch: nothing to turn off
+    pass
+
 
 import pytest  # noqa: E402
 

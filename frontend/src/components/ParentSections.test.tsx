@@ -62,7 +62,7 @@ describe('UnderIt', () => {
   it('counts what will be written (left-out items and their subtrees excluded) and marks left-out children', () => {
     render(<UnderIt entry={entries[0]} entries={entries} onOpen={vi.fn()} />);
     const section = screen.getByTestId('under-it');
-    expect(section).toHaveTextContent('1 Feature · 1 requirement will be written');
+    expect(section).toHaveTextContent('1 Feature and 1 requirement will be written');
     expect(screen.getByRole('button', { name: /Standby/ })).toHaveTextContent('Left out');
     expect(screen.getByRole('button', { name: /Supply/ })).toHaveTextContent('2');
   });
@@ -77,5 +77,17 @@ describe('UnderIt', () => {
   it('says so when nothing is under it', () => {
     render(<UnderIt entry={item('lonely', null, 'Feature', 'Lonely')} entries={[]} />);
     expect(screen.getByText('Nothing is under this Feature yet.')).toBeInTheDocument();
+  });
+});
+
+describe('UnderIt: type glyphs', () => {
+  it('draws each child with the project type icon the tree and the dialog header use', () => {
+    const parent = item('f', null, 'Feature', 'Scope');
+    const child = item('r', 'f', 'Requirement', 'Fasteners');
+    const { container } = render(
+      <UnderIt entry={parent} entries={[parent, child]} typeCatalog={{ Requirement: { name: 'Requirement', color: '009CCC', iconDataUrl: 'data:image/svg+xml;base64,AA==' } as never }} />,
+    );
+    expect(container.querySelector('img[src^="data:image/svg+xml"]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /Fasteners/ })).toHaveTextContent('Requirement');
   });
 });

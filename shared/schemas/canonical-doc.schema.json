@@ -44,7 +44,7 @@
     },
     "structure_reading": {
       "type": ["object", "null"],
-      "description": "The canonical reading (structure engine, Candidate C) the job's wizard preview approved, claimed from its reading session: the contract and what it is bound to (file hash, model, engine and schema versions). Null: the legacy structure builders."
+      "description": "The canonical reading (structure engine, SSE) the job's wizard preview approved, claimed from its reading session: the contract and what it is bound to (file hash, model, engine and schema versions). Null: the legacy structure builders."
     },
     "rulebook": {
       "type": ["object", "null"],

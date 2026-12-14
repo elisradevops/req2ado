@@ -126,8 +126,9 @@ export function ToastProvider({ children }: { children: ReactNode }): React.Reac
           );
         })}
         {/* Above a bar docked to the bottom of the screen (the review's Write bar, the new job's Start bar: `data-dock`), so a toast never covers
-            the button it may be reporting on. The bar is about 80 px high on a wide screen and up to 150 px on a phone, where it stacks. */}
-        <RadixToast.Viewport className="fixed bottom-4 right-4 z-[100] flex w-[380px] max-w-[calc(100vw-32px)] flex-col gap-2 outline-none [body:has([data-dock])_&]:bottom-28 max-md:[body:has([data-dock])_&]:bottom-44" />
+            the button it may be reporting on. The bar is about 80 px high on a wide screen and up to 150 px on a phone, where it stacks.
+            While a modal dialog is open its footer holds the decision, so toasts go to the top of the screen instead (finding 2026-12-14). */}
+        <RadixToast.Viewport className="fixed bottom-4 right-4 z-[100] flex w-[380px] max-w-[calc(100vw-32px)] flex-col gap-2 outline-none [body:has([data-dock])_&]:bottom-[calc(var(--dock-h,7rem)+1rem)] max-md:[body:has([data-dock])_&]:bottom-[calc(var(--dock-h,11rem)+1rem)] [body:has([role=dialog][data-state=open])_&]:!top-4 [body:has([role=dialog][data-state=open])_&]:!bottom-auto" />
       </RadixToast.Provider>
       <ErrorDetailsDialog details={detailsOpenFor} onClose={() => setDetailsOpenFor(null)} />
     </ToastContext.Provider>

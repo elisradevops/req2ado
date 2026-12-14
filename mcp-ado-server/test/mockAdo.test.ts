@@ -40,6 +40,13 @@ describe('MockAdoBackend', () => {
     expect(ids).toHaveLength(1);
   });
 
+  it('queryIds with "System.Title~" matches the words anywhere in the title, case-insensitive, like WIQL CONTAINS', async () => {
+    await backend.createWorkItem({ type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar Subsystem', 'System.AreaPath': 'ProjectX\\TV' } });
+    await backend.createWorkItem({ type: 'Epic', fields: { 'System.Title': 'Sonar', 'System.AreaPath': 'ProjectX\\TV' } });
+    expect(await backend.queryIds({ 'System.Title~': 'radar subsystem' })).toHaveLength(1);
+    expect(await backend.queryIds({ 'System.Title': 'radar subsystem' })).toHaveLength(0);
+  });
+
   it('queryIds matches System.AreaPath as a subtree (UNDER), mirroring realAdo.ts -- includes nested sub-paths', async () => {
     // Regression for a confirmed contract divergence: realAdo.ts's
     // buildWiqlQuery uses UNDER (subtree match) for System.AreaPath, not

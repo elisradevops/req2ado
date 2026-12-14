@@ -569,13 +569,19 @@ def score_texts_together(
     scores of the two are then comparable, which two separate calls never were. The criteria context is retrieved for the FIRST
     text and shared by all of them. A fixed `category_checklist` is enforced on the answer like everywhere else: the score is
     computed from the categories kept, and a required category the answer left out withholds it (there is no repair here)."""
+    # Several texts go to the model as text_1, text_2, ... and their answers are mapped back to the caller's ids. Seen live (2026-12-13): a
+    # rewrite's original and proposal both start with the same customer ID, and under the ids "before"/"after" a local model answered once,
+    # keyed by that customer ID, in 9 runs of 9 (also under "original_text"/"proposed_text" and "c_before"/"c_after"); under
+    # "text_1"/"text_2" it answered both, 9 of 9. One text keeps its own id: a single answer under another key is read anyway
+    # (app.survey.keyed_calls.normalize_keyed_result).
+    model_ids = {text_id: f"text_{position}" for position, text_id in enumerate(texts, 1)} if len(texts) > 1 else {t: t for t in texts}
     criteria_context = None
     first = description_for_model(next(iter(texts.values()), ""))
     if criteria_retriever is not None and first.strip():
         criteria = criteria_retriever.retrieve(first)
         criteria_context = "\n".join(f"- {c.issue.value}: {c.text}" for c in criteria)
     scores_by_id = scoring_client.score_requirements_for_document(
-        {text_id: description_for_model(text) for text_id, text in texts.items()},
+        {model_ids[text_id]: description_for_model(text) for text_id, text in texts.items()},
         criteria_context,
         kb_context,
         category_checklist,
@@ -585,7 +591,7 @@ def score_texts_together(
     valid_issue_values = {i.value for i in RequirementQualityIssue}
     out: dict = {}
     for text_id in texts:
-        entry = scores_by_id.get(text_id)
+        entry = scores_by_id.get(model_ids[text_id])
         if not isinstance(entry, dict):
             out[text_id] = None
             continue
@@ -1150,7 +1156,15 @@ def _apply_quality_scores(
         if isinstance(entry := scores_by_node_id.get(node.local_id), dict) and entry.get(SINGLE_VOTE_KEY)
     }
     if single_vote:
-        message = f"Quality scores of {len(single_vote)} item(s) rest on one vote: the second vote failed."
+        from app.survey.orchestrator_llm_client import LEFT_OUT_OF_VOTE
+
+        # The cause as it was: an answer that left the items out is not a failed call.
+        cause = (
+            "the second vote's answer left them out"
+            if all(reason == LEFT_OUT_OF_VOTE for reason in single_vote.values())
+            else "the second vote failed"
+        )
+        message = f"Quality scores of {len(single_vote)} item(s) rest on one vote: {cause}."
         logger.warning("%s (%s)", message, next(iter(single_vote.values())))
         warnings.append(
             IntegrityWarning.make(

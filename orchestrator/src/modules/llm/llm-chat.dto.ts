@@ -76,7 +76,7 @@ export const llmChatRequestSchema = z.object({
   // explicit `false` disables a reasoning model's hidden chain-of-thought.
   think: z.boolean().optional(),
   promptCache: z.boolean().optional(),
-  budgetKind: z.literal('study').optional(),
+  budgetKind: z.enum(['study', 'structure']).optional(),
   // An Open WebUI file the orchestrator uploaded for this study call (see LlmChatOptions.fileId). Ids are opaque tokens; anything else is refused.
   fileId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
   // How long the caller will wait for this call, retries included (ms).

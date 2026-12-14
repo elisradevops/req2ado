@@ -220,12 +220,14 @@ export async function searchExternalParentCandidates(
   credential?: AdoRequestCredential,
   requiredChildType: string = 'Epic',
   categoriesOverride?: WorkItemTypeCategoryMap,
+  match: 'exact' | 'words' = 'exact',
 ): Promise<SearchExternalParentResult> {
   const trimmed = titleQuery.trim();
   if (!trimmed) {
     return { candidates: [], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 };
   }
-  const ids = await mcpClient.queryIds({ 'System.Title': trimmed }, project, credential);
+  // 'exact': the whole title (the file-name suggestion). 'words': the typed words anywhere in the title (the picker's search).
+  const ids = await mcpClient.queryIds(match === 'words' ? { 'System.Title~': trimmed } : { 'System.Title': trimmed }, project, credential);
   if (ids.length === 0) {
     return { candidates: [], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 };
   }

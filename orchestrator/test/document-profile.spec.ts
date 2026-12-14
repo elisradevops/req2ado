@@ -13,6 +13,15 @@ const doc = (blocks: any[], extra: Record<string, unknown> = {}) => ({ document:
 const SCOPE = 'This ICD defines the electrical and mechanical interfaces of the backplane.';
 
 describe('buildDocumentProfile', () => {
+  // Owner finding 2026-12-13: a sheet with a Section column was described as having "no section structure to build a tree from".
+  it('describes a sheet by its columns, not by headings it never has', () => {
+    const cell = (text: string) => ({ text });
+    const sheet = { id: 't0', caption: 'Requirements', cells: [[cell('ID'), cell('Section'), cell('Requirement')], [cell('PWR-01'), cell('Power'), cell('x')], [cell('PWR-02'), cell('Power'), cell('y')]] };
+    const lines = composeProfileLines(buildDocumentProfile(doc([], { document: { format: 'xlsx' }, tables: [sheet] })));
+    expect(lines).toContain('Sheet “Requirements”: 2 rows; columns: ID, Section, Requirement.');
+    expect(lines.join(' ')).not.toMatch(/no section structure|Heading detection/);
+  });
+
   it('counts a number printed in the heading text as a clause number (the loader leaves number_label empty then)', () => {
     const profile = buildDocumentProfile(doc([h(1, null, '1 Introduction'), h(2, null, '1.1 Scope'), p(SCOPE), h(1, null, 'Annex')]));
     expect(profile.structure.numberedHeadings).toBe(2);

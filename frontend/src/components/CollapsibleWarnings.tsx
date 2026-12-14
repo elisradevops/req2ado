@@ -1,5 +1,5 @@
 import { BELOW_MD, useMediaQuery } from '../hooks/useMediaQuery';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronRight, TriangleAlert } from 'lucide-react';
 import { cn } from '../lib/cn';
@@ -70,6 +70,7 @@ export function CollapsibleWarnings({
   fixGroupTitle,
   readOnly,
   foldable,
+  openRequest,
 }: {
   warnings: WarningRecord[];
   // Filters the proposed tree to a kind's affected items. Omitted: rows
@@ -110,11 +111,16 @@ export function CollapsibleWarnings({
   readOnly?: boolean;
   // The card folds to its header line (the gate sentence and the summary), closed to begin with, so the proposed items come first (DESIGN.md §11.3.5).
   foldable?: boolean;
+  // Programmatically opens the foldable card (e.g. when clicking a blocked Write button jumps directly to #integrity-warnings).
+  openRequest?: number;
 }): React.ReactElement | null {
   const kindGroups = useMemo(() => buildKindGroups(warnings), [warnings]);
   const hasActionable = kindGroups.some((entry) => entry.group !== 'info');
   const [openKind, setOpenKind] = useState('');
   const [cardOpen, setCardOpen] = useState(false);
+  useEffect(() => {
+    if (openRequest && openRequest > 0) setCardOpen(true);
+  }, [openRequest]);
   // Below md the card starts folded to its group headings, so a phone reaches the diff tree without scrolling past every row; each heading shows
   // its count and opens its rows. At md and up "Fix before confirming" and "Review" start open as before. For your information always starts
   // collapsed: there is nothing to do there, so even when it is all there is it must not push the work down.

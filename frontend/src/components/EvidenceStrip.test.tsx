@@ -65,9 +65,9 @@ describe('EvidenceStrip', () => {
         quality={<div>panel</div>}
       />,
     );
-    const summary = screen.getByText(/Weakest area:/).textContent ?? '';
-    expect(summary).toContain('Weakest area: Owner is present, 10 of 100');
-    expect(summary).not.toContain('.,');
+    const summary = screen.getByTestId('quality-row').textContent ?? '';
+    expect(summary).toContain('Weakest: Owner is present 10/100');
+    expect(summary).not.toContain('present.');
   });
 
   it('shows a weakest category of 0 rather than treating it as missing', () => {
@@ -170,7 +170,9 @@ describe('EvidenceStrip', () => {
     expect(checklist).toHaveAttribute('dir', 'auto');
     expect(screen.getByText('דרישות הספק').closest('bdi')).not.toBeNull();
   });
-  describe('collapsible (the item dialog): provenance stays, the scoring detail folds into "How this was scored"', () => {
+  // Owner decision 2026-12-13: a Requirement's quality in the dialog is one row (score, band, weakest area, its actions) with Details for the
+  // rest; the location stays, the quote does not.
+  describe('a Requirement in the item dialog: one quality row', () => {
     const scored = {
       ...BASE,
       sourceRef: REF,
@@ -179,44 +181,71 @@ describe('EvidenceStrip', () => {
     };
     const citations = [{ sourceFile: 'style-guide.pdf', similarity: 0.4, relevance: 'relevant' as const }];
 
-    it('keeps the file, the location and the source line in view, and hides the scoring detail until opened', async () => {
-      render(<EvidenceStrip entry={scored} jobMode="survey" kbCitations={citations} collapsible />);
+    it('keeps the file and the location, shows no quote, and holds the scoring detail behind Details', async () => {
+      render(<EvidenceStrip entry={scored} jobMode="survey" kbCitations={citations} collapsible quality={<div>panel</div>} />);
       expect(screen.getByText('spec.docx')).toBeInTheDocument();
       expect(screen.getByText('3 Power')).toBeInTheDocument();
-      expect(screen.getByText(/original wording is in the source file/i)).toBeInTheDocument();
-      expect(screen.queryByText('Weakest area')).not.toBeInTheDocument();
+      expect(screen.queryByText(/original wording is in the source file/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('panel')).not.toBeInTheDocument();
       expect(screen.queryByText('KB references')).not.toBeInTheDocument();
-      expect(screen.queryByText(/scored on wording only/i)).not.toBeInTheDocument();
-
-      await userEvent.click(screen.getByRole('button', { name: /how this was scored/i }));
-      expect(screen.getByText('Weakest area')).toBeInTheDocument();
+      const details = screen.getByRole('button', { name: /details/i });
+      expect(details).toHaveAttribute('aria-expanded', 'false');
+      await userEvent.click(details);
+      expect(details).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByRole('region', { name: 'Quality details' })).toBeInTheDocument();
+      expect(screen.getByText('panel')).toBeInTheDocument();
       expect(screen.getByText('KB references')).toBeInTheDocument();
       expect(screen.getByText(/scored on wording only/i)).toBeInTheDocument();
     });
 
-    it('says the weakest area on the closed disclosure, so the reason is visible without opening it', () => {
-      render(<EvidenceStrip entry={{ ...scored, qualityScore: 60 }} jobMode="survey" collapsible />);
-      expect(screen.getByRole('button', { name: /how this was scored/i })).toHaveTextContent('Testability');
-    });
-
-    it('does not repeat a low score on the closed line: the issues list already says it once', () => {
+    it('says the score, its band in words and the weakest area on the row', () => {
       render(<EvidenceStrip entry={scored} jobMode="survey" collapsible quality={<div>panel</div>} />);
-      const toggle = screen.getByRole('button', { name: /how this was scored/i });
-      expect(toggle).not.toHaveTextContent(/Quality 40/);
-      expect(toggle).not.toHaveTextContent(/Weakest area/);
+      const row = screen.getByTestId('quality-row');
+      expect(row).toHaveTextContent('40/100');
+      expect(row).toHaveTextContent('Needs rework');
+      expect(row).toHaveTextContent('Weakest: Testability 35/100');
     });
 
-    it('is closed by default and shows no disclosure when there is nothing to explain', () => {
+    it('names no weakest area when every criterion is at its maximum', () => {
+      render(
+        <EvidenceStrip entry={{ ...scored, qualityScore: 100, qualityCategoryScores: { testability: 100, clarity: 100 } }} jobMode="survey" collapsible quality={<div>panel</div>} />,
+      );
+      const row = screen.getByTestId('quality-row');
+      expect(row).toHaveTextContent('100/100');
+      expect(row).toHaveTextContent('Solid');
+      expect(row).not.toHaveTextContent(/Weakest/);
+    });
+
+    it('marks a score that predates the last edit, and names no weakest area from it', () => {
+      render(<EvidenceStrip entry={{ ...scored, qualityScore: 72, qualityStale: true }} jobMode="survey" collapsible quality={<div>panel</div>} />);
+      const row = screen.getByTestId('quality-row');
+      expect(row).toHaveTextContent('72/100');
+      expect(row).toHaveTextContent('Scored before your last edit');
+      expect(row).not.toHaveTextContent(/Weakest/);
+    });
+
+    it('draws the caller\'s actions on the same row', () => {
+      render(<EvidenceStrip entry={{ ...BASE, sourceRef: REF }} jobMode="baseline" collapsible actions={<button type="button">Score this item</button>} />);
+      expect(screen.getByTestId('quality-row')).toContainElement(screen.getByRole('button', { name: 'Score this item' }));
+    });
+
+    it('offers no Details when there is nothing to explain', () => {
       render(<EvidenceStrip entry={{ ...BASE, sourceRef: REF }} jobMode="baseline" collapsible />);
-      expect(screen.queryByRole('button', { name: /how this was scored/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /details/i })).not.toBeInTheDocument();
       expect(screen.getByText('spec.docx')).toBeInTheDocument();
     });
 
     it('opens to the KB references alone when the item has citations but no scores', async () => {
       render(<EvidenceStrip entry={{ ...BASE, sourceRef: REF }} jobMode="baseline" kbCitations={citations} collapsible />);
       expect(screen.queryByText('KB references')).not.toBeInTheDocument();
-      await userEvent.click(screen.getByRole('button', { name: /how this was scored/i }));
+      await userEvent.click(screen.getByRole('button', { name: /details/i }));
       expect(screen.getByText('KB references')).toBeInTheDocument();
+    });
+
+    it('fetches no quote for it', () => {
+      vi.mocked(getEntrySource).mockReset();
+      render(<EvidenceStrip collapsible jobId="job-1" jobMode="survey" entry={{ ...BASE, localId: 'q', sourceRef: REF }} />);
+      expect(getEntrySource).not.toHaveBeenCalled();
     });
   });
 });
@@ -243,7 +272,7 @@ describe('EvidenceStrip source wording', () => {
   it("quotes the item's original wording, keeping its paragraph breaks and letting the text set its own direction", async () => {
     vi.mocked(getEntrySource).mockResolvedValue({ kind: 'text', text: 'The unit shall start.\n\nIt shall stop on command.', truncated: false });
 
-    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
 
     const quote = await screen.findByText(/The unit shall start\./);
     expect(quote.tagName).toBe('BLOCKQUOTE');
@@ -259,37 +288,37 @@ describe('EvidenceStrip source wording', () => {
 
   it('says when the quote was shortened', async () => {
     vi.mocked(getEntrySource).mockResolvedValue({ kind: 'text', text: 'A long passage', truncated: true });
-    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
     expect(await screen.findByText('Shortened.')).toBeInTheDocument();
   });
 
   it('names a table excerpt and a SURVEY section excerpt for what they are', async () => {
     vi.mocked(getEntrySource).mockResolvedValue({ kind: 'table', text: 'ID | Text\nPWR-7 | The unit shall start.', truncated: false });
-    const { unmount } = render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
+    const { unmount } = render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
     expect(await screen.findByText('From a table in the source')).toBeInTheDocument();
     unmount();
 
     vi.mocked(getEntrySource).mockResolvedValue({ kind: 'section', text: 'Input Voltage\n\nThe unit shall accept 24V.', truncated: false });
-    render(<EvidenceStrip entry={itemA} jobMode="survey" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="survey" jobId="job-1" />);
     expect(await screen.findByText('Written from this part of the source')).toBeInTheDocument();
   });
 
   it('keeps the plain line when the wording is unavailable, for example a finished job whose original is gone', async () => {
     vi.mocked(getEntrySource).mockResolvedValue({ kind: 'unavailable', reason: 'no_original' });
-    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
     expect(await screen.findByText(FALLBACK)).toBeInTheDocument();
     expect(screen.queryByRole('blockquote')).not.toBeInTheDocument();
   });
 
   it('keeps the plain line when the request fails', async () => {
     vi.mocked(getEntrySource).mockRejectedValue(new Error('Network Error'));
-    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
     expect(await screen.findByText(FALLBACK)).toBeInTheDocument();
   });
 
   it('shows a quiet placeholder while loading, not the fallback line and not a quote', () => {
     vi.mocked(getEntrySource).mockReturnValue(new Promise(() => {}));
-    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
     expect(screen.getByTestId('source-wording-loading')).toHaveAttribute('aria-busy', 'true');
     expect(screen.queryByText(FALLBACK)).not.toBeInTheDocument();
   });
@@ -299,8 +328,8 @@ describe('EvidenceStrip source wording', () => {
     const forB = deferred();
     vi.mocked(getEntrySource).mockImplementation((_jobId, localId) => (localId === 'a' ? forA.promise : forB.promise));
 
-    const { rerender } = render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" collapsible />);
-    rerender(<EvidenceStrip entry={itemB} jobMode="baseline" jobId="job-1" collapsible />); // J pressed before A answered
+    const { rerender } = render(<EvidenceStrip entry={itemA} jobMode="baseline" jobId="job-1" />);
+    rerender(<EvidenceStrip entry={itemB} jobMode="baseline" jobId="job-1" />); // J pressed before A answered
 
     await act(async () => forA.resolve({ kind: 'text', text: 'Wording of item A.', truncated: false }));
     expect(screen.queryByText('Wording of item A.')).not.toBeInTheDocument();
@@ -312,8 +341,8 @@ describe('EvidenceStrip source wording', () => {
   });
 
   it('asks for nothing without a job id or a source location', () => {
-    render(<EvidenceStrip entry={itemA} jobMode="baseline" collapsible />);
-    render(<EvidenceStrip entry={BASE} jobMode="baseline" jobId="job-1" collapsible />);
+    render(<EvidenceStrip entry={itemA} jobMode="baseline" />);
+    render(<EvidenceStrip entry={BASE} jobMode="baseline" jobId="job-1" />);
     expect(getEntrySource).not.toHaveBeenCalled();
     expect(screen.getByText(FALLBACK)).toBeInTheDocument();
   });
@@ -340,10 +369,10 @@ describe('EvidenceStrip quote for an Epic or Feature', () => {
     expect(screen.getByRole('button', { name: /section text/i })).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('leaves a Requirement\'s source line open, with no disclosure around it', () => {
+  it('gives a Requirement no section-text disclosure and no quote', () => {
     render(<EvidenceStrip collapsible jobMode="survey" entry={{ ...BASE, type: 'Requirement', sourceRef: REF }} />);
     expect(screen.queryByRole('button', { name: /section text/i })).not.toBeInTheDocument();
-    expect(screen.getByText(/original wording is in the source file/i)).toBeInTheDocument();
+    expect(screen.queryByText(/original wording is in the source file/i)).not.toBeInTheDocument();
   });
 });
 

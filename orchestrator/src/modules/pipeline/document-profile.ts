@@ -59,10 +59,15 @@ export interface DocumentProfile {
     headingDetection: 'reliable' | 'partial' | 'none';
     ocr: 'none' | 'partial' | 'scanned';
     notes: string[];
+    // A file of tables and no headings (a sheet, a CSV, a tracker export): its structure is its columns, not its headings (owner finding
+    // 2026-12-13: a sheet with a Section column was described as having "no section structure to build a tree from").
+    sheets?: { name: string | null; rows: number; columns: string[] }[];
   };
 }
 
 const PURPOSE_CHARS = 1500;
+const MAX_SHEETS = 3;
+const MAX_COLUMNS = 8;
 const TITLE_CHARS = 100;
 const MAX_LISTED = 8;
 const MAX_SECTIONS_PER_MARKER = 5;
@@ -267,7 +272,16 @@ function describeStructure(doc: CanonicalDoc, blocks: Block[]): DocumentProfile[
   const headingDetection: 'reliable' | 'partial' | 'none' =
     headings.length === 0 ? 'none' : numberedHeadings / headings.length >= 0.8 && requirementHeadings / headings.length < 0.1 && levelJumps === 0 ? 'reliable' : 'partial';
   const notes: string[] = [];
-  if (headings.length === 0) notes.push('No headings were found, so the document has no section structure to build a tree from.');
+  const tables = doc.tables ?? [];
+  const sheets =
+    headings.length === 0 && tables.length > 0
+      ? tables.slice(0, MAX_SHEETS).map((table) => ({
+          name: table.caption ?? null,
+          rows: Math.max(0, table.cells.length - 1),
+          columns: (table.cells[0] ?? []).map((cell) => (cell?.text ?? '').trim()).filter(Boolean),
+        }))
+      : undefined;
+  if (headings.length === 0 && !sheets) notes.push('No headings were found, so the document has no section structure to build a tree from.');
   if (requirementHeadings > 0) notes.push(`${counted(requirementHeadings, 'heading')} ${requirementHeadings === 1 ? 'states' : 'state'} a requirement (they contain “shall”, “must”, “should” or “will”); they are headings in the source file, so they are kept as section headings.`);
   if (headings.length > 0 && numberedHeadings < headings.length) notes.push(`${headings.length - numberedHeadings} of ${counted(headings.length, 'heading')} ${headings.length - numberedHeadings === 1 ? 'carries' : 'carry'} no clause number.`);
   if (levelJumps > 0) notes.push(`${counted(levelJumps, 'heading')} ${levelJumps === 1 ? 'skips' : 'skip'} a level (for example from level 1 straight to level 3).`);
@@ -285,6 +299,7 @@ function describeStructure(doc: CanonicalDoc, blocks: Block[]): DocumentProfile[
     headingDetection,
     ocr,
     notes,
+    ...(sheets ? { sheets } : {}),
   };
 }
 
@@ -414,7 +429,15 @@ export function composeProfileLines(profile: DocumentProfile): string[] {
     lines.push(`Purpose, quoted from ${where}: “${profile.purpose.text}”${profile.purpose.truncated ? ' …' : ''}`);
   }
   const s = profile.structure;
-  lines.push(
+  if (s.sheets && s.sheets.length > 0) {
+    // A sheet is described by its columns: they are what its items are read from.
+    for (const sheet of s.sheets) {
+      const shown = sheet.columns.slice(0, MAX_COLUMNS);
+      const more = sheet.columns.length > shown.length ? `, and ${sheet.columns.length - shown.length} more` : '';
+      lines.push(`${sheet.name ? `Sheet “${sheet.name}”` : 'A table'}: ${counted(sheet.rows, 'row')}; columns: ${shown.join(', ')}${more}.`);
+    }
+    if (s.tables > s.sheets.length) lines.push(`Plus ${counted(s.tables - s.sheets.length, "more table")}.`);
+  } else lines.push(
     `Structure: ${counted(s.sectionCount, 'section')}, ${counted(s.depth, 'level')} deep, ${counted(s.tables, 'table')}, ${counted(s.figures, 'figure')}. Heading detection looks ${s.headingDetection === 'reliable' ? 'reliable' : s.headingDetection === 'partial' ? 'partly reliable' : 'absent'}.`,
   );
   for (const note of s.notes) lines.push(note);

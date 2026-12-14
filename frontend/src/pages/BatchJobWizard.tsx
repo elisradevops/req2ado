@@ -23,6 +23,7 @@ import {
   type PreviewResult,
   type StructureEngineStatus,
 } from '../api/jobs';
+import { isSseEngine } from '../utils/structureEngine';
 import { estimateLine } from '../utils/eta';
 import { findPreviousRuns, type PreviousRunJob, type PreviousRuns } from '../utils/previousRuns';
 import { jobStatusLabel } from '../utils/labels';
@@ -422,7 +423,7 @@ export function BatchJobWizard(): React.ReactElement {
               {uncheckedCount > 0 && <p className="text-xs text-ink-3">Not counting {plural(uncheckedCount, 'file')} that could not be checked.</p>}
             </div>
           )}
-          {areaEngine?.engine === 'candidate_c' && (
+          {isSseEngine(areaEngine) && (
             <Alert severity="warning">
               Batch upload is not available when the Semantic Structure Engine (SSE) is active for this area path, because SSE requires reading
               each file in{' '}

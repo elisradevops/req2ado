@@ -25,7 +25,7 @@ export interface CanonicalDoc {
    */
   vision_active?: boolean;
   /**
-   * The canonical reading (structure engine, Candidate C) the job's wizard preview approved, claimed from its reading session: the contract and what it is bound to (file hash, model, engine and schema versions). Null: the legacy structure builders.
+   * The canonical reading (structure engine, SSE) the job's wizard preview approved, claimed from its reading session: the contract and what it is bound to (file hash, model, engine and schema versions). Null: the legacy structure builders.
    */
   structure_reading?: {} | null;
   /**

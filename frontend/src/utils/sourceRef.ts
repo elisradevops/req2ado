@@ -49,6 +49,18 @@ export function basenameOf(documentPath: string): string {
 // with a literal '-'. Each row is independently conditional; returns []
 // when neither sectionPath nor page applies (e.g. an XLSX-sourced entry
 // today, which carries neither).
+// Plan S8: the file type in words, from the extension the loader wrote; unknown extensions name no type.
+const FORMAT_WORDS: Record<string, string> = {
+  docx: 'Word document', doc: 'Word document (legacy)', pdf: 'PDF', pptx: 'Slides', ppt: 'Slides (legacy)', xlsx: 'Spreadsheet',
+  xls: 'Spreadsheet (legacy)', csv: 'Table (CSV)', txt: 'Text', md: 'Markdown', rtf: 'Rich text', png: 'Scanned image',
+  jpg: 'Scanned image', jpeg: 'Scanned image', tif: 'Scanned image', tiff: 'Scanned image',
+};
+
+export function formatWordsOf(documentPath: string): string | null {
+  const ext = /\.([a-z0-9]+)$/i.exec(documentPath)?.[1]?.toLowerCase();
+  return ext ? (FORMAT_WORDS[ext] ?? null) : null;
+}
+
 export function sourceRefRows(ref: SourceRefLike): SourceRefRow[] {
   const rows: SourceRefRow[] = [];
   if (ref.sectionPath && ref.sectionPath.length > 0) {
@@ -63,4 +75,15 @@ export function sourceRefRows(ref: SourceRefLike): SourceRefRow[] {
     rows.push({ label, value });
   }
   return rows;
+}
+
+// Plan S8: the detail rows the Sources section shows: the file type in words first, then where in the file (sourceRefRows); a format that
+// records neither a section nor a page (a spreadsheet row, a CSV line) says so instead of showing nothing.
+export function sourceDetailRows(ref: SourceRefLike): SourceRefRow[] {
+  const where = sourceRefRows(ref);
+  const format = formatWordsOf(ref.documentPath);
+  return [
+    ...(format ? [{ label: 'Format', value: format }] : []),
+    ...(where.length > 0 ? where : [{ label: 'Where', value: 'Not recorded for this file type' }]),
+  ];
 }

@@ -127,8 +127,15 @@ function buildWiqlWhere(fieldMatch: Record<string, string>): string {
   // ladder already resolves there for a real Server 2022.1 instance -- see
   // config/env.ts), with no on-prem-vs-cloud quirk for this operator. Every
   // other field keeps exact-match semantics -- unrelated to this bug.
+  // A key ending in "~" asks for the words anywhere in the field (WIQL CONTAINS: a substring match, supported on every server, unlike
+  // CONTAINS WORDS which needs full-text search): the parent picker's typed title search (2026-12-14). Every other key is exact.
   return Object.entries(fieldMatch)
-    .map(([field, value]) => `[${field}] ${field === 'System.AreaPath' ? 'UNDER' : '='} '${escapeWiqlValue(value)}'`)
+    .map(([key, value]) => {
+      const contains = key.endsWith('~');
+      const field = contains ? key.slice(0, -1) : key;
+      const op = contains ? 'CONTAINS' : field === 'System.AreaPath' ? 'UNDER' : '=';
+      return `[${field}] ${op} '${escapeWiqlValue(value)}'`;
+    })
     .join(' AND ');
 }
 

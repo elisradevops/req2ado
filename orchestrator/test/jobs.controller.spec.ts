@@ -9,7 +9,7 @@ import { BadRequestException } from '@nestjs/common';
 // count is therefore derived as the number of blocks whose kind is
 // "heading", not a separate sections array.
 // The explicit emergency rollback (STRUCTURE_ENGINE=legacy): submit tests about what both engines share (model freezing, the duplicate
-// check's scope, hidden models) run on it; the Candidate C rules have their own tests below.
+// check's scope, hidden models) run on it; the SSE rules have their own tests below.
 const legacyEngineIngestion = () => ({ structureStatus: jest.fn().mockResolvedValue({ engine: 'legacy', storageAuthorized: false, scope: [] }) });
 
 describe('JobsController.preview', () => {
@@ -1820,7 +1820,7 @@ describe('JobsController.submit: one model, frozen at submit, in both modes', ()
   });
 });
 
-describe('JobsController.submit: the job takes exactly the previewed structure reading (Candidate C)', () => {
+describe('JobsController.submit: the job takes exactly the previewed structure reading (SSE)', () => {
   const TEST_USER = { userId: 'user-1', displayName: 'User One' } as any;
   const file = { buffer: Buffer.from('synthetic'), originalname: 'synthetic.md', size: 9 } as Express.Multer.File;
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1842,9 +1842,9 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
   });
   const submitWith = (controller: JobsController, sessionId?: string) =>
     controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, undefined, sessionId);
-  // Candidate C, the default engine, with reading storage authorised and no activation scope.
+  // SSE, the default engine, with reading storage authorised and no activation scope.
   const ingestionMocks = () => ({
-    structureStatus: jest.fn().mockResolvedValue({ engine: 'candidate_c', storageAuthorized: true, scope: [] }),
+    structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: [] }),
     claimReading: jest.fn().mockResolvedValue(reading),
     completeReading: jest.fn().mockResolvedValue(undefined),
     releaseReading: jest.fn().mockResolvedValue(undefined),
@@ -1907,15 +1907,114 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     expect(ingestion.readStructure).not.toHaveBeenCalled();
   });
 
-  it('refuses a Candidate C submit without a reading: never a silent legacy job', async () => {
-    const ingestion = ingestionMocks();
-    const { controller, jobsService } = build(ingestion);
-    await expect(submitWith(controller)).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'structure_reading_required' }) });
-    expect(jobsService.submit).not.toHaveBeenCalled();
+  // Owner finding 2026-12-13: the page's "What it will build" tree is drawn from the reading's outline, so the preview passes it on.
+  it('passes the reading\'s outline (the tree the job builds) to the page', async () => {
+    offered.mockResolvedValue([{ id: 'claude-opus-5-5', name: 'Opus', vision: false }]);
+    const outline = { rows: [{ title: 'Scope', type: 'Epic', depth: 0, requirements: 1, bridge: false }], more: 0, epics: 1, features: 0, requirements: 1 };
+    const ingestion = {
+      ...ingestionMocks(),
+      ingest: jest.fn().mockResolvedValue({ blocks: [] }),
+      readStructure: jest.fn().mockResolvedValue({ sessionId: 's-1', expiresAt: 1, model: 'claude-opus-5-5', contract: {}, outline }),
+    };
+    const { controller } = build(ingestion);
+    await expect(controller.previewStructure(file, TEST_USER, 'claude-opus-5-5')).resolves.toMatchObject({ readingSessionId: 's-1', outline });
   });
 
-  it('refuses every Candidate C submit while reading storage is not authorised, saying what to do', async () => {
-    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'candidate_c', storageAuthorized: false, scope: [] }) };
+  // Owner finding 2026-12-13: a long reading showed only a spinner, then failed at 5 minutes. Streamed, the page sees each part read.
+  function streamRes() {
+    const handlers: Record<string, () => void> = {};
+    const r: any = { writableEnded: false, written: [] as string[], handlers };
+    r.on = jest.fn((event: string, fn: () => void) => (handlers[event] = fn));
+    r.status = jest.fn(() => r);
+    r.set = jest.fn(() => r);
+    r.flushHeaders = jest.fn();
+    r.write = jest.fn((chunk: string) => r.written.push(chunk));
+    r.end = jest.fn(() => (r.writableEnded = true));
+    return r;
+  }
+  const lines = (r: any) => r.written.join('').trim().split('\n').map((l: string) => JSON.parse(l));
+
+  it('streams each part of the reading as it is read, then the same answer as the plain preview', async () => {
+    offered.mockResolvedValue([{ id: 'claude-opus-5-5', name: 'Opus', vision: false }]);
+    const readStructure = jest.fn(async (_d, _s, _m, _u, options: { onProgress: (p: object) => void; signal?: AbortSignal }) => {
+      options.onProgress({ done: 0, total: 3 });
+      options.onProgress({ done: 1, total: 3, secondsLeft: 120, sectionsFound: 4, requirementsFound: 9 });
+      return { sessionId: 's-1', expiresAt: 1, model: 'claude-opus-5-5', contract: {} };
+    });
+    const { controller } = build({ ...ingestionMocks(), ingest: jest.fn().mockResolvedValue({ blocks: [] }), readStructure });
+    const r = streamRes();
+    await controller.previewStructureStream(file, TEST_USER, 'claude-opus-5-5', r);
+    expect(r.set).toHaveBeenCalledWith('Content-Type', 'application/x-ndjson');
+    expect(lines(r)).toEqual([
+      { type: 'progress', done: 0, total: 3 },
+      { type: 'progress', done: 1, total: 3, secondsLeft: 120, sectionsFound: 4, requirementsFound: 9 },
+      { type: 'result', readingSessionId: 's-1', expiresAt: 1, model: 'claude-opus-5-5', contract: {} },
+    ]);
+    expect(readStructure.mock.calls[0][4].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('ends a reading that fails with a line that says why in words', async () => {
+    offered.mockResolvedValue([{ id: 'claude-opus-5-5', name: 'Opus', vision: false }]);
+    const failed = jest.fn().mockRejectedValue(new StructureReadingError(422, 'read_failed', 'x'));
+    const stopped = jest.fn().mockRejectedValue(new Error('fetch failed'));
+    for (const [readStructure, expected] of [
+      [failed, { type: 'error', status: 422, code: 'structure_read_failed', message: expect.stringMatching(/could not be used.*Nothing was kept/) }],
+      [stopped, { type: 'error', status: 502, message: 'The reading stopped: fetch failed.' }],
+      [
+        jest.fn().mockRejectedValue(new StructureReadingError(422, 'part_too_slow', 'x')),
+        { type: 'error', status: 422, code: 'structure_part_too_slow', message: expect.stringMatching(/longer than a model call may run.*faster model/) },
+      ],
+      [
+        // Owner finding 2026-12-14: the model placed the same text twice in part 3, even when asked again naming the conflict.
+        jest.fn().mockRejectedValue(new StructureReadingError(422, 'overlap_unresolved', 'x', undefined, undefined, 3)),
+        { type: 'error', status: 422, code: 'structure_overlap_unresolved', message: 'The model placed the same text twice in part 3 of the file, even when asked again. Nothing was kept. Read again, or choose another model.' },
+      ],
+    ] as const) {
+      const { controller } = build({ ...ingestionMocks(), ingest: jest.fn().mockResolvedValue({ blocks: [] }), readStructure });
+      const r = streamRes();
+      await controller.previewStructureStream(file, TEST_USER, 'claude-opus-5-5', r);
+      expect(lines(r)).toEqual([expected]);
+    }
+  });
+
+  it('stops the reading when the page leaves', async () => {
+    offered.mockResolvedValue([{ id: 'claude-opus-5-5', name: 'Opus', vision: false }]);
+    let signal: AbortSignal | undefined;
+    const r = streamRes();
+    const readStructure = jest.fn((_d, _s, _m, _u, options: { signal: AbortSignal }) => {
+      signal = options.signal;
+      r.handlers.close(); // the browser closed the stream
+      return Promise.reject(new Error('aborted'));
+    });
+    const { controller } = build({ ...ingestionMocks(), ingest: jest.fn().mockResolvedValue({ blocks: [] }), readStructure });
+    await controller.previewStructureStream(file, TEST_USER, 'claude-opus-5-5', r);
+    expect(signal?.aborted).toBe(true);
+    expect(r.written).toEqual([]); // nobody to tell
+  });
+
+  // Plan S3: Start no longer waits for a reading made in New job; the job reads the structure itself (never a silent legacy job: the
+  // worker decides the engine from the same status).
+  it('accepts an SSE submit without a reading: the job reads the structure itself', async () => {
+    const ingestion = ingestionMocks();
+    const { controller, jobsService } = build(ingestion);
+    await submitWith(controller);
+    expect(ingestion.claimReading).not.toHaveBeenCalled();
+    expect(jobsService.submit).toHaveBeenCalledTimes(1);
+    expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('structureReading');
+  });
+
+  // Owner, 2026-12-14: the storage authorisation covers stored readings only. A job that reads the structure itself keeps nothing.
+  it('accepts an SSE submit without a stored reading while reading storage is not authorised', async () => {
+    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: false, scope: [] }) };
+    const { controller, jobsService } = build(ingestion);
+    await submitWith(controller);
+    expect(ingestion.claimReading).not.toHaveBeenCalled();
+    expect(jobsService.submit).toHaveBeenCalledTimes(1);
+    expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('structureReading');
+  });
+
+  it('refuses an SSE submit that takes a stored reading while reading storage is not authorised, saying what to do', async () => {
+    const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: false, scope: [] }) };
     const { controller, jobsService } = build(ingestion);
     const refused = submitWith(controller, 's-1');
     await expect(refused).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'reading_storage_not_authorized' }) });
@@ -1934,13 +2033,12 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     await expect(submitWith(controller, 's-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_engine_disabled' }) });
   });
 
-  it('applies Candidate C inside the activation scope only; outside it the job is built by the legacy engine, without the reading', async () => {
-    const scoped = { engine: 'candidate_c', storageAuthorized: true, scope: ['Project\\Test'] };
+  it('applies SSE inside the activation scope only; outside it the job is built by the legacy engine, without the reading', async () => {
+    const scoped = { engine: 'sse', storageAuthorized: true, scope: ['Project\\Test'] };
     const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue(scoped) };
     const { controller, jobsService } = build(ingestion);
     const submitTo = (area: string, sessionId?: string) =>
       controller.submit(file, TEST_USER, area, 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, undefined, sessionId);
-    await expect(submitTo('Project\\Test\\Sub')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_reading_required' }) });
     await submitTo('Project\\Test\\Sub', 's-1');
     expect(jobsService.submit.mock.calls[0][0]).toMatchObject({ structureReading: reading });
     await expect(submitTo('Project\\Other', 's-1')).rejects.toMatchObject({ response: expect.objectContaining({ code: 'outside_activation_scope' }) });
@@ -1948,7 +2046,7 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     expect(jobsService.submit.mock.calls[1][0]).not.toHaveProperty('structureReading');
   });
 
-  it('never takes the legacy pre-study rulebook into a Candidate C job', async () => {
+  it('never takes the legacy pre-study rulebook into an SSE job', async () => {
     const ingestion = ingestionMocks();
     const { controller, jobsService } = build(ingestion);
     await controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, 'rulebook-1', 's-1');
@@ -1963,9 +2061,9 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
   });
 });
 
-describe('Candidate C as the default engine: resubmit, the wizard status line and the activation scope', () => {
+describe('SSE as the default engine: resubmit, the wizard status line and the activation scope', () => {
   const TEST_USER = { userId: 'user-1', displayName: 'User One' } as any;
-  const status = (engine: 'candidate_c' | 'legacy', scope: string[] = []) => ({
+  const status = (engine: 'sse' | 'legacy', scope: string[] = []) => ({
     structureStatus: jest.fn().mockResolvedValue({ engine, storageAuthorized: true, scope }),
   });
   const ownJob = (dryRunDiff: unknown[] = []) => ({ id: 'job-1', userId: 'user-1', areaPath: 'Project\\Area', dryRunDiff });
@@ -1975,13 +2073,13 @@ describe('Candidate C as the default engine: resubmit, the wizard status line an
     return { controller: new JobsController(jobsService as any, ingestion as any, factory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024), jobsService };
   };
 
-  it('refuses a resubmit where Candidate C applies: it reads the structure again in a new job', async () => {
-    const { controller, jobsService } = make(status('candidate_c'));
+  it('refuses a resubmit where SSE applies: it reads the structure again in a new job', async () => {
+    const { controller, jobsService } = make(status('sse'));
     await expect(controller.resubmit('job-1', TEST_USER)).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_reading_required' }) });
     expect(jobsService.resubmit).not.toHaveBeenCalled();
   });
 
-  it('never rebuilds a Candidate C job through the legacy engine, even on the rollback', async () => {
+  it('never rebuilds an SSE job through the legacy engine, even on the rollback', async () => {
     const { controller, jobsService } = make(status('legacy'), ownJob([{ localId: 'r', statement: 'The unit shall do x.' }]));
     await expect(controller.resubmit('job-1', TEST_USER)).rejects.toMatchObject({ response: expect.objectContaining({ code: 'canonical_job_not_rebuildable' }) });
     expect(jobsService.resubmit).not.toHaveBeenCalled();
@@ -1993,9 +2091,13 @@ describe('Candidate C as the default engine: resubmit, the wizard status line an
   });
 
   it('tells the wizard which engine the chosen area path gets, from the same rule as submit', async () => {
-    const { controller } = make(status('candidate_c', ['Project\\Test']));
-    await expect(controller.structureEngineStatus('Project\\Test\\Sub')).resolves.toEqual({ engine: 'candidate_c', reason: 'default', storageAuthorized: true });
-    await expect(controller.structureEngineStatus('Project\\Other')).resolves.toEqual({ engine: 'legacy', reason: 'outside_scope', storageAuthorized: true });
+    const { controller } = make(status('sse', ['Project\\Test']));
+    await expect(controller.structureEngineStatus('Project\\Test\\Sub')).resolves.toEqual({ engine: 'sse', reason: 'default', storageAuthorized: true, scoped: true });
+    await expect(controller.structureEngineStatus('Project\\Other')).resolves.toEqual({ engine: 'legacy', reason: 'outside_scope', storageAuthorized: true, scoped: true });
+    // No area path yet: the answer says it depends on the area path, so the wizard does not take "legacy" as settled (owner, 2026-12-14).
+    await expect(controller.structureEngineStatus(undefined)).resolves.toMatchObject({ engine: 'legacy', scoped: true });
+    const { controller: everywhere } = make(status('sse'));
+    await expect(everywhere.structureEngineStatus(undefined)).resolves.toEqual({ engine: 'sse', reason: 'default', storageAuthorized: true });
     const { controller: rolledBack } = make(status('legacy'));
     await expect(rolledBack.structureEngineStatus('Project\\Test')).resolves.toMatchObject({ engine: 'legacy', reason: 'rollback' });
   });
@@ -2016,8 +2118,52 @@ describe('structure-engine: the activation scope is matched by area-path segment
     expect(inActivationScope(area, ['Project\\Test'])).toBe(expected);
   });
 
-  it('applies Candidate C everywhere when no scope is set, and never when the legacy rollback is selected', () => {
-    expect(engineFor({ engine: 'candidate_c', storageAuthorized: false, scope: [] }, 'Any\\Area')).toEqual({ engine: 'candidate_c', reason: 'default', storageAuthorized: false });
+  it('applies SSE everywhere when no scope is set, and never when the legacy rollback is selected', () => {
+    expect(engineFor({ engine: 'sse', storageAuthorized: false, scope: [] }, 'Any\\Area')).toEqual({ engine: 'sse', reason: 'default', storageAuthorized: false });
     expect(engineFor({ engine: 'legacy', storageAuthorized: true, scope: ['Any'] }, 'Any\\Area').engine).toBe('legacy');
+  });
+});
+
+// Plan S6: PATCH /jobs/:id/destination checks the parent in the new destination (as at Start) and restarts only across engines.
+describe('JobsController.changeDestination', () => {
+  const user = { userId: 'u' } as any;
+  const job = { id: 'j', userId: 'u', status: 'running', areaPath: 'P\\A', adoProject: 'P', parentWorkItemId: null };
+  const make = (engineScope: string[], parentEligible = true) => {
+    const jobsService = { getById: jest.fn().mockResolvedValue(job), changeDestination: jest.fn().mockResolvedValue({ destinationVersion: 3, attempt: 1, restarted: false }) };
+    const ingestionClient = { structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: engineScope }) };
+    const mcpClient = {
+      callTool: jest.fn().mockResolvedValue({ content: [{ type: 'text', text: JSON.stringify({ id: 4210, fields: { 'System.WorkItemType': parentEligible ? 'Epic' : 'Task', 'System.Title': 'Radar', 'System.AreaPath': 'P\\A', 'System.TeamProject': 'P', 'System.State': 'New' } }) }] }),
+    };
+    const controller = new JobsController(
+      jobsService as any, ingestionClient as any, {} as any, { resolve: jest.fn().mockResolvedValue({ kind: 'pat' }) } as any, {} as any, {} as any, 1,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, mcpClient as any,
+    );
+    return { controller, jobsService };
+  };
+
+  it('needs the destination version the page showed', async () => {
+    await expect(make([]).controller.changeDestination('j', user, { parentWorkItemId: 1 })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'destination_version_required' }) });
+  });
+
+  it('an area path inside the same engine does not restart; one across the activation scope does', async () => {
+    const same = make([]);
+    await same.controller.changeDestination('j', user, { areaPath: 'P\\B', destinationVersion: 2 });
+    expect(same.jobsService.changeDestination).toHaveBeenCalledWith('j', { parentWorkItemId: undefined, areaPath: 'P\\B', expectedVersion: 2, restart: false });
+    const across = make(['P\\A']);
+    await across.controller.changeDestination('j', user, { areaPath: 'P\\B', destinationVersion: 2 });
+    expect(across.jobsService.changeDestination).toHaveBeenCalledWith('j', { parentWorkItemId: undefined, areaPath: 'P\\B', expectedVersion: 2, restart: true });
+  });
+
+  it('refuses a malformed parent before anything changes', async () => {
+    const { controller, jobsService } = make([]);
+    await expect(controller.changeDestination('j', user, { parentWorkItemId: -3, destinationVersion: 2 })).rejects.toMatchObject({ status: 400 });
+    expect(jobsService.changeDestination).not.toHaveBeenCalled();
+  });
+});
+
+describe('JobsController.getUploadConfig (plan S7, D5)', () => {
+  it('serves the one configured upload limit', () => {
+    const controller = new JobsController({} as any, {} as any, {} as any, {} as any, {} as any, {} as any, 25 * 1024 * 1024);
+    expect(controller.getUploadConfig()).toEqual({ maxUploadBytes: 25 * 1024 * 1024 });
   });
 });

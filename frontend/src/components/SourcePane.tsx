@@ -1,7 +1,5 @@
 import { useEffect, useState } from 'react';
 import { getEntrySource, type EntrySource } from '../api/jobs';
-import { Skeleton, useSkeletonCrossfade } from '../ui/Skeleton';
-import { Button } from '../ui/Button';
 import { LABEL_MICRO } from '../utils/labelMicro';
 import { cn } from '../lib/cn';
 import type { DryRunDiffEntry } from './DiffTree';
@@ -44,7 +42,6 @@ export function useEntrySource(jobId: string | undefined, entry: DryRunDiffEntry
   return answer && answer.key === key ? answer.source : undefined;
 }
 
-
 // Letters and digits only, so "the same words" survives whitespace, punctuation and markdown marks, and nothing weaker passes.
 const lettersOf = (text: string): string => text.replace(/<[^>]*>/g, ' ').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
 
@@ -62,50 +59,19 @@ export function isSameAsSource(description: string, source: { kind: string; text
 // The Source column of the item dialog (DESIGN.md §11.6): where the item came from and the original wording, beside the proposed text.
 // Chosen from `entry.sourceRef`, which is known at once, never from the fetched quote, so the layout does not jump when J/K steps on.
 // A long quote is clamped to ten lines with a button while the columns are stacked; in two columns it runs on and scrolls with the page.
-export function SourcePane({ entry, jobId }: { entry: DryRunDiffEntry; jobId?: string }): React.ReactElement {
-  const source = useEntrySource(jobId, entry);
-  const fade = useSkeletonCrossfade(source === undefined);
-  const [expanded, setExpanded] = useState(false);
-  useEffect(() => setExpanded(false), [entry.localId]);
-  let quote: React.ReactNode = null;
-  if (source === undefined) {
-    quote = (
-      <div data-testid="source-wording-loading" role="status" aria-busy="true" className="flex flex-col gap-1.5 py-0.5">
-        <span className="sr-only">Loading the source wording…</span>
-        <Skeleton className="h-3 w-full" />
-        <Skeleton className="h-3 w-2/3" />
-      </div>
-    );
-  } else if (source && isSameAsSource(entry.description, source)) {
-    quote = <p className="text-sm text-ink-2">Same as the source.</p>;
-  } else if (source) {
-    quote = (
-      <figure className={cn('flex flex-col gap-1', fade)}>
-        <figcaption className="text-xs text-ink-3">{SOURCE_KIND_LABEL[source.kind]}</figcaption>
-        <blockquote
-          dir="auto"
-          className={cn('whitespace-pre-line border-s-2 border-hairline ps-3 text-sm text-ink-1', !expanded && 'line-clamp-10 @4xl:line-clamp-none')}
-        >
-          {source.text}
-        </blockquote>
-        {source.text.split('\n').length > 10 || source.text.length > 900 ? (
-          <Button size="sm" variant="ghost" className="w-fit @4xl:hidden" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
-            {expanded ? 'Show less' : 'Show full quote'}
-          </Button>
-        ) : null}
-        {source.truncated && <p className="text-xs text-ink-3">Shortened.</p>}
-      </figure>
-    );
-  } else {
-    quote = <p className="text-xs text-ink-3">The original wording is in the source file, at the location above.</p>;
-  }
+export function SourcePane({ entry }: { entry: DryRunDiffEntry; jobId?: string }): React.ReactElement {
+  // Where the item is in the file: the file, the section and the pages. The quote is not repeated here (owner decision, 2026-12-13: it
+  // overloaded the dialog); the Proposed text beside it is what lands in Azure DevOps.
   return (
     <section aria-labelledby={`source-${entry.localId}`} className="flex min-w-0 flex-col gap-2 @4xl:border-s @4xl:border-hairline @4xl:ps-6">
       <h3 id={`source-${entry.localId}`} className={cn(LABEL_MICRO, 'text-ink-2')}>
         Source
       </h3>
-      {entry.sourceRef && <SourceProvenance sourceRef={entry.sourceRef} showScoringNote={false} />}
-      {quote}
+      {entry.sourceRef ? (
+        <SourceProvenance sourceRef={entry.sourceRef} showScoringNote={false} />
+      ) : (
+        <p className="text-xs text-ink-3">No source location recorded.</p>
+      )}
     </section>
   );
 }

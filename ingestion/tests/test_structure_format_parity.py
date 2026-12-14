@@ -1,4 +1,4 @@
-"""Candidate C format parity: what the legacy pipeline did per format that a Candidate C job must still do (tracker exports read by code,
+"""SSE format parity: what the legacy pipeline did per format that an SSE job must still do (tracker exports read by code,
 tables written, figures and tables kept with the right item, references, titles, heading evidence), on synthetic documents
 (tests/fixtures/build_format_parity_fixtures.py). Expected results are written from the sources, never taken from an engine's output.
 
@@ -38,7 +38,7 @@ import build_format_parity_fixtures as F  # noqa: E402
 
 @pytest.fixture
 def engine_on(monkeypatch):  # noqa: ANN001, ANN201
-    monkeypatch.setattr(settings, "structure_engine", "candidate_c")
+    monkeypatch.setattr(settings, "structure_engine", "sse")
     monkeypatch.setattr(settings, "structure_reading_storage_authorized", True)
 
 
@@ -59,7 +59,7 @@ def _with(doc: CanonicalDoc, contract: dict) -> CanonicalDoc:
     return doc.model_copy(update={"structure_reading": {"contract": contract}}, deep=True)
 
 
-def _scripted(units: list[E.Unit], sections: list[tuple], requirements: list[tuple]):  # noqa: ANN202
+def _scripted(units: list[E.Unit], sections: list[tuple], requirements: list[tuple], left_out: tuple[str, ...] = ()):  # noqa: ANN202
     """The answer a correct model gives for one window: sections (key, title text, parent key) and requirements (key, first words,
     last words, code, parent key), located by their exact text."""
 
@@ -79,7 +79,7 @@ def _scripted(units: list[E.Unit], sections: list[tuple], requirements: list[tup
             for k, a, b, c, p in requirements
         ],
         "attachments": [],
-        "left_out": [],
+        "left_out": [{"from_unit": unit_with(t), "to_unit": unit_with(t)} for t in left_out],
     }
     calls = []
 
@@ -235,6 +235,213 @@ def _asset_tree(tmp_path: Path, mode: str = "baseline"):  # noqa: ANN202
     return doc, tree, by_code, by_title
 
 
+# Owner finding (2026-12-13): a requirement read from a table row showed the document's opening paragraphs as its source: its position
+# counted from the start of its row, and the excerpt read it as a position in the whole document.
+def test_a_requirement_read_from_a_table_row_shows_that_row_as_its_source(tmp_path, engine_on) -> None:  # noqa: ANN001
+    from app.source_excerpt import excerpt_for_span
+
+    doc, _tree, req, _sec = _asset_tree(tmp_path)
+    table = doc.tables[1]
+    for code in ("BAT-2", "BAT-3"):  # the rows of the requirements table (BAT-1 is a paragraph before it)
+        ref = req[code].source_ref
+        assert (ref.start_offset, ref.end_offset, ref.page) == (table.source_ref.start_offset, table.source_ref.end_offset, table.source_ref.page)
+        # What the review page asks for: the item's position, with its Customer ID as the row to show.
+        excerpt = excerpt_for_span(doc, ref.start_offset, ref.end_offset, ref.page, row_hint=code, block_id=ref.block_id, last_block_id=ref.last_block_id)
+        assert excerpt.kind == "table"
+        rows = excerpt.text.splitlines()
+        assert any(code in row for row in rows) and not any(other in excerpt.text for other in {"BAT-2", "BAT-3"} - {code})
+    # A requirement written in a paragraph keeps its own block and position.
+    assert req["BAT-1"].source_ref.block_id is not None and req["PSU-1"].source_ref.block_id is not None
+
+
+# Owner finding (2026-12-13): requirements read from the rows of a requirements table each had that table attached, though the table is
+# where they came from; and a row's other columns (a verification method, say) are part of the requirement, so they are written in.
+def test_a_requirement_read_from_a_table_row_is_written_from_its_cells_without_its_own_table(tmp_path, engine_on) -> None:  # noqa: ANN001
+    from docx import Document
+
+    document = Document()
+    document.add_heading("Battery", level=1)
+    document.add_paragraph("The battery requirements.")
+    table = document.add_table(rows=3, cols=3)
+    for r, cells in enumerate(
+        [("ID", "Requirement", "Verification"), ("BAT-2", "The battery shall charge in 2 h.", "Test"), ("BAT-3", "The battery shall hold 40 Ah.", "")]
+    ):
+        for c, text in enumerate(cells):
+            table.cell(r, c).text = text
+    path = tmp_path / "rows.docx"
+    document.save(str(path))
+    doc = _load(path)
+    units = E.units_of(doc)
+    # As read live: the statement spans the whole row, its ID cell and its other columns included.
+    contract = E.read_structure(
+        units, _scripted(units, [("s1", "Battery", None)], [("r1", "BAT-2", "Test", "BAT-2", "s1"), ("r2", "BAT-3", "40 Ah.", "BAT-3", "s1")])
+    ).contract()
+    tree = I.canonical_tree(_with(doc, contract), WorkItemMode.BASELINE)
+    req = {n.customer_id: n for n in tree.nodes if n.customer_id}
+    assert req["BAT-2"].description == "The battery shall charge in 2 h.\n\nVerification: Test"
+    # The same through the whole build in both modes (seen live: the final step put the reading's bare statement back over it).
+    for built in (build_baseline_tree(_with(doc, contract)), build_survey_tree(_with(doc, contract), object(), _NoScores())):
+        final = {n.customer_id: n for n in built.nodes if n.customer_id}
+        assert final["BAT-2"].description == "The battery shall charge in 2 h.\n\nVerification: Test"
+        assert final["BAT-2"].table_ids == []
+    assert req["BAT-3"].description == "The battery shall hold 40 Ah."  # an empty column writes nothing
+    assert req["BAT-2"].statement.startswith("BAT-2")  # the statement as read stays as it is
+    assert req["BAT-2"].table_ids == [] and req["BAT-3"].table_ids == []
+    # Its rows are all requirements: the table is accounted for by them, not left over for a reviewer to place.
+    assert not [w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED and doc.tables[0].id in w.detail.get("table_ids", [])]
+
+
+# Seen live (2026-12-13, a re-read of job 0d149c9f's file, qwen3.6:35b): the model took each table's header row ("Requirement ID |
+# Requirement | Status/owner") as the title of the section above it, so every real heading after it became the previous section's text.
+# A header row is never a section's title when a heading of the document stands just before its table: the heading is.
+def test_a_tables_header_row_is_not_a_section_title_when_a_heading_stands_before_the_table(tmp_path) -> None:  # noqa: ANN001
+    from docx import Document
+
+    document = Document()
+    document.add_heading("4 Mechanical", level=1)
+    document.add_heading("4.1 Mass", level=2)
+    first = document.add_table(rows=2, cols=2)
+    for cell, text in zip(first.rows[0].cells + first.rows[1].cells, ["Requirement ID", "Requirement", "MEC-01", "The unit shall not exceed 14 kg."]):
+        cell.text = text
+    document.add_heading("4.2 Mounting", level=2)
+    document.add_paragraph("Mounting is to the baseplate.")  # an opening paragraph between the heading and the table
+    second = document.add_table(rows=2, cols=2)
+    for cell, text in zip(second.rows[0].cells + second.rows[1].cells, ["ID", "Text", "MEC-02", "The pins shall align within 0.1 mm."]):
+        cell.text = text
+    path = tmp_path / "header-row.docx"
+    document.save(str(path))
+    doc = _load(path)
+    units = E.units_of(doc)
+    ask = _scripted(
+        units,
+        [("s4", "4 Mechanical", None), ("s41", "4.1 Mass", "s4"), ("s42", "ID | Text", "s4")],  # 4.2 read as the second table's header
+        [("r1", "MEC-01", "14 kg.", "MEC-01", "s41"), ("r2", "MEC-02", "0.1 mm.", "MEC-02", "s42")],
+    )
+    contract = E.read_structure(units, ask).contract()
+    title_of = {sec["key"]: sec["title"] for sec in contract["sections"]}
+    assert title_of["w0.s42"] == "4.2 Mounting"
+    own_text = " ".join(entry["text"] for entry in contract["context"] if entry["section"] == "w0.s41")
+    assert "4.2 Mounting" not in own_text
+
+
+def test_a_header_row_title_stays_when_no_heading_stands_before_its_table(tmp_path) -> None:  # noqa: ANN001
+    from docx import Document
+
+    document = Document()
+    document.add_heading("4 Mechanical", level=1)
+    table = document.add_table(rows=2, cols=2)
+    for cell, text in zip(table.rows[0].cells + table.rows[1].cells, ["Mounting", "Requirement", "MEC-02", "The pins shall align within 0.1 mm."]):
+        cell.text = text
+    path = tmp_path / "row-title.docx"
+    document.save(str(path))
+    doc = _load(path)
+    units = E.units_of(doc)
+    ask = _scripted(units, [("s4", "4 Mechanical", None), ("s42", "Mounting | Requirement", "s4")], [("r2", "MEC-02", "0.1 mm.", "MEC-02", "s42")])
+    contract = E.read_structure(units, ask).contract()
+    assert {sec["key"]: sec["title"] for sec in contract["sections"]}["w0.s42"] == "Mounting | Requirement"
+
+
+# Seen live (2026-12-13, job 0d149c9f, qwen3.6:35b): the model marked a section's opening paragraph as left out (as it does boilerplate).
+# The section is written as an Epic, so its text reached neither the Epic nor the left-out report, and the reviewer was told to fix it by
+# hand. A written section keeps the paragraphs between its heading and its first requirement or subsection, whatever the reading says.
+def _intro_doc(tmp_path):  # noqa: ANN001, ANN202
+    from docx import Document
+
+    document = Document()
+    document.add_heading("1 Scope", level=1)
+    document.add_paragraph("This specification covers the enclosure envelopes.")
+    document.add_paragraph("SCP-01 The documentation shall trace to baselines.")
+    document.add_heading("2 Configurations", level=1)
+    document.add_paragraph("Configuration A and Configuration B.")
+    document.add_heading("3 Mechanical", level=1)
+    document.add_paragraph("Chapter 3 specifies the mechanical requirements.")
+    document.add_heading("3.1 Mass", level=2)
+    document.add_paragraph("MEC-01 The unit shall not exceed 14 kg.")
+    path = tmp_path / "intro.docx"
+    document.save(str(path))
+    doc = _load(path)
+    units = E.units_of(doc)
+    ask = _scripted(
+        units,
+        [("s1", "1 Scope", None), ("s2", "2 Configurations", None), ("s3", "3 Mechanical", None), ("s31", "3.1 Mass", "s3")],
+        [("r1", "SCP-01 The", "to baselines.", "SCP-01", "s1"), ("r2", "MEC-01 The", "14 kg.", "MEC-01", "s31")],
+        left_out=("This specification covers", "Configuration A and", "Chapter 3 specifies"),
+    )
+    return doc, E.read_structure(units, ask).contract()
+
+
+def test_a_written_sections_opening_paragraphs_are_its_own_text_even_when_read_as_left_out(tmp_path) -> None:  # noqa: ANN001
+    doc, contract = _intro_doc(tmp_path)
+    left = [entry["text"] for entry in contract["left_out"]]
+    own = {entry["section"]: entry["text"] for entry in contract["context"] if entry.get("text", "").strip()}
+    assert own.get("w0.s1") == "This specification covers the enclosure envelopes."  # before its first requirement
+    assert own.get("w0.s3") == "Chapter 3 specifies the mechanical requirements."  # before its first subsection
+    # A section with no requirement under it is not written: its text stays left out, and is reported as such.
+    assert left == ["Configuration A and Configuration B."]
+    for built in (build_baseline_tree(_with(doc, contract)), build_survey_tree(_with(doc, contract), object(), _NoScores())):
+        by_title = {n.title: n for n in built.nodes if not n.mapping_artifact}
+        assert by_title["Scope"].description == "This specification covers the enclosure envelopes."
+        assert by_title["Mechanical"].description == "Chapter 3 specifies the mechanical requirements."
+        assert not [w for w in built.warnings if w.kind == WarningKind.TEXT_UNACCOUNTED and "paragraph" in w.raw]
+
+
+# Owner finding (2026-12-13): the Feature the Azure DevOps projection adds over requirements placed directly under an Epic repeated its
+# title as its description. It is structure only, so it has no text of its own: its description is empty, like any such section.
+def test_the_bridge_feature_has_no_description_of_its_own(tmp_path, engine_on) -> None:  # noqa: ANN001
+    from docx import Document
+
+    document = Document()
+    document.add_heading("1 Scope", level=1)
+    document.add_paragraph("SCP-01 The documentation shall trace to baselines.")
+    path = tmp_path / "bridge.docx"
+    document.save(str(path))
+    doc = _load(path)
+    units = E.units_of(doc)
+    contract = E.read_structure(units, _scripted(units, [("s1", "1 Scope", None)], [("r1", "SCP-01 The", "to baselines.", "SCP-01", "s1")])).contract()
+    for built in (build_baseline_tree(_with(doc, contract)), build_survey_tree(_with(doc, contract), object(), _NoScores())):
+        bridges = [n for n in built.nodes if n.mapping_artifact and n.type == WorkItemType.FEATURE]
+        assert bridges and all(n.title == "Scope" and n.description == "" for n in bridges)
+
+
+# Owner finding (2026-12-13): the new-job page lost its "What it will build" tree when the structure reading became the default: the tree was
+# drawn from the older file reading, which is no longer made. The reading's outline is the tree the job builds from it, exactly: the same
+# Epics and Features (the bridge Feature included), each with the requirements under it, and a section with no requirement not an item.
+def test_the_readings_outline_is_the_tree_the_job_builds(tmp_path, engine_on) -> None:  # noqa: ANN001
+    from docx import Document
+
+    document = Document()
+    document.add_heading("1 Scope", level=1)
+    document.add_paragraph("SCP-01 The documentation shall trace to baselines.")
+    document.add_heading("2 Glossary", level=1)
+    document.add_paragraph("LRU: line replaceable unit.")
+    document.add_heading("3 Mechanical", level=1)
+    document.add_heading("3.1 Mass", level=2)
+    document.add_paragraph("MEC-01 The unit shall not exceed 14 kg.")
+    document.add_paragraph("MEC-02 The unit shall not exceed 300 mm.")
+    path = tmp_path / "outline.docx"
+    document.save(str(path))
+    doc = _load(path)
+    units = E.units_of(doc)
+    contract = E.read_structure(
+        units,
+        _scripted(
+            units,
+            [("s1", "1 Scope", None), ("s2", "2 Glossary", None), ("s3", "3 Mechanical", None), ("s31", "3.1 Mass", "s3")],
+            [("r1", "SCP-01 The", "to baselines.", "SCP-01", "s1"), ("r2", "MEC-01 The", "14 kg.", "MEC-01", "s31"),
+             ("r3", "MEC-02 The", "300 mm.", "MEC-02", "s31")],
+        ),
+    ).contract()
+    outline = I.reading_outline(doc, contract)
+    built = build_baseline_tree(_with(doc, contract))
+    groups = [n for n in built.nodes if n.type != WorkItemType.REQUIREMENT]
+    assert sorted((row["type"], row["title"]) for row in outline["rows"]) == sorted((n.type.value, n.title) for n in groups)
+    assert [(row["type"], row["title"], row["depth"], row["requirements"]) for row in outline["rows"]] == [
+        ("Epic", "Scope", 0, 1), ("Feature", "Scope", 1, 1), ("Epic", "Mechanical", 0, 2), ("Feature", "Mass", 1, 2),
+    ]
+    assert outline["rows"][1]["bridge"] is True and outline["rows"][3]["bridge"] is False
+    assert (outline["epics"], outline["features"], outline["requirements"], outline["more"]) == (2, 2, 3, 0)
+
+
 def test_figures_and_tables_belong_where_the_evidence_puts_them(tmp_path, engine_on) -> None:  # noqa: ANN001
     doc, tree, req, sec = _asset_tree(tmp_path)
     figure = {f.label or f"in {f.table_id}": f.id for f in doc.figures}
@@ -249,9 +456,10 @@ def test_figures_and_tables_belong_where_the_evidence_puts_them(tmp_path, engine
     # An image in a table cell belongs to the requirement whose statement is that row.
     in_cell = figure[f"in {requirement_rows}"]
     assert in_cell in req["BAT-3"].uncaptioned_figure_ids and not any(in_cell in n.uncaptioned_figure_ids for n in tree.nodes if n is not req["BAT-3"])
-    # The descriptive table is the section's; the table of requirements is each requirement's own row.
+    # The descriptive table is the section's; the table of requirements is where its requirements came from, so it is attached to none
+    # of them (owner finding 2026-12-13) and still counted as placed (below).
     assert descriptive in sec["Power"].table_ids
-    assert requirement_rows in req["BAT-2"].table_ids and requirement_rows in req["BAT-3"].table_ids
+    assert not any(requirement_rows in n.table_ids for n in tree.nodes)
     assert WarningKind.ASSETS_UNATTACHED not in {w.kind for w in tree.warnings}  # everything here has an owner
 
 
@@ -295,7 +503,7 @@ def test_a_sections_own_text_is_written_in_its_description_and_kept_over_a_summa
     assert sec["Power"].description.startswith("Operating limits are listed below.\n\n<table")
     canonical = {n.title: n for n in I.canonical_tree(_with(doc, _read_assets(doc)), WorkItemMode.BASELINE).nodes}
     assert canonical["Layout"].description == "The board layout is shown below."  # kept in the reading; Layout is not an item
-    assert sec["Battery"].description == "Battery"  # no text of its own: its title, as before
+    assert sec["Battery"].description == ""  # no text of its own: none, not its title again (owner finding 2026-12-13)
     read = _with(doc, _read_assets(doc))
     assert WarningKind.TEXT_UNACCOUNTED not in {w.kind for w in proof_warnings(read, tree)}
 
@@ -492,9 +700,9 @@ class _NoScores:
 
 
 # -- the written result, shared with the orchestrator: what Azure DevOps receives is checked there (orchestrator/test/
-# candidate-c-written-descriptions.spec.ts) from exactly what ingestion writes here. REGENERATE_VECTORS=1 rewrites the file.
+# sse-written-descriptions.spec.ts) from exactly what ingestion writes here. REGENERATE_VECTORS=1 rewrites the file.
 
-VECTOR = Path(__file__).parents[2] / "shared" / "test-vectors" / "candidate-c-written-descriptions.json"
+VECTOR = Path(__file__).parents[2] / "shared" / "test-vectors" / "sse-written-descriptions.json"
 
 
 def test_the_written_descriptions_match_the_shared_vector(tmp_path, engine_on) -> None:  # noqa: ANN001
@@ -628,8 +836,10 @@ def test_an_answer_that_places_text_twice_is_asked_again_and_then_fails_explicit
     with pytest.raises(E.StructureReadFailed) as failed:
         E.read_structure(units, ask)
     assert failed.value.problems == ["overlapping_spans"] and len(calls) == 2
-    # The one re-ask says what was wrong; the first ask carries no problems.
-    assert E.RETRY_MARKER not in calls[0] and calls[1].endswith(E.RETRY_MARKER + "overlapping_spans")
+    # The one re-ask says what was wrong and, since 2026-12-14, which places conflict (an attachment repeating its own requirement's text is
+    # not a duplicate the code may drop: it stays the model's to fix); the first ask carries no problems.
+    assert E.RETRY_MARKER not in calls[0] and E.RETRY_MARKER + "overlapping_spans (" in calls[1]
+    assert f"unit {unit.id}: requirement 0" in calls[1] and "attachment 0" in calls[1] and calls[1].endswith("Do not list an item twice.)")
 
 
 def test_a_re_ask_tells_the_model_what_was_wrong_outside_the_documents_text() -> None:
@@ -864,7 +1074,7 @@ def test_the_old_excel_format_is_read_through_the_same_path(tmp_path) -> None:  
     E.read_structure(units, _scripted(units, [], []))  # assembles: every character accounted for
 
 
-def test_what_the_reader_could_not_extract_is_still_reported_on_a_candidate_c_job() -> None:
+def test_what_the_reader_could_not_extract_is_still_reported_on_an_sse_job() -> None:
     from app.canonical.model import Table, TableCell
 
     def ref(offset: int) -> SourceRef:
@@ -914,9 +1124,10 @@ D11_REQUIREMENTS = [
     ("r1", "PWR-001 The controller", "less than 5 W.", "PWR-001", "s21"), ("r2", "PWR-002 The controller", "within 3 s.", "PWR-002", "s21"),
     ("r3", "IFC-001 The controller", "one RS-422 port.", "IFC-001", "s221"), ("r4", "The controller shall survive", "onto concrete.", None, "s3"),
 ]  # fmt: skip
-D11_ITEMS = {"2 Requirements", "2.1 Power", "2.2 Interfaces", "2.2.1 Serial", "3 Scope"}
-D11_LEFT_OUT = {"1 Introduction", "1.1 Identification", "1.2 Reference documents", "1.3 Abbreviations", "2.3 Environmental",
-                "2.4 Maintenance", "4 Technical data", "5 Traceability matrix"}  # fmt: skip
+# The sections' titles as items carry them: without their heading numbers (owner finding 2026-12-13).
+D11_ITEMS = {"Requirements", "Power", "Interfaces", "Serial", "Scope"}
+D11_LEFT_OUT = {"Introduction", "Identification", "Reference documents", "Abbreviations", "Environmental", "Maintenance",
+                "Technical data", "Traceability matrix"}  # fmt: skip
 
 
 def _d11(tmp_path: Path, requirements: list[tuple] = D11_REQUIREMENTS):  # noqa: ANN202
@@ -947,7 +1158,7 @@ def test_d11_the_reading_keeps_every_section_and_azure_devops_gets_only_the_requ
         assert requirements["IFC-001"].trace_refs == ["Satisfies: SYS-12"] and "Satisfies: SYS-12" in requirements["IFC-001"].description
         by_id = {n.local_id: n for n in tree.nodes}
         scope = requirements["The controller shall survive a 1 m drop onto concrete."]
-        assert by_id[scope.canonical_parent_local_id or scope.parent_local_id].title == "3 Scope"  # a requirement under "Scope" stays
+        assert by_id[scope.canonical_parent_local_id or scope.parent_local_id].title == "Scope"  # a requirement under "Scope" stays
         [left] = [w for w in tree.warnings if w.kind == WarningKind.FRONT_MATTER_LEFT_OUT]
         assert {part["text"] for part in left.detail["parts"]} == D11_LEFT_OUT
         [assets] = [w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED]
@@ -960,7 +1171,7 @@ def test_d11_the_reading_keeps_every_section_and_azure_devops_gets_only_the_requ
         # Left-out text is never excluded without a decision: the sections that still hold text of their own block Write until handled
         # (a limit stated without "shall" is a requirement too); "None." and "Not applicable." hold nothing to decide.
         [own] = [w for w in tree.warnings if w.kind == WarningKind.TEXT_UNACCOUNTED and w.detail.get("source") == "projection"]
-        assert own.detail["sections"] == ["1.1 Identification", "4 Technical data"]
+        assert own.detail["sections"] == ["Identification", "Technical data"]
 
 
 def test_a_section_with_no_requirement_but_an_obligation_in_its_text_stays_an_item(tmp_path, engine_on) -> None:  # noqa: ANN001
@@ -968,7 +1179,7 @@ def test_a_section_with_no_requirement_but_an_obligation_in_its_text_stays_an_it
     so its text (which states an obligation) is the section's own, and "3 Scope" is still written."""
     _, read = _d11(tmp_path, D11_REQUIREMENTS[:3])
     tree = build_baseline_tree(read)
-    scope = next(n for n in tree.nodes if n.title == "3 Scope")
+    scope = next(n for n in tree.nodes if n.title == "Scope")
     assert "shall survive a 1 m drop" in scope.description
 
 
@@ -1000,7 +1211,7 @@ def test_a_hebrew_obligation_in_a_section_with_no_requirement_keeps_it_an_item_a
     assert I.asset_summary(read, contract)["sections_not_items"] == len(D11_LEFT_OUT)
     tree = I.canonical_tree(read, WorkItemMode.BASELINE)
     for node in tree.nodes:
-        if node.title == "4 Technical data":
+        if node.title == "Technical data":
             node.description = "יש לבצע את הבדיקה לפי הטבלה."
     projected = I.project_for_ado(tree, "d11", read)
-    assert "4 Technical data" in {n.title for n in projected.nodes}
+    assert "Technical data" in {n.title for n in projected.nodes}

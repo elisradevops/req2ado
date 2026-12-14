@@ -199,6 +199,14 @@ describe('DiffTree keyboard focus', () => {
       await userEvent.keyboard('{ArrowUp}');
       expect(onSelect).toHaveBeenLastCalledWith('r1');
     });
+
+    it('Enter on the tree opens details for the selected row', async () => {
+      const onOpenDetails = vi.fn();
+      render(<DiffTree entries={tree} selectedId="r2" onSelect={() => {}} onOpenDetails={onOpenDetails} filterAction={null} filterText="" onToggleExclude={() => {}} />);
+      screen.getByRole('tree').focus();
+      await userEvent.keyboard('{Enter}');
+      expect(onOpenDetails).toHaveBeenCalledWith('r2');
+    });
   });
 
   it('takes the scrolling list itself out of the tab order (a browser makes a scrollable region a stop), so the tree stays one stop', () => {

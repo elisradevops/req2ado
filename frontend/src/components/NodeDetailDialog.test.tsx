@@ -160,50 +160,44 @@ describe('NodeDetailDialog', () => {
       groundingScore: 0.9,
     };
 
-    it('starts closed: no gauge, no grounding line, no score explanation in the dialog until it is opened', () => {
+    // Owner decision 2026-12-13: one quality row (score, band, weakest area, its actions) with Details for the rest, no box around it.
+    it('starts closed: no gauge, no grounding line, no score explanation in the dialog until Details is opened', () => {
       renderDialog({ entry: scored, jobMode: 'survey' });
-      expect(screen.getByRole('button', { name: /how this was scored/i })).toHaveAttribute('aria-expanded', 'false');
-      expect(screen.queryByText('Quality')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^details/i })).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByRole('region', { name: 'Quality details' })).not.toBeInTheDocument();
       expect(screen.queryByText(/matches source wording/i)).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /why this score/i })).not.toBeInTheDocument();
     });
 
-    it('says the score and the weakest area in its closed summary line when the score is not low', () => {
+    it('says the score, its band and the weakest area on the row', () => {
       renderDialog({ entry: { ...scored, qualityScore: 60 }, jobMode: 'survey' });
-      const toggle = screen.getByRole('button', { name: /how this was scored/i });
-      expect(toggle).toHaveTextContent('Quality 60 of 100');
-      expect(toggle).toHaveTextContent(/weakest area: .*35 of 100/i);
+      const row = screen.getByTestId('quality-row');
+      expect(row).toHaveTextContent('60/100');
+      expect(row).toHaveTextContent('Needs review');
+      expect(row).toHaveTextContent(/weakest: .*35\/100/i);
     });
 
-    it('says a low score once, in the issues list, and not again on the closed summary line', () => {
+    it('keeps the score line and the low-score warning apart: the score on the quality row, the warning in the issues list', () => {
       renderDialog({ entry: scored, jobMode: 'survey' });
       expect(screen.getByTestId('issue-quality-low')).toHaveTextContent('Quality 40 of 100. Weakest: testability (35).');
-      expect(screen.getByRole('button', { name: /how this was scored/i })).not.toHaveTextContent(/Quality 40/);
+      expect(screen.getByTestId('quality-row')).toHaveTextContent('40/100');
     });
 
-    it('holds the whole Quality panel once opened, after the evidence, with no disclosure nested inside it', () => {
+    it('holds the whole Quality panel once Details is opened, with no disclosure nested inside it', () => {
       renderDialog({ entry: scored, jobMode: 'survey' });
-      fireEvent.click(screen.getByRole('button', { name: /how this was scored/i }));
-      const region = screen.getByRole('region', { name: /how this was scored/i });
-      expect(within(region).getByText('Quality')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /^details/i }));
+      const region = screen.getByRole('region', { name: 'Quality details' });
       expect(within(region).getByText(/matches source wording/i)).toBeInTheDocument();
       expect(within(region).getByRole('button', { name: /why this score/i })).toBeInTheDocument();
-      // nothing inside opens and closes: every category's definition and fixes are shown flat
-      expect(region.querySelectorAll('[aria-expanded]')).toHaveLength(0);
-      expect(within(region).getAllByText(/testab/i).length).toBeGreaterThan(0);
-      const text = screen.getByText('Req body');
-      expect(text.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(within(region).queryByRole('button', { name: /how this was scored/i })).not.toBeInTheDocument();
     });
 
-    it('says the score is out of date once, in the issues list, with Re-check quality outside the closed disclosure as a reachable button', () => {
-      renderDialog({ entry: { ...scored, qualityStale: true }, jobMode: 'survey', jobStatus: 'diff_ready', onRescore: vi.fn() } as any);
-      expect(screen.getByRole('button', { name: /how this was scored/i })).toHaveAttribute('aria-expanded', 'false');
-      expect(screen.getAllByText(/edited since (it|this) was scored/i)).toHaveLength(1);
+    it('says the score is out of date on the row, with Re-check quality on the same row', () => {
+      renderDialog({ entry: { ...scored, qualityStale: true }, jobMode: 'survey', onRescore: vi.fn() });
       expect(screen.getByTestId('issue-stale')).toHaveTextContent('Edited since it was scored. The score may be out of date.');
-      const recheck = screen.getByRole('button', { name: /re-check quality/i });
-      recheck.focus();
-      expect(recheck).toHaveFocus();
-      expect(screen.getByRole('button', { name: /how this was scored/i })).not.toHaveTextContent(/before your edit/i);
+      const row = screen.getByTestId('quality-row');
+      expect(row).toHaveTextContent('Scored before your last edit');
+      expect(row).toContainElement(screen.getByRole('button', { name: /re-check quality/i }));
     });
 
     it('keeps "Score this item" outside the disclosure for an item that has no score', () => {
@@ -1265,5 +1259,93 @@ describe('NodeDetailDialog: an Epic\'s decision and what is under it', () => {
     expect(onSave).toHaveBeenCalledWith('g_b4', { title: 'General', description: '' });
     fireEvent.click(screen.getByRole('button', { name: /Supply/ }));
     expect(onOpenEntry).toHaveBeenCalledWith('f1');
+  });
+
+  it('exposes Ask assistant button label and allows returning from ProposalReview with Back to item without changing the requirement', async () => {
+    const matchMediaSpy = desktopViewport();
+    let capturedOnEvent: ((event: import('../hooks/useChatSocket').StreamEvent) => void) | undefined;
+    vi.mocked(useChatSocket).mockImplementation((_jobId, _localId, onEvent) => {
+      capturedOnEvent = onEvent;
+    });
+    const onSave = vi.fn();
+    renderDialog({ jobStatus: 'diff_ready', onSave });
+    const askBtn = screen.getByRole('button', { name: /ask assistant/i });
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(askBtn);
+
+    act(() => capturedOnEvent?.({ type: 'done', message: 'Proposed rewrite', proposedTitle: 'Better req title', proposedDescription: 'Better req body', model: 'm' }));
+    await userEvent.click(await screen.findByRole('button', { name: /review change/i }));
+    await userEvent.click(screen.getByRole('button', { name: /back to item/i }));
+    expect(screen.queryByTestId('proposal-review')).not.toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+    matchMediaSpy.mockRestore();
+  });
+});
+
+describe('NodeDetailDialog: accessible name', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(chatApi.getChatHistory).mockResolvedValue([]);
+    vi.mocked(chatApi.listModels).mockResolvedValue([]);
+  });
+
+  // Real gap this closes: the name came from the whole title row, so a screen reader read "Previous item Next item Requirement ...
+  // Edit Ask assistant Keyboard shortcuts" each time the dialog opened.
+  it('is named by the Customer ID and title only, not by the controls in the title row', () => {
+    renderDialog({ onNavigate: vi.fn(), hasPrev: true, hasNext: true });
+    expect(screen.getByRole('dialog')).toHaveAccessibleName('3.2.1 Req Title');
+  });
+
+  it('is named by the title alone when the item has no Customer ID', () => {
+    renderDialog({ entry: { ...ENTRY, customerId: null } });
+    expect(screen.getByRole('dialog')).toHaveAccessibleName('Req Title');
+  });
+});
+
+// Owner finding 2026-12-13: an Epic or Feature opens on what will be written under it; with no text of its own, its description can be
+// suggested from those items, as a proposal applied only when accepted.
+describe('NodeDetailDialog: an Epic or Feature', () => {
+  const FEATURE: DryRunDiffEntry = { localId: 'f1', parentLocalId: null, type: 'Feature', title: 'General and Scope', description: '', action: 'create', tags: [] };
+  const R1: DryRunDiffEntry = { ...ENTRY, localId: 'r1', parentLocalId: 'f1', title: 'Conform to ICD', customerId: '004.1-01' };
+  const R2: DryRunDiffEntry = { ...ENTRY, localId: 'r2', parentLocalId: 'f1', title: 'Captive fasteners', customerId: '004.1-02' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(chatApi.getChatHistory).mockResolvedValue([]);
+    vi.mocked(chatApi.listModels).mockResolvedValue([]);
+    vi.mocked(chatApi.sendChatTurn).mockResolvedValue(undefined);
+    vi.mocked(jobsApi.getFigureFile).mockResolvedValue(null);
+  });
+
+  it('shows what will be written under it before notes, and offers notes as one button', () => {
+    renderDialog({ entry: FEATURE, jobStatus: 'diff_ready', onAddDiscussion: vi.fn(), diffByLocalId: { f1: FEATURE, r1: R1, r2: R2 } });
+    const under = screen.getByTestId('under-it');
+    expect(under).toHaveTextContent('2 requirements will be written');
+    const addNote = screen.getByRole('button', { name: /add note for the author/i });
+    expect(under.compareDocumentPosition(addNote) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByLabelText('Add a question or note for the author')).not.toBeInTheDocument();
+  });
+
+  it('asks the assistant to restate its empty description from the items under it', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const matchMediaSpy = desktopViewport(); // the item stays beside the chat
+    renderDialog({ entry: FEATURE, jobStatus: 'diff_ready', diffByLocalId: { f1: FEATURE, r1: R1, r2: R2 } });
+    expect(screen.getByTestId('empty-description')).toHaveTextContent('no description is written');
+    await userEvent.click(screen.getByRole('button', { name: /suggest from its items/i }));
+    await waitFor(() => expect(chatApi.sendChatTurn).toHaveBeenCalledTimes(1));
+    const [, localId, message] = vi.mocked(chatApi.sendChatTurn).mock.calls[0];
+    expect(localId).toBe('f1');
+    expect(message).toMatch(/summarizes what the items nested directly under it cover/);
+    // Nothing is applied: the description is still the file's (empty) one until a proposal is accepted.
+    expect(screen.getByTestId('empty-description')).toBeInTheDocument();
+    matchMediaSpy.mockRestore();
+  });
+
+  it('offers no suggestion when every item under it is left out, or once the review is closed', () => {
+    const { unmount } = renderDialog({ entry: FEATURE, jobStatus: 'diff_ready', diffByLocalId: { f1: FEATURE, r1: { ...R1, excluded: true } } });
+    expect(screen.queryByRole('button', { name: /suggest from its items/i })).not.toBeInTheDocument();
+    unmount();
+    renderDialog({ entry: FEATURE, jobStatus: 'succeeded', diffByLocalId: { f1: FEATURE, r1: R1 } });
+    expect(screen.queryByRole('button', { name: /suggest from its items/i })).not.toBeInTheDocument();
   });
 });

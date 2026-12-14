@@ -462,7 +462,7 @@ const ListScroller = forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElem
 });
 // The DOM id of a row, which the tree names in aria-activedescendant (focus stays on the tree while the arrow keys move the selection).
 const rowDomId = (prefix: string, localId: string): string => `${prefix}-row-${encodeURIComponent(localId)}`;
-const TREE_KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Home', 'End']);
+const TREE_KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Home', 'End', 'Enter']);
 
 // DESIGN.md §11.5 -- drag-and-drop is scoped to short, in-viewport moves;
 // MoveToPicker (a separate component, not part of this file) is the stated
@@ -521,12 +521,18 @@ export function DiffTree({
   canMove,
   writtenAdoIds,
   rowNotes,
+  jumpRequest,
+  treeElementRef,
 }: {
   entries: DryRunDiffEntry[];
   // Azure DevOps id of each item already written, by localId (a finished or partly written job). Shown as a link in the Status column.
   writtenAdoIds?: Record<string, number>;
   // Quiet words a row adds after its marks, by localId ("Spelling fixed", "Accepted without ID"), from the job's reading and warnings.
   rowNotes?: Record<string, string[]>;
+  // Explicit jump trigger from outside the tree (scrolls and expands ancestors only when requested).
+  jumpRequest?: { localId: string; seq: number } | null;
+  // Exposes the focusable role="tree" container so closed dialogs can restore focus if the opener row virtualized out.
+  treeElementRef?: React.RefObject<HTMLDivElement | null>;
   selectedId: string | null;
   onSelect: (localId: string) => void;
   // Opens the details dialog for a node -- distinct from onSelect (which
@@ -634,7 +640,7 @@ export function DiffTree({
   const rows = useMemo(() => {
     const query = filterText.trim().toLowerCase();
     return allRows.filter((row) => {
-      if (!matchesDiffFilter({ action: row.entry.action, title: row.entry.title, index: row.index }, filterAction, query)) return false;
+      if (!matchesDiffFilter({ action: row.entry.action, title: row.entry.title, index: row.index, customerId: row.entry.customerId }, filterAction, query)) return false;
       if (filterFlaggedOnly && !isFlaggedDiffEntry(row.entry)) return false;
       if (focusNodeIds && !focusNodeIds.has(row.entry.localId)) return false;
       // A search/filter in progress auto-expands -- hiding a real match
@@ -696,6 +702,42 @@ export function DiffTree({
   // above finishes uncollapsing) still performs the scroll for a genuinely
   // new selection.
   const lastScrolledIdRef = useRef<string | null>(null);
+  const lastJumpSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.seq === lastJumpSeqRef.current) return;
+    lastJumpSeqRef.current = jumpRequest.seq;
+    lastScrolledIdRef.current = null;
+    const target = allRows.find((row) => row.entry.localId === jumpRequest.localId);
+    if (!target || target.ancestorIds.length === 0) return;
+    setCollapsedIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const ancestorId of target.ancestorIds) {
+        if (next.delete(ancestorId)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [jumpRequest, allRows]);
+  // Leaving a filter: the filtered view showed the selected row with every ancestor open, but the unfiltered tree keeps its own
+  // collapse state, so the row could sit under a closed branch or far from where the filtered list had it. Open its ancestors and
+  // forget the last scroll so the effect below brings it into view in its real place. Declared before that effect so it runs first.
+  const wasFilteringRef = useRef(isFiltering);
+  useEffect(() => {
+    const leftFilter = wasFilteringRef.current && !isFiltering;
+    wasFilteringRef.current = isFiltering;
+    if (!leftFilter || !selectedId) return;
+    lastScrolledIdRef.current = null;
+    const target = allRows.find((row) => row.entry.localId === selectedId);
+    if (!target || target.ancestorIds.length === 0) return;
+    setCollapsedIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const ancestorId of target.ancestorIds) {
+        if (next.delete(ancestorId)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [isFiltering, selectedId, allRows]);
   useEffect(() => {
     if (!selectedId) {
       lastScrolledIdRef.current = null;
@@ -710,15 +752,20 @@ export function DiffTree({
 
   // The tree's keys (WAI-ARIA tree pattern, DESIGN.md §13): ArrowUp/ArrowDown move selection between currently-VISIBLE rows (post
   // filter/collapse), Home/End to the first/last of them, ArrowRight expands a closed parent or else steps to its first child,
-  // ArrowLeft collapses an open parent or else steps to the parent. The new selection is scrolled into view -- a virtualized
-  // list has no native browser tab-order between its (mostly unmounted) rows to rely on. Skip when the keypress originated in the
-  // checkbox/text inputs above the tree (search field, action select) or the row's own controls, so the keys still work normally
-  // for editing there.
+  // ArrowLeft collapses an open parent or else steps to the parent. Enter opens item details for the selected row. Skip when the
+  // keypress originated in child inputs, links, selects, or row action buttons so native keys still work normally there.
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void {
     if (!TREE_KEYS.has(event.key)) return;
     if (rows.length === 0) return;
     const target = event.target as HTMLElement;
-    if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'BUTTON') return;
+    if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'BUTTON' || target.tagName === 'TEXTAREA' || target.tagName === 'A') return;
+    if (event.key === 'Enter') {
+      const current = rows.find((row) => row.entry.localId === selectedId);
+      if (!current) return;
+      event.preventDefault();
+      openDetails(current.entry.localId);
+      return;
+    }
     event.preventDefault();
     const currentIndex = rows.findIndex((row) => row.entry.localId === selectedId);
     const current = currentIndex === -1 ? undefined : rows[currentIndex];
@@ -939,8 +986,20 @@ export function DiffTree({
         onDragEnd={handleDragEnd}
         onDragCancel={handleDragCancel}
       >
+        {/* A filter that matches nothing said nothing: the tree went blank, which reads as broken (a mistyped requirement ID, say).
+            Always mounted, so a screen reader hears the text when it appears; empty:hidden keeps it out of the layout otherwise. */}
+        <p role="status" data-testid="tree-filter-empty" className="px-3 py-2 text-sm text-ink-2 empty:hidden">
+          {isFiltering && rows.length === 0 && entries.length > 0
+            ? filterText.trim()
+              ? `Nothing matches "${filterText.trim()}".`
+              : 'Nothing matches these filters.'
+            : ''}
+        </p>
         <div
-          ref={heightRef}
+          ref={(el) => {
+            (heightRef as React.MutableRefObject<HTMLDivElement | null>).current = el;
+            if (treeElementRef) treeElementRef.current = el;
+          }}
           tabIndex={0}
           onKeyDown={handleKeyDown}
           role="tree"
@@ -1258,6 +1317,21 @@ function DiffTreeRow({
     )}
     </>
   );
+  // A Feature the Azure DevOps hierarchy needed (Requirements directly under a section): marked on the row itself, so it is never taken for
+  // a section of the document while reviewing. Written to Azure DevOps like any Feature.
+  const generatedEl = entry.mappingArtifact ? (
+    <Tooltip content="Not a section of the document: added because Requirements need a Feature above them. It is written to Azure DevOps as a Feature; rename or exclude it like any item.">
+      <Chip
+        tabIndex={chipTab}
+        bg="var(--color-surface-alt)"
+        color="var(--color-ink-2)"
+        className="flex-none border border-hairline-strong focus-visible:outline-offset-[-2px]"
+        data-testid="row-generated"
+      >
+        Generated
+      </Chip>
+    </Tooltip>
+  ) : null;
   const criteriaEl = (
     <>
     {criteriaChipLabel(entry) && (
@@ -1302,6 +1376,18 @@ function DiffTreeRow({
       {rowWords.join(' · ')}
     </span>
   ) : null;
+  // While a filter is on, the tree shows matches without their branches, so two items with the same title look identical. Name
+  // the parent next to each match (and in the row's description) so the reviewer can tell which branch it belongs to.
+  const parentEntry = isFiltering && entry.parentLocalId ? byLocalId.get(entry.parentLocalId) : undefined;
+  const parentContextLabel = parentEntry ? `in ${parentEntry.customerId ? `${parentEntry.customerId} ` : ''}${parentEntry.title}` : null;
+  // `className` sizes it per layout: a capped mark on the desktop row; on the phone row it takes the rest of line 2 and truncates
+  // there (basis-0 keeps it on that line: wrapped, a line of small text was cut in half by line 2's fixed height).
+  const parentContextEl = (className: string) =>
+    parentContextLabel ? (
+      <span data-testid="row-parent-context" dir="auto" className={cn('truncate text-xs text-ink-3', className)} title={parentContextLabel}>
+        {parentContextLabel}
+      </span>
+    ) : null;
   const excludedEl = (
     <>
     {parentIsExcluded && !entry.excluded && (
@@ -1326,7 +1412,7 @@ function DiffTreeRow({
       : entry.action === 'dedup_skip'
         ? `near-duplicate${entry.existingAdoId != null ? ` of WI-${entry.existingAdoId}` : ''}, skipped`
         : 'new';
-  const description = [typeName, entry.customerId, actionText, entry.excluded ? 'excluded' : null].filter(Boolean).join(', ');
+  const description = [typeName, entry.customerId, parentContextLabel, actionText, entry.excluded ? 'excluded' : null].filter(Boolean).join(', ');
   const position = siblingPositions.get(entry.localId);
   const expandable = row.hasChildren && !isFiltering;
 
@@ -1486,6 +1572,7 @@ function DiffTreeRow({
                 {criteriaEl}
                 {reasonEl}
                 {customerIdEl}
+                {parentContextEl('min-w-16 flex-1 basis-0')}
                 {excludedEl}
                 {marksEl}
               </span>
@@ -1518,8 +1605,10 @@ function DiffTreeRow({
               wrap away from, and it drops out whole. A pseudo item does not count for :empty, so the group still leaves layout when
               it has no marks. */}
           <span data-testid="title-trailing" className="flex max-h-6 min-w-0 flex-[0_1_auto] flex-wrap empty:hidden items-center justify-end gap-x-2 overflow-hidden before:h-6 before:w-0 before:flex-none before:-mr-2 before:content-['']">
+            {generatedEl}
             {sameTierEl}
             {reasonEl}
+            {parentContextEl('max-w-[14rem] flex-none')}
             {excludedEl}
             {!criteriaInStatusColumn(entry) && criteriaEl}
             {lockEl}

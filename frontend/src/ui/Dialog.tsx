@@ -52,10 +52,12 @@ export function Dialog({
   // element is connected. For a caller that hands over between dialogs, where
   // the remembered opener may be inside a dialog that is about to unmount.
   returnFocusRef,
+  fallbackFocusRef,
   // false: closing moves no focus (a hand-over where another dialog or
   // control takes focus itself and a closing dialog must not steal it back).
   restoreFocus = true,
   describedById,
+  labelledById,
   onEscapeKeyDown,
   // 'right': a panel along the right edge, full height (full width on a phone), for reading beside the page rather than a decision.
   placement = 'center',
@@ -70,9 +72,13 @@ export function Dialog({
   unpadded?: boolean;
   maxHeightClassName?: string;
   returnFocusRef?: React.RefObject<HTMLElement | null>;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
   restoreFocus?: boolean;
   // Id of an element in the body that describes the dialog, for a caller that has no `description` of its own.
   describedById?: string;
+  // Ids of the elements that name the dialog, for a caller whose `title` also holds controls: without this the name is every
+  // control's text in the title row, read out in full each time the dialog opens.
+  labelledById?: string;
   // Called before Escape closes the dialog; `preventDefault()` keeps it open (a caller with a layer of its own to close first).
   onEscapeKeyDown?: (event: KeyboardEvent) => void;
   placement?: 'center' | 'right';
@@ -112,6 +118,7 @@ export function Dialog({
           ref={contentRef}
           // Spread only when given: an explicit undefined would override Radix's own link to the description.
           {...(describedById ? { 'aria-describedby': describedById } : {})}
+          {...(labelledById ? { 'aria-labelledby': labelledById } : {})}
           onEscapeKeyDown={onEscapeKeyDown}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
@@ -123,9 +130,16 @@ export function Dialog({
               preferred.focus();
               return;
             }
-            // A removed opener (its row went away while the dialog was open)
-            // is left alone; the caller decides where focus goes then.
-            if (opener && opener !== document.body && opener.isConnected) opener.focus();
+            // Only fall back to the container if focus was not already placed intentionally (e.g. by a closing review queue) and would drop to body.
+            if (opener && opener !== document.body && opener.isConnected) {
+              opener.focus();
+            } else if (
+              fallbackFocusRef?.current &&
+              fallbackFocusRef.current.isConnected &&
+              (document.activeElement === document.body || contentRef.current?.contains(document.activeElement))
+            ) {
+              fallbackFocusRef.current.focus();
+            }
           }}
           // Falls back to 50%/50% (the box's own center) whenever no real
           // click anchored this open -- keyboard-triggered opens, or the

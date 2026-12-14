@@ -35,3 +35,30 @@ describe('FileDropzone', () => {
   });
 });
 
+
+// Plan S7 (D5): one configured upload limit, served by the server, stated by the drop box and checked before a file is sent.
+describe('FileDropzone: the server upload limit', () => {
+  it('states the limit and refuses a larger file before sending it, saying why', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    const userEvent = (await import('@testing-library/user-event')).default;
+    const { FileDropzone } = await import('./FileDropzone');
+    const onFileSelected = vi.fn();
+    render(<FileDropzone onFileSelected={onFileSelected} maxBytes={25 * 1024 * 1024} />);
+    expect(screen.getByText('· up to 25 MB')).toBeInTheDocument();
+    const big = new File(['x'], 'big.pdf');
+    Object.defineProperty(big, 'size', { value: 30 * 1024 * 1024 });
+    await userEvent.upload(screen.getByLabelText('Upload requirements document'), big);
+    expect(onFileSelected).not.toHaveBeenCalled();
+    expect(screen.getByTestId('file-too-large')).toHaveTextContent('big.pdf is 30 MB; files up to 25 MB can be used. Nothing was uploaded.');
+    await userEvent.upload(screen.getByLabelText('Upload requirements document'), new File(['x'], 'small.pdf'));
+    expect(onFileSelected).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('file-too-large')).toBeNull();
+  });
+
+  it('states no size when the limit is unknown (the server still decides)', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    const { FileDropzone } = await import('./FileDropzone');
+    render(<FileDropzone onFileSelected={vi.fn()} />);
+    expect(screen.queryByText(/up to/)).toBeNull();
+  });
+});

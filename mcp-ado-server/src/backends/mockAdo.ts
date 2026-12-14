@@ -100,6 +100,9 @@ export class MockAdoBackend implements AdoBackend {
             const actual = fields[key];
             return actual === value || (actual?.startsWith(`${value}\\`) ?? false);
           }
+          if (key === 'System.Title~') {
+            return (fields['System.Title'] ?? '').toLowerCase().includes(value.toLowerCase());
+          }
           if (key === 'System.Title') {
             return (fields[key] ?? '').toLowerCase() === value.toLowerCase();
           }

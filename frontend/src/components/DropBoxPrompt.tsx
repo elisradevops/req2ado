@@ -13,7 +13,7 @@ export function DropBoxPrompt({
   title: string;
   dragging: boolean;
   choose: string;
-  hint: string;
+  hint?: string;
   extensions: string[];
 }): React.ReactElement {
   return (
@@ -27,7 +27,7 @@ export function DropBoxPrompt({
         <span aria-hidden="true" className="inline-flex h-8 items-center rounded-sm bg-accent px-3 text-sm font-semibold text-white">
           {choose}
         </span>
-        <span>· {hint}</span>
+        {hint && <span>· {hint}</span>}
       </span>
       <FileTypeLegend extensions={extensions} />
     </>

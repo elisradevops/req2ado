@@ -80,6 +80,17 @@ model Job {
   // validating project and hierarchy eligibility; persisted here so reopen,
   // preview, confirmation, retry, and Validate all target the same parent.
   parentWorkItemId Int?
+  // Durable Start (plan S1). The key the setup screen made when the file was chosen: the same Start sent again (a lost response,
+  // a double click) returns this job instead of making a second one. Unique per user.
+  intakeKey        String?
+  // Set once the job is in the work queue. A pending job without it was saved but not queued: the watchdog's reconciler queues it.
+  enqueuedAt       DateTime?
+  // The run of this job: Retry and an engine change start a new attempt. Events and phase markers of an older attempt are ignored.
+  attempt          Int       @default(1)
+  // Bumped by every destination change (parent, area path). Confirm must name the version the reviewer saw (plan S2).
+  destinationVersion Int     @default(0)
+  // The model asked for at Start (Job.model is written only when the run starts): what a re-queued or retried run uses.
+  requestedModel   String?
   // The submitting user's stable ADO identity (authenticatedUser.descriptor,
   // see AdoPatProvider) -- threaded into ingestion's /level call as the
   // Knowledge Base scope key (see IngestedDocument below), kept SEPARATE
@@ -251,7 +262,9 @@ model Job {
   events           JobEvent[]
   figureFiles      JobFigureFile[]
   traceLinkFailures JobTraceLinkFailure[]
+  phases           JobPhase[]
 
+  @@unique([userId, intakeKey])
   @@index([batchId])
   // Job.status has no covering index at all today -- StaleJobWatchdogService's
   // sweep() and this model's own onModuleInit() orphan-reconciliation query
@@ -266,6 +279,19 @@ model Job {
 // (jobs.service.ts) -- an upload larger than the cap still processes
 // normally, it just isn't retained for resubmit (no row is written).
 // Deleted alongside its Job in JobsService.delete's transaction.
+// One row per finished phase of one attempt (plan S1): a marker only, never a phase's result (no document text is stored here; the
+// reading is not kept, D1). On a restart the job page reads which phases were done, and the worker reports where it resumes.
+model JobPhase {
+  jobId      String
+  job        Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  phase      String // "parse" | "structure" | "study" | "level" | "dedup"
+  attempt    Int
+  status     String // "done"
+  finishedAt DateTime @default(now())
+
+  @@id([jobId, phase, attempt])
+}
+
 model JobSourceFile {
   jobId     String   @id
   job       Job      @relation(fields: [jobId], references: [id])

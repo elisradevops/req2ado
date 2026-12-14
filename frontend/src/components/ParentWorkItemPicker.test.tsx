@@ -55,6 +55,8 @@ describe('ParentWorkItemPicker', () => {
 
     const suggestion = await screen.findByTestId('parent-suggestion-single');
     expect(suggestion).toHaveTextContent('#4210');
+    expect(suggestion).toHaveTextContent('Suggested, not locked');
+    expect(suggestion).toHaveTextContent('Currently set to write top-level');
     expect(suggestion).toHaveTextContent('System Requirements - SysRS (#10) › TECHNICAL DESCRIPTION (#11)');
     expect(onChange).not.toHaveBeenCalled();
 
@@ -98,7 +100,7 @@ describe('ParentWorkItemPicker', () => {
 
     expect(await screen.findByTestId('parent-suggestion-none-in-scope')).toHaveTextContent('1 matching item in another area path');
 
-    const input = screen.getByLabelText('Parent work item ID');
+    const input = screen.getByLabelText('Find parent');
     await userEvent.type(input, '777');
     await userEvent.click(screen.getByTestId('lookup-parent-id-btn'));
     expect(await screen.findByText(/cannot be the parent/i)).toBeInTheDocument();
@@ -110,5 +112,29 @@ describe('ParentWorkItemPicker', () => {
     await waitFor(() => expect(screen.getByTestId('select-parent-5500')).toBeInTheDocument());
     await userEvent.click(screen.getByTestId('select-parent-5500'));
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ id: 5500, title: 'Alternate Parent' }));
+  });
+});
+
+// Plan S5: one field finds a parent by exact ID ("4210" or "#4210") or by title words; the file name is a suggestion chip.
+describe('ParentWorkItemPicker: find by ID or title', () => {
+  it('finds "#4210" as an exact ID and title words as a search, and the filename chip searches its stem', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    const userEvent = (await import('@testing-library/user-event')).default;
+    const ado = await import('../api/ado');
+    const { ParentWorkItemPicker } = await import('./ParentWorkItemPicker');
+    const item = { id: 4210, title: 'Radar', type: 'Epic', areaPath: 'P\\A', state: 'New', eligible: true, ancestry: [] };
+    const lookup = vi.spyOn(ado, 'lookupParentWorkItems').mockImplementation(async (params: any) =>
+      params.id ? ({ item } as any) : ({ candidates: params.title === 'Radar spec' ? [item] : [], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 } as any),
+    );
+    render(<ParentWorkItemPicker project="P" areaPath="P\A" fileName="Radar spec.docx" mode="attach" onModeChange={vi.fn()} value={null} onChange={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText('Find parent'), '#4210{Enter}');
+    expect(lookup).toHaveBeenCalledWith({ project: 'P', areaPath: 'P\\A', id: 4210 });
+    await userEvent.clear(screen.getByLabelText('Find parent'));
+    await userEvent.type(screen.getByLabelText('Find parent'), 'Nothing like it{Enter}');
+    // Typed words match anywhere in a title; the file-name chip (below) stays an exact title search.
+    expect(lookup).toHaveBeenCalledWith({ project: 'P', areaPath: 'P\\A', title: 'Nothing like it', match: 'words' });
+    expect(await screen.findByText('No work item matching “Nothing like it” was found in this area path.')).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('parent-filename-chip'));
+    expect(await screen.findByTestId('parent-title-matches')).toHaveTextContent('One match for “Radar spec” in this area path');
   });
 });

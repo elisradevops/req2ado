@@ -39,7 +39,9 @@ export function remainingLinksPhrase(preview: WritePreview): string | null {
 }
 
 // `noticeCount`: how many of the directly excluded items were left out by default as a document notice, not by the reviewer.
-export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdown, noticeCount = 0): SummaryLine[] {
+// `listedApart`: the write dialog lists exclusions, skipped trace links and unreviewed items once, in its own short list beside their
+// actions (finding 2026-12-14), so these lines leave them out instead of saying them twice.
+export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdown, noticeCount = 0, listedApart = false): SummaryLine[] {
   const lines: SummaryLine[] = [];
   const figuresOnly = isFiguresOnlyWrite(preview);
   const remaining = preview.createdTotal === 0 ? remainingLinksPhrase(preview) : null;
@@ -60,7 +62,7 @@ export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdo
   }
 
   const excludedTotal = preview.excluded.direct + preview.excluded.viaAncestor;
-  if (excludedTotal > 0) {
+  if (excludedTotal > 0 && !listedApart) {
     const notices = Math.min(noticeCount, preview.excluded.direct);
     const byYou = preview.excluded.direct - notices;
     const why = [
@@ -116,12 +118,12 @@ export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdo
   if (preview.traceLinks.planned > 0 || preview.traceLinks.skipped > 0) {
     const sentences: string[] = [];
     if (preview.traceLinks.planned > 0) sentences.push(`${plural(preview.traceLinks.planned, 'trace link')} will be added.`);
-    if (preview.traceLinks.skipped > 0) {
+    if (preview.traceLinks.skipped > 0 && !listedApart) {
       sentences.push(
         `${plural(preview.traceLinks.skipped, 'trace link')} will not be added because the linked item is excluded, not written or not resolved.`,
       );
     }
-    lines.push({ id: 'trace-links', text: sentences.join(' '), tone: preview.traceLinks.skipped > 0 ? 'notice' : 'plain' });
+    if (sentences.length > 0) lines.push({ id: 'trace-links', text: sentences.join(' '), tone: preview.traceLinks.skipped > 0 && !listedApart ? 'notice' : 'plain' });
   }
 
   if (preview.createdTotal > 0) {
@@ -132,11 +134,11 @@ export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdo
       review.bulkSpotChecked > 0 ? `${review.bulkSpotChecked.toLocaleString()} approved in bulk after you looked at them` : null,
       review.bulk > 0 ? `${review.bulk.toLocaleString()} approved in bulk without being looked at` : null,
       review.earlier > 0 ? `${review.earlier.toLocaleString()} reviewed earlier` : null,
-      review.notReviewed > 0 ? `${review.notReviewed.toLocaleString()} not reviewed` : null,
+      review.notReviewed > 0 && !listedApart ? `${review.notReviewed.toLocaleString()} not reviewed` : null,
     ].filter((part): part is string => part !== null);
     // Only a summary of review that has happened, or an unreviewed gap, is worth a line.
     if (parts.length > 0) {
-      lines.push({ id: 'review', text: `Review: ${parts.join(', ')}.`, tone: review.notReviewed > 0 || review.bulk > 0 ? 'notice' : 'plain' });
+      lines.push({ id: 'review', text: `Review: ${parts.join(', ')}.`, tone: (review.notReviewed > 0 && !listedApart) || review.bulk > 0 ? 'notice' : 'plain' });
     }
   }
   return lines;

@@ -48,6 +48,22 @@ def test_score_item_returns_the_parsed_score_issues_and_category_scores(monkeypa
     assert body["quality_category_scores"] == {"clarity": 50}
 
 
+# Seen live (2026-12-13): the model keyed its answer by the customer ID the requirement starts with, not by the id it was given.
+def test_score_item_reads_an_answer_the_model_keyed_by_the_customer_id(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = json.dumps(
+            {"REQ-SCOPE-01": {"categories": [{"name": "clarity", "level": 2, "evidence": ""}], "findings": []}},
+        )
+        return httpx.Response(200, json={"content": content})
+
+    _patch_llm(monkeypatch, handler)
+
+    response = client.post("/score-item", json={"description": "REQ-SCOPE-01 The subsystem shall trace to the baselines."})
+
+    assert response.status_code == 200
+    assert response.json()["quality_score"] == 50
+
+
 def test_score_item_forces_the_supplied_category_checklist_as_the_exact_key_set(
     monkeypatch,
 ) -> None:

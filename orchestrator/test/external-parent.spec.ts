@@ -79,4 +79,26 @@ describe('external-parent resolver', () => {
     expect(search.outOfAreaPathCount).toBe(1);
     expect(search.ineligibleInScopeCount).toBe(1);
   });
+
+  it('title words (the picker\'s typed search) find the words anywhere in a title; the file-name suggestion stays exact (2026-12-14)', async () => {
+    const records = {
+      5: { id: 5, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar Subsystem', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+      6: { id: 6, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar Subsystem', 'System.AreaPath': 'Proj\\Other', 'System.TeamProject': 'Proj' }, parentId: null },
+    };
+    const client = {
+      ...makeClient(records as any),
+      queryIds: jest.fn(async (match: Record<string, string>) =>
+        Object.values(records)
+          .filter((r) => (match['System.Title~'] ? r.fields['System.Title'].toLowerCase().includes(match['System.Title~'].toLowerCase()) : r.fields['System.Title'] === match['System.Title']))
+          .map((r) => r.id),
+      ),
+    };
+    const words = await searchExternalParentCandidates(client as any, 'Radar Subsystem', 'Proj', 'Proj\\Tech', undefined, 'Epic', undefined, 'words');
+    expect(client.queryIds).toHaveBeenLastCalledWith({ 'System.Title~': 'Radar Subsystem' }, 'Proj', undefined);
+    expect(words.candidates.map((c) => c.id)).toEqual([5]); // the same title in another area path is counted, not offered
+    expect(words.outOfAreaPathCount).toBe(1);
+    const exact = await searchExternalParentCandidates(client as any, 'Radar Subsystem', 'Proj', 'Proj\\Tech');
+    expect(client.queryIds).toHaveBeenLastCalledWith({ 'System.Title': 'Radar Subsystem' }, 'Proj', undefined);
+    expect(exact.candidates).toEqual([]);
+  });
 });

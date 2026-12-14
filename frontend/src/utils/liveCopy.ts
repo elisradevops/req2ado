@@ -95,10 +95,11 @@ export function describeStepCount(progress: Pick<ProgressEvent, 'done' | 'total'
   return `${formatCount(done)} of ${formatCount(progress.total)} ${unitName(progress.unit, progress.total)}`;
 }
 
-/** The line under the bar: this step's own count only. The percentage is shown once, in the header. */
-export function describeCountedProgress(progress: ProgressEvent): string {
+/** The line under the bar: this step's own count only, named by its phase when given. The percentage is shown once, in the header. */
+export function describeCountedProgress(progress: ProgressEvent, phaseLabel?: string): string {
   const step = describeStepCount(progress);
-  return step ? `${step} in this step` : '';
+  if (!step) return '';
+  return phaseLabel ? `${phaseLabel}: ${step}` : `${step} in this step`;
 }
 
 export function describeCountedValueText(progress: ProgressEvent): string {

@@ -28,7 +28,7 @@ async def ndjson_stream(
     token: CancelToken,
     *,
     heartbeat_seconds: float,
-    describe_failure: Callable[[Exception], tuple[int, str]],
+    describe_failure: Callable[[Exception], tuple[int, object]],
     status: Callable[[], dict] | None = None,
 ) -> AsyncIterator[bytes]:
     """Runs `work` and yields `{"type":"heartbeat","elapsed":s}` lines while it runs, then `{"type":"result", **payload}` or

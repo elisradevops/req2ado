@@ -40,7 +40,7 @@ export interface WorkItemNode {
    */
   se_coverage_ref?: string | null;
   /**
-   * The canonical reading's verbatim requirement statement (structure engine, Candidate C). Null on every other path. Never changed by enrichment; description may become a proposed rewrite.
+   * The canonical reading's verbatim requirement statement (structure engine, SSE). Null on every other path. Never changed by enrichment; description may become a proposed rewrite.
    */
   statement?: string | null;
   /**
@@ -114,6 +114,10 @@ export interface WorkItemNode {
    * The Requirement Type the file itself states for this Requirement. It wins over any model-proposed type; null when the file states none.
    */
   requirement_type?: string | null;
+  /**
+   * The Discipline the file itself states for this Requirement (a labelled Discipline column). Never derived; null when the file states none.
+   */
+  discipline?: string | null;
   /**
    * Review marks for filtering in the review, never written to Azure DevOps: read from a Requirement's own text (TBD, Should, Will, No obligation), or set on an Epic or Feature the file states with content but no requirement under it.
    */

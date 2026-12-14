@@ -17,6 +17,13 @@ describe('ProgressBanner', () => {
     vi.useRealTimers();
   });
 
+  // Finding 2026-12-14: the rail renames Parse to "File read" for a job that reads its structure; the card's title must say the same.
+  it('titles the card with the rail\'s name for the phase when given', () => {
+    render(<ProgressBanner stage="parse" startedAt="2026-07-09T10:00:00Z" mode="baseline" phaseLabel="File read" />);
+    expect(screen.getByText('File read', { selector: 'p.text-title' })).toBeInTheDocument();
+    expect(screen.queryByText('Parse', { selector: 'p.text-title' })).not.toBeInTheDocument();
+  });
+
   it('shows no ETA chip before any narration has arrived', () => {
     // No narration yet -- there's no real progress data to calculate a
     // rate from, so no ETA (calculated or "Estimating...") should render
@@ -33,7 +40,7 @@ describe('ProgressBanner', () => {
     });
     // "~5m 30s left in this step" -> 330 ; "~40s left ..." -> 40 ; "~12m left ..." -> 720
     const secondsLeft = (): number | null => {
-      const match = /~(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?\s*left in this step/i.exec(document.body.textContent ?? '');
+      const match = /: ~(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?\s*left/i.exec(document.body.textContent ?? '');
       if (!match) return null;
       return Number(match[1] ?? 0) * 3600 + Number(match[2] ?? 0) * 60 + Number(match[3] ?? 0);
     };
@@ -47,8 +54,8 @@ describe('ProgressBanner', () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date('2026-07-09T10:00:00Z'));
       mount([scoring(0)]);
-      expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
-      expect(screen.queryByText(/left in this step/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
+      expect(screen.getByText('elapsed')).toBeInTheDocument();
     });
 
     it('counts down between completions and never rises, then re-fits when the next batch lands', () => {
@@ -90,7 +97,7 @@ describe('ProgressBanner', () => {
 
       act(() => vi.advanceTimersByTime(20 * 60_000)); // a batch that never returns (the 911 s case, and then some)
 
-      expect(screen.getByText('Taking longer than expected…')).toBeInTheDocument();
+      expect(screen.getByText(/^[A-Z][\w ]*: taking longer than expected$/)).toBeInTheDocument();
       expect(secondsLeft()).toBeNull();
     });
 
@@ -108,7 +115,7 @@ describe('ProgressBanner', () => {
         <ProgressBanner stage="infer_hierarchy_start" startedAt="2020-01-01T00:00:00Z" mode="survey" narrations={[scoring(0, 115)]} />,
       );
 
-      expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
+      expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
     });
   });
 
@@ -126,7 +133,7 @@ describe('ProgressBanner', () => {
         ]}
       />,
     );
-    expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
+    expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
     expect(screen.queryByText(/nan/i)).not.toBeInTheDocument();
   });
 
@@ -186,7 +193,7 @@ describe('ProgressBanner', () => {
         ]}
       />,
     );
-    expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
+    expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
     expect(screen.queryByText(/~\d.*left/i)).not.toBeInTheDocument();
   });
 
@@ -220,14 +227,14 @@ describe('ProgressBanner', () => {
         narrations={narrations}
       />,
     );
-    expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
+    expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
     // 30 real seconds pass with NOTHING changing server-side (blocksDone
     // stays 150) -- the old, unbaselined calc would have crossed the 15s
     // trust threshold and shown a wrong, shrinking number by now.
     act(() => {
       vi.advanceTimersByTime(30_000);
     });
-    expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
+    expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
     expect(screen.queryByText(/~\d.*left/i)).not.toBeInTheDocument();
   });
 
@@ -1358,14 +1365,14 @@ describe('ProgressBanner live run view', () => {
     // (minutes), while the counted progress -- the one the bar and "N of M items" show -- moves per item.
     render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[analyze]} jobId="job-1" />);
     send({ seq: 1, done: 0, total: 275, pct: 2 });
-    expect(screen.getByText('Estimating time left…')).toBeInTheDocument();
+    expect(screen.queryByText(/: ~.*left|Estimating/i)).not.toBeInTheDocument(); // unknown: elapsed stands alone
 
     act(() => vi.advanceTimersByTime(50_000));
     send({ seq: 2, done: 21, total: 275, pct: 3 });
     act(() => vi.advanceTimersByTime(50_000));
     send({ seq: 3, done: 43, total: 275, pct: 4 });
 
-    expect(screen.getByText(/left in this step/i)).toBeInTheDocument();
+    expect(screen.getByText(/^[A-Z][\w ]*: ~.* left$/)).toBeInTheDocument();
   });
 
   it('keeps today\'s block-based estimate and label when there are no progress events', () => {
@@ -1379,19 +1386,31 @@ describe('ProgressBanner live run view', () => {
     render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[analyze]} jobId="job-1" />);
     send({});
     expect(screen.getByText('38%')).toBeInTheDocument();
-    expect(screen.getByText('12 of 36 items in this step')).toBeInTheDocument();
+    expect(screen.getByText(/^[A-Z][\w ]*: 12 of 36 items$/)).toBeInTheDocument();
     expect(screen.getAllByText(/38%/)).toHaveLength(1); // once, in the header
     expect(screen.queryByText(/of this section \(est\.\)/)).not.toBeInTheDocument();
   });
 
-  it('has exactly one progress bar, named, with an honest reading of its value', () => {
+  // Owner finding 2026-12-13: the bar sat at the run's share right above "0 of 14 requirements in this step". It counts the step, as its line
+  // does; the run's share is said once, in the header.
+  it('has exactly one progress bar, counting this step as its line does, with the run percent in the header only', () => {
     render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[analyze]} jobId="job-1" />);
     send({ pct: 38 });
     const bars = screen.getAllByRole('progressbar');
     expect(bars).toHaveLength(1);
-    expect(bars[0]).toHaveAttribute('aria-label', 'Run progress');
-    expect(bars[0]).toHaveAttribute('aria-valuenow', '38');
-    expect(bars[0]).toHaveAttribute('aria-valuetext', '38 percent of the run, estimated');
+    expect(bars[0]).toHaveAttribute('aria-label', 'Step progress');
+    expect(bars[0]).toHaveAttribute('aria-valuenow', '33');
+    expect(bars[0]).toHaveAttribute('aria-valuetext', expect.stringMatching(/^[A-Z][\w ]*: 12 of 36 items$/));
+    expect(screen.getAllByText(/38%/)).toHaveLength(1);
+  });
+
+  it('stays at the start of a step that has finished nothing yet, whatever the run has done', () => {
+    render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[analyze]} jobId="job-1" />);
+    send({ pct: 65, done: 0 });
+    const bar = screen.getByRole('progressbar', { name: 'Step progress' });
+    expect(bar).toHaveAttribute('aria-valuenow', '0');
+    expect(screen.getByText(/^[A-Z][\w ]*: 0 of 36 items$/)).toBeInTheDocument();
+    expect(screen.getAllByText(/65%/)).toHaveLength(1);
   });
 
   it('drops the start-of-chunk blocks chip once a counted figure says the same thing', () => {
@@ -1401,7 +1420,7 @@ describe('ProgressBanner live run view', () => {
     send({});
     rerender(<ProgressBanner {...props} />);
     expect(screen.queryByText('100 / 400 blocks')).not.toBeInTheDocument();
-    expect(screen.getByText(/12 of 36 items in this step/)).toBeInTheDocument();
+    expect(screen.getByText(/: 12 of 36 items$/)).toBeInTheDocument();
   });
 
   it('names the bar and says so when there is no estimate at all', () => {
@@ -1622,6 +1641,20 @@ describe('ProgressBanner: structure pass that reports nothing', () => {
   const stageLine = (): string | null => screen.queryByTestId('stage-line')?.textContent ?? null;
   const subLine = (): Element | null => document.querySelector(`p[title="${tableLine.message}"]`);
 
+  // Seen live (2026-12-13): during Score the stage line and the server's message both read "Writing acceptance criteria".
+  it('shows a server message only once when it says the same as the stage line', () => {
+    const criteria: NarrationEvent = { ...tableLine, phase: 'propose_criteria', message: 'Writing acceptance criteria' };
+    render(<ProgressBanner stage="score_requirements" startedAt="2026-11-12T15:50:00Z" mode="survey" narrations={[criteria]} />);
+    expect(stageLine()).toBe('Writing acceptance criteria');
+    expect(document.querySelector('p[title="Writing acceptance criteria"]')).toBeNull();
+  });
+
+  it('keeps a server message that adds something to the stage line', () => {
+    const criteria: NarrationEvent = { ...tableLine, phase: 'propose_criteria', message: 'Writing acceptance criteria for 12 requirements' };
+    render(<ProgressBanner stage="score_requirements" startedAt="2026-11-12T15:50:00Z" mode="survey" narrations={[criteria]} />);
+    expect(document.querySelector('p[title="Writing acceptance criteria for 12 requirements"]')).not.toBeNull();
+  });
+
   it('keeps the table line while it is still fresh', () => {
     vi.useFakeTimers();
     render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-11-12T15:50:00Z" mode="survey" narrations={[tableLine]} />);
@@ -1767,7 +1800,7 @@ describe('ProgressBanner: one stage name while a run is live (QA P2)', () => {
       // No competing stage name anywhere on the card (the activity record is collapsed and is the record, not a headline).
       expect(screen.queryByText('Extracting deterministic hierarchy')).not.toBeInTheDocument();
       const ownsReadout = narrations.at(-1)?.phase === 'dedup_check';
-      const bar = screen.queryByRole('progressbar', { name: 'Run progress' });
+      const bar = screen.queryByRole('progressbar', { name: /^(Run|Step) progress$/ });
       if (!want.countedBar || ownsReadout) expect(bar).not.toBeInTheDocument();
       else expect(bar).toBeInTheDocument();
       if (want.chunkBar) expect(screen.getByTestId('chunk-track')).toBeInTheDocument();

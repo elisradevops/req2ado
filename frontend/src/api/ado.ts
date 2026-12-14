@@ -100,7 +100,7 @@ export interface ParentLookupResponse {
 }
 
 export async function lookupParentWorkItems(
-  params: { project: string; areaPath?: string; id?: number; title?: string },
+  params: { project: string; areaPath?: string; id?: number; title?: string; match?: 'exact' | 'words' },
   signal?: AbortSignal,
 ): Promise<ParentLookupResponse> {
   const response = await httpClient.get<ParentLookupResponse>('/ado/parent-lookup', {
@@ -109,6 +109,7 @@ export async function lookupParentWorkItems(
       ...(params.areaPath ? { areaPath: params.areaPath } : {}),
       ...(params.id !== undefined ? { id: String(params.id) } : {}),
       ...(params.title !== undefined ? { title: params.title } : {}),
+      ...(params.match ? { match: params.match } : {}),
     },
     signal,
   });

@@ -38,8 +38,9 @@ describe('jobs api', () => {
 
   it('confirmJob posts with no credential -- the orchestrator resolves the PAT server-side from the vault', async () => {
     (httpClient.post as any).mockResolvedValue({ data: { status: 'succeeded', createdCount: 3 } });
-    await confirmJob('job-1');
-    expect(httpClient.post).toHaveBeenCalledWith('/jobs/job-1/confirm');
+    await confirmJob('job-1', { diffVersion: 4, destinationVersion: 1 });
+    // Plan S2: the write names the review versions it approves.
+    expect(httpClient.post).toHaveBeenCalledWith('/jobs/job-1/confirm', { diffVersion: 4, destinationVersion: 1 });
   });
 
   it('editDiffEntry PATCHes title/description to the right URL', async () => {

@@ -348,7 +348,7 @@ export function FileRulesCard({ status, view, error, modelLabel, startedAt, mode
           The model names how the file states its types and nesting; code checks that against every row and builds the items from it. It never writes the
           items. This runs for every file, in both modes.
         </p>
-        {modelLabel && status !== 'idle' && status !== 'cancelled' && !view?.skipped && <p className="font-mono text-meta text-ink-3">Model: {modelLabel}</p>}
+        {modelLabel && status !== 'idle' && status !== 'cancelled' && !view?.skipped && <p className="text-meta text-ink-3">Model: {modelLabel}</p>}
 
         {status === 'idle' && <p className="text-sm text-ink-3">Waiting for the file to be read.</p>}
 

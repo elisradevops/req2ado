@@ -306,6 +306,29 @@ def test_a_second_vote_still_failing_after_its_repeat_notes_why_on_the_entries(
     assert result["n1"][SINGLE_VOTE_KEY] == "503: " + json.dumps(PROXY_REJECTED, separators=(",", ":"))
 
 
+# Seen live (2026-12-13, job 0d149c9f): the second vote came back, without the one item it was asked about, on both tries. The item rested
+# on one vote with nothing said; it is now the same as a lost second vote: a medium confidence and a reason, which becomes a job warning.
+def test_a_second_vote_that_leaves_an_item_out_counts_as_a_lost_vote_for_it(array_mode, monkeypatch) -> None:
+    from app.workitem.model import SINGLE_VOTE_KEY
+
+    handler, calls = _second_vote_answers(httpx.Response(200, json={"content": json.dumps({"items": []})}))
+    monkeypatch.setattr(client_module.time, "sleep", lambda _seconds: None)
+    result = _client(handler).score_requirements_for_document(DESCRIPTIONS)
+
+    for node_id in DESCRIPTIONS:
+        assert result[node_id]["confidence"] == "medium"
+        assert result[node_id][SINGLE_VOTE_KEY] == client_module.LEFT_OUT_OF_VOTE == "the second vote's answer left this item out"
+
+
+def test_a_second_vote_that_answers_every_item_marks_none(array_mode, monkeypatch) -> None:
+    from app.workitem.model import SINGLE_VOTE_KEY
+
+    ok = httpx.Response(200, json={"content": json.dumps(_levels(DESCRIPTIONS, level=2))})
+    handler, _ = _second_vote_answers(ok)
+    result = _client(handler).score_requirements_for_document(DESCRIPTIONS)
+    assert all(SINGLE_VOTE_KEY not in result[node_id] for node_id in DESCRIPTIONS)
+
+
 def test_a_second_vote_refused_for_good_is_not_repeated(array_mode, monkeypatch) -> None:
     from app.workitem.model import SINGLE_VOTE_KEY
 

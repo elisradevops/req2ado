@@ -60,6 +60,11 @@ export const Select = forwardRef<
     OptionHTMLAttributes<HTMLOptionElement>
   >[];
 
+  // The text the reviewer sees for the chosen option. The trigger's name is its label, so a browser reads `title` as its
+  // description: the raw value there made a screen reader say an internal id (e.g. "c_w0_s_u0") instead of the chosen item.
+  const selectedOption = value === undefined ? undefined : options.find((option) => String(option.props.value ?? '') === String(value));
+  const selectedText = typeof selectedOption?.props.children === 'string' ? selectedOption.props.children : undefined;
+
   function toRadixValue(raw: string | undefined): string | undefined {
     if (raw === undefined) return undefined;
     return raw === '' ? EMPTY_VALUE : raw;
@@ -82,9 +87,9 @@ export const Select = forwardRef<
           ref={ref}
           id={fieldId}
           aria-label={ariaLabel}
-          // Recovers the full value on hover when the trigger is too narrow
+          // Recovers the full chosen text on hover when the trigger is too narrow
           // to show it -- see the truncate span below.
-          title={value}
+          title={selectedText}
           className={cn(
             // DESIGN.md §7 Input category: hover:border-ink-3, matching Checkbox.tsx's own already-correct treatment.
             'flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm border border-field-border bg-surface px-2.5 py-1.5 text-sm text-ink-1 transition-colors duration-fast ease-out hover:border-ink-3 focus:border-accent focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent aria-invalid:border-danger disabled:cursor-not-allowed disabled:bg-canvas disabled:text-ink-3',

@@ -127,3 +127,25 @@ describe('WriteBar: conflicts are counted apart from items (R2)', () => {
     expect(screen.getByRole('button', { name: /acknowledge 1 conflict/i })).toBeInTheDocument();
   });
 });
+
+describe('WriteBar: external parent destination summary and blocker', () => {
+  it('shows confirmed parent beside destination and blocks signal CTA when externalBlocker is active', () => {
+    const onWrite = vi.fn();
+    renderBar({
+      includedCount: 12,
+      destination: 'Proj\\Area',
+      parentSummary: 'under #48 [SUBSYSTEM]',
+      externalBlocker: {
+        buttonLabel: 'Keep 1 root Epic',
+        reason: 'Multiple top-level items (2) are included.',
+      },
+      onWrite,
+    });
+    expect(screen.getByText(/under #48 \[SUBSYSTEM\]/)).toBeInTheDocument();
+    const btn = screen.getByRole('button', { name: 'Keep 1 root Epic' });
+    expect(btn).not.toHaveClass('bg-signal');
+    expect(btn.getAttribute('aria-describedby')).toContain('write-external-reason');
+    btn.click();
+    expect(onWrite).toHaveBeenCalledTimes(1);
+  });
+});

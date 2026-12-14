@@ -39,9 +39,14 @@ from __future__ import annotations
 
 import re
 
-_CUSTOMER_CODE_PATTERN = re.compile(
-    r"\b(?:[A-Z][-_])?[A-Z]{2,8}(?:[-_][A-Z0-9]{1,8})*[-_]?\d{2,8}(?:#|\b)"
-)
+# The code itself: a 2-8 letter core (optionally after one letter and a separator), '-'/'_' segments, ending in 2-8 digits.
+_CODE_CORE = r"(?:[A-Z][-_])?[A-Z]{2,8}(?:[-_][A-Z0-9]{1,8})*[-_]?\d{2,8}"
+# Then any number of '.' or '/' segments that belong to the same id ("SYS-04.2/A-01", "SRS-12.3.4", "PWR-01/B"). Customer ids are
+# exact keys: cutting "SYS-04.2/A-01" to "SYS-04" stored a wrong id and merged "SYS-04.2/A-01" and "SYS-04.2/A-02" into one.
+# A segment must start right after the '.' or '/' with a letter or digit, so a sentence's own full stop ("... per SRS-12.") is
+# never taken in, and a segment that is itself a whole code is not ("REQ-014/REQ-015" lists two ids; it is not one).
+_CODE_TAIL = r"(?:[./](?!" + _CODE_CORE + r")[A-Z0-9]{1,8}(?:[-_][A-Z0-9]{1,8})*)*"
+_CUSTOMER_CODE_PATTERN = re.compile(r"\b" + _CODE_CORE + _CODE_TAIL + r"(?:#|\b)")
 
 
 def extract_customer_requirement_code(text: str) -> str | None:

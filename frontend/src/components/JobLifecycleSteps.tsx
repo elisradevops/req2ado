@@ -2,7 +2,7 @@ import { Stepper, type StepState } from '../ui/Stepper';
 import { InfoTip } from '../ui/Tooltip';
 import type { JobStage } from '../api/events';
 
-export type LifecycleKey = 'parse' | 'analyze' | 'score' | 'dedupCheck' | 'review' | 'write';
+export type LifecycleKey = 'parse' | 'structure' | 'analyze' | 'score' | 'dedupCheck' | 'review' | 'write';
 
 interface StepDef {
   key: LifecycleKey;
@@ -41,8 +41,21 @@ const BASELINE_STEPS: StepDef[] = [
   { key: 'write', pendingLine: 'Writes approved items. Cannot be undone.', label: 'Write', tip: 'Writes the reviewed work items to Azure DevOps. It cannot be undone.' },
 ];
 
-function stepsFor(mode: 'baseline' | 'survey'): StepDef[] {
-  return mode === 'survey' ? SURVEY_STEPS : BASELINE_STEPS;
+// A job that reads its file's structure (the Semantic Structure Engine) has that reading as a step of its own, so a reading that stops is
+// shown on its own step, after a File read that did complete (it was shown as "Parse" failing, against the job card's "File read" done).
+const STRUCTURE_STEP: StepDef = {
+  key: 'structure',
+  pendingLine: 'Finds sections and requirements',
+  label: 'Sections',
+  tip: "A model reads the file's sections and requirements, in parts; code builds the tree from that reading.",
+};
+
+function stepsFor(mode: 'baseline' | 'survey', readsStructure = false): StepDef[] {
+  const steps = mode === 'survey' ? SURVEY_STEPS : BASELINE_STEPS;
+  if (!readsStructure) return steps;
+  return steps.flatMap((step) =>
+    step.key === 'parse' ? [{ ...step, label: 'File read', tip: "Reading the file's text, tables and figures." }, STRUCTURE_STEP] : [step],
+  );
 }
 
 // Which step the pipeline has REACHED, independent of how that step should
@@ -286,10 +299,19 @@ export function lifecyclePhases(
   status: string,
   stage: JobStage | null,
   latestNarrationPhase?: string | null,
+  structure?: { reads: boolean; failedStage?: string | null; done?: boolean },
 ): { liveKey: LifecycleKey; phases: LifecyclePhase[] } {
-  const defs = stepsFor(mode);
+  const reads = Boolean(structure?.reads);
+  const defs = stepsFor(mode, reads);
   const keys = defs.map((def) => def.key);
-  const liveKey = reachedKeyFor(mode, status, stage, latestNarrationPhase);
+  let liveKey = reachedKeyFor(mode, status, stage, latestNarrationPhase);
+  if (reads) {
+    // The structure reading is reached once the file is read: it is running or it stopped the job (in either mode: a reading is never
+    // "Analyze"), or it finished before the next stage reported itself.
+    const terminal = status === 'failed' || status === 'cancelled';
+    if (stage === 'structure' || (terminal && structure?.failedStage === 'structure')) liveKey = 'structure';
+    else if (liveKey === 'parse' && status === 'running' && structure?.done) liveKey = 'structure';
+  }
   const states = statesFor(keys, liveKey, status);
   return { liveKey, phases: defs.map((def, index) => ({ key: def.key, label: def.label, purpose: def.tip, pendingLine: def.pendingLine, state: states[index] })) };
 }

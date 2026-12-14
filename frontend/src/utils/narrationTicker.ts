@@ -28,6 +28,7 @@ const WRITE_SUBPHASE_SENTENCES: Record<NonNullable<NarrationEvent['writeSubPhase
 // ever blank -- every phase actually emitted always sets a real message
 // today, but tickerFor must never render an empty sentence regardless.
 const PHASE_FALLBACK_SENTENCES: Record<NarrationEvent['phase'], string> = {
+  structure: 'Finding sections and requirements.',
   describe_figure: 'Describing an embedded figure.',
   parse_done: 'Finished parsing the document.',
   table_detected: 'Detected a table.',
@@ -69,6 +70,7 @@ const PHASE_FALLBACK_SENTENCES: Record<NarrationEvent['phase'], string> = {
 // (e.g. right after the stage changes, before the first narration event).
 const STAGE_FALLBACK_SENTENCES: Record<JobStage, string> = {
   parse: 'Parsing document...',
+  structure: 'Finding sections and requirements...',
   infer_hierarchy_start: 'Analyzing structure...',
   infer_hierarchy_done: 'Structure analysis complete.',
   generate_requirements_start: 'Generating requirements...',

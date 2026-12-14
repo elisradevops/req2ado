@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, Field
 
+from app.survey.orchestrator_llm_client import last_queue_wait_seconds
 from app.canonical.model import BlockKind, CanonicalDoc, Table
 from app.config import settings
 from app.job_cancel import JobCancelled
@@ -345,8 +346,10 @@ class _TimedClient:
     def study_document_window(self, window_text: str, user_id: str | None = None) -> dict:
         started = self._clock()
         answer = self._inner.study_document_window(window_text, user_id=user_id)
+        # The time the call waited in the model server's queue is not the model's speed (it is reported on this thread by the client).
+        seconds = max(0.0, self._clock() - started - last_queue_wait_seconds())
         with self._lock:
-            self.samples.append((self._clock() - started) * 1000 / max(len(window_text), 1))
+            self.samples.append(seconds * 1000 / max(len(window_text), 1))
         return answer
 
 
@@ -354,13 +357,14 @@ class StudyTimings:
     """The model's recent seconds per 1,000 characters read, in Redis (one capped list per model, no user data). Fail open: no client or
     any Redis error is "nothing measured", and the default is used."""
 
-    def __init__(self, redis_client, samples: int, ttl_seconds: int) -> None:
+    def __init__(self, redis_client, samples: int, ttl_seconds: int, prefix: str = _TIMING_PREFIX) -> None:
         self._redis = redis_client
         self._samples = samples
         self._ttl_seconds = ttl_seconds
+        self._prefix = prefix  # one list per use: the study's windows and the structure reading's parts are timed apart
 
     def _key(self, model: str | None) -> str:
-        return f"{_TIMING_PREFIX}:{model or 'default'}"
+        return f"{self._prefix}:{model or 'default'}"
 
     def median(self, model: str | None) -> float | None:
         if self._redis is None:
@@ -508,6 +512,20 @@ def build_study(
     )
 
     timed = _TimedClient(client, clock)
+    # The budget is for reading, sized for the calls the server takes at once; its clock starts when the first call is sent (StudyHandle).
+    probe = getattr(client, "call_state", None)
+    if callable(probe) and "dispatch_probe" not in handle_overrides:
+        handle_overrides["dispatch_probe"] = probe
+        handle_overrides.setdefault(
+            "budget_for",
+            lambda concurrency: study_budget(
+                [len(w) for w in to_read],
+                seconds_per_kchar,
+                concurrency,
+                settings.survey_study_hard_budget_seconds,
+                settings.study_min_seconds_per_window,
+            ),
+        )
     # The background study's own settings, except the deadline: the Study's budget replaces the fixed hard budget.
     handle = StudyHandle(
         render_text=lambda: text,

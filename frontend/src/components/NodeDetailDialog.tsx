@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ItsDecision, UnderIt, decisionFor } from './ParentSections';
+import { isExcludedWithAncestors } from '../utils/reviewQueue';
+import { restateFromItemsPrompt } from '../utils/chatSuggestions';
 import type { ReadingDecision } from '../api/jobs';
 import { useAnimate } from 'motion/react-mini';
 import { ChevronUp, ChevronDown, Keyboard, MessageSquareText, Pencil } from 'lucide-react';
@@ -146,6 +148,7 @@ export function NodeDetailDialog({
   typeCatalog,
   categoryLabels,
   requirementClassificationField,
+  fallbackFocusRef,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -291,10 +294,16 @@ export function NodeDetailDialog({
   // Category -> this project's real ADO type name, for AddChildForm's type
   // Select LABELS only -- see AddChildForm.tsx's own doc comment.
   categoryLabels?: Record<'Epic' | 'Feature' | 'Requirement', string>;
+  // Fallback focus target when the dialog closes and its opener row is no longer connected (for example, virtualized out).
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
 }): React.ReactElement | null {
   // The assistant is a drawer, closed to begin with. ChatPanel is mounted only while it is open, so stepping through items fetches no chat
   // history, and the one-mount rule of §11.4.0 holds. It stays open across J / K.
   const [assistantOpen, setAssistantOpen] = useState(false);
+  // "Suggest from its items": the request the assistant sends when it opens; dropped once sent, or when the item changes.
+  const [startPrompt, setStartPrompt] = useState<{ key: number; text: string } | null>(null);
+  useEffect(() => setStartPrompt(null), [entry?.localId]);
+  const nameIdPrefix = useId();
   const askButtonRef = useRef<HTMLButtonElement>(null);
   // The assistant's suggestion and its check belong to this dialog, not to the chat panel: they outlive the drawer (DESIGN.md §11.4.6).
   const suggestion = useProposalReview(jobId, entry?.localId ?? '', !entry || entry.type === 'Requirement');
@@ -489,7 +498,7 @@ export function NodeDetailDialog({
             onRename={(title) => onSave?.(entry.localId, { title, description: entry.description })}
           />
         )}
-        <UnderIt entry={entry} entries={Object.values(diffByLocalId ?? {})} onOpen={onOpenEntry} />
+        <UnderIt entry={entry} entries={Object.values(diffByLocalId ?? {})} onOpen={onOpenEntry} typeCatalog={typeCatalog} />
       </>
     ) : undefined;
 
@@ -510,10 +519,35 @@ export function NodeDetailDialog({
   // dialog is short by default; NodeDetailPanel keeps Re-check quality / Score this item outside it.
   // A Requirement with a source location gets the Source column beside its text (decided from the location, known at once, not from the quote).
   const useSourcePane = isScoredType(entry.type) && !!entry.sourceRef;
+  // What an Epic's or Feature's description may be restated from: the items directly under it that will be written (the chat's own context
+  // holds the same ones). Something left out under it since With AI review wrote its summary makes that summary out of date.
+  const allEntries = Object.values(diffByLocalId ?? {});
+  const byIdForExclusion = new Map(allEntries.map((e) => [e.localId, e]));
+  const exclusionCache = new Map<string, boolean>();
+  const includedChildren = allEntries.filter(
+    (e) => e.parentLocalId === entry.localId && e.action === 'create' && !isExcludedWithAncestors(e, byIdForExclusion, exclusionCache),
+  );
+  const isParent = entry.type === 'Epic' || entry.type === 'Feature';
+  const leftOutUnder =
+    isParent &&
+    allEntries.some((e) => {
+      if (!e.excluded) return false;
+      for (let id = e.parentLocalId, hops = 0; id && hops < 50; id = byIdForExclusion.get(id)?.parentLocalId ?? null, hops++) {
+        if (id === entry.localId) return true;
+      }
+      return false;
+    });
+  const suggestFromItems =
+    isParent && includedChildren.length > 0 && !chatDisabledReason
+      ? () => {
+          setStartPrompt((current) => ({ key: (current?.key ?? 0) + 1, text: restateFromItemsPrompt(entry.type.toLowerCase()) }));
+          setAssistantOpen(true);
+        }
+      : undefined;
   const counts = descendantCountsByLocalId?.[entry.localId];
   const hasChildren = !!counts && counts.epics + counts.features + counts.requirements > 0;
-  const evidenceStrip = (quality: React.ReactNode) => (
-    <EvidenceStrip entry={entry} jobId={jobId} jobMode={jobMode} kbCitations={kbCitations} collapsible quality={quality} sourceInPane={useSourcePane} />
+  const evidenceStrip = (quality: React.ReactNode, actions: React.ReactNode) => (
+    <EvidenceStrip entry={entry} jobId={jobId} jobMode={jobMode} kbCitations={kbCitations} collapsible quality={quality} actions={actions} sourceInPane={useSourcePane} />
   );
 
   const keyHints: Array<[string, string]> = [
@@ -533,7 +567,13 @@ export function NodeDetailDialog({
     reviewMode && suggestion.proposal ? (
       <ProposalReview
         review={suggestion}
-        originLabel={suggestionId && storedSuggestion?.origin === 'ai_review' ? 'Suggested by With AI review while the job ran. Not applied unless you accept it.' : undefined}
+        originLabel={
+          suggestionId && storedSuggestion?.origin === 'ai_review'
+            ? isParent && leftOutUnder
+              ? 'Suggested by With AI review from its items while the job ran, before some of them were left out: it may name items that will not be written. Not applied unless you accept it; Suggest from its items restates it from the included ones.'
+              : 'Suggested by With AI review while the job ran. Not applied unless you accept it.'
+            : undefined
+        }
         item={{ type: entry.type, title: entry.title, description: entry.description, qualityScore: entry.qualityScore, qualityStale: entry.qualityStale }}
         onAccept={(patch) => {
           const next = { title: patch.title ?? entry.title, description: patch.description ?? entry.description };
@@ -573,15 +613,20 @@ export function NodeDetailDialog({
           if (suggestionId) void onDecideSuggestion?.(entry.localId, 'rejected', suggestionId);
           dismissSuggestion();
           suggestion.setProposal(null);
+          if (!isDesktop && reviewFromChat) {
+            setReviewMode(false);
+            setAssistantOpen(true);
+          }
         }}
         onBack={
-          isDesktop || !reviewFromChat
-            ? undefined
-            : () => {
+          !isDesktop && reviewFromChat
+            ? () => {
                 setReviewMode(false);
                 setAssistantOpen(true);
               }
+            : () => setReviewMode(false)
         }
+        backLabel={!isDesktop && reviewFromChat ? 'Back to chat' : 'Back to item'}
       />
     ) : undefined;
 
@@ -641,6 +686,7 @@ export function NodeDetailDialog({
         setReviewFromChat(false);
         setReviewMode(true);
       }}
+      onSuggestFromItems={suggestFromItems}
       evidenceSlot={evidenceStrip}
       sourceSlot={useSourcePane ? <SourcePane entry={entry} jobId={jobId} /> : undefined}
       moveSlot={moveSlot}
@@ -675,8 +721,11 @@ export function NodeDetailDialog({
       categoryScores={entry.qualityStale ? null : entry.qualityCategoryScores}
       hasChildren={hasChildren}
       focusComposer
+      itemContext={{ customerId: entry.customerId, title: entry.title }}
       isCompound={entry.type === 'Requirement' && !entry.qualityStale && (entry.qualityIssues ?? []).includes('compound')}
       review={suggestion}
+      startPrompt={startPrompt}
+      onStartPromptSent={() => setStartPrompt(null)}
       onOpenReview={() => {
         setReviewFromChat(true);
         setReviewMode(true);
@@ -689,6 +738,7 @@ export function NodeDetailDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
+      fallbackFocusRef={fallbackFocusRef}
       unpadded
       // Escape closes the assistant first and the dialog only when it is already closed, so the reviewer keeps their place.
       onEscapeKeyDown={(event) => {
@@ -703,6 +753,8 @@ export function NodeDetailDialog({
       }}
       maxWidthClassName="max-w-[1180px]"
       maxHeightClassName="h-[min(760px,calc(100vh-96px))]"
+      // Named by the item alone (its Customer ID and title), not by every control in the title row.
+      labelledById={entry.customerId ? `${nameIdPrefix}-cid ${nameIdPrefix}-title` : `${nameIdPrefix}-title`}
       title={
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           {onNavigate && (
@@ -731,8 +783,8 @@ export function NodeDetailDialog({
           )}
           <WorkItemTypeBadge type={entry.type} catalogEntry={typeCatalog?.[entry.type]} />
           {/* The Customer ID leads the title, as it does in the tree. */}
-          {entry.customerId && <span className="flex-none font-mono text-xs tracking-tight text-ink-3">{entry.customerId}</span>}
-          <span dir="auto" className="min-w-[12rem] flex-1 break-words" title={entry.title}>{entry.title}</span>
+          {entry.customerId && <span id={`${nameIdPrefix}-cid`} className="flex-none font-mono text-xs tracking-tight text-ink-3">{entry.customerId}</span>}
+          <span id={`${nameIdPrefix}-title`} dir="auto" className="min-w-[12rem] flex-1 break-words" title={entry.title}>{entry.title}</span>
           <ActionBadge action={entry.action} existingAdoId={entry.existingAdoId} />
           <span className="ms-auto flex flex-none items-center gap-1.5">
             {entryEditable && (
@@ -752,7 +804,7 @@ export function NodeDetailDialog({
                 onClick={() => setAssistantOpen((value) => !value)}
               >
                 <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
-                Ask
+                Ask assistant
                 {shortcutsEnabled && <kbd aria-hidden="true" className="rounded-sm border border-current/30 px-1 font-mono text-micro">C</kbd>}
               </Button>
             )}
@@ -834,13 +886,13 @@ export function NodeDetailDialog({
         <div className="flex min-h-0 flex-1 flex-col">
           {assistantOpen && (
             <div className="flex-none px-5 pt-2">
-              <Button size="sm" variant="ghost" onClick={() => setAssistantOpen(false)}>
+              <Button size="sm" variant="ghost" className="max-md:min-h-11" onClick={() => setAssistantOpen(false)}>
                 <ChevronUp className="h-3.5 w-3.5 -rotate-90" aria-hidden="true" />
                 Back to item
               </Button>
             </div>
           )}
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className={cn('min-h-0 flex-1', assistantOpen ? 'flex flex-col overflow-hidden' : 'overflow-y-auto')}>
             {assistantOpen ? chatContent : <div ref={detailsScope}>{detailsContent}</div>}
           </div>
         </div>

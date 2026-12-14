@@ -26,9 +26,9 @@ from app.workitem.model import IntegrityWarning, WarningKind, WorkItemNode, Work
 logger = logging.getLogger(__name__)
 
 # Bump when the prompt or the checks below change meaning: part of every cached answer's key.
-TITLE_PASS_VERSION = "2"
+TITLE_PASS_VERSION = "3"
 CHUNK_SIZE = 150
-MAX_TITLE_WORDS = 14  # the prompt asks for 3-10; values and units ("100 V to 240 V at 50 Hz or 60 Hz") count as words
+MAX_TITLE_WORDS = 14  # the prompt asks for 2-6 (v2; v1 asked for 3-10 with values, which count as words)
 MAX_TITLE_CHARS = 90
 
 # Words a title may use to join the requirement's own words ("Speakers mute when headphones are plugged in"): never a fact of their own.

@@ -53,6 +53,14 @@ function CandidateCard({
             <span className="rounded-sm border border-hairline px-1.5 py-0.5 text-meta text-ink-2">
               {candidate.type}
             </span>
+            {!isLocked && (
+              <span
+                data-testid={`parent-suggested-badge-${candidate.id}`}
+                className="rounded-sm bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-ink"
+              >
+                Suggested, not locked
+              </span>
+            )}
           </div>
           {candidate.ancestry.length > 0 && (
             <p className="mt-1 text-ink-2">
@@ -72,6 +80,7 @@ function CandidateCard({
             variant="outline"
             onClick={() => onSelect(candidate)}
             data-testid={`select-parent-${candidate.id}`}
+            className="max-md:min-h-11"
           >
             Use parent #{candidate.id}
           </Button>
@@ -125,6 +134,11 @@ export function ParentWorkItemPicker({
     loading: boolean;
     error: string | null;
     item: ExternalParentCandidate | null;
+    // Plan S5: a title search's matches (up to 10 eligible ones) and what it left out.
+    matches?: ExternalParentCandidate[];
+    outOfArea?: number;
+    ineligible?: number;
+    query?: string;
   }>({ loading: false, error: null, item: null });
 
   const stem = fileName ? filenameStem(fileName) : '';
@@ -155,16 +169,38 @@ export function ParentWorkItemPicker({
     return () => controller.abort();
   }, [project, areaPath, stem]);
 
-  async function handleLookupById(): Promise<void> {
-    const trimmed = idInput.trim();
-    if (!/^\d+$/.test(trimmed) || Number(trimmed) <= 0) {
+  // Plan S5: one field finds a parent by its exact ID (with or without a leading hash) or by words of its title; nothing navigates to Azure DevOps.
+  async function handleLookupById(text: string = idInput): Promise<void> {
+    const trimmed = text.trim().replace(/^#/, '');
+    if (!trimmed) return;
+    if (!/^\d+$/.test(trimmed)) {
+      setIdLookup({ loading: true, error: null, item: null, query: text.trim() });
+      try {
+        // Typed title words match anywhere in the title; the file-name suggestion above stays an exact title match.
+        const res = await lookupParentWorkItems({ project, areaPath: areaPath || undefined, title: text.trim(), match: 'words' });
+        const matches = (res.candidates ?? []).slice(0, 10);
+        setIdLookup({
+          loading: false,
+          error: matches.length === 0 && !(res.outOfAreaPathCount || res.ineligibleInScopeCount) ? `No work item matching “${text.trim()}” was found in this area path.` : null,
+          item: null,
+          matches,
+          outOfArea: res.outOfAreaPathCount ?? 0,
+          ineligible: res.ineligibleInScopeCount ?? 0,
+          query: text.trim(),
+        });
+      } catch (err: unknown) {
+        setIdLookup({ loading: false, error: err instanceof Error ? err.message : 'Could not search for that title.', item: null });
+      }
+      return;
+    }
+    if (Number(trimmed) <= 0) {
       setIdLookup({ loading: false, error: 'Enter a valid positive work item ID.', item: null });
       return;
     }
     setIdLookup({ loading: true, error: null, item: null });
     try {
       const res = await lookupParentWorkItems({ project, areaPath: areaPath || undefined, id: Number(trimmed) });
-      setIdLookup({ loading: false, error: res.error ?? null, item: res.item ?? null });
+      setIdLookup({ loading: false, error: res.error ?? (res.item ? null : `No work item #${trimmed} was found.`), item: res.item ?? null });
     } catch (err: unknown) {
       setIdLookup({
         loading: false,
@@ -201,7 +237,7 @@ export function ParentWorkItemPicker({
             onClick={switchTopLevel}
             aria-pressed={mode === 'top_level'}
             className={cn(
-              'rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors',
+              'rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors max-md:min-h-11',
               mode === 'top_level' ? 'border-accent-soft-border bg-accent-soft text-accent-ink' : 'border-hairline text-ink-2 hover:border-hairline-strong',
             )}
           >
@@ -212,7 +248,7 @@ export function ParentWorkItemPicker({
             onClick={() => onModeChange('attach')}
             aria-pressed={mode === 'attach'}
             className={cn(
-              'rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors',
+              'rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors max-md:min-h-11',
               mode === 'attach' ? 'border-accent-soft-border bg-accent-soft text-accent-ink' : 'border-hairline text-ink-2 hover:border-hairline-strong',
             )}
           >
@@ -252,7 +288,10 @@ export function ParentWorkItemPicker({
           {!stemLookup.loading && candidates.length === 1 && (
             <div className="flex flex-col gap-1.5" data-testid="parent-suggestion-single">
               <p className="text-xs text-ink-2">
-                Found one eligible parent matching “{stem}” in this area path. Lock it only if you intend to attach this document under it:
+                Found one eligible parent matching “{stem}” in this area path.
+                {mode === 'top_level'
+                  ? ` Currently set to write top-level: click "Use parent #${candidates[0].id}" to attach under it.`
+                  : ' Lock it only if you intend to attach this document under it:'}
               </p>
               <CandidateCard candidate={candidates[0]} selectedAreaPath={areaPath} isLocked={false} onSelect={lockParent} />
             </div>
@@ -284,10 +323,10 @@ export function ParentWorkItemPicker({
           {mode === 'attach' && (
             <div className="flex flex-col gap-2 border-t border-hairline pt-3">
               <div className="flex flex-wrap items-end gap-2">
-                <div className="w-48">
+                <div className="min-w-44 flex-1 sm:w-48 sm:flex-none">
                   <TextField
-                    label="Parent work item ID"
-                    placeholder="e.g. 4210"
+                    label="Find parent"
+                    placeholder="Work item ID or title words"
                     value={idInput}
                     onChange={(e) => setIdInput(e.target.value)}
                     onKeyDown={(e) => {
@@ -295,8 +334,10 @@ export function ParentWorkItemPicker({
                         e.preventDefault();
                         void handleLookupById();
                       }
+                      // Escape clears the results, never the field the person typed in.
+                      if (e.key === 'Escape') setIdLookup({ loading: false, error: null, item: null });
                     }}
-                    className="font-mono text-sm"
+                    className="font-mono text-sm max-md:min-h-11"
                     fullWidth
                   />
                 </div>
@@ -307,11 +348,47 @@ export function ParentWorkItemPicker({
                   onClick={() => void handleLookupById()}
                   disabled={idLookup.loading || !idInput.trim()}
                   data-testid="lookup-parent-id-btn"
+                  className="max-md:min-h-11"
                 >
                   {idLookup.loading ? <Spinner /> : <Search className="h-3.5 w-3.5" />}
-                  Look up ID
+                  Find
                 </Button>
               </div>
+              {stem && (
+                <p className="flex flex-wrap items-center gap-2 text-xs text-ink-2">
+                  Suggested from the file name:
+                  <button
+                    type="button"
+                    data-testid="parent-filename-chip"
+                    onClick={() => {
+                      setIdInput(stem);
+                      void handleLookupById(stem);
+                    }}
+                    className="rounded-full border border-hairline-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink-1 hover:border-accent max-md:min-h-11"
+                  >
+                    {stem}
+                  </button>
+                </p>
+              )}
+              {idLookup.matches && idLookup.matches.length > 0 && (
+                <div className="flex flex-col gap-1.5" data-testid="parent-title-matches">
+                  <p className="text-xs text-ink-2" role="status">
+                    {idLookup.matches.length === 1 ? 'One match' : `${idLookup.matches.length} matches`} for “{idLookup.query}” in this area path
+                    {idLookup.outOfArea ? `, plus ${idLookup.outOfArea} outside this area path` : ''}
+                    {idLookup.ineligible ? `; ${idLookup.ineligible} cannot be a parent here` : ''}. Choose one with Use.
+                  </p>
+                  {idLookup.matches.map((c) => (
+                    <CandidateCard key={c.id} candidate={c} selectedAreaPath={areaPath} isLocked={false} onSelect={lockParent} />
+                  ))}
+                </div>
+              )}
+              {idLookup.matches && idLookup.matches.length === 0 && (idLookup.outOfArea || idLookup.ineligible) ? (
+                <p className="text-xs text-ink-2" role="status" data-testid="parent-title-none-in-scope">
+                  No parent matching “{idLookup.query}” can be used in this area path
+                  {idLookup.outOfArea ? ` (${idLookup.outOfArea} outside it)` : ''}
+                  {idLookup.ineligible ? ` (${idLookup.ineligible} of a type that cannot be a parent)` : ''}.
+                </p>
+              ) : null}
               {idLookup.error && (
                 <Alert severity="error" data-testid="parent-lookup-error">
                   {idLookup.error}

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, HttpException, Logger, NotFoundException, Optional, Post, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpException, Logger, NotFoundException, Optional, Param, Post, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import OpenAI from 'openai';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Response } from 'express';
@@ -10,6 +10,10 @@ import type { LlmRouting, LlmToolCall, LlmUsage } from './llm-client.interface';
 import { TokenUsageRecorder } from './token-usage';
 import type { ChatMessage } from './redactor';
 import { LlmProxyBearerGuard } from './llm-proxy-bearer.guard';
+import { callState, type CallState } from './server-limiter';
+
+// A caller's call id: a UUID-like token, never free text (it is a Map key and a log field).
+const CALL_ID = /^[A-Za-z0-9-]{8,64}$/;
 import { OpenWebUiClientFactory } from './openwebui-client.factory';
 import { ModelInfoUnavailableError, UpstreamHttpError, type ModelInfo } from './openwebui.client';
 import { Public } from '../auth/public.decorator';
@@ -105,6 +109,19 @@ export class LlmController {
     return controller.signal;
   }
 
+  // Whether a call (by the id its caller gave in X-Req2Ado-Call-Id) still waits for a slot on its model server, or was sent: the study
+  // starts its time budget when its first call is sent, not while it waits behind a structure part (owner finding 2026-12-14).
+  @Get('calls/:id')
+  callStatus(@Param('id') id: string): CallState | { state: 'unknown' } {
+    return (CALL_ID.test(id) ? callState(id) : undefined) ?? { state: 'unknown' };
+  }
+
+  // How long the call waited for a slot on its model server, so the caller's timing of the model leaves the queue out.
+  private reportQueueWait(res: Response | undefined, callId: string | undefined): void {
+    const state = callId && CALL_ID.test(callId) ? callState(callId) : undefined;
+    if (state && res && !res.headersSent) res.setHeader('x-req2ado-queue-wait-ms', String(Math.round(state.waitedMs)));
+  }
+
   @Post('chat')
   async chat(
     @Body() rawBody: unknown,
@@ -113,6 +130,8 @@ export class LlmController {
     // Which job and pipeline stage this call is for, set by the ingestion service; absent on any other caller. Used only for the token ledger.
     @Headers('x-req2ado-job-id') jobId?: string,
     @Headers('x-req2ado-stage') stage?: string,
+    // The caller's id for this call: GET /llm/calls/:id then says whether it still waits for a slot on the model server or was sent.
+    @Headers('x-req2ado-call-id') callId?: string,
   ): Promise<{ content: string; toolCalls?: LlmToolCall[]; finishReason?: string; usage?: LlmUsage; routing?: LlmRouting }> {
     const parseResult = llmChatRequestSchema.safeParse(rawBody);
     if (!parseResult.success) {
@@ -138,6 +157,7 @@ export class LlmController {
         ...(body.toolChoice !== undefined ? { toolChoice: body.toolChoice } : {}),
         ...(body.think !== undefined ? { think: body.think } : {}),
         ...(body.budgetKind !== undefined ? { budgetKind: body.budgetKind } : {}),
+        ...(callId && CALL_ID.test(callId) ? { callId } : {}),
         ...(body.fileId !== undefined ? { fileId: body.fileId } : {}),
         ...(body.deadlineMs !== undefined ? { deadlineAtMs: Date.now() + body.deadlineMs } : {}),
       });
@@ -145,8 +165,10 @@ export class LlmController {
         // Under a router (the gateway's `Auto`) the tokens were spent by the model it sent the call to, when the answer named it.
         await this.tokenUsage.record({ jobId, stage: stage?.trim() || 'other', model: result.routing?.model ?? body.model ?? llmClient.chatModel, ...(result.usage ? { usage: result.usage } : {}) });
       }
+      this.reportQueueWait(res, callId);
       return result;
     } catch (err) {
+      this.reportQueueWait(res, callId);
       if (err instanceof UpstreamHttpError) {
         this.rejected('chat', err.upstreamStatus, 'the model route refused the call', { jobId, stage });
         throw new HttpException(err.message, err.upstreamStatus);

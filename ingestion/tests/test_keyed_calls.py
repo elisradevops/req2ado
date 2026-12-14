@@ -178,6 +178,51 @@ def test_normalize_never_mistakes_a_genuine_one_entry_answer_for_a_wrapper() -> 
     assert normalize_keyed_result({"r1": ENTRY}, IDS) == {"r1": ENTRY}
 
 
+# Seen live (2026-12-13): asked to score one text, a local model keyed its answer by the customer ID the text starts with
+# ("REQ-SCOPE-01 The subsystem ...") in 9 runs of 9, and every answer was dropped. One id asked, one real entry back: it is that id's.
+def test_one_requested_id_takes_the_only_entry_whatever_key_the_model_gave_it() -> None:
+    assert normalize_keyed_result({"REQ-SCOPE-01": ENTRY}, ["r1"], ENTRY.keys(), lone_answer=True) == {"r1": ENTRY}
+
+
+# Seen live (2026-12-13, job 0d149c9f): a second scoring vote asked about one item came back flat, the map left out and the id written into
+# the entry ({"node_id": "<id>", "levels": [...], "findings": [...]}), on both tries, and the answer was dropped.
+def test_a_flat_answer_that_names_its_requested_id_is_that_ids() -> None:
+    for id_field in ("node_id", "id"):
+        assert normalize_keyed_result({id_field: "r1", **ENTRY}, ["r1"], ENTRY.keys()) == {"r1": ENTRY}
+        # Stray whitespace around the id is the harmless kind the other shapes forgive too.
+        assert normalize_keyed_result({id_field: " r1 ", **ENTRY}, ["r1"], ENTRY.keys(), lone_answer=True) == {"r1": ENTRY}
+
+
+def test_a_flat_answer_is_never_given_to_an_id_it_does_not_name() -> None:
+    # It names another item: that item's answer, never this one's.
+    assert normalize_keyed_result({"node_id": "r2", **ENTRY}, ["r1"], ENTRY.keys(), lone_answer=True) == {}
+    # Two ids asked: a flat answer naming one of them is that one's; the other stays unanswered.
+    assert normalize_keyed_result({"node_id": "r2", **ENTRY}, IDS, ENTRY.keys()) == {"r2": ENTRY}
+    # No answer fields: not an answer, whatever id it names.
+    assert normalize_keyed_result({"node_id": "r1", "note": "x"}, ["r1"], ENTRY.keys(), lone_answer=True) == {}
+
+
+def test_a_flat_answer_without_an_id_is_read_only_for_a_call_that_asked_about_that_one_id_alone() -> None:
+    assert normalize_keyed_result(dict(ENTRY), ["r1"], ENTRY.keys(), lone_answer=True) == {"r1": ENTRY}
+    # A retry of one id left out of a larger call: an unnamed answer may be another item's.
+    assert normalize_keyed_result(dict(ENTRY), ["r1"], ENTRY.keys()) == {}
+    assert normalize_keyed_result(dict(ENTRY), IDS, ENTRY.keys(), lone_answer=True) == {}
+
+
+def test_an_answer_under_other_keys_is_never_guessed_when_it_could_belong_to_more_than_one_id() -> None:
+    # Two ids asked: which one an unknown key belongs to is a guess.
+    assert "r1" not in normalize_keyed_result({"REQ-SCOPE-01": ENTRY}, IDS, ENTRY.keys(), lone_answer=True)
+    # One id asked, two entries back: which one is its answer is a guess.
+    assert "r1" not in normalize_keyed_result({"A-01": ENTRY, "A-02": ENTRY}, ["r1"], ENTRY.keys(), lone_answer=True)
+    # Something that carries none of the answer's fields is not an answer at all.
+    assert normalize_keyed_result({"A-01": {"note": "x"}}, ["r1"], ENTRY.keys(), lone_answer=True) == {}
+    # A retry of one id left out of a larger call: an answer under another key may be another item's (seen in a test: the model answered
+    # the retry for p2 with p1 again). Never taken.
+    assert "r1" not in normalize_keyed_result({"r2": ENTRY}, ["r1"], ENTRY.keys())
+    # Without the answer's fields there is no way to tell an entry from a wrapper: left as it was.
+    assert "r1" not in normalize_keyed_result({"A-01": ENTRY}, ["r1"])
+
+
 @pytest.mark.parametrize(
     "garbage", [None, "text", 3, {}, [], [{"nope": 1}], {"items": "x"}, {"items": [{"id": "zzz"}]}]
 )

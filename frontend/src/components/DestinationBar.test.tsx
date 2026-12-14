@@ -235,7 +235,7 @@ describe('formatDestinationPreview', () => {
       />,
     );
     const parent = screen.getByTestId('destination-parent');
-    expect(parent).toHaveTextContent('#4210 [SUBSYSTEM]');
+    expect(parent).toHaveTextContent('Under #4210 · [SUBSYSTEM]');
     expect(screen.getByText('…\\Mechanical')).toBeInTheDocument();
   });
 });
