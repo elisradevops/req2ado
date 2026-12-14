@@ -232,7 +232,14 @@ class Settings(BaseSettings):
     # one-page file once got a budget under a second after fast full windows were measured, and every job's study stopped on its deadline
     # with its call cut off). The budget is a ceiling, so a generous minimum costs nothing when calls are fast.
     study_min_seconds_per_window: float = Field(default=30.0, ge=0)
+    # The study's budget is for reading: it starts when the model server's queue sends its first call (app.leveling.study_runner). The wait
+    # for that first call is bounded on its own by this, so a queue that never moves still ends the study (stopped_by=queue).
+    study_queue_wait_max_seconds: float = Field(default=900.0, gt=0)
     study_timing_samples: int = Field(default=20, ge=1)
+    # How long one part of the structure reading is meant to take on its model (parts are sized by the measured speed). Well inside the
+    # orchestrator's per-call bound for a structure part (280 s, itself inside the ~300 s cut production's proxy puts on a call), since one
+    # model's time per part varies about twofold.
+    structure_part_target_seconds: float = Field(default=90.0, gt=0)
     # The acceptance-criteria proposals (app.leveling.acceptance_criteria): how many chunks of requirements are asked at once (2 when no shared
     # limiter is available), the whole step's time budget (chunks not started by then are reported, not asked) and how long one model attempt
     # waits for a limiter slot. Each attempt holds one slot of the limiter above.
@@ -242,17 +249,18 @@ class Settings(BaseSettings):
     # Requirement scoring from the user's KB profile (one fixed category list built from every KB document) instead of the
     # single best-matching document's checklist. "False" restores the earlier behaviour (KB_PROFILE_SCORING=false).
     kb_profile_scoring: bool = True
-    # The structure engine (owner decision 2026-12-01: Candidate C replaces the legacy builders). "candidate_c" (the default) builds every
-    # new job from the reading its wizard preview approved; it needs structure_reading_storage_authorized, and without it a job is refused
-    # with a clear error, never built by the legacy engine instead. "legacy" is the explicit emergency rollback only.
-    structure_engine: Literal["legacy", "candidate_c"] = "candidate_c"
-    # Initial activation: the Azure DevOps area paths (prefixes, "Project\\Area", case-insensitive) where Candidate C applies. A job for
+    # The structure engine (owner decision 2026-12-01: the Semantic Structure Engine, SSE, replaces the legacy builders: a model reads the
+    # document's sections and requirements once, and code builds the tree from that reading). "sse" (the default) builds every
+    # new job from a reading of the document (made inside the job; a reading kept from the wizard's preview needs
+    # structure_reading_storage_authorized). Never built by the legacy engine instead. "legacy" is the explicit emergency rollback only.
+    structure_engine: Literal["legacy", "sse"] = "sse"
+    # Initial activation: the Azure DevOps area paths (prefixes, "Project\\Area", case-insensitive) where SSE applies. A job for
     # any other area path is built by the legacy engine, and the wizard says so before it is submitted. Empty (the default): everywhere.
     # Enforced by the orchestrator at submit (it reads this through GET /structure/status).
     structure_engine_scope: list[str] = Field(default_factory=list)
     # A reading is kept between the preview and the job's submit (app.structure.reading_session): document text, per user, for at most
-    # structure_reading_ttl_seconds. Off until the organisation authorises that storage; with it off, no reading is stored and the engine
-    # cannot run, whatever structure_engine says.
+    # structure_reading_ttl_seconds. Off until the organisation authorises that storage; with it off, no reading is stored: previews and
+    # their claim are refused, and jobs read the structure themselves (a job's own reading is never kept).
     structure_reading_storage_authorized: bool = False
     structure_reading_ttl_seconds: int = Field(default=3600, ge=60, le=86_400)
     # The profile's definitions, rules, terms and quality bar lead every prompt that writes an item's title or description
@@ -340,6 +348,13 @@ class Settings(BaseSettings):
     # leaving an operator to wonder why their DEBUG flag did nothing. This is
     # a different intent than env_ignore_empty below (blank means "operator
     # deliberately unset this"), not an inconsistency with it.
+    @field_validator("structure_engine", mode="before")
+    @classmethod
+    def _structure_engine_earlier_name(cls, value: object) -> object:
+        """"candidate_c" was the Semantic Structure Engine's working name (owner, 2026-12-13: use its real name). A deployment whose values
+        still say so keeps the same engine."""
+        return "sse" if isinstance(value, str) and value.strip().lower() == "candidate_c" else value
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> object:

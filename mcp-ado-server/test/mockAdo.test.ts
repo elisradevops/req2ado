@@ -40,6 +40,13 @@ describe('MockAdoBackend', () => {
     expect(ids).toHaveLength(1);
   });
 
+  it('queryIds with "System.Title~" matches the words anywhere in the title, case-insensitive, like WIQL CONTAINS', async () => {
+    await backend.createWorkItem({ type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar Subsystem', 'System.AreaPath': 'ProjectX\\TV' } });
+    await backend.createWorkItem({ type: 'Epic', fields: { 'System.Title': 'Sonar', 'System.AreaPath': 'ProjectX\\TV' } });
+    expect(await backend.queryIds({ 'System.Title~': 'radar subsystem' })).toHaveLength(1);
+    expect(await backend.queryIds({ 'System.Title': 'radar subsystem' })).toHaveLength(0);
+  });
+
   it('queryIds matches System.AreaPath as a subtree (UNDER), mirroring realAdo.ts -- includes nested sub-paths', async () => {
     // Regression for a confirmed contract divergence: realAdo.ts's
     // buildWiqlQuery uses UNDER (subtree match) for System.AreaPath, not
@@ -75,6 +82,22 @@ describe('MockAdoBackend', () => {
 
     expect(ids).toEqual([match.id]);
     expect(ids).not.toContain(wrongTitle.id);
+  });
+
+  it('queryIds matches System.Title case-insensitively and scopes results when project is given', async () => {
+    const inProj = await backend.createWorkItem({
+      type: 'Epic',
+      fields: { 'System.Title': 'Subsystem_A', 'System.AreaPath': 'ProjectA\\Mech', 'System.TeamProject': 'ProjectA' },
+    });
+    const otherProj = await backend.createWorkItem({
+      type: 'Epic',
+      fields: { 'System.Title': 'subsystem_a', 'System.AreaPath': 'ProjectB\\Mech', 'System.TeamProject': 'ProjectB' },
+    });
+
+    const ids = await backend.queryIds({ 'System.Title': 'SUBSYSTEM_A' }, 'ProjectA');
+
+    expect(ids).toEqual([inProj.id]);
+    expect(ids).not.toContain(otherProj.id);
   });
 
   it('ping returns ok:true', async () => {

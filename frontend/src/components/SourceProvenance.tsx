@@ -1,5 +1,5 @@
 import { FileText } from 'lucide-react';
-import { basenameOf, sourceRefRows, type SourceRefLike } from '../utils/sourceRef';
+import { basenameOf, sourceDetailRows, type SourceRefLike } from '../utils/sourceRef';
 import { KbCitationChips, type KbCitation } from './KbCitationChips';
 
 // The "Sources" section's actual content -- file identity, where in that
@@ -21,7 +21,7 @@ export function SourceProvenance({
   showScoringNote: boolean;
   kbCitations?: KbCitation[];
 }): React.ReactElement {
-  const rows = sourceRef ? sourceRefRows(sourceRef) : [];
+  const rows = sourceRef ? sourceDetailRows(sourceRef) : [];
   return (
     <div className="flex flex-col gap-2">
       {sourceRef && (

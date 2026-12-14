@@ -57,7 +57,7 @@
         },
         "statement": {
           "type": ["string", "null"],
-          "description": "The canonical reading's verbatim requirement statement (structure engine, Candidate C). Null on every other path. Never changed by enrichment; description may become a proposed rewrite."
+          "description": "The canonical reading's verbatim requirement statement (structure engine, SSE). Null on every other path. Never changed by enrichment; description may become a proposed rewrite."
         },
         "statement_notes": {
           "type": "array",
@@ -120,6 +120,10 @@
         "requirement_type": {
           "type": ["string", "null"],
           "description": "The Requirement Type the file itself states for this Requirement. It wins over any model-proposed type; null when the file states none."
+        },
+        "discipline": {
+          "type": ["string", "null"],
+          "description": "The Discipline the file itself states for this Requirement (a labelled Discipline column). Never derived; null when the file states none."
         },
         "derived_marks": {
           "type": "array",

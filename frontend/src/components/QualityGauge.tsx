@@ -18,6 +18,12 @@ function bandFor(score: number): (typeof BANDS)[number] {
   return BANDS.find((band) => score <= band.max) ?? BANDS[BANDS.length - 1];
 }
 
+/** The band a score falls in (its words and colour), for other places that show the same score (QualityRow). */
+export function scoreBand(score: number): { label: string; color: string } {
+  const band = bandFor(score);
+  return { label: band.label, color: band.color };
+}
+
 // A NaN/Infinity score (a malformed API response) previously passed
 // through Math.max(0, Math.min(100, value)) unchanged -- Math.min/max
 // with a NaN operand always returns NaN, rendering a literal "NaN" in the
@@ -389,8 +395,12 @@ export function QualityGauge({
     'Needs rework': 'bg-danger-soft border-danger-border text-danger-ink',
   };
 
+  // Flat (the item dialog's Details, under its quality row): the row already says the score and the band, so the header is drawn only for
+  // what the row does not say, a rescore's change or a partial assessment.
+  const showHeader = !flat || clampedPreviousScore !== undefined || insufficient > 0;
   return (
     <div className="flex flex-col gap-1.5">
+      {showHeader && (
       <div className="flex items-center gap-1.5">
         <span className="text-xs font-semibold text-ink-2">Quality</span>
         <InfoTip content="req2ado's own read on this requirement's wording, from a single AI-model judgment (0-100). Not an Azure DevOps field and not part of the work item." />
@@ -439,6 +449,7 @@ export function QualityGauge({
           </span>
         )}
       </div>
+      )}
       {insufficient > 0 && (
         <p className="text-xs text-ink-2" data-testid="quality-coverage">
           Assessed {judged} of {applicable} applicable criteria. This score is not final: {insufficient} could not be judged from the text.

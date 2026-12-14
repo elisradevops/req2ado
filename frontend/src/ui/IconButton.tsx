@@ -45,7 +45,7 @@ export function IconButton({
           )}
         >
           {loading ? <Spinner className="h-4 w-4" /> : <Icon className="h-4 w-4" />}
-          {compactLabel && <span className="hidden text-xs font-medium max-md:inline">{compactLabel}</span>}
+          {compactLabel && <span className="hidden whitespace-nowrap text-xs font-medium max-md:inline">{compactLabel}</span>}
         </button>
       </span>
     </Tooltip>

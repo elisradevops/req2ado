@@ -12,7 +12,18 @@ import { formatDestinationPreview } from '../components/DestinationBar';
 import { DedupScopeSelect } from '../components/DedupScopeSelect';
 import { submitBatch } from '../api/batches';
 import { useBatchJobDraftStore } from '../store/batchJobDraftStore';
-import { getEstimate, listJobs, listModels, previewJob, type EtaEstimate, type ModelListing, type PreviewResult } from '../api/jobs';
+import {
+  getEstimate,
+  getStructureStatus,
+  listJobs,
+  listModels,
+  previewJob,
+  type EtaEstimate,
+  type ModelListing,
+  type PreviewResult,
+  type StructureEngineStatus,
+} from '../api/jobs';
+import { isSseEngine } from '../utils/structureEngine';
 import { estimateLine } from '../utils/eta';
 import { findPreviousRuns, type PreviousRunJob, type PreviousRuns } from '../utils/previousRuns';
 import { jobStatusLabel } from '../utils/labels';
@@ -124,7 +135,27 @@ export function BatchJobWizard(): React.ReactElement {
   const [modelsError, setModelsError] = useState(false);
   const isSubmittingRef = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [areaEngine, setAreaEngine] = useState<StructureEngineStatus | null>(null);
   const hasAdoSession = !!orgUrl;
+
+  useEffect(() => {
+    if (!areaPath) {
+      setAreaEngine(null);
+      return;
+    }
+    const controller = new AbortController();
+    Promise.resolve()
+      .then(() => getStructureStatus(areaPath, controller.signal))
+      .then(
+        (status) => {
+          if (!controller.signal.aborted) setAreaEngine(status ?? null);
+        },
+        () => {
+          if (!controller.signal.aborted) setAreaEngine(null);
+        },
+      );
+    return () => controller.abort();
+  }, [areaPath]);
 
   useEffect(() => {
     if (mode !== 'survey' || availableModels.length > 0) return;
@@ -257,7 +288,11 @@ export function BatchJobWizard(): React.ReactElement {
       useBatchJobDraftStore.getState().reset();
       navigate(`/jobs/batch/${batchId}`);
     } catch (err) {
-      showErrorToast('Failed to start the batch. Please try again.', err);
+      const serverMsg = (err as { response?: { data?: { message?: unknown } } } | null)?.response?.data?.message;
+      showErrorToast(
+        typeof serverMsg === 'string' && serverMsg ? serverMsg : 'Failed to start the batch. Please try again.',
+        err,
+      );
       isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
@@ -387,6 +422,16 @@ export function BatchJobWizard(): React.ReactElement {
               </p>
               {uncheckedCount > 0 && <p className="text-xs text-ink-3">Not counting {plural(uncheckedCount, 'file')} that could not be checked.</p>}
             </div>
+          )}
+          {isSseEngine(areaEngine) && (
+            <Alert severity="warning">
+              Batch upload is not available when the Semantic Structure Engine (SSE) is active for this area path, because SSE requires reading
+              each file in{' '}
+              <Link to="/jobs/new" className="font-semibold underline">
+                New job
+              </Link>
+              .
+            </Alert>
           )}
           {mode === 'survey' && (
             <Alert severity="warning">

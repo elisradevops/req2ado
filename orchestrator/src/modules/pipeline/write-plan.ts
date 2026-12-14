@@ -17,6 +17,7 @@ export interface WritePlanTraceLink {
 
 export interface WritePlanEntry extends DiffEntryForExclusion {
   type: string;
+  title?: string;
   action: 'create' | 'reuse' | 'dedup_skip' | string;
   existingAdoId: number | null;
   // The reviewer created this item although it matched an existing one; `linkTree: false` leaves it out of this job's parent/child links.
@@ -93,18 +94,63 @@ export function findOrphanedSelections<T extends WritePlanEntry>(
   return orphans;
 }
 
-// Entries that get a new parent link. Only a new child of a known parent is linked.
+export type ExternalParentRootCheck<T extends WritePlanEntry> =
+  | { status: 'none' }
+  | { status: 'no_root' }
+  | { status: 'ok'; root: T }
+  | { status: 'ambiguous_roots'; roots: T[] };
+
+// Evaluates which top-level document root would attach to an external ADO parent.
+// Entries marked duplicateOverride.linkTree === false are standalone overrides and
+// are excluded from root attachment. When more than one non-excluded top-level root
+// is in scope, attachment is ambiguous and must be resolved before writing.
+export function checkExternalParentRoots<T extends WritePlanEntry>(
+  diff: T[],
+  isExcluded: (entry: T) => boolean,
+  externalParentAdoId: number | null | undefined,
+  selectedLocalIds?: Iterable<string>,
+): ExternalParentRootCheck<T> {
+  if (externalParentAdoId == null) return { status: 'none' };
+  const selected = selectedLocalIds === undefined ? null : new Set(selectedLocalIds);
+  const activeRoots = diff.filter((entry) => {
+    if (entry.parentLocalId !== null) return false;
+    if (entry.duplicateOverride?.linkTree === false) return false;
+    if (isExcluded(entry)) return false;
+    if (selected !== null && entry.action === 'create' && !selected.has(entry.localId)) return false;
+    return true;
+  });
+  if (activeRoots.length === 0) return { status: 'no_root' };
+  if (activeRoots.length > 1) return { status: 'ambiguous_roots', roots: activeRoots };
+  return { status: 'ok', root: activeRoots[0] };
+}
+
+// Entries that get a new parent link. Only a new child of a known parent is linked,
+// plus (when an external parent id is configured and the single active root is created
+// by this job) the external parent link for that root.
 export function selectEntriesToLink<T extends WritePlanEntry>(
   diff: T[],
   isExcluded: (entry: T) => boolean,
   adoIdByLocalId: Map<string, number>,
   alreadyLinkedLocalIds: Set<string>,
+  externalParentAdoId?: number | null,
+  selectedLocalIds?: Iterable<string>,
 ): T[] {
   // Items the reviewer created on purpose although they matched an existing one, and chose not to link into this tree: they take no parent
   // link, and their children take no link to them.
   const standalone = new Set(diff.filter((entry) => entry.duplicateOverride?.linkTree === false).map((entry) => entry.localId));
+  const rootCheck = checkExternalParentRoots(diff, isExcluded, externalParentAdoId, selectedLocalIds);
+  const externalRootLocalId =
+    rootCheck.status === 'ok' &&
+    rootCheck.root.action === 'create' &&
+    !alreadyLinkedLocalIds.has(rootCheck.root.localId) &&
+    adoIdByLocalId.has(rootCheck.root.localId)
+      ? rootCheck.root.localId
+      : null;
+
   return diff.filter((entry) => {
-    if (entry.parentLocalId === null) return false;
+    if (entry.parentLocalId === null) {
+      return externalRootLocalId !== null && entry.localId === externalRootLocalId;
+    }
     if (standalone.has(entry.localId) || standalone.has(entry.parentLocalId)) return false;
     if (isExcluded(entry)) return false;
     // Never re-parent an existing ADO item. A dedup_skip match is a similarity guess, and a 'reuse' item already has its own parent: ADO allows
@@ -246,6 +292,8 @@ export interface WritePreviewResume {
   alreadyLinkedLocalIds: Set<string>;
   // Figure ids whose file is still stored for the job. Omitted means none, so figuresToAttach is 0.
   pendingFigureIds?: Set<string>;
+  // Optional confirmed external parent ADO work item id (attaches the single active root when created).
+  externalParentAdoId?: number | null;
 }
 
 // Whether a write would do anything at all: create, link, trace-link or attach.
@@ -278,7 +326,14 @@ export function buildWritePreview<T extends WritePlanEntry>(
   const createdByType: Record<string, number> = {};
   for (const entry of toCreate) createdByType[entry.type] = (createdByType[entry.type] ?? 0) + 1;
 
-  const links = selectEntriesToLink(diff, isExcluded, adoIdByLocalId, resume.alreadyLinkedLocalIds);
+  const links = selectEntriesToLink(
+    diff,
+    isExcluded,
+    adoIdByLocalId,
+    resume.alreadyLinkedLocalIds,
+    resume.externalParentAdoId,
+    selectedLocalIds,
+  );
   const { planned, declared } = traceLinkTally(diff, isExcluded, adoIdByLocalId);
 
   let alreadyWritten = 0;

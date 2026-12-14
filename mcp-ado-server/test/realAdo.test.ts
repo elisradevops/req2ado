@@ -446,6 +446,31 @@ describe('RealAdoBackend.getWorkItemsBatch', () => {
 
     expect(results.map((r) => r.id)).toEqual([1]);
   });
+
+  it('reads across the real 200-ID ADO batch boundary without dropping items', async () => {
+    const prodBatchConfig: AdoMcpConfig = { ...testConfig, batchSize: 200, concurrency: 8 };
+    const backend = new RealAdoBackend(prodBatchConfig, credential);
+    const httpClient = axios.create();
+    const ids = Array.from({ length: 250 }, (_, i) => i + 1);
+    const getSpy = vi.spyOn(httpClient, 'get').mockImplementation(async (url: string) => {
+      if (url.includes('/_apis/wit/fields')) return { status: 200, data: {} };
+      const match = url.match(/ids=([^&]+)/);
+      const chunkIds = (match?.[1] ?? '').split(',').map(Number);
+      return {
+        status: 200,
+        data: { value: chunkIds.map((id) => ({ id, fields: { 'System.WorkItemType': 'Requirement', 'System.Title': `T-${id}` } })) },
+      };
+    });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const results = await backend.getWorkItemsBatch(ids);
+
+    expect(results).toHaveLength(250);
+    expect(results[0].id).toBe(1);
+    expect(results[249].id).toBe(250);
+    expect(getSpy).toHaveBeenCalledTimes(3); // 1 probe + [1..200] + [201..250]
+  });
 });
 
 describe('RealAdoBackend.linkParentChild', () => {
@@ -528,6 +553,21 @@ describe('RealAdoBackend.queryIds', () => {
     expect(query).toContain(' AND ');
   });
 
+  it('a key ending in "~" asks for the words anywhere in the field (CONTAINS), escaped like every value (2026-12-14)', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const postSpy = vi.spyOn(httpClient, 'post').mockResolvedValueOnce({ status: 200, data: { workItems: [] } });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    await backend.queryIds({ 'System.Title~': "Radar's Subsystem" });
+
+    const query = postSpy.mock.calls[0][1].query;
+    expect(query).toContain("[System.Title] CONTAINS 'Radar''s Subsystem'");
+    expect(query).not.toContain('System.Title~');
+  });
+
   it('returns an empty array when nothing matches', async () => {
     const backend = new RealAdoBackend(testConfig, credential);
     const httpClient = axios.create();
@@ -577,6 +617,31 @@ describe('RealAdoBackend.queryIds', () => {
     await backend.queryIds({ 'System.AreaPath': 'OtherProject\\Area1' }, 'OtherProject');
 
     expect(postSpy.mock.calls[0][0]).toContain('/OtherProject/_apis/wit/wiql');
+  });
+
+  it('falls back to [System.Id] keyset pagination when ADO returns VS402337', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const page1 = Array.from({ length: 10_000 }, (_, i) => ({ id: i + 1 }));
+    const page2 = [{ id: 10_001 }, { id: 10_002 }];
+    const postSpy = vi
+      .spyOn(httpClient, 'post')
+      .mockRejectedValueOnce({ response: { status: 400, data: { typeKey: 'WorkItemTrackingQueryResultSizeLimitExceededException', message: 'VS402337: limit exceeded' } } })
+      .mockResolvedValueOnce({ status: 200, data: { workItems: page1 } })
+      .mockResolvedValueOnce({ status: 200, data: { workItems: page2 } });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const result = await backend.queryIds({ 'System.AreaPath': 'Project\\Area1' });
+
+    expect(result).toHaveLength(10_002);
+    expect(result[0]).toBe(1);
+    expect(result[10_001]).toBe(10_002);
+    expect(postSpy).toHaveBeenCalledTimes(3);
+    expect(postSpy.mock.calls[1][0]).toContain('$top=10000');
+    expect((postSpy.mock.calls[1][1] as { query: string }).query).toContain('[System.Id] > 0 ORDER BY [System.Id] asc');
+    expect((postSpy.mock.calls[2][1] as { query: string }).query).toContain('[System.Id] > 10000 ORDER BY [System.Id] asc');
   });
 });
 
@@ -886,6 +951,35 @@ describe('RealAdoBackend.discoverProjects', () => {
       { id: 'abc-1', name: 'Project' },
       { id: 'abc-2', name: 'OtherProject' },
     ]);
+  });
+
+  it('follows x-ms-continuationtoken headers across project pages', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    const getSpy = vi
+      .spyOn(httpClient, 'get')
+      .mockResolvedValueOnce({ status: 200, data: {} }) // api-version probe
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: { 'x-ms-continuationtoken': 'tok-page-2' },
+        data: { count: 1, value: [{ id: 'p1', name: 'PageOne' }] },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        data: { count: 1, value: [{ id: 'p2', name: 'PageTwo' }] },
+      });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const result = await backend.discoverProjects();
+
+    expect(result).toEqual([
+      { id: 'p1', name: 'PageOne' },
+      { id: 'p2', name: 'PageTwo' },
+    ]);
+    expect(getSpy).toHaveBeenCalledTimes(3);
+    expect(getSpy.mock.calls[2][0]).toContain('continuationToken=tok-page-2');
   });
 });
 

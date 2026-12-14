@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getWorkItemTypes } from '../api/ado';
+import { getWorkItemTypes, lookupParentWorkItems, type ExternalParentCandidate } from '../api/ado';
 import { Link, useNavigate } from 'react-router-dom';
 import { LayoutGrid, AlignLeft, Image, Layers, Table2, TriangleAlert, ArrowRight, Activity, Info } from 'lucide-react';
+import { ParentWorkItemPicker, type ParentPlacementMode } from '../components/ParentWorkItemPicker';
 import { cn } from '../lib/cn';
 import { leftOutNames, pagesPhrase } from '../utils/leftOut';
 import { restorableDraft, useNewJobDraftStore } from '../store/newJobDraftStore';
@@ -10,7 +11,9 @@ import { FileTypeIcon } from '../components/FileTypeIcon';
 import { FileDropzone, type FileDropzoneStatus } from '../components/FileDropzone';
 import { MODE_COPY, ModeCards } from '../components/ModeCards';
 import { FileStudyPanel } from '../components/FileStudyPanel';
-import { BuildPreview } from '../components/BuildPreview';
+import { BuildPreview, ReadingBuildPreview } from '../components/BuildPreview';
+import { ReadingProgress, startWaitsLine, type ReadingStep } from '../components/ReadingProgress';
+import { plural } from '../utils/plural';
 import { AboutFilePanel } from '../components/AboutFilePanel';
 import { decisionPairs } from '../utils/buildPreview';
 import { AreaPathPicker } from '../components/AreaPathPicker';
@@ -30,10 +33,12 @@ import {
   getStructureStatus,
   type StructureEngineStatus,
   type StructureAssets,
+  type StructureOutline,
   previewStudy,
   previewSummary,
   getCachedResult,
   submitJob,
+  getUploadConfig,
   listModels,
   type ModelListing,
   getEstimate,
@@ -44,6 +49,7 @@ import {
   type RulebookView,
   type ProposalDecision,
 } from '../api/jobs';
+import { isSseEngine } from '../utils/structureEngine';
 import { estimateLine, formatTokenCount, formatUsdRange, tokenForecastLine } from '../utils/eta';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { findPreviousRuns, type PreviousRuns } from '../utils/previousRuns';
@@ -57,7 +63,7 @@ import { SectionCard } from '../ui/SectionCard';
 import { KbReadinessStrip } from '../components/KbReadinessStrip';
 import { OverviewLines } from '../components/DocumentOverviewCard';
 import { type RulesStatus } from '../components/FileRulesCard';
-import { AiSummaryBlock, FileReadingCard, readingLine } from '../components/FileReadingCard';
+import { AiSummaryBlock, FileReadingCard } from '../components/FileReadingCard';
 import { type StudyStatus } from '../components/DocumentStudyCard';
 import { TextField } from '../ui/TextField';
 import { Button } from '../ui/Button';
@@ -92,7 +98,7 @@ function isFinalStep(step: number, mode: 'baseline' | 'survey'): boolean {
 /** The reason an API call failed, as the server stated it (a rulebook that does not fit the file says why), else a plain sentence. */
 function errorReason(err: unknown, fallback = "The file's conventions could not be read."): string {
   // The reading is limited per minute (the server's throttle): say so rather than "could not be read".
-  if ((err as { response?: { status?: unknown } } | null)?.response?.status === 429) return 'Too many reads in a minute. Try again shortly.';
+  if ((err as { response?: { status?: unknown } } | null)?.response?.status === 429) return 'Too many files were read in the last minute. Wait a minute, then try again.';
   const message = (err as { response?: { data?: { message?: unknown } } } | null)?.response?.data?.message;
   // NestJS's own "Internal server error" says nothing the user can act on: fall through to the plain sentence instead.
   if (typeof message === 'string' && message && message !== 'Internal server error') return message;
@@ -128,7 +134,7 @@ function DocumentMapList({ sections }: { sections: PreviewResult['documentMap'] 
         <div key={`${section.number ?? 'unnumbered'}-${index}`} className="hoverable-row flex items-center gap-2 px-1 py-1.5">
           {/* min-w, not a fixed w-10: a deep number ("1.2.1.1.1") ran into the title. It grows to fit, capped, and the title truncates. */}
           <span className="min-w-10 max-w-[40%] flex-none truncate font-mono text-meta text-ink-3" title={section.number ?? undefined}>
-            {section.number ?? '—'}
+            {section.number ?? '-'}
           </span>
           <span className="min-w-0 flex-1 truncate text-xs text-ink-2" title={section.title}>
             {section.title}
@@ -247,7 +253,7 @@ function WorthKnowingCard({ preview, parsing, previousRuns }: { preview: Preview
           <span className="font-semibold text-ink-1">
             {preview.figureCount} figure{preview.figureCount === 1 ? '' : 's'} found.
           </span>{' '}
-          With AI review describes each one with a separate vision-model call — the main reason its estimate runs longer than Standard.
+          With AI review describes each one with a separate vision-model call: the main reason its estimate runs longer than Standard.
         </>
       ),
     });
@@ -266,8 +272,20 @@ function WorthKnowingCard({ preview, parsing, previousRuns }: { preview: Preview
       ),
     });
   }
+  if (preview.blockCount === 0 && preview.tableCount === 0 && (preview.figureCount ?? 0) === 0) {
+    notes.push({
+      icon: TriangleAlert,
+      tone: 'warning',
+      text: (
+        <>
+          <span className="font-semibold text-ink-1">No readable content found.</span> No readable text, tables, or figures were found in this
+          file. Check that you selected the right document before starting a run.
+        </>
+      ),
+    });
+  }
   if (notes.length === 0) {
-    return <p className="text-xs text-ink-3">Nothing unusual found — a straightforward parse.</p>;
+    return <p className="text-xs text-ink-3">Nothing unusual found: a straightforward parse.</p>;
   }
   return (
     <div className="flex flex-col">
@@ -301,7 +319,7 @@ function FileStrip({ file, preview, onChangeDocument }: { file: File | null; pre
           {file.name}
         </span>
       )}
-      <span className="font-mono text-meta text-ink-3">
+      <span className="text-meta tabular-nums text-ink-3">
         {preview ? fileFacts(preview) : '--'}
       </span>
       <Button variant="outline" size="sm" className="ml-auto" onClick={onChangeDocument}>
@@ -318,6 +336,8 @@ function RunFacts({
   areaPath,
   iterationPath,
   state,
+  parentWorkItem,
+  parentMode,
 }: {
   mode: 'baseline' | 'survey';
   model: string;
@@ -325,6 +345,8 @@ function RunFacts({
   areaPath: string;
   iterationPath: string;
   state: string;
+  parentWorkItem?: ExternalParentCandidate | null;
+  parentMode?: ParentPlacementMode;
 }): React.ReactElement {
   return (
     <>
@@ -346,14 +368,34 @@ function RunFacts({
                     </dd>
                   </div>
                 )}
+                {(areaPath || parentWorkItem) && (
+                  <div className="flex gap-2" data-testid="run-facts-parent">
+                    <dt className="w-12 flex-none text-ink-3">Parent</dt>
+                    <dd className="min-w-0 break-words text-ink-1">
+                      {parentWorkItem ? (
+                        <span className="font-mono">
+                          #{parentWorkItem.id} · {parentWorkItem.title}
+                        </span>
+                      ) : parentMode === 'attach' ? (
+                        <span className="font-medium text-warning-ink">Not locked yet (select an Epic ID)</span>
+                      ) : (
+                        <span className="text-ink-2">None (top-level in area path)</span>
+                      )}
+                    </dd>
+                  </div>
+                )}
               </dl>
     </>
   );
 }
 
 type StructureState =
-  | { status: 'off' | 'loading' | 'error' | 'expired' | 'not_offered' | 'not_authorized' }
-  | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number; assets?: StructureAssets };
+  | { status: 'off' | 'expired' | 'not_offered' | 'not_authorized' }
+  // While reading: the parts of the file read so far, once the server says how many there are (a long file takes several model calls).
+  | { status: 'loading'; done?: number; total?: number; secondsLeft?: number; sectionsFound?: number; requirementsFound?: number }
+  // `stopped`: the reviewer stopped it (not a fault); it still holds Start, since the job needs the reading.
+  | { status: 'error'; message?: string; stopped?: boolean }
+  | { status: 'ready'; sessionId: string; expiresAt: number; model: string; requirements: number; sections: number; assets?: StructureAssets; outline?: StructureOutline };
 
 // What the preview says about the reading's figures and tables, and about a table read by code: one short sentence, or nothing.
 function assetsLine(assets: StructureAssets | undefined): string {
@@ -364,12 +406,10 @@ function assetsLine(assets: StructureAssets | undefined): string {
       `${assets.tables_read_by_code} ${assets.tables_read_by_code === 1 ? 'table states' : 'tables state'} its own work items and was read as the file states it${assets.model_calls === 0 ? ', without AI' : ''}.`,
     );
   }
-  if (assets.figures + assets.tables > 0) {
-    const kept = `${assets.figures} ${assets.figures === 1 ? 'figure' : 'figures'} and ${assets.tables} ${assets.tables === 1 ? 'table' : 'tables'} kept`;
+  // Only what needs the reviewer: a figure or table that every item carries is not news (owner finding 2026-12-13, "too much information").
+  if (assets.to_decide > 0) {
     parts.push(
-      assets.to_decide > 0
-        ? `${kept}; ${assets.to_decide} ${assets.to_decide === 1 ? 'is' : 'are'} in no item, and you decide where ${assets.to_decide === 1 ? 'it goes' : 'they go'} before writing.`
-        : `${kept}, each with its item.`,
+      `${assets.to_decide} ${assets.to_decide === 1 ? 'figure or table is' : 'figures or tables are'} in no item: you decide where ${assets.to_decide === 1 ? 'it goes' : 'they go'} before writing.`,
     );
   }
   if (assets.sections_not_items) {
@@ -384,6 +424,20 @@ function assetsLine(assets: StructureAssets | undefined): string {
 }
 
 // The server's code for a refused structure call (`code` in the response body), or null for a network failure or another answer.
+// Why the structure reading failed, as the server said it, and that nothing was kept (said once).
+// Plan S5: setup sends no document-study request (the job studies the document itself).
+const SETUP_STUDIES = false;
+
+function newIntakeKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function structureFailure(message: string | undefined): string {
+  const reason = message ?? 'The structure could not be read.';
+  return /nothing was kept/i.test(reason) ? reason : `${reason} Nothing was kept.`;
+}
+
 function structureErrorCode(err: unknown): string | null {
   const data = (err as { response?: { data?: { code?: unknown; message?: unknown } } } | null)?.response?.data;
   return typeof data?.code === 'string' ? data.code : null;
@@ -445,6 +499,9 @@ export function NewJobWizard(): React.ReactElement {
     </>
   );
   const [file, setFile] = useState<File | null>(initial.file);
+  // Plan S1/S5: made when the file is chosen and replaced with it. Start sends it, so a repeated Start (a lost response, a double click)
+  // returns the job the first one made instead of a second job.
+  const [intakeKey, setIntakeKey] = useState<string>(() => newIntakeKey());
   const [preview, setPreview] = useState<PreviewResult | null>(initial.preview);
   // Dropzone status now lives on step 1 alongside the stat tiles (DESIGN.md
   // Track B, phase B14) -- previously step 1 was JUST the dropzone, and a
@@ -454,6 +511,17 @@ export function NewJobWizard(): React.ReactElement {
   // fill-in requires the tiles to exist on the SAME screen as the dropzone.
   const [parseStatus, setParseStatus] = useState<FileDropzoneStatus>(initial.parseStatus);
   const [parseError, setParseError] = useState<string | null>(null);
+  // Plan S7 (D5): the server's upload limit, stated by the drop box and checked before a file is sent.
+  const [uploadLimit, setUploadLimit] = useState<number | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void getUploadConfig().then((config) => {
+      if (!cancelled && config) setUploadLimit(config.maxUploadBytes);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   // An earlier job of a file with this name, read once per parsed file from the job list. Best effort: nothing is shown if it cannot be read.
   const [previousRuns, setPreviousRuns] = useState<PreviousRuns | null>(null);
   const parsedFileName = preview && file ? file.name : null;
@@ -495,14 +563,49 @@ export function NewJobWizard(): React.ReactElement {
     };
   }, [project]);
   const [areaPath, setAreaPath] = useState(initial.areaPath);
+  const [parentMode, setParentMode] = useState<ParentPlacementMode>('top_level');
+  const [confirmedParent, setConfirmedParent] = useState<ExternalParentCandidate | null>(null);
+  useEffect(() => {
+    setConfirmedParent(null);
+  }, [project]);
+  // A confirmed parent is checked again when the area path changes (owner, 2026-12-14): kept when it is still a valid parent there
+  // (refreshed, so its area-path note is right), cleared with a reason when it is not. The readings are not touched: a destination change
+  // keeps them.
+  const [parentNotice, setParentNotice] = useState<string | null>(null);
+  const confirmedParentRef = useRef(confirmedParent);
+  confirmedParentRef.current = confirmedParent;
+  const parentAreaCheck = useRef(0);
+  useEffect(() => {
+    setParentNotice(null);
+    const parent = confirmedParentRef.current;
+    if (!parent || !project) return undefined;
+    const seq = ++parentAreaCheck.current;
+    const controller = new AbortController();
+    lookupParentWorkItems({ project, areaPath: areaPath || undefined, id: parent.id }, controller.signal).then(
+      (res) => {
+        if (seq !== parentAreaCheck.current || confirmedParentRef.current?.id !== parent.id) return;
+        if (res.item && res.item.id === parent.id) {
+          setConfirmedParent(res.item);
+        } else {
+          setConfirmedParent(null);
+          setParentNotice(`#${parent.id} cannot be the parent in this area path${res.error ? ` (${res.error})` : ''}. Look up and lock a parent again, or choose top-level.`);
+        }
+      },
+      () => undefined, // not reachable now: the server checks the parent again at Start
+    );
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only an area path change re-checks; the parent is read from the ref
+  }, [areaPath]);
   const [state, setState] = useState(initial.state);
   const [iterationPath, setIterationPath] = useState(initial.iterationPath);
   const [dedupScope, setDedupScope] = useState<'area_path' | 'project'>(initial.dedupScope);
   const [model, setModel] = useState(initial.model);
-  // Candidate C (inactive unless the server enables it): the structure reading the job will take. 'off': the server does not read structure
+  // SSE (inactive unless the server enables it): the structure reading the job will take. 'off': the server does not read structure
   // (the legacy flow); 'expired': the reading timed out or no longer fits, and must be read again before Start.
   const [structure, setStructure] = useState<StructureState>({ status: 'off' });
   const [structureRun, setStructureRun] = useState(0);
+  // Stops the structure reading in progress (the reading row's "Stop"); replaced by each new reading.
+  const structureStopRef = useRef<() => void>(() => undefined);
   const structureSessionRef = useRef<string | null>(null);
   // A reading past its expiry cannot be taken by a job: shown as expired (Read again) the moment it lapses, not only after a refused Start.
   useEffect(() => {
@@ -534,6 +637,7 @@ export function NewJobWizard(): React.ReactElement {
         requirements: ready.requirements,
         sections: ready.sections,
         assets: ready.assets,
+        outline: ready.outline,
       },
     });
   };
@@ -549,10 +653,83 @@ export function NewJobWizard(): React.ReactElement {
   }, []);
   const readyStructureRef = useRef<Extract<StructureState, { status: 'ready' }> | null>(null);
   readyStructureRef.current = structure.status === 'ready' ? structure : null;
+  // Unknown (the check failed) reads as "not known": the wizard behaves as before and the server decides at submit.
+  const [deploymentEngine, setDeploymentEngine] = useState<StructureEngineStatus | null | 'loading'>('loading');
+  const [areaEngine, setAreaEngine] = useState<StructureEngineStatus | null>(null);
+  const [areaEngineFor, setAreaEngineFor] = useState<string | null>(null); // the area path areaEngine answers for
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.resolve().then(() => getStructureStatus('', controller.signal)).then((status) => setDeploymentEngine(status ?? null), () => {
+      if (!controller.signal.aborted) setDeploymentEngine(null);
+    });
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    if (!areaPath) {
+      setAreaEngine(null);
+      setAreaEngineFor(null);
+      return;
+    }
+    const controller = new AbortController();
+    Promise.resolve().then(() => getStructureStatus(areaPath, controller.signal)).then(
+      (status) => {
+        setAreaEngine(status ?? null);
+        setAreaEngineFor(areaPath);
+      },
+      () => {
+        if (controller.signal.aborted) return;
+        setAreaEngine(null);
+        setAreaEngineFor(areaPath);
+      },
+    );
+    return () => controller.abort();
+  }, [areaPath]);
+  // An SSE job takes the structure reading, not the legacy baseline tree the parse preview builds: what that tree leaves out is not what
+  // the job will leave out (a tracker row the reading keeps was named "left out"), so it is not shown as such then.
+  const effectiveEngine = areaEngine ?? (deploymentEngine === 'loading' ? null : deploymentEngine);
+  // Which readings the destination needs (owner, 2026-12-14): the Semantic Structure Engine builds from the structure reading, the legacy
+  // engine from the file's layout reading. The engine is settled when the deployment uses one engine everywhere, or once the chosen area
+  // path's own answer is in (an activation scope). Until then the structure reading starts at upload (it is the long one) and nothing
+  // waits on the layout. A destination change that keeps the engine changes no reading; one that crosses it asks only for the reading that
+  // is now missing, says why, and keeps the other (a later change back takes it again). A check that failed (null) reads as before: both.
+  const deploymentScoped = deploymentEngine !== 'loading' && deploymentEngine !== null && Boolean(deploymentEngine.scoped);
+  const engineSettled = deploymentEngine !== 'loading' && (!deploymentScoped || (Boolean(areaPath) && areaEngineFor === areaPath));
+  const needsLayout = engineSettled && !isSseEngine(effectiveEngine);
+  // Plan S5: the job reads the file's sections and requirements itself, after Start (S3); setup never reads them, and Start never waits
+  // for a reading. Only the legacy engine's layout reading still runs here (owner decision D2, labelled on the page).
+  const needsStructure = false;
+  // Asked once needed, then kept for this file whatever the destination does next (a reading is never thrown away by a destination change).
+  const [readingsWanted, setReadingsWanted] = useState({ layout: false, structure: false });
+  useEffect(() => {
+    setReadingsWanted({ layout: false, structure: false });
+  }, [file]);
+  useEffect(() => {
+    if (needsLayout) setReadingsWanted((wanted) => (wanted.layout ? wanted : { ...wanted, layout: true }));
+    if (needsStructure) setReadingsWanted((wanted) => (wanted.structure ? wanted : { ...wanted, structure: true }));
+  }, [needsLayout, needsStructure, file]);
+  // One line when the destination's engine changes what this file needs read (owner, 2026-12-14: say why a reading starts).
+  const [engineNote, setEngineNote] = useState<string | null>(null);
+  const settledEngineRef = useRef<'sse' | 'legacy' | undefined>(undefined);
+  useEffect(() => {
+    settledEngineRef.current = undefined;
+    setEngineNote(null);
+  }, [file]);
+  useEffect(() => {
+    if (!engineSettled || effectiveEngine === null) return;
+    const now = isSseEngine(effectiveEngine) ? 'sse' : 'legacy';
+    const before = settledEngineRef.current;
+    settledEngineRef.current = now;
+    if (before === now || (before === undefined && (now === 'sse' || !deploymentScoped))) return;
+    setEngineNote(
+      now === 'legacy'
+        ? 'This area path uses the legacy engine, which builds from the file\'s layout: the file is studied here before Start.'
+        : 'This area path uses the Semantic Structure Engine: the job reads the sections and requirements itself after Start.',
+    );
+  }, [engineSettled, effectiveEngine, deploymentScoped]);
   // A new file or model makes a new reading and the old one is deleted. Leaving the wizard keeps a finished reading in the draft (its id
   // and counts), and coming back to the same file and model choice takes it back instead of reading again (F-SSE2), until it expires.
   useEffect(() => {
-    if (!file) return undefined;
+    if (!file || !readingsWanted.structure) return undefined;
     const kept = useNewJobDraftStore.getState().draft.reading;
     if (kept && structureRun === 0 && kept.file === file && kept.model === model && kept.expiresAt * 1000 > Date.now()) {
       useNewJobDraftStore.getState().patch({ reading: undefined });
@@ -565,6 +742,7 @@ export function NewJobWizard(): React.ReactElement {
         requirements: kept.requirements,
         sections: kept.sections,
         assets: kept.assets as StructureAssets | undefined,
+        outline: kept.outline as StructureOutline | undefined,
       });
       return () => {
         if (leavingRef.current && readyStructureRef.current) keepReading(file, model, readyStructureRef.current);
@@ -576,8 +754,15 @@ export function NewJobWizard(): React.ReactElement {
       if (kept.sessionId) void cancelStructure(kept.sessionId).catch(() => undefined); // another file or model: not reused
     }
     const controller = new AbortController();
+    structureStopRef.current = () => {
+      // The reviewer stopped it: the server stops reading too (the stream closes); nothing was kept.
+      controller.abort();
+      setStructure({ status: 'error', message: 'You stopped the reading.', stopped: true });
+    };
     setStructure((current) => (current.status === 'off' && structureRun === 0 ? current : { status: 'loading' }));
-    previewStructure(file, model || undefined, controller.signal)
+    previewStructure(file, model || undefined, controller.signal, (progress) => {
+      if (!controller.signal.aborted) setStructure({ status: 'loading', ...progress });
+    })
       .then((reading) => {
         if (controller.signal.aborted) return;
         structureSessionRef.current = reading.readingSessionId;
@@ -589,19 +774,20 @@ export function NewJobWizard(): React.ReactElement {
           requirements: reading.contract.requirements.length,
           sections: reading.contract.sections.length,
           assets: reading.assets,
+          outline: reading.outline,
         });
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         const code = structureErrorCode(err);
         setStructure(
-          code === 'structure_engine_disabled' || code === null
+          code === 'structure_engine_disabled'
             ? { status: 'off' }
             : code === 'model_not_offered'
               ? { status: 'not_offered' }
               : code === 'reading_storage_not_authorized'
                 ? { status: 'not_authorized' }
-                : { status: 'error' },
+                : { status: 'error', message: errorReason(err, 'The structure could not be read.') },
         );
       });
     return () => {
@@ -609,7 +795,7 @@ export function NewJobWizard(): React.ReactElement {
       if (leavingRef.current && readyStructureRef.current) keepReading(file, model, readyStructureRef.current);
       else dropStructureSession();
     };
-  }, [file, model, structureRun, dropStructureSession]);
+  }, [file, model, structureRun, dropStructureSession, readingsWanted.structure]);
   // Mirror the user's work into the draft store so it survives a visit to another page (cleared on submit, replace and logout).
   useEffect(() => {
     useNewJobDraftStore.getState().patch({ step, file, preview, parseStatus, mode, model, project, areaPath, state, iterationPath, dedupScope });
@@ -635,7 +821,8 @@ export function NewJobWizard(): React.ReactElement {
   // Bumped by "Write it again": a new value re-runs the effect below, which asks the model once more.
   const [summaryRun, setSummaryRun] = useState(0);
   useEffect(() => {
-    if (!isFinalStep(step, mode) || mode !== 'survey' || !summaryInput) {
+    // Plan S5: on request only ("Write a summary"); never sent once Start is pressed (the page leaves, which aborts it).
+    if (!isFinalStep(step, mode) || mode !== 'survey' || !summaryInput || summaryRun === 0) {
       setAiSummary({ status: 'idle' });
       return undefined;
     }
@@ -648,7 +835,7 @@ export function NewJobWizard(): React.ReactElement {
     }, AI_SUMMARY_WAIT_MS);
     setAiSummary({ status: 'pending' });
     // "Write it again" asks the model afresh; the first request may be answered from the server's summary cache.
-    previewSummary({ summaryInput, model: model || undefined, ...(summaryRun > 0 ? { fresh: true } : {}) }, controller.signal).then((text) => {
+    previewSummary({ summaryInput, model: model || undefined, ...(summaryRun > 1 ? { fresh: true } : {}) }, controller.signal).then((text) => {
       if (controller.signal.aborted) return;
       // The result is in: the give-up timer must not outlive it, or it later turns a summary that is already on screen into "none".
       window.clearTimeout(giveUp);
@@ -772,31 +959,7 @@ export function NewJobWizard(): React.ReactElement {
   // when the job will use another model. Start waits for it: the tree is built by what it learned (owner decision, 2026-11-25).
   const [rules, setRules] = useState<{ status: RulesStatus; view: RulebookView | null; error: string | null; model?: string; startedAt?: string }>({ status: 'idle', view: null, error: null });
   // The structure engine for the deployment as a whole (no area path yet) and for the chosen area path (the server's rule at submit).
-  // Unknown (the check failed) reads as "not known": the wizard behaves as before and the server decides at submit.
-  const [deploymentEngine, setDeploymentEngine] = useState<StructureEngineStatus | null | 'loading'>('loading');
-  const [areaEngine, setAreaEngine] = useState<StructureEngineStatus | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    Promise.resolve().then(() => getStructureStatus('', controller.signal)).then((status) => setDeploymentEngine(status ?? null), () => {
-      if (!controller.signal.aborted) setDeploymentEngine(null);
-    });
-    return () => controller.abort();
-  }, []);
-  useEffect(() => {
-    if (!areaPath) {
-      setAreaEngine(null);
-      return;
-    }
-    const controller = new AbortController();
-    Promise.resolve().then(() => getStructureStatus(areaPath, controller.signal)).then((status) => setAreaEngine(status ?? null), () => {
-      if (!controller.signal.aborted) setAreaEngine(null);
-    });
-    return () => controller.abort();
-  }, [areaPath]);
-  // A Candidate C job takes the structure reading, not the legacy baseline tree the parse preview builds: what that tree leaves out is not what
-  // the job will leave out (a tracker row the reading keeps was named "left out"), so it is not shown as such then.
-  const effectiveEngine = areaEngine ?? (deploymentEngine === 'loading' ? null : deploymentEngine);
-  const previewLeftOut = effectiveEngine?.engine === 'candidate_c' ? undefined : preview?.leftOut;
+  const previewLeftOut = isSseEngine(effectiveEngine) ? undefined : preview?.leftOut;
   const rulesRequestSeq = useRef(0);
   const rulesAbort = useRef<AbortController | null>(null);
   // The file the study was asked for, so returning to step 3 does not ask again.
@@ -844,17 +1007,18 @@ export function NewJobWizard(): React.ReactElement {
   useEffect(() => {
     if (!file || !hasPreview || rulesAskedFor.current === file) return;
     if (rulesHeld.current && step === 1) return;
-    // Wait until the engine is known: Candidate C everywhere never runs the legacy file pre-study (its rules drive only the legacy
-    // builders). With an activation scope the area path decides later, and the server leaves the rulebook out of a Candidate C job.
+    // Wait until the engine is known: SSE everywhere never runs the legacy file pre-study (its rules drive only the legacy
+    // builders). With an activation scope the area path decides later, and the server leaves the rulebook out of an SSE job.
     if (deploymentEngine === 'loading') return;
-    rulesHeld.current = false;
-    rulesAskedFor.current = file;
-    if (deploymentEngine?.engine === 'candidate_c') {
-      setRules({ status: 'cancelled', view: null, error: null });
+    if (!readingsWanted.layout) {
+      // Not needed by the destination's engine (yet): nothing is asked, and nothing waits on it.
+      setRules((current) => (current.status === 'idle' ? { status: 'cancelled', view: null, error: null } : current));
       return;
     }
+    rulesHeld.current = false;
+    rulesAskedFor.current = file;
     void learnRules(file, false);
-  }, [step, file, fileHash, hasPreview, learnRules, deploymentEngine]);
+  }, [step, file, fileHash, hasPreview, learnRules, deploymentEngine, readingsWanted.layout]);
 
   async function handleSaveRulesEdit(edited: Record<string, unknown>): Promise<string | null> {
     if (!file) return 'There is no file.';
@@ -870,7 +1034,7 @@ export function NewJobWizard(): React.ReactElement {
   }
   // Start waits for the reading; 'idle' there is the moment before it is asked (the effect above runs after the first paint). A failed reading
   // also holds Start (studyFailed, below): the study is required.
-  const rulesBusy = rules.status === 'loading' || rules.status === 'idle';
+  const rulesBusy = needsLayout && (rules.status === 'loading' || rules.status === 'idle');
   // The model the reading used against the one the job will use (BASELINE: the default). A later model pick does not read again by itself.
   const defaultModelName = 'the default model';
   const rulesModelHint =
@@ -881,22 +1045,28 @@ export function NewJobWizard(): React.ReactElement {
   // What was read from a studied document (the verdict, the decisions, the outline), and the user's undos: each proposal applies unless undone
   // (owner rule R4, 2026-11-26). Decisions start from what the stored rulebook holds; they are saved with it when the job starts, so the job
   // applies exactly what was decided.
-  const reading = rules.status === 'ready' ? (rules.view?.details?.reading ?? null) : null;
+  const reading = needsLayout && rules.status === 'ready' ? (rules.view?.details?.reading ?? null) : null;
   const [decisions, setDecisions] = useState<Record<string, ProposalDecision | undefined>>({});
   useEffect(() => {
     setDecisions(Object.fromEntries((reading?.decisions ?? []).map((d) => [d.headingId, d.decision ?? undefined])));
   }, [reading]);
   const [aboutOpen, setAboutOpen] = useState(false);
   // The study needs a model, in both modes (owner decision, 2026-11-25): with no model connection Start is blocked, with the reason.
-  const noModel = rules.status === 'ready' && Boolean(rules.view?.skipped);
+  const noModel = needsLayout && rules.status === 'ready' && Boolean(rules.view?.skipped);
   // The study is required (owner decision, 2026-11-25): a failed one holds Start until it is asked again and succeeds.
-  const studyFailed = rules.status === 'error';
+  const studyFailed = needsLayout && rules.status === 'error';
 
   // Reading and analyzing the document (the Study): the reading the job itself does before Analyze, done here while the user checks the page,
   // so the job reuses it (ingestion keeps it by user, text, rulebook and model) instead of reading again. It starts once the file's layout is
   // settled, because it reads the tables by the rulebook shown, and with the model the job will use (BASELINE: the default). A different file,
   // rulebook, mode or model reads again; leaving the page stops it. Start waits for it; a reading that fails frees Start (the job then says so).
-  const [study, setStudy] = useState<{ status: StudyStatus; done: number; total: number; view: DocumentStudy | null; error: string | null; startedAt?: string }>({
+  const [studyDependsOnMode, setStudyDependsOnMode] = useState(false);
+  // The mode a study starts with (read when it starts, so a mode change alone never restarts it: see studyModeKey).
+  const modeRef = useRef(mode);
+  useEffect(() => {
+    modeRef.current = mode; // declared before the study's effect, so a study started in the same render reads this mode
+  }, [mode]);
+  const [study, setStudy] = useState<{ status: StudyStatus; done: number; total: number; view: DocumentStudy | null; error: string | null; startedAt?: string; queued?: boolean }>({
     status: 'waiting',
     done: 0,
     total: 0,
@@ -904,8 +1074,16 @@ export function NewJobWizard(): React.ReactElement {
     error: null,
   });
   const studyModel = model || undefined;
-  const studyRulebookId = rules.view?.id || undefined;
-  const studyKey = file && hasPreview && !rulesBusy ? [fileHash, mode, studyModel ?? '', studyRulebookId ?? ''].join('|') : null;
+  // The legacy engine's study reads tables by the rulebook; the SSE job leaves the rulebook out, so its study does not wait for one.
+  const studyRulebookId = needsLayout ? rules.view?.id || undefined : undefined;
+  // "Try again" after a failed study (a rate limit, a dropped connection) asks again for the same file, rulebook, mode and model.
+  const [studyRun, setStudyRun] = useState(0);
+  // The mode decides only whether a study runs at all (none for a Standard job without a model connection), not what it reads: switching
+  // mode does not throw away a study in progress (owner finding 2026-12-13). Once the server answered "no study" for a mode, the mode
+  // counts: the other mode may have one.
+  const studyModeKey = studyDependsOnMode ? mode : '';
+  // Plan S5: the document study runs inside the job (its Study phase), not here: setup sends no study request.
+  const studyKey: string | null = SETUP_STUDIES && file && hasPreview && !rulesBusy ? [fileHash, studyModeKey, studyModel ?? '', studyRulebookId ?? '', studyRun].join('|') : null;
   useEffect(() => {
     if (!file || studyKey === null) {
       setStudy({ status: 'waiting', done: 0, total: 0, view: null, error: null });
@@ -914,14 +1092,15 @@ export function NewJobWizard(): React.ReactElement {
     const controller = new AbortController();
     setStudy({ status: 'reading', done: 0, total: 0, view: null, error: null, startedAt: new Date().toISOString() });
     previewStudy(
-      { file, mode, model: studyModel, rulebookId: studyRulebookId },
-      (done, total) => {
-        if (!controller.signal.aborted) setStudy((current) => ({ ...current, done, total }));
+      { file, mode: modeRef.current, model: studyModel, rulebookId: studyRulebookId },
+      (done, total, waitingForModel) => {
+        if (!controller.signal.aborted) setStudy((current) => ({ ...current, done, total, queued: waitingForModel === true }));
       },
       controller.signal,
     ).then(
       (result) => {
         if (controller.signal.aborted) return;
+        if (result.kind === 'skipped') setStudyDependsOnMode(true);
         setStudy((current) =>
           result.kind === 'skipped'
             ? { status: 'skipped', done: 0, total: 0, view: null, error: null }
@@ -934,16 +1113,147 @@ export function NewJobWizard(): React.ReactElement {
       },
     );
     return () => controller.abort();
-  }, [studyKey, file, mode, studyModel, studyRulebookId]);
-  const studyBusy = study.status === 'waiting' || study.status === 'reading';
+  }, [studyKey, file, studyModel, studyRulebookId]);
+  const studyBusy = SETUP_STUDIES && (study.status === 'waiting' || study.status === 'reading');
   // A job the Semantic Structure Engine builds takes the reading made here, for this file and model: Start waits until it is ready (in
   // flight, failed, expired or refused, it is not). The server refuses such a job without a reading anyway (structure_reading_required).
-  const sseJob = effectiveEngine?.engine === 'candidate_c';
-  const structureNotReady = sseJob && structure.status !== 'ready';
+  const sseJob = engineSettled && isSseEngine(effectiveEngine);
+  const structureNotReady = needsStructure && sseJob && structure.status !== 'ready';
+
+  // One list of the readings Start waits for (owner finding 2026-12-13: they reported in three places, and "step 2 of 2" had no step 1).
+  // The layout reading runs only on the legacy engine; the structure reading only when the Semantic Structure Engine builds the job.
+  const [readingStartedAt, setReadingStartedAt] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    setReadingStartedAt(file && hasPreview ? new Date().toISOString() : undefined);
+  }, [file, fileHash, hasPreview, model, structureRun, studyRun]);
+  const readingSteps: ReadingStep[] = [];
+  if (needsLayout && rules.status !== 'cancelled') {
+    readingSteps.push({
+      key: 'layout',
+      label: "Reading the file's layout",
+      state: rulesBusy ? 'working' : rules.status === 'error' ? 'failed' : 'done',
+      detail: rules.status === 'error' ? (rules.error ?? undefined) : undefined,
+      action: rules.status === 'error' && file ? { label: 'Try again', onClick: () => void learnRules(file, true) } : undefined,
+      holdsStart: true,
+    });
+  }
+  // The study's four states the reviewer can tell apart (owner finding 2026-12-14): waiting for the model (its first call is queued behind
+  // another reading), reading, stopped (it ended before reading anything: the model never got to it in time), failed. Stopped and failed
+  // never hold Start: the job reads without the study and says so.
+  const studyStats = study.status === 'ready' ? study.view?.stats : undefined;
+  const studyStopped = Boolean(studyStats && studyStats.windows_studied === 0 && (studyStats.stopped_by === 'deadline' || studyStats.stopped_by === 'queue'));
+  const studyAgain = { label: 'Try again', onClick: () => setStudyRun((run) => run + 1) };
+  if (SETUP_STUDIES) readingSteps.push({
+    key: 'study',
+    label: 'Studying the document',
+    state:
+      study.status === 'reading'
+        ? study.queued
+          ? 'waiting'
+          : 'working'
+        : study.status === 'error'
+          ? 'failed'
+          : study.status === 'waiting'
+            ? 'waiting'
+            : studyStopped
+              ? 'stopped'
+              : 'done',
+    detail:
+      study.status === 'reading'
+        ? study.queued
+          ? 'waiting for the model: another reading goes first'
+          : study.total > 0
+            ? `part ${Math.min(study.done + 1, study.total)} of ${study.total}`
+            : undefined
+        : study.status === 'error'
+          ? `${study.error ?? 'The document could not be studied.'} The job can start without it.`
+          : studyStopped
+            ? 'Stopped: the model was busy and did not get to it in time. The job can start without it.'
+            : study.status === 'ready' || study.status === 'skipped'
+              ? 'its terms and conventions'
+              : undefined,
+    action: study.status === 'error' || studyStopped ? studyAgain : undefined,
+    ...(study.status === 'reading' && !study.queued && study.total > 0 ? { parts: { done: study.done, total: study.total } } : {}),
+    // A failed or stopped study does not hold Start: the job reads without it and says so in its warnings.
+    holdsStart: study.status !== 'error' && !studyStopped,
+  });
+  if (needsStructure && (sseJob || structure.status !== 'off')) {
+    const readAgain = { label: 'Read again', onClick: () => setStructureRun((run) => run + 1) };
+    const outline = structure.status === 'ready' ? structure.outline : undefined;
+    readingSteps.push({
+      key: 'structure',
+      label: 'Finding sections and requirements',
+      state:
+        structure.status === 'ready' ? 'done' : structure.status === 'loading' ? 'working' : structure.status === 'off' ? 'waiting' : 'failed',
+      detail:
+        structure.status === 'ready'
+          ? outline
+            ? `${plural(outline.requirements, 'requirement')} under ${plural(outline.epics, 'Epic')} and ${plural(outline.features, 'Feature')}`
+            : `${plural(structure.requirements, 'requirement')} in ${plural(structure.sections, 'section')}`
+          : structure.status === 'loading'
+            ? structure.total
+              ? [
+                  `part ${Math.min((structure.done ?? 0) + 1, structure.total)} of ${structure.total}`,
+                  // The work done so far, in the file's own terms (NN/g: running feedback on the amount of work done).
+                  structure.requirementsFound || structure.sectionsFound
+                    ? `${plural(structure.sectionsFound ?? 0, 'section')} and ${plural(structure.requirementsFound ?? 0, 'requirement')} found so far`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              : undefined
+          : structure.status === 'error'
+            ? structureFailure(structure.message)
+            : structure.status === 'expired'
+              ? 'The reading expired or no longer fits this file and model.'
+              : structure.status === 'not_offered'
+                ? 'This model is not available to you. Choose another model.'
+                : structure.status === 'not_authorized'
+                  ? 'The reading cannot be kept on this deployment (reading storage is not authorised). Ask an administrator.'
+                  : undefined,
+      action:
+        structure.status === 'error' || structure.status === 'expired' || structure.status === 'not_authorized'
+          ? readAgain
+          : structure.status === 'loading'
+            ? { label: 'Stop', onClick: () => structureStopRef.current() }
+            : undefined,
+      ...(structure.status === 'loading' && structure.total ? { parts: { done: structure.done ?? 0, total: structure.total } } : {}),
+      ...(structure.status === 'loading' && structure.secondsLeft !== undefined ? { secondsLeft: structure.secondsLeft } : {}),
+      ...(structure.status === 'error' && structure.stopped ? { stoppedByUser: true } : {}),
+      holdsStart: sseJob,
+    });
+  }
+  const readingSummary =
+    structure.status === 'ready'
+      ? `File read: ${structure.outline ? `${plural(structure.outline.requirements, 'requirement')} under ${plural(structure.outline.epics, 'Epic')} and ${plural(structure.outline.features, 'Feature')}` : `${plural(structure.requirements, 'requirement')} in ${plural(structure.sections, 'section')}`}.`
+      : 'File read.';
+  const readingProgress = (
+    <div className="flex flex-col gap-2">
+      {/* Plan S5 / D2: the legacy engine (rollback only) still reads the file's layout here, and Start waits for it. Said as an exception. */}
+      {needsLayout && (
+        <p className="text-xs text-ink-2" data-testid="legacy-engine-note">
+          This area path uses the legacy engine: the file is studied here first, and Start waits for it.
+        </p>
+      )}
+      {engineNote && (
+        <p className="text-xs text-ink-2" data-testid="engine-change-note" role="status">
+          {engineNote}
+        </p>
+      )}
+      <ReadingProgress
+        steps={readingSteps}
+        startedAt={readingStartedAt}
+        summary={readingSummary}
+        note={structure.status === 'ready' ? assetsLine(structure.assets) || undefined : undefined}
+      />
+    </div>
+  );
+  const waitsLine = startWaitsLine(readingSteps);
 
   async function handleFileSelected(selected: File): Promise<void> {
     const seq = ++previewRequestSeq.current;
     setFile(selected);
+    setIntakeKey(newIntakeKey());
     setPreview(null);
     setParseStatus('parsing');
     setParseError(null);
@@ -964,7 +1274,8 @@ export function NewJobWizard(): React.ReactElement {
       // app refusing to accept the file. Now also a real dropzone state
       // (FileDropzone's own `error` variant), not just an easy-to-miss toast.
       if (seq !== previewRequestSeq.current) return;
-      const message = 'Failed to parse the uploaded file. Please try again.';
+      const detail = errorReason(err, '');
+      const message = detail ? `Failed to parse the uploaded file: ${detail}` : 'Failed to parse the uploaded file. Please try again.';
       setParseStatus('error');
       setParseError(message);
       showErrorToast(message, err);
@@ -991,7 +1302,8 @@ export function NewJobWizard(): React.ReactElement {
     setIsSubmitting(true);
     try {
       // The decisions made on this page are stored with the rulebook first, so the job is built from exactly what the user decided.
-      let rulebookId = rules.view?.id ? rules.view.id : undefined;
+      // Only the legacy engine builds from the rulebook; an SSE job is given none (the server would leave it out).
+      let rulebookId = needsLayout && rules.view?.id ? rules.view.id : undefined;
       const pairs = decisionPairs(decisions);
       const stored = decisionPairs(Object.fromEntries((reading?.decisions ?? []).map((d) => [d.headingId, d.decision ?? undefined])));
       if (reading && rules.view && JSON.stringify(pairs) !== JSON.stringify(stored)) {
@@ -1000,10 +1312,12 @@ export function NewJobWizard(): React.ReactElement {
         const view = await editRules(file, edited, rules.model);
         rulebookId = view.id || undefined;
       }
+      const parentWorkItemId = hasAdoSession && parentMode === 'attach' && confirmedParent ? confirmedParent.id : undefined;
       const { jobId } = await submitJob({
         file,
         areaPath,
         adoProject: project || undefined,
+        ...(parentWorkItemId !== undefined ? { parentWorkItemId } : {}),
         mode,
         state: state || undefined,
         iterationPath: iterationPath || undefined,
@@ -1012,15 +1326,16 @@ export function NewJobWizard(): React.ReactElement {
         model: model || undefined,
         // The rulebook shown in the card: the job is built from exactly it (only when the study learned something worth storing).
         rulebookId,
-        // The reading goes only into a Candidate C job; for an area path the legacy engine builds (rollback, outside the activation scope)
+        // The reading goes only into an SSE job; for an area path the legacy engine builds (rollback, outside the activation scope)
         // it is not sent, and leaving the wizard deletes it.
-        ...(structure.status === 'ready' && areaEngine?.engine !== 'legacy' ? { readingSessionId: structure.sessionId } : {}),
+        ...(structure.status === 'ready' && sseJob ? { readingSessionId: structure.sessionId } : {}),
+        intakeKey,
         // The AI summary goes with the job only if it was ready: the start button never waits for it.
         documentOverview: mode === 'survey' ? (documentOverview && aiSummary.status === 'ready' && aiSummary.text ? { ...documentOverview, aiSummary: aiSummary.text } : documentOverview) : undefined,
       });
       // Remembered for the next one; then the next visit starts from those choices, not from this draft.
       rememberJobChoices(userId, { mode, project, areaPath });
-      if (structure.status === 'ready' && areaEngine?.engine !== 'legacy') structureSessionRef.current = null; // the job owns the reading now
+      if (structure.status === 'ready' && sseJob) structureSessionRef.current = null; // the job owns the reading now
       useNewJobDraftStore.getState().reset();
       navigate(`/jobs/${jobId}`);
     } catch (err) {
@@ -1034,17 +1349,17 @@ export function NewJobWizard(): React.ReactElement {
           err,
         );
       } else if (code === 'reading_storage_not_authorized') {
-        showErrorToast('The Semantic Structure Engine (SSE) cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator.', err);
+        showErrorToast('The structure reading cannot be kept: reading storage is not authorised on this deployment. Ask an administrator.', err);
       } else if (code === 'structure_reading_required') {
-        showErrorToast('This job is built by the Semantic Structure Engine (SSE) from the structure reading. Wait for it, or read the file again, then start.', err);
+        showErrorToast('This job is built from the structure reading. Wait for it to finish, or read the file again, then start.', err);
       } else if (code === 'outside_activation_scope') {
-        showErrorToast('This area path is outside the Semantic Structure Engine (SSE) activation scope. Start again: the legacy engine builds it.', err);
+        showErrorToast('This area path is outside where the Semantic Structure Engine is turned on. Start again: the legacy engine builds it.', err);
       } else if (code === 'model_not_offered') {
         structureSessionRef.current = null;
         setStructure({ status: 'not_offered' });
         showErrorToast('This model is no longer available to you. Choose another model and read the file again.', err);
       } else {
-        showErrorToast('Failed to start the job. Please try again.', err);
+        showErrorToast(errorReason(err, 'Failed to start the job. Please try again.'), err);
       }
       isSubmittingRef.current = false;
       setIsSubmitting(false);
@@ -1090,6 +1405,7 @@ export function NewJobWizard(): React.ReactElement {
                 status={parseStatus}
                 fileName={file?.name}
                 errorMessage={parseError}
+                maxBytes={uploadLimit}
               />
             ) : (
               <>
@@ -1195,6 +1511,7 @@ export function NewJobWizard(): React.ReactElement {
   const selectedEstimate = mode === 'baseline' ? baselineEstimate : surveyEstimate;
   const estimateBasis = selectedEstimate && !cachedResult ? describeEstimateBasis(selectedEstimate) : null;
   const selectedEstimateLine = estimateLine(selectedEstimate, mode === 'survey' && cachedResult);
+
   // What a SURVEY run will spend in model tokens: not shown for a file served from the result cache, which spends none.
   const forecast = mode === 'survey' && !cachedResult ? surveyEstimate?.tokens : undefined;
   const forecastLine = tokenForecastLine(forecast);
@@ -1240,8 +1557,15 @@ export function NewJobWizard(): React.ReactElement {
       />
     </>
   ) : null;
-  const understanding = studyPanel ?? (
+  const understanding = studyPanel ? (
+    <>
+      {/* The legacy study panel says itself that it studies or failed; the list joins it once that reading is done. */}
+      {!rulesBusy && !studyFailed && readingProgress}
+      {studyPanel}
+    </>
+  ) : (
     <FileReadingCard
+      progress={readingProgress}
       overview={documentOverview ?? undefined}
       leftOut={previewLeftOut}
       aiSummary={mode === 'survey' ? aiSummary : { status: 'idle' }}
@@ -1259,9 +1583,29 @@ export function NewJobWizard(): React.ReactElement {
       onSaveEdit={handleSaveRulesEdit}
     />
   );
+  const parentUnconfirmed = hasAdoSession && parentMode === 'attach' && confirmedParent === null;
+  // The one parent the job goes under: named the same in What it will build, the destination summary and the submitted job.
+  const treeParent = hasAdoSession && parentMode === 'attach' && confirmedParent ? { id: confirmedParent.id, title: confirmedParent.title } : undefined;
+  // The reading Start needs that failed: its own recovery action is offered beside Start as well.
+  const failedReading = readingSteps.find((step) => step.holdsStart && step.state === 'failed');
+  // Moves focus to the first control of a destination field (project, area path, parent), scrolled into view.
+  const focusIn = (id: string): void => {
+    // The field first (the parent ID, the area path), then a button: never the placement toggle ahead of the field it opens.
+    const area = document.getElementById(id);
+    const target = area?.querySelector<HTMLElement>('input:not([disabled])') ?? area?.querySelector<HTMLElement>('button:not([disabled]), [role="combobox"]');
+    target?.scrollIntoView({ block: 'center' });
+    target?.focus();
+  };
+  const focusStepAction = (key: string): void => {
+    const target = document.querySelector<HTMLElement>(`[data-testid="reading-step-${key}"] button:not([disabled])`);
+    target?.scrollIntoView({ block: 'center' });
+    target?.focus();
+  };
   const startBar = (
         // sticky: the list above can be long and a summary can appear or go away above it, and Start must not move out from under the pointer. Styled as the Write bar's dock (own border, shadow, z-10) so the content scrolling under it does not show through.
-        <div data-dock className="sticky bottom-0 z-10 flex flex-wrap items-center gap-3 rounded-md border border-hairline-strong bg-surface px-3.5 py-2.5 shadow-dock">
+        // Below sm it is not sticky (owner finding 2026-12-14): at 375 px a docked bar covered the parent picker, its Lock action, Read again
+        // and the end of the page; there it is the last thing in the page's flow instead, and every control above stays reachable.
+        <div data-dock className="z-10 flex flex-wrap items-center gap-3 rounded-md border border-hairline-strong bg-surface px-3.5 py-2.5 shadow-dock sm:sticky sm:bottom-0">
           {/* One page in both modes: Back goes to the upload. */}
           <Button variant="outline" onClick={handleBack}>
             Back
@@ -1273,17 +1617,50 @@ export function NewJobWizard(): React.ReactElement {
           {areaPath && (
             <p className="min-w-0 break-words font-mono text-xs text-ink-2 lg:hidden">
               Lands in {formatDestinationPreview(project, areaPath, iterationPath, state)}
+              {hasAdoSession && (
+                <>
+                  {' · '}
+                  {confirmedParent
+                    ? `under #${confirmedParent.id} ${confirmedParent.title}`
+                    : parentMode === 'attach'
+                      ? 'parent not locked'
+                      : 'top-level Epic'}
+                </>
+              )}
             </p>
           )}
+          {/* Each reason Start is not open, with the control that resolves it one press away (owner, 2026-12-14). */}
           {destinationMissing && (
-            <p className="text-xs text-ink-2">
-              {hasAdoSession && !project ? 'Choose a team project and an area path to start.' : 'Choose an area path to start.'}
+            <p className="flex flex-wrap items-center gap-2 text-xs text-ink-2" data-testid="start-needs-destination">
+              <span>{hasAdoSession && !project ? 'Choose a team project and an area path to start.' : 'Choose an area path to start.'}</span>
+              <Button size="sm" variant="outline" className="max-md:min-h-11" onClick={() => focusIn(hasAdoSession && !project ? 'dest-project' : 'dest-area')}>
+                {hasAdoSession && !project ? 'Choose the project' : 'Choose the area path'}
+              </Button>
+            </p>
+          )}
+          {parentUnconfirmed && (
+            <p className="flex flex-wrap items-center gap-2 text-xs text-warning-ink" data-testid="start-needs-parent">
+              <span>Look up and lock the parent work item by its ID, or switch to top-level placement.</span>
+              <Button size="sm" variant="outline" className="max-md:min-h-11" onClick={() => focusIn('dest-parent')}>
+                Choose the parent
+              </Button>
+            </p>
+          )}
+          {!destinationMissing && !engineSettled && deploymentEngine !== 'loading' && (
+            <p className="text-xs text-ink-2" data-testid="start-checking-engine">
+              Checking which engine this area path uses.
             </p>
           )}
           {/* Why Start waits, beside Start at every width (the card above holds the one status region and the timer). */}
-          {(rulesBusy || studyBusy) && (
-            <p className="text-xs text-ink-2" data-testid="start-waits">
-              Start waits for: {readingLine(rules, study) ?? 'the file to be read'}.
+          {waitsLine && (
+            <p className="flex flex-wrap items-center gap-2 text-xs text-ink-2" data-testid="start-waits">
+              <span>{waitsLine}</span>
+              {/* One action per thing: this moves to the failed step's own recovery button, it does not repeat it. */}
+              {failedReading?.action && (
+                <Button size="sm" variant="outline" className="max-md:min-h-11" onClick={() => focusStepAction(failedReading.key)}>
+                  Go to the failed reading
+                </Button>
+              )}
             </p>
           )}
           {noModel && (
@@ -1294,29 +1671,19 @@ export function NewJobWizard(): React.ReactElement {
               </Button>
             </p>
           )}
-          {structureNotReady && !rulesBusy && !studyBusy && (
-            <p className="text-xs text-ink-2" data-testid="start-waits-structure">
-              {structure.status === 'loading' || structure.status === 'off'
-                ? 'Start waits for the Semantic Structure Engine (SSE) to finish reading the document.'
-                : 'Start waits for a valid structure reading: read the file again above.'}
-            </p>
-          )}
-          {studyFailed && (
-            <p className="text-xs text-ink-2" data-testid="start-study-failed">
-              Start waits for the file study. Try again above.
-            </p>
-          )}
           <SafetyLine variant="wizard" />
           </div>
-          <Button onClick={requestStart} disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || noModel || studyFailed} className="ml-auto">
+          <Button
+            onClick={requestStart}
+            disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || parentUnconfirmed || noModel || studyFailed || !engineSettled}
+            className="ml-auto"
+          >
             {isSubmitting ? <Spinner /> : <Activity className="h-3.5 w-3.5" />}
             {isSubmitting
               ? 'Starting…'
-              : rulesBusy
+              : rulesBusy || studyBusy || (structureNotReady && (structure.status === 'loading' || structure.status === 'off'))
                 ? 'Reading the file…'
-                : studyBusy || (structureNotReady && (structure.status === 'loading' || structure.status === 'off'))
-                  ? 'Reading the document…'
-                  : 'Looks right — start job'}
+                : 'Start analysis'}
           </Button>
         </div>
   );
@@ -1364,76 +1731,100 @@ export function NewJobWizard(): React.ReactElement {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {hasAdoSession ? (
                 <>
-                  <ProjectPicker value={project} onChange={setProject} />
-                  {project ? (
-                    <AreaPathPicker value={areaPath} onChange={setAreaPath} project={project} />
-                  ) : (
-                    <TextField label="Area path" value={areaPath} disabled helperText="Select a team project first" fullWidth />
-                  )}
+                  <div id="dest-project">
+                    <ProjectPicker value={project} onChange={setProject} />
+                  </div>
+                  <div id="dest-area">
+                    {project ? (
+                      <AreaPathPicker value={areaPath} onChange={setAreaPath} project={project} />
+                    ) : (
+                      <TextField label="Area path" value={areaPath} disabled helperText="Select a team project first" fullWidth />
+                    )}
+                  </div>
                 </>
               ) : (
-                <TextField label="Area path" value={areaPath} onChange={(event) => setAreaPath(event.target.value)} fullWidth />
+                <div id="dest-area">
+                  <TextField label="Area path" value={areaPath} onChange={(event) => setAreaPath(event.target.value)} fullWidth />
+                </div>
               )}
             </div>
+            {/* Plan S5: the initial state and the iteration are destination settings (moved from More options). */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {/* Gated on `project`: these pickers fetch per project, and without one they would show the backend's default project's data. */}
+              {hasAdoSession && project ? (
+                <StatePicker
+                  value={state}
+                  onChange={setState}
+                 
+                  project={project}
+                  labelExtra={
+                    <InfoTip content="The workflow state each new item starts in, read from this project's own Epic, Feature and Requirement workflows, which vary by process template. Only states every type has are listed. Default starts each type in its own default state." />
+                  }
+                />
+              ) : (
+                <TextField
+                  label="State (optional)"
+                  labelExtra={
+                    <InfoTip content="The workflow state each new item starts in, read from this project's own Epic, Feature and Requirement workflows, which vary by process template. Only states every type has are listed. Default starts each type in its own default state." />
+                  }
+                  value={state}
+                  onChange={(event) => setState(event.target.value)}
+                  disabled={hasAdoSession}
+                  helperText={hasAdoSession ? 'Select a team project first' : undefined}
+                  fullWidth
+                />
+              )}
+              {hasAdoSession && project ? (
+                <IterationPathPicker
+                  value={iterationPath}
+                  onChange={setIterationPath}
+                  project={project}
+                  labelExtra={
+                    <InfoTip content="Every created item is assigned to this iteration. Leave it blank to use the project default if you plan to sort the backlog later." />
+                  }
+                />
+              ) : (
+                <TextField
+                  label="Iteration path (optional)"
+                  labelExtra={
+                    <InfoTip content="Every created item is assigned to this iteration. Leave it blank to use the project default if you plan to sort the backlog later." />
+                  }
+                  value={iterationPath}
+                  onChange={(event) => setIterationPath(event.target.value)}
+                  disabled={hasAdoSession}
+                  helperText={hasAdoSession ? 'Select a team project first' : undefined}
+                  fullWidth
+                />
+              )}
+            </div>
+            {hasAdoSession && (
+              <div id="dest-parent">
+              <ParentWorkItemPicker
+                project={project}
+                areaPath={areaPath}
+                fileName={file?.name}
+                mode={parentMode}
+                onModeChange={setParentMode}
+                value={confirmedParent}
+                onChange={setConfirmedParent}
+              />
+              </div>
+            )}
+            {parentNotice && (
+              <p className="text-xs text-warning-ink" data-testid="parent-notice" role="status">
+                {parentNotice}
+              </p>
+            )}
           </section>
           {/* Folded, but never unknown: the summary line states what each folded choice currently is. */}
           <details className="rounded-md border border-hairline bg-surface">
             <summary className="flex cursor-pointer flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-3">
               <span className="text-sm font-semibold text-ink-1">More options</span>
-              <span className="font-mono text-meta text-ink-3">
-                Iteration: {iterationPath || 'project default'} · State: {state || 'default'} · Duplicates: {dedupScope === 'project' ? 'the whole project' : 'this area path and below'}
+              <span className="text-meta text-ink-3">
+                Duplicates: {dedupScope === 'project' ? 'the whole project' : 'this area path and below'}
               </span>
             </summary>
             <div className="flex flex-col gap-3 border-t border-hairline p-4">
-              {/* labelExtra puts each InfoTip inline with its own label (see TextField/Select's labelExtra prop). */}
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {/* Gated on `project`: these pickers fetch per project, and without one they would show the backend's default project's data. */}
-                {hasAdoSession && project ? (
-                  <StatePicker
-                    value={state}
-                    onChange={setState}
-                   
-                    project={project}
-                    labelExtra={
-                      <InfoTip content="The workflow state each new item starts in, read from this project's own Epic, Feature and Requirement workflows — they vary by process template. Only states every type has are listed. Default starts each type in its own default state." />
-                    }
-                  />
-                ) : (
-                  <TextField
-                    label="State (optional)"
-                    labelExtra={
-                      <InfoTip content="The workflow state each new item starts in, read from this project's own Epic, Feature and Requirement workflows — they vary by process template. Only states every type has are listed. Default starts each type in its own default state." />
-                    }
-                    value={state}
-                    onChange={(event) => setState(event.target.value)}
-                    disabled={hasAdoSession}
-                    helperText={hasAdoSession ? 'Select a team project first' : undefined}
-                    fullWidth
-                  />
-                )}
-                {hasAdoSession && project ? (
-                  <IterationPathPicker
-                    value={iterationPath}
-                    onChange={setIterationPath}
-                    project={project}
-                    labelExtra={
-                      <InfoTip content="Every created item is assigned to this iteration. Leave it blank to use the project default if you plan to sort the backlog later." />
-                    }
-                  />
-                ) : (
-                  <TextField
-                    label="Iteration path (optional)"
-                    labelExtra={
-                      <InfoTip content="Every created item is assigned to this iteration. Leave it blank to use the project default if you plan to sort the backlog later." />
-                    }
-                    value={iterationPath}
-                    onChange={(event) => setIterationPath(event.target.value)}
-                    disabled={hasAdoSession}
-                    helperText={hasAdoSession ? 'Select a team project first' : undefined}
-                    fullWidth
-                  />
-                )}
-              </div>
               <DedupScopeSelect value={dedupScope} onChange={setDedupScope} />
             </div>
           </details>
@@ -1454,11 +1845,13 @@ export function NewJobWizard(): React.ReactElement {
                 areaPath={areaPath}
                 iterationPath={iterationPath}
                 state={state}
+                parentWorkItem={confirmedParent}
+                parentMode={hasAdoSession ? parentMode : 'top_level'}
               />
               <PreviousRunLine previousRuns={previousRuns} />
               <div className="flex flex-col gap-2 border-t border-hairline pt-3">
                 <div className="flex flex-wrap items-baseline gap-2.5">
-                  <span className="font-mono text-metric font-semibold tabular-nums text-ink-1">{selectedEstimateLine?.value ?? '--'}</span>
+                  <span className="text-metric font-semibold tabular-nums text-ink-1">{selectedEstimateLine?.value ?? '--'}</span>
                   <span className="text-xs text-ink-3">{selectedEstimateLine?.note ?? 'typically, once it starts'}</span>
                   {/* The basis is said here once; the mode card shows the range only. */}
                   {estimateBasis && <span className="basis-full text-meta text-ink-3">{estimateBasis}</span>}
@@ -1478,7 +1871,7 @@ export function NewJobWizard(): React.ReactElement {
               </div>
               {forecastLine && (
                 <div className="flex flex-wrap items-baseline gap-2.5 border-t border-hairline pt-3">
-                  <span className="font-mono text-sm font-semibold tabular-nums text-ink-1">{forecastLine.value}</span>
+                  <span className="text-sm font-semibold tabular-nums text-ink-1">{forecastLine.value}</span>
                   <span className="text-xs text-ink-3">{forecastLine.note}</span>
                 </div>
               )}
@@ -1491,34 +1884,29 @@ export function NewJobWizard(): React.ReactElement {
           </SectionCard>
           {areaEngine && (
             <p className="text-xs text-ink-2" data-testid="structure-engine">
-              {areaEngine.engine === 'candidate_c'
-                ? 'Structure engine: Semantic Structure Engine (SSE).'
+              {isSseEngine(areaEngine)
+                ? 'Structure engine: Semantic Structure Engine (SSE). A model reads the sections and requirements once; code builds the tree from that reading.'
                 : areaEngine.reason === 'outside_scope'
                   ? 'Structure engine: legacy. This area path is outside the Semantic Structure Engine (SSE) activation scope.'
                   : 'Structure engine: legacy (emergency rollback selected by an administrator).'}
             </p>
           )}
-          {structure.status !== 'off' && (
-            <p className="text-xs text-ink-2" data-testid="structure-reading" role="status">
-              {structure.status === 'loading' && 'Reading the structure…'}
-              {structure.status === 'ready' &&
-                `Structure read with ${structure.model}: ${structure.requirements} ${structure.requirements === 1 ? 'requirement' : 'requirements'} in ${structure.sections} ${structure.sections === 1 ? 'section' : 'sections'}. The job takes exactly this reading; it is kept until ${new Date(structure.expiresAt * 1000).toLocaleTimeString()}.${assetsLine(structure.assets) ? ` ${assetsLine(structure.assets)}` : ''}`}
-              {structure.status === 'error' && 'The structure could not be read. Nothing was kept.'}
-              {structure.status === 'not_offered' && 'This model is not available to you, so the structure was not read. Choose another model.'}
-              {structure.status === 'not_authorized' &&
-                'The Semantic Structure Engine (SSE) cannot keep its reading: reading storage is not authorised on this deployment. Ask an administrator; no job can be built by SSE until then.'}
-              {structure.status === 'expired' && (
-                <>
-                  The structure reading expired or no longer fits this file and model.{' '}
-                  <button type="button" className="underline" onClick={() => setStructureRun((run) => run + 1)}>
-                    Read again
-                  </button>
-                </>
-              )}
-            </p>
-          )}
           {finalStep && reading && (
-            <BuildPreview reading={reading} decisions={decisions} typeCatalog={typeIcons?.catalog} categoryLabels={typeIcons?.labels} />
+            <BuildPreview reading={reading} decisions={decisions} typeCatalog={typeIcons?.catalog} categoryLabels={typeIcons?.labels} parent={treeParent} />
+          )}
+          {finalStep && !reading && (sseJob || (!engineSettled && needsStructure)) && (
+            <ReadingBuildPreview
+              parent={treeParent}
+              outline={structure.status === 'ready' ? structure.outline : undefined}
+              reading={structure.status === 'loading' || structure.status === 'off'}
+              found={
+                structure.status === 'loading' && (structure.sectionsFound || structure.requirementsFound)
+                  ? { sections: structure.sectionsFound ?? 0, requirements: structure.requirementsFound ?? 0 }
+                  : undefined
+              }
+              typeCatalog={typeIcons?.catalog}
+              categoryLabels={typeIcons?.labels}
+            />
           )}
         </aside>
       </div>

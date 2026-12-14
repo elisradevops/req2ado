@@ -137,7 +137,7 @@ export class ModelHealthService implements OnModuleInit, OnModuleDestroy {
     }
     // A backend that serves one request at a time (a single local Ollama, a rate-limited proxy) must not spend a slot on a health check while a study
     // window or a figure is being answered: the probe is left for the next catalog listing, and the model keeps whatever verdict it had.
-    if ((client.activeWorkCalls?.() ?? 0) > 0) {
+    if (((await client.activeWorkCalls?.()) ?? 0) > 0) {
       logger.log(`health probe for ${data.model} deferred: real work is running on this backend`);
       return undefined;
     }

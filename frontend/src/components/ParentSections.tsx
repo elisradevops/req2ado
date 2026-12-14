@@ -1,3 +1,4 @@
+import type { WorkItemTypeCatalogEntry } from '../api/ado';
 import { WorkItemTypeBadge } from './WorkItemTypeBadge';
 import type { DryRunDiffEntry } from './DiffTree';
 import { Button } from '../ui/Button';
@@ -9,6 +10,8 @@ import { isApplied } from '../utils/buildPreview';
 // the heading it was built from) and "Under it" (the items directly under it, with what will be written).
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
+// "2 Features and 4 requirements", "1 Epic, 2 Features and 4 requirements": a sentence, not a list of tokens.
+const inWords = (parts: string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`);
 
 /** The proposal for the heading an item was built from: the document grammar names such an item "g_" + the heading's block id. */
 export function decisionFor(entry: DryRunDiffEntry, decisions: ReadingDecision[] | undefined): ReadingDecision | undefined {
@@ -71,10 +74,12 @@ interface UnderItProps {
   entry: DryRunDiffEntry;
   entries: DryRunDiffEntry[];
   onOpen?: (localId: string) => void;
+  /** The project's own type icons and colours, so a child's glyph matches the tree's and the dialog header's. */
+  typeCatalog?: Record<string, WorkItemTypeCatalogEntry>;
 }
 
 /** The items directly under an Epic or Feature, each with its requirement count, and what of it will be written (left-out items excluded). */
-export function UnderIt({ entry, entries, onOpen }: UnderItProps): React.ReactElement {
+export function UnderIt({ entry, entries, onOpen, typeCatalog }: UnderItProps): React.ReactElement {
   const byId = new Map(entries.map((e) => [e.localId, e]));
   const cache = new Map<string, boolean>();
   const leftOut = (e: DryRunDiffEntry): boolean => isExcludedWithAncestors(e, byId, cache);
@@ -92,13 +97,14 @@ export function UnderIt({ entry, entries, onOpen }: UnderItProps): React.ReactEl
     .map((type) => [type, kept.filter((child) => child.type === type).length] as const)
     .filter(([, n]) => n > 0);
   const written = requirementsUnder(entry.localId, true);
-  const summary = [...byType.filter(([type]) => type !== 'Requirement').map(([type, n]) => plural(n, type)), plural(written, 'requirement')].join(' · ');
+  const summary = [...byType.filter(([type]) => type !== 'Requirement').map(([type, n]) => plural(n, type)), plural(written, 'requirement')];
+  const said = inWords(summary);
   return (
     <section className="flex flex-col gap-1.5" aria-labelledby={`under-${entry.localId}`} data-testid="under-it">
       <h3 id={`under-${entry.localId}`} className="text-xs font-semibold text-ink-1">
         Under it
       </h3>
-      <p className="text-sm tabular-nums text-ink-2">{leftOut(entry) ? `${summary} · left out with this item` : `${summary} will be written`}</p>
+      <p className="text-sm tabular-nums text-ink-2">{leftOut(entry) ? `${said}: left out with this item` : `${said} will be written`}</p>
       <ul className="flex flex-col">
         {children.map((child) => {
           const out = leftOut(child);
@@ -111,7 +117,7 @@ export function UnderIt({ entry, entries, onOpen }: UnderItProps): React.ReactEl
                 onClick={() => onOpen?.(child.localId)}
                 disabled={!onOpen}
               >
-                <WorkItemTypeBadge type={child.type} iconOnly />
+                <WorkItemTypeBadge type={child.type} catalogEntry={typeCatalog?.[child.type]} iconOnly />
                 {child.customerId && <span className="flex-none font-mono text-xs text-ink-3">{child.customerId}</span>}
                 <span dir="auto" className={`min-w-0 truncate ${out ? 'text-ink-3 line-through' : 'text-ink-1'}`}>
                   {child.title}

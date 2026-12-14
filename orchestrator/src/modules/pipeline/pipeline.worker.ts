@@ -5,7 +5,8 @@ import { JobResultCache, fileHashOf, hashCatalog, isDegradedResult, kbVersionFor
 import { DEFAULT_PRIMER_OPTIONS, OVERVIEW_REUSED_KIND, runPrimerStep, type PrimerCache, type PrimerStepOptions } from './primer.step';
 import { Prisma } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
-import type { IngestionHttpClient } from './ingestion-http.client';
+import { StructureReadingError, type IngestionHttpClient } from './ingestion-http.client';
+import { engineFor } from './structure-engine';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
 import type { OpenWebUiClientFactory } from '../llm/openwebui-client.factory';
 import {
@@ -131,9 +132,11 @@ export interface PipelineJobInput {
   // builds from exactly this: it rides on the document to /level, and its hash is part of the result-cache key.
   fileRulebook?: Record<string, unknown> | null;
   fileRulebookHash?: string | null;
-  // Candidate C: the reading the wizard preview approved, claimed at submit. /level builds from exactly it (CanonicalDoc.structure_reading)
+  // SSE: the reading the wizard preview approved, claimed at submit. /level builds from exactly it (CanonicalDoc.structure_reading)
   // and never reads the file's structure again. Absent: the legacy builders.
   structureReading?: Record<string, unknown> | null;
+  // The attempt this run belongs to (plan S1). Absent from jobs queued before this release: those runs are never superseded.
+  attempt?: number;
 }
 
 // The primer's cache is the narrow Redis shape primer.step.ts declares (get/set only), not the full ioredis type.
@@ -239,6 +242,54 @@ class JobCancelledError extends Error {
   }
 }
 
+/** This run's attempt is no longer the job's (Retry or an engine change started another): it stops without writing anything. */
+/** P0 2026-12-14: the area path changed after the duplicate check read it (a race the server's refusal narrows but cannot rule out). The
+ * check's results no longer match where the items would land, so they are not offered for review. */
+class DestinationChangedError extends Error {
+  constructor(jobId: string) {
+    super(`Job ${jobId}: the area path changed while the duplicate check ran`);
+    this.name = 'DestinationChangedError';
+  }
+}
+
+class JobSupersededError extends JobCancelledError {
+  constructor(jobId: string) {
+    super(jobId);
+    this.message = `Job ${jobId}: this run was superseded by a newer attempt`;
+    this.name = 'JobSupersededError';
+  }
+}
+
+// The attempt each job run in this process belongs to (plan S1), read by the checkpoints below.
+const runAttempts = new Map<string, number>();
+
+/** Records that a phase of this attempt finished (a marker, never its result). Best effort: a lost marker only costs a re-run. */
+// Plan S1/S4: 'running' marks a phase that has started (a reopened page knows the job is reading before the event stream replays its
+// progress); 'done' marks it finished. Best effort: a failed mark never stops the run.
+async function markPhase(prisma: PrismaClient, jobId: string, phase: string, status: 'done' | 'running' = 'done'): Promise<void> {
+  const attempt = runAttempts.get(jobId);
+  if (attempt === undefined || !prisma.jobPhase) return;
+  await prisma.jobPhase
+    .upsert({
+      where: { jobId_phase_attempt: { jobId, phase, attempt } },
+      create: { jobId, phase, attempt, status },
+      update: status === 'done' ? { status, finishedAt: new Date() } : { status },
+    })
+    .catch(() => undefined);
+}
+
+/** What the page says about a structure reading that stopped the job (plan S3), by ingestion's category. Counts and part numbers only. */
+function structureFailure(error: StructureReadingError): { failureClass: 'structure_read_failed' | 'structure_part_too_slow' | 'structure_overlap_unresolved'; message: string } {
+  const part = error.part ? `part ${error.part}` : 'a part of the file';
+  if (error.code === 'part_too_slow') {
+    return { failureClass: 'structure_part_too_slow', message: `${part[0].toUpperCase()}${part.slice(1)} was too slow for this model, even in small pieces. Choose a faster model, then retry.` };
+  }
+  if (error.code === 'overlap_unresolved') {
+    return { failureClass: 'structure_overlap_unresolved', message: `The model placed the same text twice in ${part}, even when asked again.` };
+  }
+  return { failureClass: 'structure_read_failed', message: `The model's answer for ${part} could not be used, even when asked again.` };
+}
+
 /**
  * Cooperative-cancellation checkpoint. A cancel() lands in the HTTP process, which
  * cannot reach into this worker, so the job status in the database is the channel:
@@ -247,11 +298,17 @@ class JobCancelledError extends Error {
  * while the ingest and the level() call run and aborts them, so a cancel stops a
  * SURVEY run's scoring at once instead of after it.
  */
-async function assertNotCancelled(prisma: PrismaClient, jobId: string): Promise<void> {
-  const current = await prisma.job.findUnique({ where: { id: jobId }, select: { status: true } });
+async function assertNotCancelled(prisma: PrismaClient, jobId: string, withAreaPath = false): Promise<{ areaPath?: unknown } | null> {
+  const attempt = runAttempts.get(jobId);
+  const select = { status: true, ...(attempt === undefined ? {} : { attempt: true }), ...(withAreaPath ? { areaPath: true } : {}) };
+  const current = (await prisma.job.findUnique({ where: { id: jobId }, select })) as { status: string; attempt?: number; areaPath?: unknown } | null;
+  if (attempt !== undefined && typeof current?.attempt === 'number' && current.attempt !== attempt) {
+    throw new JobSupersededError(jobId);
+  }
   if (current?.status === 'cancelled') {
     throw new JobCancelledError(jobId);
   }
+  return current;
 }
 
 /**
@@ -259,11 +316,18 @@ async function assertNotCancelled(prisma: PrismaClient, jobId: string): Promise<
  * check and this write (the check and the write are separate round trips) is kept instead of being flipped back to 'running' or
  * 'diff_ready'. No matching row ends as the same JobCancelledError every other cancel does; a row missing for any other reason is still an error.
  */
-async function updateUnlessCancelled(prisma: PrismaClient, jobId: string, data: Prisma.JobUpdateInput): Promise<void> {
+async function updateUnlessCancelled(prisma: PrismaClient, jobId: string, data: Prisma.JobUpdateInput, areaPathUsed?: string): Promise<void> {
   try {
-    await prisma.job.update({ where: { id: jobId, status: { not: 'cancelled' } }, data });
+    const attempt = runAttempts.get(jobId);
+    await prisma.job.update({
+      where: { id: jobId, status: { not: 'cancelled' }, ...(attempt === undefined ? {} : { attempt }), ...(areaPathUsed === undefined ? {} : { areaPath: areaPathUsed }) },
+      data,
+    });
   } catch (err) {
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025') await assertNotCancelled(prisma, jobId);
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025') {
+      const current = await assertNotCancelled(prisma, jobId, areaPathUsed !== undefined);
+      if (areaPathUsed !== undefined && typeof current?.areaPath === 'string' && current.areaPath !== areaPathUsed) throw new DestinationChangedError(jobId);
+    }
     throw err;
   }
 }
@@ -280,13 +344,18 @@ export const CANCEL_POLL_MS = 2_000;
 async function withCancelWatch<T>(prisma: PrismaClient, jobId: string, pollMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   let polling = false;
+  let superseded = false;
   const timer = setInterval(() => {
     if (polling || controller.signal.aborted) return;
     polling = true;
+    const attempt = runAttempts.get(jobId);
     prisma.job
-      .findUnique({ where: { id: jobId }, select: { status: true } })
+      .findUnique({ where: { id: jobId }, select: attempt === undefined ? { status: true } : { status: true, attempt: true } })
       .then((current) => {
-        if (current?.status === 'cancelled') controller.abort();
+        const row = current as { status?: string; attempt?: number } | null;
+        // A newer attempt (Retry, an engine change) supersedes this run as surely as a cancel stops it.
+        if (attempt !== undefined && typeof row?.attempt === 'number' && row.attempt !== attempt) superseded = true;
+        if (row?.status === 'cancelled' || superseded) controller.abort();
       })
       .catch(() => undefined) // a failed read is not a cancel: the next poll tries again
       .finally(() => {
@@ -296,7 +365,7 @@ async function withCancelWatch<T>(prisma: PrismaClient, jobId: string, pollMs: n
   try {
     return await run(controller.signal);
   } catch (error) {
-    if (controller.signal.aborted) throw new JobCancelledError(jobId);
+    if (controller.signal.aborted) throw superseded ? new JobSupersededError(jobId) : new JobCancelledError(jobId);
     throw error;
   } finally {
     clearInterval(timer);
@@ -445,6 +514,7 @@ interface LeveledNode {
   // an older ingestion response omits them.
   file_tags?: string[];
   requirement_type?: string | null;
+  discipline?: string | null;
   derived_marks?: string[];
   description_suggestion?: string | null;
   child_type?: string | null;
@@ -592,6 +662,8 @@ export async function runPipelineJob(
 ): Promise<ReturnType<DryRunService['diff']> extends Promise<infer T> ? T : never> {
   // The last pipeline stage that was reached, kept for a failure record: where a run stopped is the first thing to know about it.
   let reachedStage: string | null = null;
+  if (job.attempt !== undefined) runAttempts.set(job.id, job.attempt);
+  deps.jobEventsPublisher.setAttempt?.(job.id, job.attempt);
   try {
     // Narrow but real race: cancel() couldn't remove the BullMQ job because
     // the worker had already picked it up (state 'active') the instant
@@ -608,7 +680,13 @@ export async function runPipelineJob(
     // resubmit() has something real to read.
     const model = job.model ?? (await resolveDefaultChatModel(job, deps));
     // eslint-disable-next-line no-console -- worker process logging
-    console.info(`Job ${job.id}: started (mode ${job.mode}, model ${model})`);
+    console.info(`Job ${job.id}: started (mode ${job.mode}, model ${model}${job.attempt !== undefined ? `, attempt ${job.attempt}` : ''})`);
+    // Plan S3: an SSE job reads the file's structure itself, after the parse. A job queued with a reading claimed at Start (the older
+    // flow) keeps it. The engine is decided as submit decided it (structure-engine.ts): one source of truth, fail closed.
+    const sseJob =
+      Boolean(job.structureReading) ||
+      (deps.ingestionClient.structureStatus !== undefined && engineFor(await deps.ingestionClient.structureStatus(), job.areaPath).engine === 'sse');
+    let structureReading: Record<string, unknown> | null = job.structureReading ?? null;
     // Real lifecycle: 'pending' (set on submit) -> 'running' (here) ->
     // 'diff_ready'/'failed'. Without this write the Job row sits at
     // 'pending' for the entire worker run, so the frontend's
@@ -803,7 +881,7 @@ export async function runPipelineJob(
           })
         : null;
     // A job built from a claimed reading never reads or stores the result cache: a cached tree of another engine or reading must not stand in.
-    if (deps.resultCache && job.mode === 'survey' && job.userId && !job.structureReading) {
+    if (deps.resultCache && job.mode === 'survey' && job.userId && !sseJob) {
       cacheKbVersion = await kbVersionFor(deps.prisma as never, job.userId);
       cacheScope = (await deps.ingestionClient.cacheScope?.(job.userId)) ?? null; // not readable: nothing is cached on a guess
       cacheKey = keyFor(cacheScope?.profile ?? null);
@@ -882,6 +960,40 @@ export async function runPipelineJob(
     // The Study phase: one reading of the parsed document, then the figure captions with its orientation as their context. Both fail open:
     // without a Study /level studies the document itself, as today; a caption pass that fails leaves every figure marked as not described.
     let doc = ingested;
+    await markPhase(deps.prisma, job.id, 'parse');
+    // Plan S3: the structure reading, inside the job. It is all or nothing (a part that cannot be read stops the job: never a partial
+    // tree, never another engine). Progress is published as it reads; a cancel stops it within the poll interval.
+    if (sseJob && !structureReading) {
+      await markPhase(deps.prisma, job.id, 'structure', 'running');
+      await deps.jobEventsPublisher.publish(job.id, 'structure');
+      reachedStage = 'structure';
+      const startedReading = Date.now();
+      const read = await withCancelWatch(deps.prisma, job.id, deps.cancelPollMs ?? CANCEL_POLL_MS, (readSignal) =>
+        deps.ingestionClient.readStructure(doc as CanonicalDoc, fileHashOf(job.fileBuffer), model, job.userId ?? '', {
+          jobId: job.id,
+          signal: readSignal,
+          onProgress: (progress) => {
+            void deps.jobEventsPublisher
+              .publishNarration(job.id, {
+                phase: 'structure',
+                // Plain words for the live log; the page builds its own line from the counts.
+                message: `Finding sections and requirements: part ${Math.min(progress.done + 1, progress.total)} of ${progress.total}`,
+                blocksDone: progress.done,
+                blocksTotal: progress.total,
+                ...(progress.sectionsFound !== undefined ? { sectionsFound: progress.sectionsFound } : {}),
+                ...(progress.requirementsFound !== undefined ? { requirementsFound: progress.requirementsFound } : {}),
+                ...(progress.secondsLeft !== undefined ? { secondsLeft: progress.secondsLeft } : {}),
+              })
+              .catch(() => undefined);
+          },
+        }),
+      );
+      structureReading = read.reading ?? { contract: read.contract };
+      await assertNotCancelled(deps.prisma, job.id);
+      await markPhase(deps.prisma, job.id, 'structure');
+      // eslint-disable-next-line no-console -- worker process logging (counts only, never text)
+      console.info(`Job ${job.id}: structure read in ${Date.now() - startedReading} ms`);
+    }
     let study: Record<string, unknown> | null = null;
     // The Study's windows move the progress bar, so with the Study phase on the tracking starts here and carries on through /level.
     let studyProgress: (() => Promise<void>) | undefined;
@@ -1060,7 +1172,7 @@ export async function runPipelineJob(
           ...doc,
           ...(fileRulebook ? { rulebook: fileRulebook } : {}),
           ...(study ? { study } : {}),
-          ...(job.structureReading ? { structure_reading: job.structureReading } : {}),
+          ...(structureReading ? { structure_reading: structureReading } : {}),
         };
         // Watched like the parse: a cancel aborts the call, which closes the connection, and ingestion then stops the run and the model
         // call it has open, instead of scoring to the end for a job nobody is waiting for.
@@ -1102,7 +1214,15 @@ export async function runPipelineJob(
     // The dominant wall-clock cost (15-40+ min for SURVEY) just finished --
     // this is the most valuable checkpoint to notice a cancel() request
     // that arrived while it was running.
-    await assertNotCancelled(deps.prisma, job.id);
+    // Plan S6: marked before the area path is read, so from here on the server refuses an area path change (area_path_too_late).
+    await markPhase(deps.prisma, job.id, 'level');
+    // Plan S6: the same read takes the area path as it is now: it may change while the job runs, until the duplicate check (below).
+    const destinationNow = await assertNotCancelled(deps.prisma, job.id, true);
+    if (typeof destinationNow?.areaPath === 'string' && destinationNow.areaPath && destinationNow.areaPath !== job.areaPath) {
+      // eslint-disable-next-line no-console -- worker process logging
+      console.info(`Job ${job.id}: the area path changed while it ran; the duplicate check uses the new one`);
+      job.areaPath = destinationNow.areaPath;
+    }
 
     const traceLinksByLocalId = new Map<string, DryRunTreeNode['traceLinks']>();
     for (const link of tree.trace_links ?? []) {
@@ -1203,6 +1323,7 @@ export async function runPipelineJob(
         tags: node.tags ?? [],
         fileTags: node.file_tags ?? [],
         requirementType: node.requirement_type ?? null,
+        ...(node.discipline ? { discipline: node.discipline } : {}),
         derivedMarks: node.derived_marks ?? [],
         descriptionSuggestion: node.description_suggestion ?? null,
         childType: node.child_type,
@@ -1449,7 +1570,7 @@ export async function runPipelineJob(
       // W1: an old mapping has no content hash, so the text in ADO is compared instead -- only for verbatim BASELINE text.
       { compareText: job.mode === 'baseline' },
     );
-    // Candidate C re-upload safety: an item of the reading no identity matched, whose Customer ID is already in Azure DevOps, is held as a
+    // SSE re-upload safety: an item of the reading no identity matched, whose Customer ID is already in Azure DevOps, is held as a
     // proposed skip for the reviewer; a failed lookup holds it as a fix-before-writing finding. The legacy path is untouched.
     const verifiedDiff = canonicalReading
       ? holdUnreconciledIdentities(
@@ -1558,6 +1679,7 @@ export async function runPipelineJob(
     // cast past Prisma's generated InputJsonValue type (its structural check
     // does not resolve concrete array-of-interface types against the JSON
     // union even though the runtime value is valid JSON).
+    // P0 2026-12-14: written only while the area path is still the one the duplicate check used (job.areaPath, read at the checkpoint).
     await updateUnlessCancelled(deps.prisma, job.id, {
         status: 'diff_ready',
         dryRunDiff: resolvedDiff as any,
@@ -1616,7 +1738,7 @@ export async function runPipelineJob(
         tableCount: (doc.tables ?? []).length,
         cellCount: (doc.tables ?? []).reduce((n, t) => n + (t.cells ?? []).reduce((rn, row) => rn + row.length, 0), 0),
         diffReadyAt: new Date(),
-    });
+    }, job.areaPath);
     await deps.prisma.auditEntry.create({
       data: {
         jobId: job.id,
@@ -1647,10 +1769,17 @@ export async function runPipelineJob(
     // The 100% progress event goes out BEFORE diff_ready: the browser event
     // stream closes on diff_ready, so anything published after it is never seen
     // (verified against the real stack: progress otherwise ends at 99).
+    await markPhase(deps.prisma, job.id, 'dedup');
     await deps.progressService?.finish(job.id);
     await deps.jobEventsPublisher.publish(job.id, 'diff_ready');
     return resolvedDiff;
   } catch (error) {
+    if (error instanceof JobSupersededError) {
+      // A newer attempt owns the job now: this run writes nothing, publishes nothing, and does not fail the queue entry.
+      // eslint-disable-next-line no-console -- worker process logging
+      console.info(error.message);
+      return [];
+    }
     if (error instanceof JobCancelledError) {
       // Status is already 'cancelled' (set by JobsService.cancel(), which
       // is what threw this via assertNotCancelled) -- must NOT be
@@ -1668,11 +1797,20 @@ export async function runPipelineJob(
     // to prevent, just reached via the error path instead of the success
     // path (SWEEP.md section 8a). `count === 0` means the row was already
     // 'cancelled' when this ran.
+    const structureStop = error instanceof StructureReadingError && ['read_failed', 'part_too_slow', 'overlap_unresolved'].includes(error.code) ? structureFailure(error) : null;
+    const attemptNow = runAttempts.get(job.id);
     const failureWrite = await deps.prisma.job.updateMany({
-      where: { id: job.id, status: { not: 'cancelled' } },
+      where: { id: job.id, status: { not: 'cancelled' }, ...(attemptNow === undefined ? {} : { attempt: attemptNow }) },
       // Why it failed, stored with the status in one write: the cause, its class and the stage reached. The audit line below says the same in
       // text; these are what the job page and the Jobs list read without parsing it.
-      data: { status: 'failed', failedStage: reachedStage, failureClass: classifyFailure(error), failureMessage: describeFailure(error) },
+      data: structureStop
+        ? { status: 'failed', failedStage: 'structure', failureClass: structureStop.failureClass, failureMessage: structureStop.message }
+        : error instanceof DestinationChangedError
+          ? {
+              status: 'failed', failedStage: 'dedup_check', failureClass: 'destination_changed',
+              failureMessage: 'The area path changed while the duplicate check ran, so its results no longer match where the items would land. Retry runs the analysis for the new area path.',
+            }
+          : { status: 'failed', failedStage: reachedStage, failureClass: classifyFailure(error), failureMessage: describeFailure(error) },
     });
     if (failureWrite.count === 0) {
       // Do not rethrow: this runs inside a BullMQ sandboxed processor
@@ -1693,6 +1831,9 @@ export async function runPipelineJob(
     });
     await deps.jobEventsPublisher.publish(job.id, 'failed');
     throw error;
+  } finally {
+    runAttempts.delete(job.id);
+    deps.jobEventsPublisher.setAttempt?.(job.id, undefined);
   }
 }
 

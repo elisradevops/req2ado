@@ -13,5 +13,7 @@ export function fileFacts(counts: Counts): string {
   // A count an older server does not send is zero, never a crash.
   const [blocks, sections, figures, tables] = [counts.blockCount, counts.sectionCount, counts.figureCount, counts.tableCount].map((n) => n ?? 0);
   if (blocks === 0 && tables > 0) return plural(tables, 'sheet');
-  return [plural(blocks, 'block'), plural(sections, 'section'), plural(figures, 'figure')].join(' · ');
+  // Owner finding 2026-12-13: "blocks" is the parser's word, and the sections counted here are headings the parser saw, not the sections the
+  // reading finds (the reading list says those). What the file holds, in plain words; a count of zero is left out.
+  return [plural(blocks, 'paragraph'), plural(tables, 'table'), plural(figures, 'figure')].filter((part) => !part.startsWith('0 ')).join(' · ');
 }

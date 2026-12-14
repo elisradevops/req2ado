@@ -231,7 +231,7 @@ class WorkItemNode(BaseModel):
     # concept: unrelated to the orchestrator's own idempotency key
     # (sourceHash, areaPath), which this field is never part of.
     customer_id: str | None = None
-    # The canonical reading (app.structure, Candidate C): the requirement's own statement, verbatim, its notes and its trace references,
+    # The canonical reading (app.structure, SSE): the requirement's own statement, verbatim, its notes and its trace references,
     # each kept apart. Set only by the structure adapter (app.structure.adapter); None/empty on every other path. Protected: enrichment
     # may rewrite `description` (a proposal) but never `statement` (app.structure.adapter.restore_canonical).
     statement: str | None = None
@@ -283,6 +283,9 @@ class WorkItemNode(BaseModel):
     # field, and a file-stated type wins over any model-proposed one (owner decision, 2026-11-25). Empty / None when the file states none.
     file_tags: list[str] = Field(default_factory=list)
     requirement_type: str | None = None
+    # A "Discipline" column of a requirements table (2026-12-14): the value the file states, written to the deployment's discipline field
+    # when its allowed values accept it (checked at write). None when the file states none.
+    discipline: str | None = None
     # Populated by ALL FOUR node-building paths (BASELINE, the deterministic
     # heading/ID-tree path, the deterministic span-fold, and SURVEY's LLM
     # branch) -- not SURVEY-only, despite this field's original SURVEY-only
@@ -436,7 +439,7 @@ class WarningKind(StrEnum):
     REPARENTED_TO_FEATURE = "reparented_to_feature"
     GROUP_REPARENTED = "group_reparented"
     BRIDGE_FEATURE_SYNTHESIZED = "bridge_feature_synthesized"
-    # Candidate C (app.structure.integration): enrichment tried to change the canonical reading (put back, reported).
+    # SSE (app.structure.integration): enrichment tried to change the canonical reading (put back, reported).
     CANONICAL_CHANGE_REVERTED = "canonical_change_reverted"
     # A canonical reading's figure or table that no requirement's or section's own spans contain (document-level text, left-out
     # material, or an image with no text): kept and listed for the reviewer, never attached by nearness (app.structure.integration).

@@ -109,6 +109,7 @@ export function ProposalReview({
   onDiscuss,
   onReject,
   onBack,
+  backLabel = 'Back to chat',
   originLabel,
 }: {
   review: ProposalReviewState;
@@ -120,6 +121,7 @@ export function ProposalReview({
   onReject: () => void;
   // Below `lg` the assistant replaces the item, so a way back to it is offered.
   onBack?: () => void;
+  backLabel?: string;
   // Who suggested it, when it was not the item's assistant (With AI review, while the job ran): said under the heading.
   originLabel?: string;
 }): React.ReactElement | null {
@@ -202,9 +204,9 @@ export function ProposalReview({
     <section aria-labelledby={headingId} data-testid="proposal-review" className="flex min-w-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {onBack && (
-          <Button size="sm" variant="ghost" onClick={onBack}>
+          <Button size="sm" variant="ghost" className="max-md:min-h-11" onClick={onBack}>
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            Back to chat
+            {backLabel}
           </Button>
         )}
         <h3 id={headingId} ref={headingRef} tabIndex={-1} className={cn(LABEL_MICRO, 'text-ink-2 outline-none')}>

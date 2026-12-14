@@ -137,6 +137,12 @@ describe('JobDetail', () => {
     vi.spyOn(jobsApi, 'getSummary').mockResolvedValue({
       created: 0, reused: 0, dedupSkipped: 0, flagged: 0, warnings: [],
     });
+    // Plan S2: Write sends the versions of the summary shown in its dialog. Default: a summary of something to write, at version 4 / 1.
+    vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue({
+      createdTotal: 3, createdLocalIds: [], createdByType: { Requirement: 3 }, excluded: { direct: 0, viaAncestor: 0 }, parentLinks: 0,
+      existingGettingChildren: 0, existingWithoutNewParentLink: 0, traceLinks: { planned: 0, skipped: 0 }, alreadyWritten: 0,
+      figuresToAttach: 0, figuresUnavailable: 0, hasWork: true, figuresOnly: false, diffVersion: 4, destinationVersion: 1,
+    });
     // Default for every test -- fired unconditionally on mount for any
     // terminal-status job (see JobDetail.tsx's event-history effect).
     // Individual tests override this when they need to assert against a
@@ -175,6 +181,18 @@ describe('JobDetail', () => {
     expect(await screen.findByText("Couldn't load this job. Check your connection and try again.")).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(screen.queryByText('Page not found')).not.toBeInTheDocument();
+  });
+
+  it('in review the header says what is proposed by type, beside where it lands (plan S8)', async () => {
+    const row = (localId: string, type: string, extra: Record<string, unknown> = {}) => ({
+      localId, parentLocalId: null, type, title: `Item ${localId}`, description: '', action: 'create', customerId: null, tags: [], ...extra,
+    });
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-c', status: 'diff_ready', areaPath: 'Project\\Area1', mode: 'baseline',
+      dryRunDiff: [row('e', 'Epic'), row('f', 'Feature'), row('r1', 'Requirement'), row('r2', 'Requirement'), row('r3', 'Requirement', { excluded: true })],
+    } as any);
+    renderAt('job-c');
+    expect(await screen.findByTestId('review-counts')).toHaveTextContent('Proposed: 1 Epic · 1 Feature · 2 Requirements (1 excluded)');
   });
 
   it('says in the Write bar that nothing is left to write when every new item is excluded', async () => {
@@ -1287,7 +1305,7 @@ describe('JobDetail', () => {
 
     renderAt('job-20');
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
     expect(screen.queryByText(/already written to azure devops/i)).not.toBeInTheDocument();
   });
 
@@ -1380,7 +1398,7 @@ describe('JobDetail', () => {
 
     renderAt('job-24');
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: /^validate$/i })).not.toBeInTheDocument();
   });
 
@@ -2006,7 +2024,7 @@ describe('JobDetail', () => {
     );
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-3', status: 'running', dryRunDiff: null } as any);
     renderAt('job-3');
-    await waitFor(() => expect(screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument());
   });
 
   it('bulk-excludes only rows matching the current text filter, sequentially (not concurrently)', async () => {
@@ -2032,7 +2050,7 @@ describe('JobDetail', () => {
 
     const userEventModule = await import('@testing-library/user-event');
     const userEvent = userEventModule.default;
-    await userEvent.type(screen.getByPlaceholderText(/filter by title/i), 'Match');
+    await userEvent.type(screen.getByLabelText(/filter by title/i), 'Match');
     await chooseBulk(userEvent, /^exclude matching$/i);
 
     await waitFor(() => expect(excludeSpy).toHaveBeenCalledTimes(2));
@@ -2224,7 +2242,7 @@ describe('JobDetail', () => {
     expect(within(tools).queryByRole('button', { name: /reject|write to azure/i })).toBeNull();
     const bar = screen.getByRole('region', { name: 'Review decision' });
     expect(within(bar).getByRole('button', { name: /^reject$/i })).toBeInTheDocument();
-    expect(within(bar).getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument();
+    expect(within(bar).getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument();
   });
 
   it('puts the tools first and the decisions last in the DOM: the write bar follows the review, so a keyboard user meets the items before Write', async () => {
@@ -2233,12 +2251,12 @@ describe('JobDetail', () => {
 
     renderAt('job-10');
     const tools = await screen.findByRole('group', { name: 'Job tools' });
-    const write = screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i });
+    const write = screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i });
     const reject = screen.getByRole('button', { name: /^reject$/i });
     expect(tools.compareDocumentPosition(write) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // the counterpart decision sits beside Write, before it
     expect(reject.compareDocumentPosition(write) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getAllByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toHaveLength(1);
   });
 
   it('offers the items as a CSV (an Azure DevOps tree export) once the job has items, and downloads it', async () => {
@@ -2380,6 +2398,29 @@ describe('JobDetail', () => {
     await waitFor(() => expect(screen.getByText(/resubmit failed/i)).toBeInTheDocument());
   });
 
+  it('surfaces the server 409 message when resubmit is refused under SSE instead of claiming the file was not retained', async () => {
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-16b', status: 'diff_ready', dryRunDiff: [] } as any);
+    const err = new AxiosError('Conflict', '409', undefined, undefined, {
+      status: 409,
+      statusText: 'Conflict',
+      headers: {},
+      config: {} as any,
+      data: { code: 'structure_reading_required', message: 'SSE reads the structure again for a new run: start New job with this file.' },
+    });
+    vi.spyOn(jobsApi, 'resubmitJob').mockRejectedValue(err);
+
+    renderAt('job-16b');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^resubmit$/i })).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^resubmit$/i }));
+    const dialogButtons = screen.getAllByRole('button', { name: /^resubmit$/i });
+    await userEvent.click(dialogButtons[dialogButtons.length - 1]);
+
+    await waitFor(() => expect(screen.getByText(/SSE reads the structure again for a new run/i)).toBeInTheDocument());
+    expect(screen.queryByText(/may not have been retained/i)).not.toBeInTheDocument();
+  });
+
   it('does not offer Delete while a job is pending or running', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-12', status: 'running', dryRunDiff: null } as any);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
@@ -2414,7 +2455,7 @@ describe('JobDetail', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-9', status: 'pending', dryRunDiff: null } as any);
     renderAt('job-9');
-    await waitFor(() => expect(screen.getByText(/queued/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Queued. It starts when a slot is free.')).toBeInTheDocument());
   });
 
   it('shows a success toast with the created count after the write succeeds', async () => {
@@ -2426,16 +2467,170 @@ describe('JobDetail', () => {
     useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
 
     renderAt('job-10');
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
 
     const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
     // The confirm-to-ADO dialog is irreversible -- its Confirm button stays
     // disabled until the acknowledgement checkbox is ticked (DESIGN.md §7/§8).
     await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
     await waitFor(() => expect(screen.getByText(/wrote 3 work items to azure devops/i)).toBeInTheDocument());
+    // Plan S2: the write names the summary the person approved.
+    expect(jobsApi.confirmJob).toHaveBeenCalledWith('job-10', { diffVersion: 4, destinationVersion: 1 });
+  });
+
+  // Plan S4: a reopened page shows the job's state from the job row, and Retry runs the same job again.
+  it('reopens a failed structure reading in the same state and retries the same job', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    const failed = {
+      id: 'job-s4', status: 'failed', dryRunDiff: null, areaPath: 'Project\\Area1', mode: 'baseline', attempt: 1, queued: true, phasesDone: ['parse'],
+      failureClass: 'structure_read_failed', failedStage: 'structure', failureMessage: "The model's answer for part 3 could not be used, even when asked again.",
+    };
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValueOnce(failed as any).mockResolvedValue({ ...failed, status: 'pending', attempt: 2, failureClass: null, failedStage: null, failureMessage: null, phasesDone: [] } as any);
+    vi.spyOn(jobsApi, 'retryJob').mockResolvedValue({ jobId: 'job-s4', attempt: 2 });
+    renderAt('job-s4');
+    expect(await screen.findByTestId('job-state-heading')).toHaveTextContent('Analysis stopped: could not read part 3 of the file');
+    // One way to recover a failed job: Retry, on the same job (no Resubmit beside it).
+    expect(within(screen.getByRole('group', { name: 'Job tools' })).queryByRole('button', { name: 'Resubmit' })).toBeNull();
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry reading' }));
+    expect(jobsApi.retryJob).toHaveBeenCalledWith('job-s4', undefined);
+    // The retried job is queued again (attempt 2): the page's queued indicator, the card gone until it runs.
+    await waitFor(() => expect(screen.getByText('Queued. It starts when a slot is free.')).toBeInTheDocument());
+    expect(screen.queryByTestId('job-state')).toBeNull();
+  });
+
+  // Finding 2026-12-14: from the first update to Review the page shows the phase rail and one detail panel; the separate state card that
+  // replaced them while the file was read (and then stayed beside them) is gone. Cancel is secondary, and the page says it can be left.
+  it('a reopened page reading the file shows the rail with Sections live and one reading panel, no second step list', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    // This file has no global mock reset: once-values queued by earlier tests would otherwise answer this page first.
+    vi.mocked(jobsApi.getEventHistory).mockReset().mockResolvedValue([]);
+    vi.mocked(jobsApi.getJob).mockReset();
+    // ... and a stream mock left by an earlier test would replay its own stage (diff_ready) into this page.
+    const events = await import('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockReset().mockImplementation(() => () => {});
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-r', status: 'running', mode: 'baseline', dryRunDiff: null, areaPath: 'Project\\Area1', teamProject: 'Project', attempt: 1,
+      queued: false, phasesDone: ['parse'], phaseRunning: 'structure', createdAt: new Date(Date.now() - 60_000).toISOString(),
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+    } as any);
+    renderAt('job-r');
+    expect(await screen.findByTestId('structure-reading', {}, { timeout: 5000 })).toHaveTextContent('Loading how far the reading is.');
+    expect(screen.getByRole('tab', { name: /Sections/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('heading', { name: 'Sections' })).toBeInTheDocument();
+    expect(screen.queryByTestId('job-state')).toBeNull();
+    expect(screen.queryByRole('list', { name: 'Phases' })).toBeNull();
+    expect(screen.queryAllByRole('progressbar').length).toBeLessThanOrEqual(1);
+    const cancel = screen.getByRole('button', { name: /Cancel run/ });
+    expect(cancel.className).not.toMatch(/text-danger/);
+    expect(within(screen.getByTestId('leave-while-running')).getByRole('link', { name: 'Back to Jobs' })).toHaveAttribute('href', '/jobs');
+  });
+
+  it('writes nothing and says "check and approve again" when the plan changed since the summary (plan S2)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-s2', status: 'diff_ready', dryRunDiff: [], areaPath: 'Project\\Area1' } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockRejectedValue({ response: { status: 409, data: { code: 'destination_changed', message: 'x' } } });
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+    renderAt('job-s2');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await waitFor(() => expect(screen.getByText(/Nothing was written: where the items land changed since you reviewed\. Check and approve again\./)).toBeInTheDocument());
+  });
+
+  it('syncs writtenItems and post-write warnings immediately after confirm succeeds without a reload', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({
+        id: 'job-10sync',
+        status: 'diff_ready',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: 'C1', seCoverageRef: null, tags: [] },
+        ],
+      } as any)
+      .mockResolvedValueOnce({
+        id: 'job-10sync',
+        status: 'succeeded',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        createdItemCount: 1,
+        writtenLocalIds: ['n1'],
+        writtenItems: [{ localId: 'n1', adoId: 777 }],
+        warnings: [{ kind: 'trace_link_write_failed', severity: 'pipeline_issue', nodeIds: ['n1'], detail: {}, raw: '1 trace link failed to write to Azure DevOps.' }],
+        traceLinkFailures: [{ id: 'tl1', sourceLocalId: 'n1', sourceAdoId: 777, targetAdoId: 888, referenceName: 'System.LinkTypes.Related' }],
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: 777, similarity: null, sourceHash: 'h1', customerId: 'C1', seCoverageRef: null, tags: [] },
+        ],
+      } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockResolvedValue({ status: 'succeeded', createdCount: 1 });
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10sync');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+    await waitFor(() => expect(screen.getByText('#777')).toBeInTheDocument());
+    expect(screen.getByText('Trace links failed to write to Azure DevOps')).toBeInTheDocument();
+  });
+
+  it('shows exact partial-write count and written item IDs when confirm fails mid-write', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({
+        id: 'job-10partial',
+        status: 'diff_ready',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        createdItemCount: 0,
+        writtenLocalIds: [],
+        writtenItems: [],
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: null, seCoverageRef: null, tags: [] },
+        ],
+      } as any)
+      .mockResolvedValueOnce({
+        id: 'job-10partial',
+        status: 'diff_ready',
+        mode: 'baseline',
+        areaPath: 'Project\\Area1',
+        createdItemCount: 1,
+        writtenLocalIds: ['n1'],
+        writtenItems: [{ localId: 'n1', adoId: 654 }],
+        dryRunDiff: [
+          { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Item One', description: 'Desc', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h1', customerId: null, seCoverageRef: null, tags: [] },
+        ],
+      } as any);
+    const err = new AxiosError('Bad Gateway', '502', undefined, undefined, {
+      status: 502,
+      statusText: 'Bad Gateway',
+      headers: {},
+      config: {} as any,
+      data: { message: 'Injected fault on 2nd create' },
+    });
+    vi.spyOn(jobsApi, 'confirmJob').mockRejectedValue(err);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10partial');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+    await waitFor(() => expect(screen.getByText(/Write failed after creating 1 work item in Azure DevOps: Injected fault on 2nd create/i)).toBeInTheDocument());
+    expect(screen.getByText('#654')).toBeInTheDocument();
   });
 
   it('says when some items started in their type\'s default state because the chosen state is not in its workflow', async () => {
@@ -2449,11 +2644,11 @@ describe('JobDetail', () => {
     useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
 
     renderAt('job-10e');
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
     const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
     await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
     await waitFor(() => expect(screen.getByText(/wrote 3 work items to azure devops\. some items started in their type's default state/i)).toBeInTheDocument());
     expect(screen.getByText(/see the audit tab/i)).toBeInTheDocument();
@@ -2468,14 +2663,14 @@ describe('JobDetail', () => {
     useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
 
     renderAt('job-10b');
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
 
     const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
     // The confirm-to-ADO dialog is irreversible -- its Confirm button stays
     // disabled until the acknowledgement checkbox is ticked (DESIGN.md §7/§8).
     await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
     await waitFor(() => expect(screen.getByText(/wrote 3 work items to azure devops, linked 2 that were already there/i)).toBeInTheDocument());
   });
@@ -2499,19 +2694,94 @@ describe('JobDetail', () => {
     useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
 
     renderAt('job-10c');
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
 
     const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
     await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
     await waitFor(() => expect(replayStage).toBeDefined());
     const callsBeforeReplay = getJobSpy.mock.calls.length;
     await act(async () => replayStage!('diff_ready'));
 
     expect(getJobSpy.mock.calls.length).toBe(callsBeforeReplay);
-    expect(screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument();
+  });
+
+  it('keeps the real EventSource open past a stale replayed diff_ready during Confirm, receives writing progress, and closes only on succeeded', async () => {
+    class FakeConfirmEventSource {
+      static instances: FakeConfirmEventSource[] = [];
+      closed = false;
+      listeners: Record<string, ((event: MessageEvent) => void)[]> = {};
+      constructor() {
+        FakeConfirmEventSource.instances.push(this);
+      }
+      addEventListener(type: string, handler: (event: MessageEvent) => void): void {
+        (this.listeners[type] ??= []).push(handler);
+      }
+      close(): void {
+        this.closed = true;
+      }
+      emit(type: string, data: unknown): void {
+        for (const handler of this.listeners[type] ?? []) {
+          handler({ data: JSON.stringify(data) } as MessageEvent);
+        }
+      }
+    }
+    FakeConfirmEventSource.instances = [];
+    vi.stubGlobal('EventSource', FakeConfirmEventSource);
+    const events = await import('../api/events');
+    const actualEvents = await vi.importActual<typeof import('../api/events')>('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockImplementation(actualEvents.subscribeToJobEvents);
+
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      vi.spyOn(jobsApi, 'getJob')
+        .mockResolvedValueOnce({ id: 'job-10d', status: 'diff_ready', mode: 'baseline', createdAt: new Date().toISOString(), dryRunDiff: [], areaPath: 'Project\\Area1' } as any)
+        .mockResolvedValueOnce({ id: 'job-10d', status: 'succeeded', mode: 'baseline', createdAt: new Date().toISOString(), dryRunDiff: [], areaPath: 'Project\\Area1', createdItemCount: 2, writtenLocalIds: ['l0', 'l1'], writtenItems: [{ localId: 'l0', adoId: 501 }, { localId: 'l1', adoId: 502 }] } as any);
+      const confirmDeferred = deferred<{ status: string; createdCount: number }>();
+      vi.spyOn(jobsApi, 'confirmJob').mockReturnValue(confirmDeferred.promise);
+      useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+      renderAt('job-10d');
+      await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+
+      const { default: userEvent } = await import('@testing-library/user-event');
+      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+      await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+      await waitFor(() => expect(FakeConfirmEventSource.instances.length).toBe(1));
+      const source = FakeConfirmEventSource.instances[0];
+
+      await act(async () => source.emit('stage', { stage: 'diff_ready' }));
+      expect(source.closed).toBe(false);
+
+      await act(async () => {
+        source.emit('stage', { stage: 'writing' });
+        source.emit('narration', {
+          phase: 'writing',
+          writeSubPhase: 'create',
+          branchIndex: null,
+          branchCount: 0,
+          blocksDone: 1,
+          blocksTotal: 2,
+          kbGrounded: false,
+          kbCitations: [],
+          message: 'Creating work items in ADO -- 1 of 2',
+        });
+      });
+      expect(source.closed).toBe(false);
+      expect(screen.getByText(/1 of 2 written/)).toBeInTheDocument();
+
+      await act(async () => source.emit('stage', { stage: 'succeeded' }));
+      expect(source.closed).toBe(true);
+      await act(async () => confirmDeferred.resolve({ status: 'succeeded', createdCount: 2 }));
+    } finally {
+      vi.mocked(events.subscribeToJobEvents).mockImplementation(() => () => {});
+      vi.unstubAllGlobals();
+    }
   });
 
   it('moves on from writing when the write finishes on the server and this page did not start it', async () => {
@@ -2556,11 +2826,11 @@ describe('JobDetail', () => {
 
     renderAt('job-10d');
     await waitFor(() => expect(onStage).toBeDefined());
-    expect(screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument();
 
     await act(async () => onStage!('diff_ready'));
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
   });
 
   describe('final write summary', () => {
@@ -2580,6 +2850,8 @@ describe('JobDetail', () => {
       existingWithoutNewParentLink: 0,
       traceLinks: { planned: 0, skipped: 0 },
       alreadyWritten: 0,
+      diffVersion: 4,
+      destinationVersion: 1,
       ...overrides,
     });
 
@@ -2587,9 +2859,9 @@ describe('JobDetail', () => {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
       useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
       renderAt(jobId);
-      await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
       const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
       return userEvent;
     }
 
@@ -2602,9 +2874,10 @@ describe('JobDetail', () => {
       await openWriteDialog('job-ws1');
 
       expect(await screen.findByText('2 new work items: 2 Requirements.')).toBeInTheDocument();
-      expect(screen.getByText('1 item left out: 1 excluded by you.')).toBeInTheDocument();
-      expect(screen.getByText('Review: 1 reviewed earlier, 1 not reviewed.')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Write 2 items to Compliance\\Auth' })).toBeInTheDocument();
+      expect(screen.getByTestId('write-check-excluded')).toHaveTextContent('1 excluded (1 by you)');
+      expect(screen.getByText('Review: 1 reviewed earlier.')).toBeInTheDocument();
+      expect(screen.getByTestId('write-check-review')).toHaveTextContent('1 not reviewed');
+      expect(screen.getByRole('button', { name: 'Write 2 items' })).toBeInTheDocument();
     });
 
     it('gives the Write bar the counts and the destination, from the job as it stands (not from the preview, which only exists while the dialog is open)', async () => {
@@ -2635,7 +2908,7 @@ describe('JobDetail', () => {
 
       expect(await screen.findByText('Nothing will be created.')).toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: /^write 0 items to compliance\\auth$/i })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /^write 0 items$/i })).toBeDisabled();
     });
 
     it('says it could not check, and still lets the reviewer write', async () => {
@@ -2647,7 +2920,7 @@ describe('JobDetail', () => {
 
       expect(await screen.findByText(/couldn't check what will be written/i)).toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeEnabled();
+      expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled();
     });
 
     const jobOf = (jobId: string, extra: Record<string, unknown> = {}) =>
@@ -2657,7 +2930,7 @@ describe('JobDetail', () => {
       const promise = new Promise<T>((r) => { resolve = r; });
       return { promise, resolve };
     };
-    const writeDialog = () => screen.queryByRole('dialog', { name: /write these items to azure devops/i });
+    const writeDialog = () => screen.queryByRole('dialog', { name: /^write (these|\d+) items? to azure devops\?$/i });
 
     const headerWriteButton = () => screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i, hidden: true });
 
@@ -2676,7 +2949,7 @@ describe('JobDetail', () => {
       vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf());
       const user = await openWriteDialog('job-ws21');
       const headerButton = headerWriteButton();
-      await user.click(await screen.findByRole('button', { name: 'Review 2 unreviewed items' }));
+      await user.click(await screen.findByRole('button', { name: 'Review unreviewed items' }));
       await waitFor(() => expect(writeDialog()).toBeNull());
       expect(await screen.findByRole('dialog')).toBeInTheDocument();
       expect(document.activeElement).not.toBe(headerButton);
@@ -2691,7 +2964,7 @@ describe('JobDetail', () => {
       );
       vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf());
       await openWriteDialog('job-ws22');
-      expect(await screen.findByRole('dialog', { name: /write these items to azure devops/i })).toBeInTheDocument();
+      expect(await screen.findByRole('dialog', { name: /^write (these|\d+) items? to azure devops\?$/i })).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /warnings? to fix/i })).not.toBeInTheDocument();
       expect(screen.queryByText(/still open\. You can still write/i)).not.toBeInTheDocument();
     });
@@ -2708,7 +2981,7 @@ describe('JobDetail', () => {
       );
       vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf({ excluded: { direct: 1, viaAncestor: 1 } }));
       const user = await openWriteDialog('job-ws23');
-      await user.click(await screen.findByRole('button', { name: 'Show the 2 excluded items' }));
+      await user.click(await screen.findByRole('button', { name: 'Show excluded items' }));
 
       await waitFor(() => expect(writeDialog()).not.toBeInTheDocument());
       await waitFor(() => expect(screen.queryByText('Kept item')).not.toBeInTheDocument());
@@ -2733,7 +3006,7 @@ describe('JobDetail', () => {
       }
       expect(await screen.findByText(/the check took too long/i)).toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeEnabled();
+      expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled();
     });
 
     it('a failed (non-timeout) preview keeps the generic message', async () => {
@@ -2750,7 +3023,7 @@ describe('JobDetail', () => {
       const user = await openWriteDialog('job-ws26');
       expect(await screen.findByText(/couldn't check what will be written/i)).toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeEnabled();
+      expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled();
     });
 
     it('entries the server reports as written get the written lock in the details dialog', async () => {
@@ -2773,7 +3046,7 @@ describe('JobDetail', () => {
       const user = await openWriteDialog('job-ws4');
 
       await user.click(await screen.findByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      const button = screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i });
+      const button = screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i });
       expect(button).toBeDisabled();
       expect(button).toHaveAccessibleDescription(/checking what will be written/i);
     });
@@ -2788,7 +3061,20 @@ describe('JobDetail', () => {
       expect(await screen.findByText('Nothing new to create; 2 parent links remain. 3 items are already written.')).toBeInTheDocument();
       expect(screen.queryByText(/creates 0 new work items/i)).not.toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: 'Finish writing to Compliance\\Auth' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Finish writing' })).toBeEnabled();
+    });
+
+    it('names the Features generated for the hierarchy in the write confirmation (P0: approved knowingly)', async () => {
+      vi.spyOn(jobsApi, 'getJob').mockResolvedValue(jobOf('job-ws-gen', {
+        dryRunDiff: [
+          entry('e', { type: 'Epic', title: 'Subsystem 1' }),
+          entry('synth_feature_e', { type: 'Feature', parentLocalId: 'e', title: 'Subsystem 1', mappingArtifact: true }),
+          entry('a', { parentLocalId: 'synth_feature_e' }),
+        ],
+      }));
+      vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf());
+      await openWriteDialog('job-ws-gen');
+      expect(await screen.findByText(/1 generated Feature: not a section of the document/)).toBeInTheDocument();
     });
 
     it('figures-only write dialog shows the attach copy and button label', async () => {
@@ -2802,14 +3088,14 @@ describe('JobDetail', () => {
       expect(screen.getByText('No new items will be created.')).toBeInTheDocument();
       expect(screen.queryByText('Nothing will be created.')).not.toBeInTheDocument();
       expect(screen.getByText(/Figures are attached by position/)).toBeInTheDocument();
-      expect(screen.getByText(/This attaches the figures to their items under/)).toBeInTheDocument();
+      expect(screen.getByText(/This attaches the figures to their items/)).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: 'Attach figures to Azure DevOps items?' })).toBeInTheDocument();
       expect(screen.queryByText(/No new items are created\./)).not.toBeInTheDocument();
       expect(screen.getByText(/Attachments must be removed directly in Azure DevOps afterward/)).toBeInTheDocument();
       expect(screen.queryByText(/must be deleted directly/)).not.toBeInTheDocument();
       expect(screen.queryByText('Write these items to Azure DevOps?')).not.toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: 'Attach 36 figures to Compliance\\Auth' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Attach 36 figures' })).toBeEnabled();
     });
 
     it('keeps the write disabled, with the reason, when there is nothing at all to do', async () => {
@@ -2821,7 +3107,7 @@ describe('JobDetail', () => {
 
       expect(await screen.findByText('Nothing will be created.')).toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      const button = screen.getByRole('button', { name: /^write 0 items to compliance\\auth$/i });
+      const button = screen.getByRole('button', { name: /^write 0 items$/i });
       expect(button).toBeDisabled();
       expect(button).toHaveAccessibleDescription(/nothing will be created, so there is nothing to write/i);
     });
@@ -2842,7 +3128,7 @@ describe('JobDetail', () => {
 
       expect(await screen.findByText(/the check took too long/i)).toBeInTheDocument();
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
-      expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeEnabled();
+      expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled();
     });
 
     it('drops a late answer from an earlier opening of the dialog', async () => {
@@ -2853,7 +3139,7 @@ describe('JobDetail', () => {
       const user = await openWriteDialog('job-ws8');
       await user.keyboard('{Escape}');
       await waitFor(() => expect(writeDialog()).not.toBeInTheDocument());
-      await user.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await user.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
       await act(async () => b.resolve(previewOf({ createdTotal: 7, createdLocalIds: [], createdByType: { Requirement: 7 } })));
       expect(await screen.findByText('7 new work items: 7 Requirements.')).toBeInTheDocument();
 
@@ -2870,7 +3156,7 @@ describe('JobDetail', () => {
       await screen.findByText('2 new work items: 2 Requirements.');
       await user.keyboard('{Escape}');
       await waitFor(() => expect(writeDialog()).not.toBeInTheDocument());
-      await user.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await user.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
       await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
     });
@@ -2898,9 +3184,9 @@ describe('JobDetail', () => {
           </MemoryRouter>
         </ToastProvider>,
       );
-      await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
       const { default: user } = await import('@testing-library/user-event');
-      await user.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await user.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
       expect(writeDialog()).toBeInTheDocument();
 
       await act(async () => fireEvent.click(screen.getByText('open b')));
@@ -2921,7 +3207,7 @@ describe('JobDetail', () => {
       await screen.findByText('2 new work items: 2 Requirements.');
       await user.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
 
-      await user.click(screen.getByRole('button', { name: 'Write 2 items to Compliance\\Auth' }));
+      await user.click(screen.getByRole('button', { name: 'Write 2 items' }));
 
       await waitFor(() => expect(writeDialog()).not.toBeInTheDocument());
       expect(jobsApi.confirmJob).toHaveBeenCalledTimes(1);
@@ -2947,7 +3233,7 @@ describe('JobDetail', () => {
       await user.click(await screen.findByRole('button', { name: 'Review in tree' }));
       await user.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
 
-      await user.click(await screen.findByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await user.click(await screen.findByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
       expect(await screen.findByText('Review: 2 marked reviewed from a warning list.')).toBeInTheDocument();
     });
@@ -3079,7 +3365,7 @@ describe('JobDetail', () => {
 
       const { default: userEvent } = await import('@testing-library/user-event');
       await userEvent.click(screen.getByRole('button', { name: /^new item$/i }));
-      await userEvent.type(screen.getByLabelText(/title/i), 'New Epic');
+      await userEvent.type(screen.getByLabelText(/^title/i), 'New Epic');
       await userEvent.type(screen.getByLabelText(/description/i), 'd');
       await userEvent.click(screen.getByRole('button', { name: /^add$/i }));
 
@@ -3113,7 +3399,7 @@ describe('JobDetail', () => {
 
       const { default: userEvent } = await import('@testing-library/user-event');
       await userEvent.click(screen.getByRole('button', { name: /^new item$/i }));
-      await userEvent.type(screen.getByLabelText(/title/i), 'First Epic');
+      await userEvent.type(screen.getByLabelText(/^title/i), 'First Epic');
       await userEvent.type(screen.getByLabelText(/description/i), 'd');
       await userEvent.click(screen.getByRole('button', { name: /^add$/i }));
 
@@ -3123,7 +3409,7 @@ describe('JobDetail', () => {
       // for the same reason as the handleSaveEdit guard test above: the
       // form-collapse re-render may not have committed on a slow CI runner.
       await userEvent.click(await screen.findByRole('button', { name: /^new item$/i }));
-      await userEvent.type(screen.getByLabelText(/title/i), 'Second Epic');
+      await userEvent.type(screen.getByLabelText(/^title/i), 'Second Epic');
       await userEvent.type(screen.getByLabelText(/description/i), 'd');
       await userEvent.click(screen.getByRole('button', { name: /^add$/i }));
 
@@ -3163,15 +3449,15 @@ describe('JobDetail', () => {
       renderAt('job-20');
       await waitFor(() => expect(screen.getByRole('button', { name: /cancel run/i })).toBeInTheDocument());
       expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
-      expect(screen.queryByPlaceholderText(/filter by title/i)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(/filter by title/i)).not.toBeInTheDocument();
     });
 
     it('renders only the progress header while pending -- no tabs, no tiles, no filter bar', async () => {
       vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-21', status: 'pending', dryRunDiff: null } as any);
       renderAt('job-21');
-      await waitFor(() => expect(screen.getByText(/queued/i)).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByText('Queued. It starts when a slot is free.')).toBeInTheDocument());
       expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
-      expect(screen.queryByPlaceholderText(/filter by title/i)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(/filter by title/i)).not.toBeInTheDocument();
       expect(screen.queryByText('New')).not.toBeInTheDocument();
     });
 
@@ -4261,7 +4547,7 @@ describe('JobDetail', () => {
         } as never);
 
         await userEvent.click(screen.getByRole('button', { name: /^new item$/i }));
-        await userEvent.type(screen.getByLabelText(/title/i), 'Added item');
+        await userEvent.type(screen.getByLabelText(/^title/i), 'Added item');
         await userEvent.type(screen.getByLabelText(/description/i), 'd');
         await userEvent.click(screen.getByRole('button', { name: /^add$/i }));
         await screen.findByText('Added item');
@@ -4415,9 +4701,9 @@ describe('JobDetail', () => {
       await userEvent.click(within(dialog).getByRole('button', { name: 'Approve 5 clean items' }));
       await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', CLEAN_IDS, true));
 
-      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
       expect(
-        await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at, 2 not reviewed.'),
+        await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at.'),
       ).toBeInTheDocument();
     });
 
@@ -4713,9 +4999,9 @@ describe('JobDetail', () => {
         expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-80', CLEAN_IDS, false);
         await screen.findByText(/failed to update review state/i);
 
-        await userEvent.click(await screen.findByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
         expect(
-          await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at, 2 not reviewed.'),
+          await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at.'),
         ).toBeInTheDocument();
       });
 
@@ -4726,10 +5012,10 @@ describe('JobDetail', () => {
         vi.mocked(jobsApi.setDiffEntriesReviewed).mockReturnValue(save.promise as never);
         await approveAll(userEvent);
 
-        await userEvent.click(await screen.findByRole('button', { name: /^Write\b.*Azure DevOps$/i }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
         expect(
-          await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at, 2 not reviewed.'),
+          await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at.'),
         ).toBeInTheDocument();
         await act(async () => save.resolve({ dryRunDiff: [] }));
       });
@@ -5185,7 +5471,7 @@ describe('JobDetail: one toolbar row above the proposed items (DESIGN.md §11.3.
 
     const rowOf = (el: HTMLElement): Element | null => el.closest('.border-b');
     const risk = await screen.findByRole('button', { name: /Review in risk order/ });
-    const filter = screen.getByPlaceholderText('Filter by title…');
+    const filter = screen.getByLabelText('Filter by title or customer ID');
     const exclude = screen.getByRole('button', { name: /more actions/i });
     expect(rowOf(risk)).not.toBeNull();
     expect(rowOf(risk)).toBe(rowOf(filter));
@@ -5265,7 +5551,7 @@ describe('JobDetail: review-state follow-ups from the independent review', () =>
 
   it('keeps one toolbar row for the filters when there is no review queue to start', async () => {
     await mount({ id: 'job-nq', status: 'succeeded' });
-    const filter = await screen.findByPlaceholderText('Filter by title…');
+    const filter = await screen.findByLabelText('Filter by title or customer ID');
     expect(filter.closest('.border-b')).not.toBeNull();
     expect(screen.queryByRole('button', { name: /Review in risk order/ })).not.toBeInTheDocument();
   });
@@ -5374,11 +5660,11 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     const write = await mount({ id: 'gate-1', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
     expect(write).toHaveAccessibleName('Fix 2 items');
     expect(write).not.toBeDisabled();
-    expect(screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i })).not.toBeInTheDocument(); // the yellow control appears only when the write can happen
+    expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument(); // the yellow control appears only when the write can happen
     expect(screen.getByText(fullText('2 items to fix before writing'))).toBeInTheDocument();
 
     await userEvent.click(write);
-    expect(screen.queryByRole('dialog', { name: /write these items to azure devops/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /^write (these|\d+) items? to azure devops\?$/i })).not.toBeInTheDocument();
   });
 
   it('jumps to the first blocker when Write is pressed while blocked', async () => {
@@ -5396,7 +5682,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     expect(write).not.toHaveAttribute('aria-disabled', 'true');
     expect(screen.queryByText(/to fix before writing/i)).not.toBeInTheDocument();
     await userEvent.click(write);
-    expect(await screen.findByRole('dialog', { name: /write these items to azure devops/i })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: /^write (these|\d+) items? to azure devops\?$/i })).toBeInTheDocument();
   });
 
   it('never blocks on a review warning', async () => {
@@ -5433,7 +5719,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     expect(jobsApi.setWarningsAcknowledged).toHaveBeenCalledWith('gate-7', { kind: 'missing_source_reference', raws: undefined, acknowledged: true });
     // Said as what was accepted, not as a generic "handled".
     expect(await screen.findByText('Accepted 2 without a Customer ID.')).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled());
     expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
   });
 
@@ -5510,7 +5796,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       expect(bar).toHaveClass('sticky', 'bottom-0');
       const tree = document.getElementById('proposed-tree')!;
       expect(tree.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(screen.getAllByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toHaveLength(1);
+      expect(screen.getAllByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toHaveLength(1);
     });
 
     it('carries the blocker count in text, linked to Write, and a blocked Write still jumps to the first blocker', async () => {
@@ -5525,14 +5811,14 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
 
     it('keeps Write the only signal-yellow control on the page', async () => {
       await mount({ id: 'bar-3', dryRunDiff: [req('r1')], warnings: [] });
-      const write = screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i });
+      const write = screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i });
       const yellow = Array.from(document.querySelectorAll('button')).filter((b) => /\bbg-cta\b|\bbg-signal\b/.test(b.className));
       expect(yellow).toEqual([write]);
     });
 
     it('gives the bar 44 px targets below md', async () => {
       await mount({ id: 'bar-4', dryRunDiff: [req('r1')], warnings: [] });
-      expect(screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i })).toHaveClass('max-md:min-h-11');
+      expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toHaveClass('max-md:min-h-11');
       expect(screen.getByRole('button', { name: /^reject$/i })).toHaveClass('max-md:min-h-11');
     });
 
@@ -5544,7 +5830,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       renderAt(`bar-${status}`);
       await screen.findByRole('group', { name: 'Job tools' });
       expect(screen.queryByRole('region', { name: 'Review decision' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument();
     });
   });
 
@@ -5557,4 +5843,77 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     await screen.findByText('Title r1');
     expect(screen.queryByRole('link', { name: 'Skip to proposed items' })).not.toBeInTheDocument();
   });
+
+  describe('UX stabilization: external parent gate, conflict stop, and post-write verify bar', () => {
+    it('blocks WriteBar with "Keep 1 root Epic" and shows parent summary when multiple top-level items exist', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+        id: 'ext-gate-1',
+        status: 'diff_ready',
+        mode: 'survey',
+        createdAt: new Date().toISOString(),
+        adoProject: 'Proj',
+        areaPath: 'Proj\\Tech',
+        parentWorkItemId: 48,
+        externalParent: { id: 48, title: '[SUBSYSTEM]', type: 'Epic', category: 'Epic', areaPath: 'Proj\\Tech', teamProject: 'Proj', eligible: true, ineligibleReason: null, ancestry: [] },
+        dryRunDiff: [
+          { localId: 'e1', type: 'Epic', parentLocalId: null, title: 'Background', description: 'b', action: 'create', reviewed: true },
+          { localId: 'e2', type: 'Epic', parentLocalId: null, title: 'Mechanical_Requirements', description: 'm', action: 'create', reviewed: true },
+        ],
+        warnings: [],
+      } as any);
+
+      renderAt('ext-gate-1');
+      const gateBtn = await screen.findByRole('button', { name: 'Keep 1 root Epic' });
+      expect(gateBtn).not.toHaveClass('bg-signal');
+      expect(screen.getByTestId('external-parent-gate-alert')).toHaveTextContent(/Multiple top-level items/i);
+      expect(screen.getByText(/under #48 \[SUBSYSTEM\]/i)).toBeInTheDocument();
+    });
+
+    it('stops with a danger-toned recovery alert on destination parent conflict', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+        id: 'conflict-1',
+        status: 'diff_ready',
+        createdItemCount: 2,
+        externalParentError: 'Parent work item #48 is already linked to a different parent (#99).',
+        dryRunDiff: [],
+        warnings: [],
+      } as any);
+
+      renderAt('conflict-1');
+      const alert = await screen.findByTestId('partial-write-recovery');
+      expect(alert).toHaveTextContent(/destination parent conflict was detected/i);
+      expect(alert).toHaveTextContent(/Stop and verify the parent link in Azure DevOps before retrying/i);
+    });
+
+    it('renders explicit post-write validation bar for succeeded jobs until validated, and translates parentId mismatch labels', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+        id: 'post-verify-1',
+        status: 'succeeded',
+        createdItemCount: 4,
+        dryRunDiff: [{ localId: 'e1', type: 'Epic', parentLocalId: null, title: 'Mechanical_Requirements', description: 'm', action: 'create', reviewed: true }],
+        warnings: [],
+      } as any);
+      vi.spyOn(jobsApi, 'validateCreatedTree').mockResolvedValue({
+        valid: false,
+        checkedCount: 4,
+        mismatches: [
+          { localId: 'e1', adoWorkItemId: 500, field: 'parentId', expected: '48', actual: '99' },
+        ],
+      });
+
+      renderAt('post-verify-1');
+      const bar = await screen.findByTestId('post-write-verify-bar');
+      expect(bar).toHaveTextContent(/not yet verified by read-back/i);
+      const verifyBtn = screen.getByTestId('post-write-validate-btn');
+      expect(verifyBtn).toHaveTextContent('Verify by read-back');
+      await userEvent.click(verifyBtn);
+
+      await waitFor(() => expect(screen.getByText(/1 mismatch found across 4 checked work items/i)).toBeInTheDocument());
+      expect(screen.getByText(/WI-500 \(Parent link\)/)).toBeInTheDocument();
+    });
+  });
 });
+

@@ -120,6 +120,41 @@ describe('BatchController.submit', () => {
     ).rejects.toThrow(/dedupScope must be 'area_path' or 'project'/);
     expect(batchService.submitBatch).not.toHaveBeenCalled();
   });
+
+  it('refuses batch submission with 409 structure_reading_required when SSE (SSE) is active for the areaPath', async () => {
+    const batchService = { submitBatch: jest.fn() };
+    const ingestionClient = { structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: [] }) };
+    const controller = new BatchController(batchService as any, 25, ingestionClient as any);
+
+    await expect(
+      controller.submit([makeFile('a.txt')], USER, 'Project\\Area1', undefined, 'baseline', undefined, undefined, undefined),
+    ).rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: 'structure_reading_required' }) });
+    expect(batchService.submitBatch).not.toHaveBeenCalled();
+  });
+
+  it('allows batch submission when the areaPath resolves to legacy engine (outside SSE scope or rollback)', async () => {
+    const batchService = { submitBatch: jest.fn().mockResolvedValue({ batchId: 'batch-1', filesAccepted: 1, filesRejected: 0 }) };
+    const ingestionClient = {
+      structureStatus: jest.fn().mockResolvedValue({ engine: 'sse', storageAuthorized: true, scope: ['Project\\OtherArea'] }),
+    };
+    const controller = new BatchController(batchService as any, 25, ingestionClient as any);
+
+    const result = await controller.submit([makeFile('a.txt')], USER, 'Project\\Area1', undefined, 'baseline', undefined, undefined, undefined);
+
+    expect(result.batchId).toBe('batch-1');
+    expect(batchService.submitBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed with 503 when structure status cannot be checked', async () => {
+    const batchService = { submitBatch: jest.fn() };
+    const ingestionClient = { structureStatus: jest.fn().mockRejectedValue(new Error('timeout')) };
+    const controller = new BatchController(batchService as any, 25, ingestionClient as any);
+
+    await expect(
+      controller.submit([makeFile('a.txt')], USER, 'Project\\Area1', undefined, 'baseline', undefined, undefined, undefined),
+    ).rejects.toMatchObject({ status: 503, response: expect.objectContaining({ code: 'structure_status_unavailable' }) });
+    expect(batchService.submitBatch).not.toHaveBeenCalled();
+  });
 });
 
 describe('BatchController.getBatch / list / cancelQueued -- ownership', () => {

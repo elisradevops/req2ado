@@ -79,7 +79,8 @@ def test_a_rescore_and_a_before_after_comparison_send_the_text_form() -> None:
     score_single_requirement_text(HTML_DESCRIPTION, client, None, "KB", LIST)
     score_texts_together({"before": HTML_DESCRIPTION, "after": "Plain."}, client, None, "KB", LIST)
     assert client.sent[0] == {"adhoc": AS_SENT}
-    assert client.sent[1] == {"before": AS_SENT, "after": "Plain."}
+    # Several texts go to the model as text_1, text_2 (see score_texts_together); a single one keeps its own id.
+    assert client.sent[1] == {"text_1": AS_SENT, "text_2": "Plain."}
 
 
 def test_the_stored_description_is_left_as_it_was() -> None:

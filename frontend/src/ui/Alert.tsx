@@ -17,15 +17,27 @@ export function Alert({
   onClose,
   children,
   className,
+  id,
+  tabIndex,
+  'data-testid': dataTestId,
 }: {
   severity?: AlertSeverity;
   onClose?: () => void;
   children: ReactNode;
   className?: string;
+  id?: string;
+  tabIndex?: number;
+  'data-testid'?: string;
 }): React.ReactElement {
   const Icon = SEVERITY_ICON[severity];
   return (
-    <div role="alert" className={cn('flex items-start gap-2.5 rounded-sm border px-3.5 py-2.5 text-sm', SEVERITY_CLASSES[severity], className)}>
+    <div
+      id={id}
+      tabIndex={tabIndex}
+      data-testid={dataTestId}
+      role="alert"
+      className={cn('flex items-start gap-2.5 rounded-sm border px-3.5 py-2.5 text-sm outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus', SEVERITY_CLASSES[severity], className)}
+    >
       <Icon className="mt-0.5 h-4 w-4 flex-none" />
       <div className="flex-1">{children}</div>
       {onClose && (

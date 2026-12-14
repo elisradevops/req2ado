@@ -518,4 +518,73 @@ describe('ChatPanel', () => {
     expect(chatApi.sendChatTurn).toHaveBeenCalledTimes(1);
     resolveTurn();
   });
+
+  it('provides an accessible multiline composer supporting Shift+Enter newlines, item context, and status-only announcements without scrollIntoView', async () => {
+    let capturedOnEvent: ((event: import('../hooks/useChatSocket').StreamEvent) => void) | undefined;
+    vi.mocked(useChatSocket).mockImplementation((_jobId, _localId, onEvent) => {
+      capturedOnEvent = onEvent;
+    });
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <ChatHarness
+          jobId="job-1"
+          localId="n0"
+          disabled={false}
+          itemContext={{ customerId: 'REQ-42', title: 'Enclosure Vibration' }}
+        />
+      </ToastProvider>,
+    );
+
+    expect(screen.getByTestId('chat-item-context')).toHaveTextContent('REQ-42 · Enclosure Vibration');
+    const composer = await screen.findByLabelText('Message to assistant');
+    await user.type(composer, 'Line 1{Shift>}{Enter}{/Shift}Line 2');
+    expect(composer).toHaveValue('Line 1\nLine 2');
+
+    await user.keyboard('{Enter}');
+    expect(chatApi.sendChatTurn).toHaveBeenCalledWith('job-1', 'n0', 'Line 1\nLine 2', undefined);
+    expect(screen.getByTestId('chat-live-status')).toHaveTextContent('Generating assistant reply.');
+
+    act(() => capturedOnEvent?.({ type: 'chunk', delta: 'First token ' }));
+    expect(screen.getByTestId('chat-live-status')).toHaveTextContent('Generating assistant reply.');
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+    act(() => capturedOnEvent?.({ type: 'done', message: 'Complete reply', proposedTitle: 'Better title', proposedDescription: null, model: 'llama3.1' }));
+    expect(screen.getByTestId('chat-live-status')).toHaveTextContent('Assistant reply complete. Suggested change ready to review.');
+  });
+});
+
+describe('ChatPanel: a request from the item', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(chatApi.listModels).mockResolvedValue([]);
+    vi.mocked(chatApi.sendChatTurn).mockResolvedValue(undefined);
+    vi.mocked(useChatSocket).mockImplementation(() => undefined);
+  });
+
+  it('sends it once, after the history has been read, and says it went', async () => {
+    let readHistory!: (h: never[]) => void;
+    vi.mocked(chatApi.getChatHistory).mockReturnValue(new Promise((resolve) => (readHistory = resolve)));
+    const onStartPromptSent = vi.fn();
+    const startPrompt = { key: 1, text: 'Restate it' };
+    const { rerender } = render(
+      <ToastProvider>
+        <ChatHarness jobId="job-1" localId="f1" itemType="Feature" startPrompt={startPrompt} onStartPromptSent={onStartPromptSent} />
+      </ToastProvider>,
+    );
+    expect(chatApi.sendChatTurn).not.toHaveBeenCalled();
+    readHistory([]);
+    await waitFor(() => expect(chatApi.sendChatTurn).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(chatApi.sendChatTurn).mock.calls[0][2]).toBe('Restate it');
+    expect(onStartPromptSent).toHaveBeenCalledTimes(1);
+    rerender(
+      <ToastProvider>
+        <ChatHarness jobId="job-1" localId="f1" itemType="Feature" startPrompt={startPrompt} onStartPromptSent={onStartPromptSent} />
+      </ToastProvider>,
+    );
+    expect(chatApi.sendChatTurn).toHaveBeenCalledTimes(1);
+  });
 });

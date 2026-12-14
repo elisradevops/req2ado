@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Pencil, Link2, RefreshCw, Upload, Check, X } from 'lucide-react';
+import { Pencil, Link2, RefreshCw, Upload, Check, X, Plus } from 'lucide-react';
 import { MoveToPicker, type MoveToPickerCandidate } from './MoveToPicker';
 import { getServerMessage } from '../lib/errorDetails';
 import { TagChips } from './TagChips';
@@ -111,6 +111,7 @@ export function NodeDetailPanel({
   hideEditButton,
   onAskAssistant,
   onReviewSuggestion,
+  onSuggestFromItems,
   onAddDiscussion,
   evidenceSlot,
   sourceSlot,
@@ -182,13 +183,16 @@ export function NodeDetailPanel({
   onAskAssistant?: () => void;
   // Opens the comparison of a suggestion kept with the item.
   onReviewSuggestion?: () => void;
+  // An Epic or Feature with no text of its own: asks the assistant to restate it from the items under it (the chat's own "Restate it from
+  // its items"). The answer is a proposal, applied only when accepted. Absent = no such action (no included items, or no assistant).
+  onSuggestFromItems?: () => void;
   // Parks a note for the item's Azure DevOps Discussion, posted when the item is created. Absent = notes can only be read (and removed).
   onAddDiscussion?: (localId: string, entry: { proposedTitle?: string; proposedDescription?: string }) => Promise<void> | void;
   // The dialog's evidence strip (file, location, "How this was scored"): drawn right after the item's text and any proposal or discussion, so
   // the source is next to what it supports and the long score panel comes after it.
   // A function receives the Quality panel's read-only body (gauge, score explanation, grounding line) so the strip can fold it into its
   // "How this was scored" disclosure; the Re-check / Score this item line then stays outside it, in view.
-  evidenceSlot?: React.ReactNode | ((quality: React.ReactNode) => React.ReactNode);
+  evidenceSlot?: React.ReactNode | ((quality: React.ReactNode, actions: React.ReactNode) => React.ReactNode);
   // The Source column, shown beside the proposed text in two columns when the pane is wide enough (container query), stacked under it otherwise.
   sourceSlot?: React.ReactNode;
   // DESIGN.md §11.5 -- the keyboard-accessible "Move to..." control, owned/
@@ -205,7 +209,15 @@ export function NodeDetailPanel({
   duplicateSlot?: React.ReactNode;
   onSave?: (
     localId: string,
-    patch: { title: string; description: string; customerId?: string | null; tags?: string[]; seCoverageRef?: string | null },
+    patch: {
+      title: string;
+      description: string;
+      customerId?: string | null;
+      tags?: string[];
+      seCoverageRef?: string | null;
+      requirementType?: string | null;
+      discipline?: string | null;
+    },
   ) => void;
   // The SAME field JobsService.confirm() will actually write a Requirement's
   // classification to -- undefined/null when there's no diff yet, no
@@ -280,9 +292,17 @@ export function NodeDetailPanel({
   // The note box belongs to one item: stepping on clears it, and a save that finishes after the step must not clear the next item's draft.
   const noteEntryRef = useRef(entry?.localId);
   noteEntryRef.current = entry?.localId;
+  // With nothing parked yet the note box is one "Add note" button; it opens on demand (owner finding 2026-12-13: an empty box took the screen).
+  const [noteOpen, setNoteOpen] = useState(false);
+  // The last scoring request failed: said in place, with a retry, until a request succeeds or the item changes.
+  const [rescoreFailed, setRescoreFailed] = useState(false);
+  // The server's own reason when it is not a failure to retry (no quality category to score against).
+  const [rescoreReason, setRescoreReason] = useState<string | null>(null);
   useEffect(() => {
     setNoteDraft('');
     setNotePending(false);
+    setNoteOpen(false);
+    setRescoreFailed(false);
   }, [entry?.localId]);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftDescription, setDraftDescription] = useState('');
@@ -302,6 +322,8 @@ export function NodeDetailPanel({
   // se_coverage_ref's own docstring). No matching/linking behavior exists
   // for this field -- it is purely a hook to hold a future reference.
   const [draftSeCoverageRef, setDraftSeCoverageRef] = useState('');
+  const [draftRequirementType, setDraftRequirementType] = useState('');
+  const [draftDiscipline, setDraftDiscipline] = useState('');
   const [rescoring, setRescoring] = useState(false);
   const isRescoringRef = useRef(false);
   const [preRescoreSnapshot, setPreRescoreSnapshot] = useState<{
@@ -353,6 +375,8 @@ export function NodeDetailPanel({
     setDraftCustomerId('');
     setDraftTags([]);
     setDraftSeCoverageRef('');
+    setDraftRequirementType('');
+    setDraftDiscipline('');
     setRescoring(false);
     isRescoringRef.current = false;
     setPreRescoreSnapshot(null);
@@ -444,6 +468,8 @@ export function NodeDetailPanel({
     setDraftCustomerId(entry!.customerId ?? '');
     setDraftTags(entry!.tags ?? []);
     setDraftSeCoverageRef(entry!.seCoverageRef ?? '');
+    setDraftRequirementType(entry!.requirementType ?? '');
+    setDraftDiscipline(entry!.discipline ?? '');
     setEditing(true);
   }
 
@@ -455,7 +481,21 @@ export function NodeDetailPanel({
     const customerId = entry!.type === 'Requirement' ? draftCustomerId.trim() || null : undefined;
     const tags = entry!.type === 'Requirement' ? draftTags : undefined;
     const seCoverageRef = entry!.type === 'Requirement' ? draftSeCoverageRef.trim() || null : undefined;
-    onSave?.(entry!.localId, { title: draftTitle, description: draftDescription, customerId, tags, seCoverageRef });
+    const nextRequirementType = entry!.type === 'Requirement' ? draftRequirementType.trim() || null : undefined;
+    const nextDiscipline = entry!.type === 'Requirement' ? draftDiscipline.trim() || null : undefined;
+    const requirementTypeChanged =
+      entry!.type === 'Requirement' && nextRequirementType !== (entry!.requirementType ?? null);
+    const disciplineChanged =
+      entry!.type === 'Requirement' && nextDiscipline !== (entry!.discipline ?? null);
+    onSave?.(entry!.localId, {
+      title: draftTitle,
+      description: draftDescription,
+      customerId,
+      tags,
+      seCoverageRef,
+      ...(requirementTypeChanged ? { requirementType: nextRequirementType } : {}),
+      ...(disciplineChanged ? { discipline: nextDiscipline } : {}),
+    });
     setEditing(false);
   }
 
@@ -475,6 +515,7 @@ export function NodeDetailPanel({
         ? { score: entry.qualityScore, categoryScores: entry.qualityCategoryScores ?? null, issues: entry.qualityIssues ?? [] }
         : null;
     const localIdAtRequest = entry.localId;
+    setRescoreFailed(false);
     try {
       await onRescore(entry.localId);
       // The selected node may have changed while this request was in
@@ -486,7 +527,12 @@ export function NodeDetailPanel({
       window.setTimeout(() => {
         setPreRescoreSnapshot((current) => (current === snapshot ? null : current));
       }, RESCORE_DELTA_VISIBLE_MS);
-    } catch {
+    } catch (err) {
+      if (selectedLocalIdRef.current === localIdAtRequest) {
+        const data = (err as { response?: { data?: { code?: string; message?: string } } })?.response?.data;
+        setRescoreReason(data?.code === 'no_quality_categories' && data.message ? data.message : null);
+        setRescoreFailed(true);
+      }
       // onRescore's caller (JobDetail.tsx) owns surfacing the failure (a
       // toast) -- the stored entry (and its qualityStale flag) is
       // untouched on a rejected promise, so the gauge simply stays Stale,
@@ -774,6 +820,24 @@ export function NodeDetailPanel({
             docstring (ingestion side): this is a manual-only hook with no
             matching/linking behavior, not a resolved relation. */}
         {entry.type === 'Requirement' && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <TextField
+              label="Requirement type"
+              helperText="Optional target Requirement Type picklist value."
+              value={draftRequirementType}
+              onChange={(e) => setDraftRequirementType(e.target.value)}
+              fullWidth
+            />
+            <TextField
+              label="Discipline"
+              helperText="Optional target Discipline value."
+              value={draftDiscipline}
+              onChange={(e) => setDraftDiscipline(e.target.value)}
+              fullWidth
+            />
+          </div>
+        )}
+        {entry.type === 'Requirement' && (
           <TextField
             label="SE Coverage Reference"
             helperText="A manual forward reference to a Systems Engineering requirements-layer artifact this requirement is a basis for coverage of — entered by hand, never auto-detected or linked. Leave blank if not applicable."
@@ -888,21 +952,28 @@ export function NodeDetailPanel({
         resetKey={`${jobId}:${entry.localId}:${entry.qualityScore}:${JSON.stringify(entry.qualityCategoryScores)}`}
       />
     ) : null;
+  // A scoring request that failed says so where the score is, with a retry; the item and any earlier score are left as they were.
+  const failedLine =
+    rescoreFailed && !rescoring ? (
+      <p role="alert" className="text-xs text-danger-ink" data-testid="score-failed">
+        {rescoreReason ?? <>Scoring did not finish. The item{entry.qualityScore != null ? ' and its last score are' : ' is'} unchanged.</>}
+      </p>
+    ) : null;
   const qualityActions = !showQualityPanel ? null : entry.qualityScore != null ? (
-    entry.qualityStale ? (
-      <div className="flex items-center justify-between gap-2">
-        {/* In the dialog the issues list already says the score is out of date, so only the progress of a re-check is said here. */}
-        {(rescoring || !foldQuality) && (
-          <p className="text-xs text-ink-3">
-            {rescoring
-              ? 'Re-scoring against the current wording. This takes a few seconds.'
-              : 'Edited since this was scored. The numbers above are from before your change.'}
-          </p>
-        )}
+    entry.qualityStale || rescoreFailed ? (
+      <div className="flex w-full items-center justify-between gap-2">
+        {failedLine ??
+          ((rescoring || !foldQuality) && (
+            <p className="text-xs text-ink-3">
+              {rescoring
+                ? 'Re-scoring against the current wording. This takes a few seconds.'
+                : 'Edited since this was scored. The numbers above are from before your change.'}
+            </p>
+          ))}
         {onRescore && (
           <Button variant="outline" size="sm" onClick={handleRescoreClick} loading={rescoring} className="ms-auto flex-none">
             {!rescoring && <RefreshCw className="h-3 w-3" />}
-            {rescoring ? 'Re-checking…' : 'Re-check quality'}
+            {rescoring ? 'Re-checking…' : rescoreFailed ? 'Try again' : 'Re-check quality'}
           </Button>
         )}
       </div>
@@ -910,15 +981,15 @@ export function NodeDetailPanel({
       preRescoreSnapshot && <p className="text-xs font-medium text-ok">Rescored.</p>
     )
   ) : (
-    <div className="flex items-center justify-between gap-2">
-      <p className="text-sm text-ink-3">Not scored yet.</p>
+    <div className="flex w-full items-center justify-between gap-2">
+      {failedLine ?? <p className="text-sm text-ink-3">Not scored yet.</p>}
       {/* Reuses the exact same rescore action/backend route as the Stale state -- addDiffEntry hardcodes qualityScore: null for a
           manually-added item (jobs.service.ts), and rescoreDiffEntry's own guards (diff_ready, action === 'create', type ===
           'Requirement') never required a PRIOR score to exist, so a first-time score is additive, not a new backend capability. */}
       {onRescore && canEdit && (
         <Button variant="outline" size="sm" onClick={handleRescoreClick} loading={rescoring} className="flex-none">
           {!rescoring && <RefreshCw className="h-3 w-3" />}
-          {rescoring ? 'Scoring…' : 'Score this item'}
+          {rescoring ? 'Scoring…' : rescoreFailed ? 'Try again' : 'Score this item'}
         </Button>
       )}
     </div>
@@ -948,9 +1019,17 @@ export function NodeDetailPanel({
     <>
       {/* An Epic or Feature takes the file's own text, else nothing (owner decision, 2026-11-25): say so rather than show a blank. */}
       {isParentEntry && !entry.description.trim() ? (
-        <p className="text-sm text-ink-3" data-testid="empty-description">
-          Empty. The file has no text of its own for this {entry.type}, so no description is written.
-        </p>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <p className="text-sm text-ink-3" data-testid="empty-description">
+            Empty. The file has no text of its own for this {entry.type}, so no description is written.
+          </p>
+          {onSuggestFromItems && canEdit && !reviewSlot && (
+            // No glyph: the words say it (anti-slop R-04, no sparkle by default).
+            <Button variant="outline" size="sm" onClick={onSuggestFromItems} className="flex-none">
+              Suggest from its items
+            </Button>
+          )}
+        </div>
       ) : (
         !echoesTitle && (
           <div className="w-full text-read text-ink-2 [&>*]:max-w-[68ch] [&>*:dir(rtl)]:me-auto">
@@ -1048,6 +1127,15 @@ export function NodeDetailPanel({
     </>
   );
 
+  const evidenceBlock = foldQuality ? (
+    <>
+      {/* The score actions go on the dialog's quality row (QualityRow), next to the score they change. */}
+      {(evidenceSlot as (quality: React.ReactNode, actions: React.ReactNode) => React.ReactNode)(qualityBody, qualityActions)}
+    </>
+  ) : (
+    evidenceSlot
+  );
+
   return (
     <div ref={panelRootRef} tabIndex={-1} data-node-detail-panel className="@container flex flex-col gap-3 px-5 pb-5 pt-1 outline-none">
       {/* Edit sits right next to the title it edits -- it used to be a lone
@@ -1138,7 +1226,20 @@ export function NodeDetailPanel({
       ) : (
         (reviewSlot ?? proposedBody)
       )}
-      {(canDiscuss || (entry.discussion?.length ?? 0) > 0) && (
+      {/* What decides the item comes first: a Requirement's quality line right under its text; an Epic's or Feature's items (what will be
+          written under it) and its place, before notes and the section text (owner finding 2026-12-13). */}
+      {entry.type === 'Requirement' && evidenceBlock}
+      {isParentEntry && (parentSlot ?? <p className="text-sm text-ink-2">{coverageLine(entry.type, descendantCounts)}</p>)}
+      {isParentEntry && moveSlot}
+      {canDiscuss && (entry.discussion?.length ?? 0) === 0 && !noteOpen && (
+        // Nothing parked: one quiet action instead of an empty section with an open box; it opens the same form, focused. The plus is the
+        // dialog's existing "add" glyph (Add direct child item), so the two add actions read alike.
+        <Button size="sm" variant="ghost" className="w-fit" data-testid="add-note" onClick={() => setNoteOpen(true)}>
+          <Plus className="h-3.5 w-3.5" />
+          Add note for the author
+        </Button>
+      )}
+      {((canDiscuss && ((entry.discussion?.length ?? 0) > 0 || noteOpen)) || (!canDiscuss && (entry.discussion?.length ?? 0) > 0)) && (
         <section aria-labelledby={`discussion-${entry.localId}`} className="flex flex-col gap-1.5 rounded-sm border border-hairline bg-surface-alt p-2.5">
           <h3 id={`discussion-${entry.localId}`} className={LABEL_MICRO}>
             To be discussed{(entry.discussion?.length ?? 0) > 0 ? ` (${entry.discussion!.length})` : ''}
@@ -1162,7 +1263,6 @@ export function NodeDetailPanel({
               )}
             </div>
           ))}
-          {(entry.discussion?.length ?? 0) === 0 && <p className="text-sm text-ink-2">Nothing parked for this item yet.</p>}
           {canDiscuss && (
             <form
               className="flex flex-col gap-1.5 border-t border-hairline pt-1.5"
@@ -1182,6 +1282,7 @@ export function NodeDetailPanel({
             >
               <TextArea
                 label="Add a question or note for the author"
+                autoFocus={noteOpen && (entry.discussion?.length ?? 0) === 0}
                 value={noteDraft}
                 onChange={(event) => setNoteDraft(event.target.value)}
                 rows={2}
@@ -1194,14 +1295,7 @@ export function NodeDetailPanel({
           )}
         </section>
       )}
-      {foldQuality ? (
-        <>
-          {(evidenceSlot as (quality: React.ReactNode) => React.ReactNode)(qualityBody)}
-          {qualityActions}
-        </>
-      ) : (
-        evidenceSlot
-      )}
+      {entry.type !== 'Requirement' && evidenceBlock}
       {/* Real bug fixed here (confirmed against the agreed mockup, which has
           no "Active Flags" block at all): this used to pair Classification
           with a second "Active Flags" chip cloud showing the SAME issue
@@ -1229,6 +1323,8 @@ export function NodeDetailPanel({
             <>
               <dt className="text-ink-3">Requirement type</dt>
               <dd className={entry.requirementType ? 'text-ink-1' : 'text-ink-3'}>{entry.requirementType || 'Not stated in the file'}</dd>
+              <dt className="text-ink-3">Discipline</dt>
+              <dd className={entry.discipline ? 'text-ink-1' : 'text-ink-3'}>{entry.discipline || 'Not set'}</dd>
             </>
           )}
           {entry.fileTags && entry.fileTags.length > 0 && (
@@ -1265,8 +1361,7 @@ export function NodeDetailPanel({
           shows what it covers (real descendant counts from the diff tree,
           computed by the caller) and states plainly why there is no score,
           rather than leaving this slot silently empty. */}
-      {isParentEntry && (parentSlot ?? <p className="text-sm text-ink-2">{coverageLine(entry.type, descendantCounts)}</p>)}
-      {moveSlot}
+      {!isParentEntry && moveSlot}
       {entry.traceLinks && entry.traceLinks.length > 0 && (
         <div className="mt-1">
           <span className="text-xs font-semibold text-ink-2">Trace links</span>

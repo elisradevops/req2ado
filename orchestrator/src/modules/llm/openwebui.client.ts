@@ -1,3 +1,6 @@
+import type Redis from 'ioredis';
+import { priorityOf } from './model-server-queue';
+import { limiterFor, type CallOutcome, type ServerLimiter } from './server-limiter';
 import { Agent } from 'undici';
 import { Injectable, Logger } from '@nestjs/common';
 import OpenAI from 'openai';
@@ -191,6 +194,18 @@ export interface OpenWebUiClientConfig {
   FILES_UPLOAD_PATH: string;
   FILES_STATUS_PATH: string;
   LLM_REQUEST_TIMEOUT_MS: number;
+  /** The most calls the model server is sent at once (server-limiter.ts measures the limit under it); 0 or absent: the default ceiling. */
+  LLM_SERVER_CONCURRENCY?: number;
+  /** Where every process keeps the model server's slots and what was learned about it; absent: this process counts alone. */
+  LLM_SERVER_LIMIT_STORE?: Redis;
+}
+
+/** How a model call that threw ended, for the server's limit: overloaded or out of time lowers it; a call the caller stopped teaches nothing. */
+function outcomeOfError(err: unknown, model: string, signal: AbortSignal | undefined): CallOutcome {
+  if (signal?.aborted) return { model, cancelled: true };
+  const status = (err as { upstreamStatus?: number }).upstreamStatus ?? (err as { status?: number }).status;
+  const failure = status === 429 || status === 503 || status === 504 || err instanceof OpenAI.APIConnectionTimeoutError;
+  return { model, failure };
 }
 
 // One embeddings request's outcome: the vectors with their response `index`, or the upstream's refusal.
@@ -321,29 +336,39 @@ export class OpenWebUiClient implements LlmClient {
     sdk.fetch = withProxyErrorBodies(sdk.fetch);
   }
 
-  // How many calls that are real work (chat and vision, not background probes) are running on this client right now. A model health probe
-  // checks it first, so it never queues behind (or in front of) a study window or a figure on a backend that serves one request at a time.
-  private activeWork = 0;
-
-  activeWorkCalls(): number {
-    return this.activeWork;
+  // The model server's limit (server-limiter.ts): real work (chat and vision, not background probes) takes a slot, most urgent first, and
+  // its time limit starts once it is sent. Shared by every user's client of the same server, in this process and, through Redis, the others.
+  private get serverLimiter(): ServerLimiter {
+    return limiterFor(this.openWebUiAppRoot(), this.config.LLM_SERVER_CONCURRENCY ?? 0, this.config.LLM_SERVER_LIMIT_STORE);
   }
 
-  private async asWork<T>(counted: boolean, run: () => Promise<T>): Promise<T> {
-    if (counted) this.activeWork += 1;
+  // Real work running on, or waiting for, this model server, from any user, plus one if a call ended under a minute ago. A model health
+  // probe checks it first, so it never queues behind (or in front of) a study window, and never lands between two parts of a reading.
+  activeWorkCalls(): Promise<number> {
+    return this.serverLimiter.busy();
+  }
+
+  private async asWork<T>(counted: boolean, run: () => Promise<T>, opts: Pick<LlmChatOptions, 'budgetKind' | 'signal' | 'callId'> | undefined, model: string): Promise<T> {
+    if (!counted) return run();
+    const slot = await this.serverLimiter.acquire(priorityOf(opts), opts?.signal, opts?.callId);
+    let result: T;
     try {
-      return await run();
-    } finally {
-      if (counted) this.activeWork -= 1;
+      result = await run();
+    } catch (err) {
+      slot.release(outcomeOfError(err, model, opts?.signal));
+      throw err;
     }
+    // Each finished call teaches the limit: its time against the model's solo speed for its tokens.
+    slot.release({ model, usage: (result as { usage?: LlmUsage } | undefined)?.usage });
+    return result;
   }
 
   async chat(messages: ChatMessage[], opts?: LlmChatOptions): Promise<LlmChatResult> {
     if (opts?.fileId) {
       const fileId = opts.fileId;
-      return this.asWork(!opts.background, () => this.chatWithFileContext(messages, fileId, opts));
+      return this.asWork(!opts.background, () => this.chatWithFileContext(messages, fileId, opts), opts, opts.model ?? this.config.LLM_CHAT_MODEL);
     }
-    return this.asWork(!opts?.background, () => this.chatCall(messages, opts));
+    return this.asWork(!opts?.background, () => this.chatCall(messages, opts), opts, opts?.model ?? this.config.LLM_CHAT_MODEL);
   }
 
   private async chatCall(messages: ChatMessage[], opts?: LlmChatOptions): Promise<LlmChatResult> {
@@ -362,6 +387,8 @@ export class OpenWebUiClient implements LlmClient {
     const ollamaOptions = ollamaOptionsOf(opts);
     const chatModel = opts?.model ?? this.config.LLM_CHAT_MODEL;
     const studyCall = opts?.budgetKind === 'study';
+    // A study rung or a structure part: one attempt is cut at RUNG_TIMEOUT_MS (inside the proxy's cut) and ends as a 504 the caller does not resend.
+    const boundedCall = studyCall || opts?.budgetKind === 'structure';
     const buildParams = (a: Adaptation) => ({
       model: chatModel,
       messages: outbound(outboundMessages, this.cacheFor(chatModel, opts)),
@@ -443,8 +470,8 @@ export class OpenWebUiClient implements LlmClient {
       hasTools: opts?.tools !== undefined,
       send: async (adaptation, signal) =>
         toResult(
-          await (signal || (studyCall && this.rungTimeout().timeout !== undefined)
-            ? withRouting(this.openai.chat.completions.create(buildParams(adaptation), { ...(studyCall ? this.rungTimeout() : {}), ...(signal ? { signal } : {}) })).catch((err: unknown) => {
+          await (signal || (boundedCall && this.rungTimeout().timeout !== undefined)
+            ? withRouting(this.openai.chat.completions.create(buildParams(adaptation), { ...(boundedCall ? this.rungTimeout() : {}), ...(signal ? { signal } : {}) })).catch((err: unknown) => {
                 // A rung cut at the bound is a timeout the caller can tell from a server error (and does not resend).
                 if (err instanceof OpenAI.APIConnectionTimeoutError) throw new UpstreamHttpError(504, 'Upstream did not answer within the per-attempt time bound');
                 throw err;
@@ -581,6 +608,31 @@ export class OpenWebUiClient implements LlmClient {
   }
 
   async *streamChat(messages: ChatMessage[], opts?: LlmChatOptions): AsyncGenerator<LlmStreamChunk> {
+    // A streamed call is real work too: it waits for its slot on the model server and holds it until the stream ends.
+    if (opts?.background) {
+      yield* this.streamChatCall(messages, opts);
+      return;
+    }
+    const model = opts?.model ?? this.config.LLM_CHAT_MODEL;
+    const slot = await this.serverLimiter.acquire(priorityOf(opts), opts?.signal);
+    let usage: LlmUsage | undefined;
+    let ended = false;
+    try {
+      for await (const chunk of this.streamChatCall(messages, opts)) {
+        if (chunk.usage) usage = chunk.usage;
+        yield chunk;
+      }
+      ended = true;
+      slot.release({ model, usage });
+    } catch (err) {
+      slot.release(outcomeOfError(err, model, opts?.signal));
+      throw err;
+    } finally {
+      if (!ended) slot.release({ model, cancelled: true }); // the reader stopped early: no lesson (release is idempotent)
+    }
+  }
+
+  private async *streamChatCall(messages: ChatMessage[], opts?: LlmChatOptions): AsyncGenerator<LlmStreamChunk> {
     const outboundMessages = this.config.LLM_TRUSTED_LOCAL ? messages : redactMessages(messages);
     // Same Ollama-passthrough-options construction as chat() above -- see
     // that method's own comment for why this must be ONE merged object.
@@ -1281,7 +1333,7 @@ export class OpenWebUiClient implements LlmClient {
       deadlineAtMs?: number;
     },
   ): Promise<string> {
-    return this.asWork(true, () => this.visionCall(prompt, images, opts));
+    return this.asWork(true, () => this.visionCall(prompt, images, opts), opts, opts?.model ?? this.config.LLM_VISION_MODEL ?? this.config.LLM_CHAT_MODEL);
   }
 
   private async visionCall(

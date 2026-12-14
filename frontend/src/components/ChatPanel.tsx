@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
-import { MessageSquareText, SendHorizontal, ChevronRight } from 'lucide-react';
+import { MessageSquareText, SendHorizontal, ChevronRight, ArrowDown } from 'lucide-react';
 import { getChatHistory, listModels, sendChatTurn, stopChatTurn, type ChatMessage } from '../api/chat';
 import { useChatSocket, type StreamEvent } from '../hooks/useChatSocket';
 import type { ProposalReviewState } from '../hooks/useProposalReview';
 import { gradeLine } from './ProposalReview';
 import { useToast } from './ToastProvider';
 import { ElapsedTimer } from './ElapsedTimer';
-import { TextField } from '../ui/TextField';
 import { Select } from '../ui/Select';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
@@ -30,31 +29,30 @@ export function ChatPanel({
   isCompound,
   hasChildren = false,
   focusComposer = false,
+  itemContext = null,
   review,
   onOpenReview,
+  startPrompt = null,
+  onStartPromptSent,
 }: {
   jobId: string;
   localId: string;
   // Only requirements are checked (the check judges a requirement's description).
   itemType?: string;
   disabled: boolean;
-  // Shown in place of the composer when disabled -- callers pass a
-  // specific reason (e.g. "this job's review is closed") rather than
-  // relying on the generic fallback below, which doesn't tell the user
-  // WHY chat is unavailable.
   disabledReason?: string;
-  // The item's score per quality category: the suggestions offered are aimed at the weakest ones.
   categoryScores?: Record<string, number> | null;
-  // The scorer flagged this item as combining several requirements: adds the split starter.
   isCompound?: boolean;
-  // Items are nested under this one: an Epic or Feature then gets suggestions drawn from them.
   hasChildren?: boolean;
-  // Focus goes to the composer when the panel opens (the drawer), so a keyboard user can type at once.
   focusComposer?: boolean;
-  // The suggestion the assistant made, and its check, are the item dialog's (they outlive this panel). This panel reports a suggestion and shows a summary.
+  // Shows which requirement or work item this chat belongs to without leaving the chat view.
+  itemContext?: { customerId?: string | null; title: string } | null;
   review: ProposalReviewState;
-  // Opens the suggestion beside the original (review mode) in the item dialog.
   onOpenReview: () => void;
+  // A request the caller asks once, as if the reviewer had picked it (the item's "Suggest from its items"); a new key sends it again.
+  startPrompt?: { key: number; text: string } | null;
+  // Told once the request has gone, so the caller can drop it (a later mount of the chat must not send it again).
+  onStartPromptSent?: () => void;
 }): React.ReactElement {
   const { showToast, showErrorToast } = useToast();
   const [history, setHistory] = useState<ChatMessage[]>([]);
@@ -97,13 +95,19 @@ export function ChatPanel({
   // counter while streaming -- real evidence something is progressing,
   // stronger than a static "can take a couple of minutes" sentence.
   const [streamStartedAt, setStreamStartedAt] = useState<string | null>(null);
-  const historyEndRef = useRef<HTMLDivElement>(null);
+  const [liveStatus, setLiveStatus] = useState('');
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const disabledRef = useRef<HTMLDivElement>(null);
+  // The history has been read (or failed to): a request sent before then would be replaced on screen by the history that arrives after it.
+  const [historyReady, setHistoryReady] = useState(false);
+  const sentStartKeyRef = useRef<number | null>(null);
 
-  // Reset chat state whenever the selected node changes so a stale
-  // proposal/history from a different node can never be shown or accepted
-  // onto the newly-selected one.
   useEffect(() => {
     setHistory([]);
+    setHistoryReady(false);
     setDraft('');
     setModel(undefined);
     setStreaming('');
@@ -113,7 +117,19 @@ export function ChatPanel({
     setStopping(false);
     isStoppingRef.current = false;
     setStreamStartedAt(null);
+    setLiveStatus('');
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
   }, [jobId, localId]);
+
+  useEffect(() => {
+    if (!focusComposer) return;
+    if (disabled) {
+      disabledRef.current?.focus({ preventScroll: true });
+    } else {
+      composerRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusComposer, disabled, localId]);
 
   useEffect(() => {
     if (disabled) return;
@@ -124,6 +140,9 @@ export function ChatPanel({
       })
       .catch((err) => {
         if (!cancelled) showErrorToast('Failed to load chat history for this item.', err);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryReady(true);
       });
     setModelsLoading(true);
     listModels()
@@ -177,6 +196,9 @@ export function ChatPanel({
         ]);
         if (event.proposedTitle || event.proposedDescription) {
           review.setProposal({ proposedTitle: event.proposedTitle ?? null, proposedDescription: event.proposedDescription ?? null });
+          setLiveStatus('Assistant reply complete. Suggested change ready to review.');
+        } else {
+          setLiveStatus('Assistant reply complete.');
         }
       } else if (event.type === 'error') {
         isStreamingRef.current = false;
@@ -186,6 +208,7 @@ export function ChatPanel({
         setStreaming('');
         setReasoning('');
         const reason = event.reason ?? 'unknown error';
+        setLiveStatus('Assistant error.');
         showErrorToast(`Chat reply failed: ${reason}`, {
           message: reason,
           status: event.details?.status,
@@ -199,12 +222,37 @@ export function ChatPanel({
     !disabled,
   );
 
-  // Follows new messages and in-flight streamed tokens to the bottom of the
-  // scroll region -- history/streaming are the two things that grow this
-  // panel's content, so both need to trigger a re-scroll.
+  // The caller's one-off request (each key once), sent when the chat can take it.
   useEffect(() => {
-    historyEndRef.current?.scrollIntoView?.({ block: 'end' });
+    if (!startPrompt || disabled || !historyReady || sentStartKeyRef.current === startPrompt.key) return;
+    sentStartKeyRef.current = startPrompt.key;
+    onStartPromptSent?.();
+    void send(startPrompt.text);
+    // send reads the current state; the request is keyed, so it goes once
+  }, [startPrompt, disabled, historyReady]);
+
+  // Follow the latest messages ONLY inside this transcript container and ONLY while the reader is already at the bottom. Never call scrollIntoView so outer page/tree containers keep their scroll position, and scrolling up mid-stream stays put.
+  useEffect(() => {
+    const el = transcriptRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
   }, [history, streaming, reasoning]);
+
+  function handleTranscriptScroll(): void {
+    const el = transcriptRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
+    stickToBottomRef.current = atBottom;
+    const nextShow = !atBottom;
+    setShowJumpToLatest((prev) => (prev === nextShow ? prev : nextShow));
+  }
+
+  function jumpToLatest(): void {
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    const el = transcriptRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }
 
   // `explicitText` lets every suggested-prompt chip (including "Suggest a
   // better title") reuse this exact same in-flight/typing-indicator/history
@@ -215,6 +263,9 @@ export function ChatPanel({
     isStreamingRef.current = true;
     if (explicitText === undefined) setDraft('');
     setReasoningExpanded(false);
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    setLiveStatus('Generating assistant reply.');
     setHistory((prev) => [
       ...prev,
       {
@@ -236,21 +287,12 @@ export function ChatPanel({
       isStreamingRef.current = false;
       setIsStreaming(false);
       setStreamStartedAt(null);
-      // A 409 here means the backend's own diff_ready gate rejected this
-      // turn (chat.service.ts's sendTurn) -- almost always because the
-      // job's status changed to something terminal (rejected/confirmed/
-      // cancelled) SINCE this page loaded, e.g. in another tab or another
-      // session. The generic "Failed to send chat message" this used to
-      // show regardless of cause looked identical to a real network
-      // failure and gave no indication a reload would explain it (confirmed
-      // live: a real 409 read as an unexplained dead end).
       const isClosed = isAxiosError(err) && err.response?.status === 409;
-      showToast(
-        isClosed
-          ? "This job's review has closed since this page loaded — reload to see its current status."
-          : 'Failed to send chat message.',
-        'error',
-      );
+      const errMsg = isClosed
+        ? "This job's review has closed since this page loaded. Reload to see its current status."
+        : 'Failed to send chat message.';
+      setLiveStatus(isClosed ? 'Assistant unavailable: review is closed.' : 'Assistant message could not be sent.');
+      showToast(errMsg, 'error');
     }
   }
 
@@ -258,6 +300,7 @@ export function ChatPanel({
     if (isStoppingRef.current) return;
     isStoppingRef.current = true;
     setStopping(true);
+    setLiveStatus('Stopping assistant reply.');
     try {
       await stopChatTurn(jobId, localId);
       // `stopping` deliberately stays true here -- the POST resolving only
@@ -266,6 +309,7 @@ export function ChatPanel({
       // actually ends.
     } catch (err) {
       setStopping(false);
+      setLiveStatus('Failed to stop assistant reply.');
       showErrorToast('Failed to stop — the reply may still be generating.', err);
     } finally {
       isStoppingRef.current = false;
@@ -274,7 +318,18 @@ export function ChatPanel({
 
   if (disabled) {
     return (
-      <div className="flex h-full flex-col p-4">
+      <div ref={disabledRef} tabIndex={-1} className="flex h-full flex-col p-4 outline-none">
+        {itemContext && (
+          <p className="mb-2 truncate text-xs text-ink-3" data-testid="chat-item-context" title={itemContext.title}>
+            {itemContext.customerId && (
+              <>
+                <span className="font-mono">{itemContext.customerId}</span>
+                {' · '}
+              </>
+            )}
+            {itemContext.title}
+          </p>
+        )}
         <p className="text-sm text-ink-3">{disabledReason ?? 'Chat is unavailable for this item.'}</p>
       </div>
     );
@@ -285,19 +340,32 @@ export function ChatPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col p-4">
-      {/* Matches the agreed mockup's chat-h bar exactly (§11.4.2): icon +
-          "Ask for a change" + a "this item only" chip -- no persistent
-          Suggest-a-title button here. That button (and its own real
-          benefit: staying reachable once the chat has history, unlike an
-          empty-state-only affordance) is genuinely gone now, not relocated
-          -- "Suggest a better title" is reachable only as a starter row
-          below when the chat is empty (see CR-9/Take C). */}
+      <div role="status" aria-live="polite" className="sr-only" data-testid="chat-live-status">
+        {liveStatus}
+      </div>
       <div className="flex flex-none items-center gap-2">
         <MessageSquareText className="h-3.5 w-3.5 flex-none text-ink-3" />
         <p className="text-sm font-semibold text-ink-1">Ask for a change</p>
         <Chip className="ml-auto border border-hairline-strong text-micro font-normal text-ink-3">this item only</Chip>
       </div>
-      <div className="mb-2 mt-1.5 flex-1 overflow-y-auto">
+      {itemContext && (
+        <p className="mt-0.5 flex-none truncate text-xs text-ink-3" data-testid="chat-item-context" title={itemContext.title}>
+          {itemContext.customerId && (
+            <>
+              <span className="font-mono">{itemContext.customerId}</span>
+              {' · '}
+            </>
+          )}
+          {itemContext.title}
+        </p>
+      )}
+      <div
+        ref={transcriptRef}
+        onScroll={handleTranscriptScroll}
+        data-testid="chat-transcript"
+        tabIndex={-1}
+        className="mb-2 mt-1.5 flex-1 overflow-y-auto outline-none"
+      >
         {isEmpty ? (
           <div>
             {/* Fake opening Assistant turn -- same border-l-2/eyebrow
@@ -394,8 +462,18 @@ export function ChatPanel({
             )}
           </>
         )}
-        <div ref={historyEndRef} />
       </div>
+      {showJumpToLatest && (isStreaming || visibleHistory.length > 0) && (
+        <button
+          type="button"
+          onClick={jumpToLatest}
+          data-testid="chat-jump-to-latest"
+          className="mb-1.5 inline-flex items-center gap-1 self-center rounded-full border border-hairline-strong bg-surface px-2.5 py-0.5 text-xs font-medium text-ink-2 hover:bg-surface-alt max-md:min-h-11"
+        >
+          <ArrowDown className="h-3 w-3" aria-hidden="true" />
+          Jump to latest
+        </button>
+      )}
       {review.proposal && (
         <Card className="mb-2 p-2" data-testid="proposal-summary">
           <p className={cn(LABEL_MICRO, 'text-ink-2')}>Suggestion</p>
@@ -464,23 +542,25 @@ export function ChatPanel({
             )}
           </div>
         ) : (
-          <div className="flex items-center gap-2">
+          <div className="flex items-end gap-2">
             <div className="flex-1">
-              <TextField
+              <textarea
+                ref={composerRef}
+                rows={2}
+                aria-label="Message to assistant"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 placeholder="Ask the assistant to refine this item…"
-                autoFocus={focusComposer}
-                fullWidth
+                className="w-full min-h-[40px] max-h-32 resize-y rounded-sm border border-field-border bg-surface px-2.5 py-1.5 text-sm text-ink-1 placeholder:text-ink-3 transition-colors duration-fast ease-out hover:border-ink-3 focus:border-accent focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void send();
                   }
                 }}
               />
             </div>
-            <Button onClick={() => void send()} className="flex-none px-2.5" aria-label="Send">
+            <Button onClick={() => void send()} className="flex-none px-2.5 max-md:min-h-11 max-md:min-w-11" aria-label="Send">
               <SendHorizontal className="h-4 w-4" />
             </Button>
           </div>

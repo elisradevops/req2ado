@@ -50,8 +50,9 @@ def _patch(monkeypatch, handler, profile=PROFILE) -> None:
 
 
 def _scores(before: dict, after: dict, drop: str | None = None) -> httpx.Response:
-    entries = {"before": before, "after": after}
-    entries.pop(drop, None)
+    # The model is asked about the two texts as text_1 (the original) and text_2 (the proposal): see score_texts_together.
+    entries = {"text_1": before, "text_2": after}
+    entries.pop({"before": "text_1", "after": "text_2"}.get(drop, drop), None)
     return httpx.Response(200, json={"content": json.dumps(entries)})
 
 
@@ -82,14 +83,14 @@ def test_both_texts_are_scored_in_one_call_with_the_same_rubric_and_the_profile_
     assert response.status_code == 200, response.text
     # Nothing is borderline here (the organization's own categories state no level issue), so one vote reads both texts.
     assert len(calls) == 1
-    assert all(set(json.loads(block_text(c["messages"][1]["content"]))) >= {"before", "after"} for c in calls)
+    assert all(set(json.loads(block_text(c["messages"][1]["content"]))) >= {"text_1", "text_2"} for c in calls)
     sent = json.dumps(calls[0])
     assert "One reading only" in sent  # the profile's pass conditions, as in the original scoring
     user = json.loads(block_text(calls[0]["messages"][1]["content"]))
     assert (
-        set(user) >= {"before", "after"}
-        and "acquire lock" in user["after"]
-        and "lock within 5 ms" in user["before"]
+        set(user) >= {"text_1", "text_2"}
+        and "acquire lock" in user["text_2"]
+        and "lock within 5 ms" in user["text_1"]
     )
     assert '"Clear and unambiguous", "Testable"' in block_text(
         calls[0]["messages"][1]["content"], "category_names"
@@ -307,7 +308,7 @@ def test_when_one_compared_text_is_borderline_every_vote_still_reads_both(monkey
 
     assert response.status_code == 200, response.text
     assert len(calls) == 2
-    assert all(set(json.loads(block_text(c["messages"][1]["content"]))) >= {"before", "after"} for c in calls)
+    assert all(set(json.loads(block_text(c["messages"][1]["content"]))) >= {"text_1", "text_2"} for c in calls)
 
 
 def test_a_text_that_leaves_out_a_required_category_has_no_score_and_no_delta_is_made(monkeypatch) -> None:

@@ -86,6 +86,11 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
             ?.split(',')
             .map((s) => s.trim())
             .filter(Boolean),
+          config
+            .get<string>('DISCIPLINE_FIELD_CANDIDATES')
+            ?.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
         ),
     },
     {
@@ -176,6 +181,11 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
           // undefined keeps JobsService's own default for seCoverageRefFieldCandidates, which sits before cachedResults.
           undefined,
           cachedResults,
+          config
+            .get<string>('DISCIPLINE_FIELD_CANDIDATES')
+            ?.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
         ),
     },
     {

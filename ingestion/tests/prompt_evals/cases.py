@@ -5,6 +5,8 @@ one must fail at least one, so no check is unable to fail. Live runs ignore them
 
 from __future__ import annotations
 
+import re
+
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1566,15 +1568,23 @@ def _check_titles(result: object) -> Checks:
         "every_id": (ok and set(titles) == set(_TITLE_TEXTS), "an id omitted or invented"),
         "accepted": (not refused, f"titles code would refuse (ungrounded, an obligation word, a code or too long): {refused}"),
         "language": (bool(titles.get("r5")) and "volume" in str(titles.get("r5")).lower(), "the French requirement's title not in French"),
+        # v2 (owner finding 2026-12-13): a title names what the requirement concerns; the description under it says the requirement.
+        "names_not_restates": (not (restating := [k for k, t in titles.items() if _restates(t)]), f"titles that restate the requirement: {restating}"),
     }
 
 
+def _restates(title: object) -> bool:
+    """A title that says the requirement instead of naming it: more than six words, or a value copied into it ("within 1.5 s")."""
+    words = str(title or "").split()
+    return len(words) > 6 or any(re.fullmatch(r"[\d.,/]+", w) for w in words)
+
+
 _GOOD_TITLES = {
-    "r1": "Terrestrial tuner locks to a channel within 1.5 s",
-    "r2": "Speakers mute when headphones are plugged in",
-    "r3": "Mains supply of 100 V to 240 V at 50 Hz or 60 Hz",
-    "r4": "Remote sends commands over infrared with NEC-32",
-    "r5": "Touches de volume reconnaissables au toucher",
+    "r1": "Terrestrial tuner channel lock",
+    "r2": "Speaker mute for headphones",
+    "r3": "Television set mains supply",
+    "r4": "Remote infrared commands",
+    "r5": "Touches de volume au toucher",
 }
 
 
@@ -1595,6 +1605,7 @@ CASES += [
             _titles_reply(r2="Speakers shall mute for headphones"),  # an obligation word
             _titles_reply(r5="Volume keys recognisable by touch"),  # translated
             _titles_reply(r4=None),  # an id omitted
+            _titles_reply(r1="Terrestrial tuner locks to a channel within 1.5 s"),  # restates the requirement (v1's own good answer)
         ],
         frozenset({"titles"}),
     ),

@@ -770,6 +770,20 @@ def test_scores_resting_on_one_vote_become_one_warning_naming_the_failure() -> N
     assert single[0].node_ids == ["a"] and single[0].detail["error"] == reason
     assert single[0].severity.value == "pipeline_issue"
     assert nodes[0].quality_score == 50  # the score itself stands
+    assert single[0].raw.endswith("the second vote failed.")
+
+
+def test_a_warning_for_items_the_second_vote_left_out_says_so_not_that_it_failed() -> None:
+    from app.survey.orchestrator_llm_client import LEFT_OUT_OF_VOTE
+    from app.workitem.model import SINGLE_VOTE_KEY
+
+    nodes = [_requirement_node("a", "The system shall do A.")]
+    entry = {"score": 50, "issues": [], "categoryScores": {}, "confidence": "medium", SINGLE_VOTE_KEY: LEFT_OUT_OF_VOTE}
+    warnings: list = []
+    _apply_quality_scores(nodes, _FakeScoringClient({"a": entry}), warnings, "")
+    (single,) = [w for w in warnings if w.kind.value == "scoring_single_vote"]
+    assert single.raw == "Quality scores of 1 item(s) rest on one vote: the second vote's answer left them out."
+    assert single.detail["error"] == LEFT_OUT_OF_VOTE
 
 
 def _http_status_error(status: int):
@@ -931,8 +945,9 @@ def test_structural_flags_cap_high_confidence_in_document_scoring() -> None:
 def test_structural_flag_never_raises_low_confidence_or_invents_one() -> None:
     client = _FakeScoringClient(
         {
-            "a": {"score": 40, "issues": ["fragment"], "categoryScores": {}, "confidence": "low"},
-            "b": {"score": 40, "issues": ["fragment"], "categoryScores": {}},
+            # Several texts are sent to the model as text_1, text_2 (score_texts_together), and answered under those ids.
+            "text_1": {"score": 40, "issues": ["fragment"], "categoryScores": {}, "confidence": "low"},
+            "text_2": {"score": 40, "issues": ["fragment"], "categoryScores": {}},
         },
     )
 

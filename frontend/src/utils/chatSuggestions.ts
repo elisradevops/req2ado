@@ -50,12 +50,17 @@ function ownCategory(key: string): (noun: string) => ChatSuggestion {
 
 // An Epic or Feature is judged from what is nested under it, which the chat is given (DESIGN.md §11.4.5): the suggestions say so, and are only
 // offered when something is nested there.
+// The same request the item dialog's "Suggest from its items" sends, so both give the same kind of answer.
+export function restateFromItemsPrompt(noun: string): string {
+  return `Rewrite this ${noun}'s description so it summarizes what the items nested directly under it cover. Use only the items listed in the context; do not add anything they do not say.`;
+}
+
 function fromItsItems(noun: string): ChatSuggestion[] {
   return [
     {
       label: 'Restate it from its items',
       effect: `rewrite the description so it says what the items under this ${noun} cover`,
-      prompt: `Rewrite this ${noun}'s description so it summarizes what the items nested directly under it cover. Use only the items listed in the context; do not add anything they do not say.`,
+      prompt: restateFromItemsPrompt(noun),
     },
     {
       label: 'Check its items belong together',

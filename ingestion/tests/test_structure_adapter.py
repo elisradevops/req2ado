@@ -1,4 +1,4 @@
-"""The canonical reading (Candidate C) as work items: app.structure.adapter, on synthetic documents and in-memory contracts."""
+"""The canonical reading (SSE) as work items: app.structure.adapter, on synthetic documents and in-memory contracts."""
 
 from __future__ import annotations
 
@@ -34,15 +34,35 @@ def test_every_requirement_keeps_its_verbatim_statement_customer_id_and_parent(n
         node = by_id[A._local_id(r["key"])]
         assert node.type == WorkItemType.REQUIREMENT
         assert node.statement == r["statement"]
-        # The written description is the statement, word for word, then its notes and its trace lines, each set apart by a blank line:
-        # nothing the document attached to the requirement is left out of what is written.
-        parts = [r["statement"], *(n["text"].strip() for n in r["notes"]), *(["\n".join(t["text"].strip() for t in r["trace"])] if r["trace"] else [])]
+        # The written description is the statement, word for word except the Customer ID printed at its front (that has its own field),
+        # then its notes and its trace lines, each set apart by a blank line: nothing the document attached to the requirement is left out.
+        parts = [A.without_customer_id(r["statement"], r["customer_id"]), *(n["text"].strip() for n in r["notes"]), *(["\n".join(t["text"].strip() for t in r["trace"])] if r["trace"] else [])]
         assert node.description == "\n\n".join(p for p in parts if p)
         assert node.customer_id == r["customer_id"]
         if r["parent"]:
             assert node.parent_local_id == A._local_id(r["parent"])  # exactly the document's own parent
         assert node.source_ref.section_path == list(r["section_path"] or [])
     assert sum(1 for n in nodes if n.type == WorkItemType.REQUIREMENT) == len(contract["requirements"])
+
+
+# Owner finding (2026-12-13): a requirement read from a table row was written as "004.2-01 | Total dry mass ... 14.5 kg.", the ID cell
+# included; a prose requirement as "REQ-SCOPE-01 The subsystem ...". The ID has its own field; the description is the requirement.
+@pytest.mark.parametrize(
+    ("statement", "code", "written"),
+    [
+        ("004.2-01 | Total dry mass of the LRU shall not exceed 14.5 kg.", "004.2-01", "Total dry mass of the LRU shall not exceed 14.5 kg."),
+        ("REQ-SCOPE-01 The documentation shall trace to baselines.", "REQ-SCOPE-01", "The documentation shall trace to baselines."),
+        ("SYS-04.2/A-01: The bracket shall hold 40 N.", "SYS-04.2/A-01", "The bracket shall hold 40 N."),
+        # No ID at its front, or no ID at all: left exactly as it is.
+        ("The bracket shall hold 40 N (see SYS-01).", "SYS-01", "The bracket shall hold 40 N (see SYS-01)."),
+        ("The bracket shall hold 40 N.", None, "The bracket shall hold 40 N."),
+        # Nothing after the ID: the statement is kept rather than an empty description.
+        ("SYS-01", "SYS-01", "SYS-01"),
+    ],
+)
+def test_the_description_leaves_out_the_customer_id_printed_at_the_front(statement: str, code: str | None, written: str) -> None:
+    requirement = {"statement": statement, "customer_id": code, "notes": [], "trace": []}
+    assert A.written_description(requirement) == written
 
 
 def test_trace_references_and_notes_stay_apart_from_the_statement() -> None:
@@ -72,8 +92,43 @@ def test_sections_become_epics_at_the_top_and_features_below_with_their_verbatim
     by_id = {n.local_id: n for n in nodes}
     for s in contract["sections"]:
         node = by_id[A._local_id(s["key"])]
-        assert node.title == s["title"][: A.TITLE_MAX]
+        # Verbatim, except the heading number at its front (the number stays in the section path).
+        assert node.title == A.without_heading_number(s["title"])[: A.TITLE_MAX]
         assert node.type == (WorkItemType.EPIC if s["parent"] is None else WorkItemType.FEATURE)
+
+
+# Owner finding (2026-12-13): "4.2 Mass, Dimensions and Structure" as a Feature's title. The heading number orders the document; it is
+# not part of the name.
+@pytest.mark.parametrize(
+    ("heading", "title"),
+    [
+        ("4.2 Mass, Dimensions and Structure", "Mass, Dimensions and Structure"),
+        ("1 Scope and System Overview", "Scope and System Overview"),
+        ("4.10. Transportation and Packaging", "Transportation and Packaging"),
+        ("A.1 Test Equipment", "Test Equipment"),
+        ("3.2.1\tBackplane", "Backplane"),
+        # Not a heading number: a year, a quantity, a name that is only a number.
+        ("2026 Upgrade Programme", "2026 Upgrade Programme"),
+        ("12 V Power Rail", "12 V Power Rail"),
+        ("4.2", "4.2"),
+        ("Scope", "Scope"),
+    ],
+)
+def test_a_section_title_leaves_out_its_heading_number(heading: str, title: str) -> None:
+    assert A.without_heading_number(heading) == title
+
+
+def test_a_section_with_no_text_of_its_own_has_no_description_rather_than_its_title_again() -> None:
+    contract = {
+        "sections": [{"key": "s1", "title": "4.2 Mass", "parent": None, "title_ref": {"source": "block:b1", "page": 1, "start": 0, "end": 8}}],
+        "requirements": [],
+        "context": [],
+    }
+    (node,), _ = _nodes(contract)
+    assert node.title == "Mass" and node.description == ""
+    contract["context"] = [{"section": "s1", "source": "block:b2", "page": 1, "start": 9, "end": 30, "text": "Mass budgets of the LRU."}]
+    (node,), _ = _nodes(contract)
+    assert node.description == "Mass budgets of the LRU."
 
 
 def test_standard_and_ai_review_get_the_same_canonical_structure() -> None:
@@ -132,3 +187,43 @@ def test_the_canonical_nodes_are_exactly_the_documents_hierarchy_with_nothing_in
     nodes, warnings = _nodes(contract)
     assert len(nodes) == len(contract["sections"]) + len(contract["requirements"])
     assert not any(n.mapping_artifact for n in nodes) and not any(w.kind == WarningKind.BRIDGE_FEATURE_SYNTHESIZED for w in warnings)
+
+
+@pytest.mark.parametrize("name", ["d1_uncoded", "d2_hierarchy", "d5_multi", "d6_file2_shape"])
+def test_every_node_has_a_position_identity_of_its_own(name: str) -> None:
+    """Owner acceptance run 2026-12-14: offsets count from the start of each unit, so two items at the same offsets of different units
+    hashed alike, and a retried write took one requirement for another. No two nodes of one reading share an identity."""
+    nodes, _ = _nodes(_contract(name))
+    hashes = [n.identity_hash for n in nodes]
+    assert all(hashes) and len(set(hashes)) == len(hashes)
+
+
+def test_only_colliding_positions_change_identity_so_earlier_writes_still_match() -> None:
+    """Two requirements at the same offsets of two table rows get distinct identities; a third, at offsets of its own, keeps the
+    identity it always had (what an earlier write recorded)."""
+    from app.leveling.tree_builder import _hash_identity
+
+    def req(key: str, source: str, start: int, end: int, statement: str) -> dict:
+        ref = {"source": source, "start": start, "end": end}
+        return {"key": key, "parent": None, "statement": statement, "statement_refs": [ref], "notes": [], "trace": [], "customer_id": key}
+
+    contract = {
+        "sections": [],
+        "requirements": [
+            req("MEC-011", "table:t3:row:2", 0, 40, "The thermal pad shall conduct 3 W/m K."),
+            req("MEC-080", "table:t9:row:2", 0, 40, "Gaskets shall keep IP65 after 50 cycles."),
+            req("MEC-090", "table:t9:row:3", 0, 33, "Breather valves shall equalise."),
+        ],
+    }
+    nodes, _ = _nodes(contract)
+    by_id = {n.customer_id: n for n in nodes}
+    assert by_id["MEC-011"].identity_hash != by_id["MEC-080"].identity_hash
+    assert by_id["MEC-090"].identity_hash == _hash_identity("", by_id["MEC-090"].source_ref)
+
+
+def test_a_customer_id_in_markdown_emphasis_leaves_the_title_and_description() -> None:
+    """Owner run 2026-12-14 on the real model: "**PWR-01** The unit shall ..." from a Markdown list kept the bold ID in the title."""
+    assert A.without_customer_id("**PWR-01** The unit shall operate from 28 V DC.", "PWR-01") == "The unit shall operate from 28 V DC."
+    assert A.without_customer_id("__PWR-01__: The unit shall operate.", "PWR-01") == "The unit shall operate."
+    assert A._requirement_title({"statement": "**PWR-01** The unit shall operate from 28 V DC.", "customer_id": "PWR-01"}).startswith("The unit shall operate")
+    assert A.without_customer_id("The unit PWR-01 shall operate.", "PWR-01") == "The unit PWR-01 shall operate."  # not at the front: kept

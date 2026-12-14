@@ -405,12 +405,18 @@ if ! echo "$JOB1_DIFF_ACTIONS" | grep -q "create"; then
   exit 1
 fi
 
+# Plan S2: a write names the versions of the summary it approves, as the review page does (confirm without them is 409
+# review_version_required). They come from the write preview the reviewer saw.
+review_versions() { # <job id> -> the confirm body {"diffVersion":N,"destinationVersion":M}
+  curl -sS -b "$COOKIE_JAR" "http://localhost:${ORCH_PORT}/jobs/$1/write-preview" | jq -c '{diffVersion, destinationVersion}'
+}
 log "Confirming job #1"
 # The fixture's "1 Perimeter Intrusion Detection" is a heading (a numbered title on a line of its own): its statement has no code, so no
 # Customer ID, and the write gate (409 fix_before_writing) wants that counted notice accepted first, as a reviewer does (see write_job).
 curl -sS -b "$COOKIE_JAR" -X PATCH "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID}/warnings/acknowledged" \
   -H 'Content-Type: application/json' -d '{"kind":"missing_source_reference","acknowledged":true}' >/dev/null || true
-CONFIRM1_RESPONSE="$(curl -sf -b "$COOKIE_JAR" -X POST "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID}/confirm")"
+CONFIRM1_RESPONSE="$(curl -sf -b "$COOKIE_JAR" -X POST "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID}/confirm" \
+  -H 'Content-Type: application/json' -d "$(review_versions "$JOB1_ID")")"
 CONFIRM1_CREATED_COUNT="$(echo "$CONFIRM1_RESPONSE" | jq -r '.createdCount')"
 log "Job #1 confirm response: $CONFIRM1_RESPONSE"
 if [ "$CONFIRM1_CREATED_COUNT" -lt 1 ]; then
@@ -478,7 +484,8 @@ write_job() { # <job id>: accept the counted "no Customer ID" warning the way a 
   # A Markdown file has no Customer IDs: the write gate (409 fix_before_writing) wants that one counted notice accepted first.
   curl -sS -b "$COOKIE_JAR" -X PATCH "http://localhost:${ORCH_PORT}/jobs/${id}/warnings/acknowledged" \
     -H 'Content-Type: application/json' -d '{"kind":"missing_source_reference","acknowledged":true}' >/dev/null || true
-  body="$(curl -sS -w '\n%{http_code}' -b "$COOKIE_JAR" -X POST "http://localhost:${ORCH_PORT}/jobs/${id}/confirm")"
+  body="$(curl -sS -w '\n%{http_code}' -b "$COOKIE_JAR" -X POST "http://localhost:${ORCH_PORT}/jobs/${id}/confirm" \
+    -H 'Content-Type: application/json' -d "$(review_versions "$id")")"
   status="${body##*$'\n'}"
   body="${body%$'\n'*}"
   if [ "$status" -ge 400 ]; then

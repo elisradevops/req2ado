@@ -3,6 +3,7 @@ import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-li
 import { useAuthStore } from '../store/authStore';
 import { MemoryRouter } from 'react-router-dom';
 import * as React from 'react';
+import { AxiosError } from 'axios';
 import { JobsList, computeTileCounts } from './JobsList';
 import { ToastProvider } from '../components/ToastProvider';
 import * as jobsApi from '../api/jobs';
@@ -202,6 +203,29 @@ describe('JobsList', () => {
     await userEvent.click(screen.getByRole('button', { name: /^resubmit$/i }));
     await waitFor(() => expect(resubmitSpy).toHaveBeenCalledWith('j1'));
     await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/jobs/j2'));
+  });
+
+  it('surfaces the server 409 message when resubmit is refused under SSE', async () => {
+    vi.spyOn(jobsApi, 'listJobs').mockResolvedValue([
+      { id: 'j1', mode: 'survey', status: 'diff_ready', areaPath: 'Proj\\A', originalFilename: 'a.docx', itemCount: 5, createdItemCount: 0, createdAt: '2026-07-09T00:00:00Z' },
+    ]);
+    const err = new AxiosError('Conflict', '409', undefined, undefined, {
+      status: 409,
+      statusText: 'Conflict',
+      headers: {},
+      config: {} as any,
+      data: { code: 'structure_reading_required', message: 'SSE reads the structure again for a new run: start New job with this file.' },
+    });
+    vi.spyOn(jobsApi, 'resubmitJob').mockRejectedValue(err);
+
+    render(<ToastProvider><MemoryRouter><JobsList /></MemoryRouter></ToastProvider>);
+    await waitFor(() => expect(screen.getByText('a.docx')).toBeInTheDocument());
+
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /resubmit job j1/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^resubmit$/i }));
+    await waitFor(() => expect(screen.getByText(/SSE reads the structure again for a new run/i)).toBeInTheDocument());
+    expect(screen.queryByText(/may not have been retained/i)).not.toBeInTheDocument();
   });
 
   it('does not offer a resubmit or delete action for a running job', async () => {

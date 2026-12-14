@@ -20,11 +20,23 @@ describe('previewStudy', () => {
 
   it('reports the parts read from the heartbeat lines and resolves to the Study, even with a line split across chunks', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(streamOf('{"type":"heartbeat","elapsed":1,"windowsDone":0,"windowsTotal":0}\n{"type":"heartbe', 'at","elapsed":2,"windowsDone":2,"windowsTotal":5}\n', '{"type":"result","study":{"stats":{"windows_total":5}}}\n'), { status: 200 }),
+      new Response(
+        streamOf(
+          '{"type":"heartbeat","elapsed":1,"windowsDone":0,"windowsTotal":0}\n{"type":"heartbe',
+          // Owner finding 2026-12-14: the first call waits in the model server's queue before it is read (waitingForModel).
+          'at","elapsed":2,"windowsDone":0,"windowsTotal":5,"waitingForModel":true}\n{"type":"heartbeat","elapsed":3,"windowsDone":2,"windowsTotal":5,"waitingForModel":false}\n',
+          '{"type":"result","study":{"stats":{"windows_total":5}}}\n',
+        ),
+        { status: 200 },
+      ),
     );
     const progress = vi.fn();
     const result = await previewStudy({ file, mode: 'survey', model: 'm1', rulebookId: 'rb1' }, progress);
-    expect(progress.mock.calls).toEqual([[2, 5]]); // a heartbeat before the server knows the parts is not progress
+    // A heartbeat before the server knows the parts is not progress; then waiting for the model, then reading.
+    expect(progress.mock.calls).toEqual([
+      [0, 5, true],
+      [2, 5, false],
+    ]);
     expect(result).toEqual({ kind: 'study', study: { stats: { windows_total: 5 } } });
     const [url, init] = fetchSpy.mock.calls[0];
     expect(url).toBe('/api/jobs/preview/study');

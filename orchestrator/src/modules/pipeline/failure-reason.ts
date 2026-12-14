@@ -36,7 +36,21 @@ export function describeFailure(error: unknown): string {
 }
 
 /** What kind of failure it was, in a closed vocabulary the page can name in plain words and the Jobs list can show in short. */
-export const FAILURE_CLASSES = ['budget_exhausted', 'connection_reset', 'timeout', 'refused', 'unreadable_response', 'unknown'] as const;
+export const FAILURE_CLASSES = [
+  'budget_exhausted',
+  'connection_reset',
+  'timeout',
+  'refused',
+  'unreadable_response',
+  // Plan S3: the structure reading inside the job, by its ingestion category; and a job that could never be queued (plan S1).
+  'structure_read_failed',
+  'structure_part_too_slow',
+  'structure_overlap_unresolved',
+  'start_failed',
+  // P0 2026-12-14: the area path changed while the duplicate check ran; its results were not offered for review.
+  'destination_changed',
+  'unknown',
+] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
 
 const CLASS_PATTERNS: Array<{ failureClass: FailureClass; test: RegExp }> = [

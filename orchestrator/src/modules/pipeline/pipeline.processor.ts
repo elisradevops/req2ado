@@ -16,6 +16,7 @@ import { CredentialVaultService } from '../auth/credential-vault.service';
 import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import { LlmConfigResolver } from '../auth/llm-config.resolver';
 import { OpenWebUiClientFactory, type OpenWebUiGlobalConfig } from '../llm/openwebui-client.factory';
+import { createLimitStore } from '../llm/server-limiter';
 import { FileRulebookService } from './file-rulebook.service';
 import { SettingsService } from '../settings/settings.service';
 
@@ -111,6 +112,9 @@ const openWebUiGlobalConfig: OpenWebUiGlobalConfig = {
   FILES_UPLOAD_PATH: config.FILES_UPLOAD_PATH,
   FILES_STATUS_PATH: config.FILES_STATUS_PATH,
   LLM_REQUEST_TIMEOUT_MS: config.LLM_REQUEST_TIMEOUT_MS,
+  LLM_SERVER_CONCURRENCY: config.LLM_SERVER_CONCURRENCY,
+  // The same slots and limit as the API process (server-limiter.ts): one queue per model server across both.
+  LLM_SERVER_LIMIT_STORE: createLimitStore(config.REDIS_URL),
 };
 const llmConfigResolver = new LlmConfigResolver(credentialVault);
 const openWebUiClientFactory = new OpenWebUiClientFactory(openWebUiGlobalConfig, llmConfigResolver);
@@ -139,11 +143,20 @@ const resultCache = new JobResultCache(
   config.RESULT_CACHE_ENABLED && release !== null,
 );
 
-type QueuedJobData = Omit<PipelineJobInput, 'fileBuffer'> & { fileBufferBase64: string };
+type QueuedJobData = Omit<PipelineJobInput, 'fileBuffer'> & { fileBufferBase64?: string };
+
+/** The job's file: from the queue entry when it carries one (every entry this release, and entries queued before it), else from the
+ *  file kept with the job (plan S1: the job row and its file are saved together, so a job always has one). */
+export async function fileOf(data: QueuedJobData, db: Pick<PrismaClient, 'jobSourceFile'>): Promise<Buffer> {
+  if (data.fileBufferBase64) return Buffer.from(data.fileBufferBase64, 'base64');
+  const stored = await db.jobSourceFile.findUnique({ where: { jobId: data.id } });
+  if (!stored) throw new Error(`Job ${data.id}: the original file is no longer kept`);
+  return Buffer.from(stored.bytes);
+}
 
 export default async function processPipelineJob(job: SandboxedJob<QueuedJobData>) {
-  const { fileBufferBase64, ...rest } = job.data;
-  const jobInput: PipelineJobInput = { ...rest, fileBuffer: Buffer.from(fileBufferBase64, 'base64') };
+  const { fileBufferBase64: _inline, ...rest } = job.data;
+  const jobInput: PipelineJobInput = { ...rest, fileBuffer: await fileOf(job.data, prisma) };
   return runPipelineJob(jobInput, {
     ingestionClient,
     dryRunService,

@@ -635,6 +635,78 @@ describe('DiffTree selectedId navigation (jump-to-node from outside the tree)', 
   });
 });
 
+describe('DiffTree requirement ID search', () => {
+  beforeEach(() => {
+    scrollToItem.mockClear();
+  });
+
+  // Two branches with the same requirement title, and one requirement whose ID is not in its title. Feature f2 has children but is
+  // not the first such Feature, so it starts collapsed.
+  const ID_ENTRIES: DryRunDiffEntry[] = [
+    { localId: 'e1', parentLocalId: null, type: 'Epic', title: 'System', description: '', action: 'create', customerId: null, tags: [] },
+    { localId: 'f1', parentLocalId: 'e1', type: 'Feature', title: 'Module Group 2.1', description: '', action: 'create', customerId: null, tags: [] },
+    { localId: 'r1', parentLocalId: 'f1', type: 'Requirement', title: 'Power-up self test', description: '', action: 'create', customerId: 'SYS-21-03', tags: [] },
+    { localId: 'f2', parentLocalId: 'e1', type: 'Feature', title: 'Module Group 4.3', description: '', action: 'create', customerId: null, tags: [] },
+    { localId: 'r2', parentLocalId: 'f2', type: 'Requirement', title: 'Power-up self test', description: '', action: 'create', customerId: 'SYS-42-03', tags: [] },
+    { localId: 'r3', parentLocalId: 'f2', type: 'Requirement', title: 'Deep telemetry watchdog', description: '', action: 'create', customerId: 'SYS-43-07', tags: [] },
+  ];
+
+  const tree = (filterText: string, selectedId: string | null = null) => (
+    <DiffTree entries={ID_ENTRIES} selectedId={selectedId} onSelect={vi.fn()} filterAction={null} filterText={filterText} onToggleExclude={vi.fn()} />
+  );
+
+  it('finds a requirement by full or partial ID and keeps the ID as stored', () => {
+    const { rerender } = render(tree('SYS-43-07'));
+    expect(screen.getByText('Deep telemetry watchdog')).toBeInTheDocument();
+    expect(screen.queryByText('Power-up self test')).not.toBeInTheDocument();
+    expect(screen.getByText('SYS-43-07')).toBeInTheDocument();
+
+    rerender(tree('43-07'));
+    expect(screen.getByText('Deep telemetry watchdog')).toBeInTheDocument();
+    expect(screen.queryByText('Module Group 2.1')).not.toBeInTheDocument();
+  });
+
+  it('names the parent of each match so two same-titled requirements can be told apart', () => {
+    render(tree('Power-up'));
+    const rows = screen.getAllByText('Power-up self test').map((el) => el.closest('[role="treeitem"]') as HTMLElement);
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]).getByTestId('row-parent-context')).toHaveTextContent('in Module Group 2.1');
+    expect(within(rows[1]).getByTestId('row-parent-context')).toHaveTextContent('in Module Group 4.3');
+    // The screen-reader description carries it too.
+    const descId = rows[1].getAttribute('aria-describedby');
+    expect(descId && document.getElementById(descId)?.textContent).toContain('in Module Group 4.3');
+  });
+
+  it('says so when the filter matches nothing, instead of a blank tree', () => {
+    const { rerender } = render(tree('SYS-99-99'));
+    expect(screen.queryAllByRole('treeitem')).toHaveLength(0);
+    expect(screen.getByTestId('tree-filter-empty')).toHaveTextContent('Nothing matches "SYS-99-99".');
+    expect(screen.getByTestId('tree-filter-empty')).toHaveAttribute('role', 'status');
+    rerender(tree('SYS-43'));
+    expect(screen.getByTestId('tree-filter-empty')).toBeEmptyDOMElement();
+  });
+
+  it('shows no parent context while browsing unfiltered', () => {
+    render(tree(''));
+    expect(screen.queryByTestId('row-parent-context')).not.toBeInTheDocument();
+  });
+
+  // Real gap this closes: select a match while filtered, then clear the filter. The match sat under a collapsed Feature, and the
+  // scroll effect had already scrolled to that id at its filtered position, so the tree stayed where it was and the row was hidden.
+  it('opens the branch and scrolls to the selected match when the filter is cleared', () => {
+    const { rerender } = render(tree('SYS-43-07'));
+    rerender(tree('SYS-43-07', 'r3'));
+    expect(scrollToItem).toHaveBeenLastCalledWith(0, 'center');
+    scrollToItem.mockClear();
+
+    rerender(tree('', 'r3'));
+
+    // e1=0, f1=1, r1=2, f2=3, r2=4, r3=5 once f2 is open.
+    expect(screen.getByText('Deep telemetry watchdog')).toBeInTheDocument();
+    expect(scrollToItem).toHaveBeenLastCalledWith(5, 'center');
+  });
+});
+
 const baseEntry: DryRunDiffEntry = {
   localId: 'n0',
   parentLocalId: null,
@@ -684,6 +756,18 @@ describe('DiffTree signal counts', () => {
     ];
     render(<DiffTree entries={entries} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
     expect(within(screen.getByText('Child req').closest('[data-testid="title-line"]') as HTMLElement).getByText('Nested Requirement')).toBeInTheDocument();
+  });
+
+  it('marks a Feature generated for the hierarchy on its row, and only that one (P0: never taken for a section of the document)', () => {
+    const entries: DryRunDiffEntry[] = [
+      { ...baseEntry, localId: 'e', title: 'Subsystem 1', type: 'Epic' },
+      { ...baseEntry, localId: 'synth_feature_e', parentLocalId: 'e', title: 'Subsystem 1', type: 'Feature', mappingArtifact: true },
+      { ...baseEntry, localId: 'f', parentLocalId: 'e', title: 'Module group', type: 'Feature' },
+    ];
+    render(<DiffTree entries={entries} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
+    expect(screen.getAllByTestId('row-generated')).toHaveLength(1);
+    expect(within(screen.getByTestId('row-generated').closest('[role=treeitem]') as HTMLElement).getByText('Subsystem 1', { selector: 'p' })).toBeInTheDocument();
+    expect(within(screen.getByText('Module group').closest('[role=treeitem]') as HTMLElement).queryByTestId('row-generated')).toBeNull();
   });
 
   it('exposes the real depth to assistive technology on every row', () => {

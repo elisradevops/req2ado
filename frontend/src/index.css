@@ -579,6 +579,24 @@
     @apply bg-canvas text-ink-1 font-sans;
   }
 
+  a[href],
+  button:not(:disabled),
+  summary,
+  select:not(:disabled),
+  label[for],
+  [role="button"]:not([aria-disabled="true"]),
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled,
+  textarea:disabled {
+    cursor: not-allowed;
+  }
+
   /* DESIGN.md §7, §13: signal-yellow measures 1.31:1 on white and fails
      WCAG 2.2 SC 1.4.11's 3:1 focus-indicator floor -- indigo is 6.31:1.
      .on-dark scopes the dark-surface variant (rail, tooltips, toasts). */

@@ -1,7 +1,23 @@
-import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Post, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Get,
+  Inject,
+  NotFoundException,
+  Optional,
+  Param,
+  Post,
+  ServiceUnavailableException,
+  UploadedFiles,
+  UseInterceptors,
+} from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
+import { IngestionHttpClient } from '../pipeline/ingestion-http.client';
+import { engineFor, type StructureStatus } from '../pipeline/structure-engine';
 import { BatchService, type BatchDetail, type BatchListEntry, type SubmitBatchResult } from './batch.service';
 
 // Same generous decorator-time ceiling as JobsController.submit's own
@@ -20,6 +36,7 @@ export class BatchController {
   constructor(
     private readonly batchService: BatchService,
     @Inject('MAX_BATCH_FILES') private readonly maxBatchFiles: number,
+    @Optional() private readonly ingestionClient?: IngestionHttpClient,
   ) {}
 
   @Get()
@@ -81,6 +98,25 @@ export class BatchController {
     // Same rule as JobsController.submit: one scope for the whole batch, passed to every file's job.
     if (dedupScope !== undefined && dedupScope !== 'area_path' && dedupScope !== 'project') {
       throw new BadRequestException(`dedupScope must be 'area_path' or 'project', got: ${dedupScope}`);
+    }
+    if (this.ingestionClient) {
+      let status: StructureStatus;
+      try {
+        status = await this.ingestionClient.structureStatus();
+      } catch {
+        throw new ServiceUnavailableException({
+          code: 'structure_status_unavailable',
+          message: 'The structure engine could not be checked. Try again.',
+        });
+      }
+      const engine = engineFor(status, areaPath);
+      if (engine.engine === 'sse') {
+        throw new ConflictException({
+          code: 'structure_reading_required',
+          message:
+            'Batch upload is not available when the Semantic Structure Engine (SSE) is active for this area path, because SSE requires an interactive structure reading per file. Submit each file through New job instead.',
+        });
+      }
     }
     // Per-file extension/size validation happens in BatchService.submitBatch
     // (a bad file there becomes status:'invalid', not a whole-request 400) --

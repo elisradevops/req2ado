@@ -165,7 +165,10 @@ describe('ToastProvider: above a docked bar', () => {
     );
     await user.click(screen.getByRole('button', { name: 'Trigger' }));
     const viewport = (await screen.findByText('Saved.')).closest('ol')!;
-    expect(viewport.className).toContain('[body:has([data-dock])_&]:bottom-28');
-    expect(viewport.className).toContain('max-md:[body:has([data-dock])_&]:bottom-44');
+    expect(viewport.className).toContain('[body:has([data-dock])_&]:bottom-[calc(var(--dock-h,7rem)+1rem)]');
+    expect(viewport.className).toContain('max-md:[body:has([data-dock])_&]:bottom-[calc(var(--dock-h,11rem)+1rem)]');
+    // ... and to the top while a modal dialog is open, so they never cover its acknowledgement or buttons (class pin: jsdom has no layout).
+    expect(viewport.className).toContain('[body:has([role=dialog][data-state=open])_&]:!top-4');
+    expect(viewport.className).toContain('[body:has([role=dialog][data-state=open])_&]:!bottom-auto');
   });
 });

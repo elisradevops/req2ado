@@ -21,22 +21,29 @@ function renderPanel(entry: DryRunDiffEntry, props: Partial<React.ComponentProps
   );
 }
 
+const openNote = async (): Promise<void> => userEvent.click(screen.getByRole('button', { name: /add note for the author/i }));
+
 describe('NodeDetailPanel discussion list', () => {
   it('is hidden when the entry has no discussion and notes cannot be added (a read-only view)', () => {
     renderPanel(base);
     expect(screen.queryByText(/to be discussed/i)).not.toBeInTheDocument();
   });
 
-  it('is always there for a new item under review, with an empty state and a box to add a note', () => {
+  // Owner finding 2026-12-13: an empty section with an open box took the first screen. With nothing parked it is one button.
+  it('is one Add note button for a new item under review with nothing parked, which opens the box focused', async () => {
     renderPanel(base, { onAddDiscussion: vi.fn() });
+    expect(screen.queryByRole('region', { name: /to be discussed/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Add a question or note for the author')).not.toBeInTheDocument();
+    await openNote();
     expect(screen.getByRole('region', { name: /to be discussed/i })).toBeInTheDocument();
-    expect(screen.getByText('Nothing parked for this item yet.')).toBeInTheDocument();
+    expect(screen.getByLabelText('Add a question or note for the author')).toHaveFocus();
     expect(screen.getByRole('button', { name: 'Add to discussion' })).toBeInTheDocument();
   });
 
   it('adds the typed note as a description entry, clears the box, and ignores an empty note', async () => {
     const onAddDiscussion = vi.fn().mockResolvedValue(undefined);
     renderPanel(base, { onAddDiscussion });
+    await openNote();
     await userEvent.click(screen.getByRole('button', { name: 'Add to discussion' }));
     expect(onAddDiscussion).not.toHaveBeenCalled();
     const box = screen.getByLabelText('Add a question or note for the author');
@@ -53,6 +60,7 @@ describe('NodeDetailPanel discussion list', () => {
     });
     const onAddDiscussion = vi.fn().mockReturnValue(pending);
     const { rerender } = renderPanel(base, { onAddDiscussion });
+    await openNote();
     await userEvent.type(screen.getByLabelText('Add a question or note for the author'), 'for A');
     await userEvent.click(screen.getByRole('button', { name: 'Add to discussion' }));
     rerender(
@@ -60,6 +68,7 @@ describe('NodeDetailPanel discussion list', () => {
         <NodeDetailPanel entry={{ ...base, localId: 'e2', title: 'Other' }} jobStatus="diff_ready" onAddDiscussion={onAddDiscussion} />
       </ToastProvider>,
     );
+    await openNote();
     const box = screen.getByLabelText('Add a question or note for the author');
     await userEvent.type(box, 'for B');
     finish();
@@ -68,6 +77,7 @@ describe('NodeDetailPanel discussion list', () => {
 
   it('keeps the typed note when adding it fails', async () => {
     renderPanel(base, { onAddDiscussion: vi.fn().mockRejectedValue(new Error('refused')) });
+    await openNote();
     const box = screen.getByLabelText('Add a question or note for the author');
     await userEvent.type(box, 'Keep me');
     await userEvent.click(screen.getByRole('button', { name: 'Add to discussion' }));

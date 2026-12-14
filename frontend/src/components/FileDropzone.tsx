@@ -18,24 +18,41 @@ const SUPPORTED_TYPES = JOB_FILE_TYPE_LABELS;
 // with no meaning outside this component.
 export type FileDropzoneStatus = 'idle' | 'parsing' | 'parsed' | 'error';
 
+function formatMegabytes(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return `${mb >= 10 ? Math.round(mb) : Math.round(mb * 10) / 10} MB`;
+}
+
 export function FileDropzone({
   onFileSelected,
   status = 'idle',
   fileName,
   errorMessage,
+  maxBytes,
 }: {
   onFileSelected: (file: File) => void;
+  // Plan S7 (D5): the server's upload limit (GET /jobs/config). Unknown (undefined) states no size and lets the server decide.
+  maxBytes?: number | null;
   status?: FileDropzoneStatus;
   // Only meaningful for 'parsing'/'parsed'/'error' -- idle has no file yet.
   fileName?: string | null;
   errorMessage?: string | null;
 }): React.ReactElement {
   const [isDragging, setIsDragging] = useState(false);
+  const [tooLarge, setTooLarge] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const limitWords = maxBytes ? `up to ${formatMegabytes(maxBytes)}` : undefined;
 
   function handleFiles(files: FileList | null): void {
     const file = files?.[0];
-    if (file) onFileSelected(file);
+    if (!file) return;
+    if (maxBytes && file.size > maxBytes) {
+      // Refused here with the same limit the server applies, before the file is sent.
+      setTooLarge(`${file.name} is ${formatMegabytes(file.size)}; files ${limitWords} can be used. Nothing was uploaded.`);
+      return;
+    }
+    setTooLarge(null);
+    onFileSelected(file);
   }
 
   return (
@@ -97,7 +114,12 @@ export function FileDropzone({
           <span className="text-xs text-ink-3">Drop it again, or try a different file</span>
         </>
       ) : (
-        <DropBoxPrompt title="Drop your requirements document" dragging={isDragging} choose="Choose a file" hint="up to 40 MB" extensions={SUPPORTED_TYPES} />
+        <DropBoxPrompt title="Drop your requirements document" dragging={isDragging} choose="Choose a file" hint={limitWords} extensions={SUPPORTED_TYPES} />
+      )}
+      {tooLarge && (
+        <span role="alert" className="text-xs font-medium text-danger-ink" data-testid="file-too-large">
+          {tooLarge}
+        </span>
       )}
       <input
         ref={inputRef}

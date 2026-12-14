@@ -139,6 +139,12 @@ export const configSchema = z.object({
   // innermost hop always fails first with real margin to spare.
   // Also the header and body timeout of the file calls' own dispatcher (OpenWebUiClient.llmAgent): without it Node's fetch cut them at 300 s.
   LLM_REQUEST_TIMEOUT_MS: z.coerce.number().default(600_000),
+  // The most model calls one model server is sent at once. The limit itself is measured (llm/server-limiter.ts, adaptive-limit.ts): it
+  // starts at one, grows while calls keep the model's solo speed and others wait, and comes down when a call is held up or the server
+  // answers 429/503 or a call is cut; calls wait in Redis, shared by the API and the pipeline worker, most urgent first (a structure part,
+  // then a study window, then the rest), so their time limits start only when they are sent. 0 (default): no ceiling of its own (16).
+  // Set it only to keep the limit lower than what the server can do.
+  LLM_SERVER_CONCURRENCY: z.coerce.number().int().min(0).default(0),
   // The whole-document primer (the first long step of a SURVEY job) may take this long in total (upload, processing, reading)
   // before the job carries on without it. 0 = no limit (the behaviour before this existed). Kept well under
   // LLM_REQUEST_TIMEOUT_MS and below the ~300 s cut production puts on an upstream call.
@@ -203,6 +209,9 @@ export const configSchema = z.object({
   // previous default list (Microsoft.VSTS.CMMI.RequirementType, then
   // Custom.Requirement_Type).
   REQUIREMENT_TYPE_FIELD_CANDIDATES: z.string().optional(),
+  // Optional override list for Requirement Discipline field ref names
+  // (defaults to Microsoft.VSTS.Common.Discipline, etc.).
+  DISCIPLINE_FIELD_CANDIDATES: z.string().optional(),
   // Tesseract OCR language pack(s) for scanned-PDF OCR fallback (NEW-04),
   // forwarded to ingestion's /ingest?languages=... (e.g. 'heb+eng' for a
   // deployment whose documents mix Hebrew and English). Previously this

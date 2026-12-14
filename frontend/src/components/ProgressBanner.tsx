@@ -17,7 +17,7 @@ import { describeStepKbGrounding, distinctKbFiles, kbCitationsByFile, similariti
 import { LiveRunPanel } from './liveRun/LiveRunPanel';
 import type { CurrentPass } from './liveRun/WorkingOnCard';
 import { useLiveRunStore } from '../store/liveRunStore';
-import { COUNTED_EXPLANATION, describeCountedProgress, describeCountedValueText, STILL_WORKING_COPY } from '../utils/liveCopy';
+import { COUNTED_EXPLANATION, describeCountedProgress, describeCountedValueText, describeStepCount, STILL_WORKING_COPY } from '../utils/liveCopy';
 import { countedBarMatches, liveStageFor, phaseKeyOfNarration } from '../utils/liveStage';
 import { Stepper } from '../ui/Stepper';
 import { LivenessDot } from './LivenessDot';
@@ -49,6 +49,7 @@ const KB_RETRIEVING_PHASES: ReadonlySet<NarrationEvent['phase']> = new Set([
 // duplicating a second near-identical Record for the same concept in the
 // same file.
 export const PHASE_SUBLABEL: Record<NarrationEvent['phase'], string> = {
+  structure: 'Finding sections and requirements',
   describe_figure: 'Describing figures',
   primer: 'Reading the whole document',
   parse_done: 'Parsing complete',
@@ -112,6 +113,7 @@ const SKELETON_STAGE_SHARE = 0.3;
 // section's three passes take (the actual bug being fixed here: blocksDone
 // only updates once a WHOLE section finishes, which can be many minutes).
 const PHASE_START_WEIGHT: Record<NarrationEvent['phase'], number> = {
+  structure: 0,
   describe_figure: 0,
   primer: 0,
   parse_done: 0,
@@ -222,6 +224,13 @@ function describeModelCallTarget(latest: NarrationEvent): string {
   }
 }
 
+// Some server messages say exactly what the stage line above them says ("Writing acceptance criteria"); showing both repeats it.
+function sameWords(message: string, line: string | null): boolean {
+  if (line === null) return false;
+  const words = (text: string) => text.trim().replace(/[.…:]+$/u, '').toLowerCase();
+  return words(message) === words(line);
+}
+
 export function ProgressBanner({
   stage,
   status,
@@ -230,8 +239,12 @@ export function ProgressBanner({
   narrations,
   completedSectionIndices,
   jobId,
+  phaseLabel,
 }: {
   stage: JobStage;
+  // The phase rail's name for the current phase (it renames Parse to "File read" when the job reads its structure): the card's title
+  // and every time or count it shows use it, so the rail and the card never name the phase differently (finding 2026-12-14).
+  phaseLabel?: string;
   // The job's status, the same value the phase rail is built from, so the card names the rail's current phase. Omitted, it is
   // read from the stage (a banner only renders while a job is running or writing).
   status?: string;
@@ -258,6 +271,7 @@ export function ProgressBanner({
   // QA P2: the stage this card names comes from the same source as the phase rail's current row, so the page states one
   // stage name at a time. Finer wording stays a secondary line under it.
   const liveStage = liveStageFor(mode, status ?? (stage === 'writing' ? 'writing' : 'running'), stage, latest);
+  const phaseName = phaseLabel ?? liveStage.label;
 
   // score_requirements/score_requirements_done are no longer part of
   // isTailPhase below -- unlike every other whole-document tail phase, the
@@ -520,16 +534,18 @@ export function ProgressBanner({
   if (mode === 'survey' && stepEtaResult) {
     switch (stepEtaResult.kind) {
       case 'left':
-        etaText = `~${formatStepRemaining(stepEtaResult.ms)} left in this step`;
+        // Named by its phase (finding 2026-12-14): a time without its phase read as the whole run's.
+        etaText = `${phaseName}: ~${formatStepRemaining(stepEtaResult.ms)} left`;
         break;
       case 'overdue':
-        etaText = 'Taking longer than expected…';
+        etaText = `${phaseName}: taking longer than expected`;
         break;
       case 'done':
         etaText = 'Finishing up…';
         break;
       default:
-        etaText = 'Estimating time left…';
+        // Unknown yet: the meta row's elapsed time stands alone, never a placeholder estimate.
+        etaText = null;
     }
   } else if (mode === 'survey' && isTailPhase) {
     etaText = 'Finishing up…';
@@ -562,7 +578,7 @@ export function ProgressBanner({
   // QA P2: the headline is the rail's name for the current phase. The rail's own line repeats under it when it has one; else
   // the finer wording of the latest narration, but only when that narration belongs to the phase named (a stale parse line
   // must not describe "Analyze").
-  const headline = liveStage.label;
+  const headline = phaseName;
   const stageLine =
     liveStage.line ??
     (structurePassSilent
@@ -574,6 +590,15 @@ export function ProgressBanner({
           : null);
   // A bar is drawn only when the step it counts is the stage named above; otherwise its number describes another moment.
   const countedBarShown = countedBarMatches(mode, liveStage.key, countedProgress);
+  // Owner finding 2026-12-13: the bar sat at the run's share (about two thirds) right above "0 of 14 requirements in this step". When the
+  // step counts its items, the bar counts them too, so the bar and its line say the same thing; the run's share stays once, in the header.
+  const stepBar =
+    countedBarShown && countedProgress && countedProgress.total > 0
+      ? {
+          pct: (100 * Math.min(Math.max(countedProgress.done, 0), countedProgress.total)) / countedProgress.total,
+          text: describeStepCount(countedProgress) ?? '',
+        }
+      : null;
   const chunkStage = detSubtreeChunk ? (detSubtreeChunk.passLabel === 'enhancing titles/tags' ? 'improve' : 'draft') : null;
   const chunkBarShown =
     detSubtreeChunk !== null && liveStage.key === 'analyze' && (countedProgress === null || countedProgress.stage === chunkStage);
@@ -592,7 +617,9 @@ export function ProgressBanner({
         <div className='min-w-0 flex-1'>
           <p className='text-title'>{headline}</p>
           {stageLine && <p data-testid='stage-line' className='text-xs text-ink-2'>{stageLine}</p>}
-          {latest?.message && !structurePassSilent && <p className='truncate text-xs text-ink-3' title={latest.message}>{latest.message}</p>}
+          {latest?.message && !structurePassSilent && !sameWords(latest.message, stageLine) && (
+            <p className='truncate text-xs text-ink-3' title={latest.message}>{latest.message}</p>
+          )}
           {/* One waiting line, never two: "still working" until the long-wait threshold, then the same line with how long. */}
           {stillWorkingOn && !waitingLong && (
             <p data-testid='still-working-note' className='mt-1 text-xs text-ink-2'>
@@ -601,7 +628,7 @@ export function ProgressBanner({
           )}
           {waitingLong && (
             <p data-testid='waiting-note' className='mt-1 w-fit rounded-sm bg-surface-alt px-2 py-0.5 text-xs text-ink-2'>
-              No update for {formatDuration(secondsSinceUpdate * 1000)}. Still working on {liveStage.label}; you can close this page.
+              No update for {formatDuration(secondsSinceUpdate * 1000)}. Still working on {phaseName}; you can close this page.
             </p>
           )}
         </div>
@@ -779,7 +806,7 @@ export function ProgressBanner({
               {countedProgress ? (
                 <span className='inline-flex items-center gap-1.5'>
                   {/* Withheld bar: the run's share in words, without another step's "N of M". */}
-                  {describeCountedProgress(countedBarShown ? countedProgress : { ...countedProgress, total: 0 })}
+                  {describeCountedProgress(countedBarShown ? countedProgress : { ...countedProgress, total: 0 }, phaseName)}
                   <InfoTip content={COUNTED_EXPLANATION} label='How the percentage is counted' />
                 </span>
               ) : clampedProgress !== undefined && awaitingFirstResult ? (
@@ -797,14 +824,16 @@ export function ProgressBanner({
             </div>
             {countedBarShown && (
             <ProgressBar
-              value={shownProgress}
-              label='Run progress'
+              value={stepBar ? stepBar.pct : shownProgress}
+              label={stepBar ? 'Step progress' : 'Run progress'}
               valueText={
-                countedProgress
-                  ? describeCountedValueText(countedProgress)
-                  : clampedProgress !== undefined
-                    ? `${Math.round(clampedProgress)} percent of this section, estimated`
-                    : 'No progress estimate for this step'
+                stepBar
+                  ? `${phaseName}: ${stepBar.text}`
+                  : countedProgress
+                    ? describeCountedValueText(countedProgress)
+                    : clampedProgress !== undefined
+                      ? `${Math.round(clampedProgress)} percent of this section, estimated`
+                      : 'No progress estimate for this step'
               }
             />
             )}

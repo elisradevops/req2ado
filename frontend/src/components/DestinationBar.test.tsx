@@ -221,4 +221,21 @@ describe('formatDestinationPreview', () => {
     render(<DestinationBar compact teamProject="Proj" areaPath="Proj\\Area" />);
     expect(screen.queryByText(/duplicates checked/i)).toBeNull();
   });
+
+  it('renders a confirmed parent work item separately from the area path', () => {
+    render(
+      <DestinationBar
+        teamProject="SysProj"
+        areaPath="SysProj\\Mechanical"
+        parentWorkItem={{
+          id: 4210,
+          title: '[SUBSYSTEM]',
+          ancestry: [{ id: 100, title: 'System Requirements - SysRS', type: 'Epic' }],
+        }}
+      />,
+    );
+    const parent = screen.getByTestId('destination-parent');
+    expect(parent).toHaveTextContent('Under #4210 · [SUBSYSTEM]');
+    expect(screen.getByText('…\\Mechanical')).toBeInTheDocument();
+  });
 });

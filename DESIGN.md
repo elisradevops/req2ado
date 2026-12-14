@@ -2222,6 +2222,88 @@ sit on the page, not in cards; the decision list and the mode cards are the only
   missing model) above the §0 safety line, then "Looks right — start job" (primary, `Activity` glyph, never `signal`). On a phone the column
   drops under the two buttons, so they share a row. A large With AI review run still asks first (§11.1b).
 
+**Changes, 2026-12-13 (owner decisions; supersede the matching lines above)** (`ReadingProgress.tsx`, `FileReadingCard.tsx`,
+`BuildPreview.tsx`, `NewJobWizard.tsx`, `ModeCards.tsx`, `utils/fileFacts.ts`, `document-profile.ts`, ingestion `reading_outline`):
+
+- **One reading list.** Every reading Start waits for is one row in "This file": "Reading the file's layout" (legacy engine only),
+  "Studying the document" and "Finding sections and requirements" (the Semantic Structure Engine). Each row says waiting, working
+  (with "part N of M" where the server reports parts), done (with its result) or failed (with "Try again" / "Read again"); the state
+  is also said in words for a screen reader. One count ("Reading the file: 1 of 2 done") is the only status region; one timer, outside
+  it. A row is ticked only when that reading has really finished, so the old "no ticks" rule no longer applies. Once all are done, one
+  line says what was read ("File read: 14 requirements under 4 Epics and 11 Features."), with only what needs the reviewer under it (a
+  figure or table in no item, a table read as the file states it, sections holding no requirement). The rail's separate structure line
+  and the "step 1 of 2 / step 2 of 2" wording are gone.
+- **A long reading is waited for, never cut off, and shown as a long wait** (owner findings 2026-12-13; NN/g, "Progress Indicators Make a
+  Slow System Less Insufferable" and "Response Times: The 3 Important Limits": a looped animation only for 2 to 10 s; past 10 s a
+  percent-done indicator, the steps, the time remaining with extra time allowed, a way to stop, and the work done so far).
+  - One bar for all the readings (`role="progressbar"`), no spinners: a working row is a filled dot, a done row a tick.
+  - "Finding sections and requirements" streams: "part N of M · 5 sections and 23 requirements found so far", with "Stop". The rail
+    says "Found so far: …" until the tree can be drawn (a tree from a half-read file would place unread text wrongly).
+  - Time left ("about 7 min left", a quarter added and rounded up) once the model's speed is measured; until then the time so far,
+    never a guessed figure. The Start bar says "Start opens when the file is read (about 7 min left)."
+  - The optional AI summary is one quiet line while written; "Write it again" appears once there is a summary to replace (kept, inert,
+    while a rewrite the reviewer asked for is written, so focus is not lost).
+  - Switching mode keeps a study in progress (the mode decides only whether a study runs).
+  - Failures say why: a part too slow for the model even in small pieces ("Choose a faster model"), an answer that could not be used,
+    a dropped connection, or "You stopped the reading."
+- **Model calls fit the route's time limit** (production's proxy cuts a call at about 300 s). A structure part is a bounded call kind,
+  cut at 280 s like a study rung and never re-sent as it was: it is read as two halves. Parts are sized by the model's measured speed
+  (`STRUCTURE_PART_TARGET_SECONDS`, 90 s per part), a small first part on a model not measured yet.
+- **A model server's limit is measured, not set** (owner, 2026-12-13: a hand-set number goes stale silently). `orchestrator/src/modules/
+  llm/adaptive-limit.ts` + `server-limiter.ts`:
+  - One queue per model server, shared by the API and the pipeline worker through Redis (leases renewed while held, so a dead process's
+    slots come back within a minute), most urgent first: a structure part, then a study window, then the rest. A call's time limit
+    starts when it is sent. Redis unreachable: each process counts its own calls and retries Redis after 30 s.
+  - The signal is a call's time against the same model's solo time for its tokens (written tokens, plus read tokens at a tenth),
+    learned from calls that ran alone with their model loaded. Envoy's and Netflix's adaptive limits judge many short requests per
+    100 ms; these calls are few and minutes long, so one finished call must be enough evidence.
+  - Starts at 1. A full round at full speed while calls wait raises it (doubling until the first sign of load, then +1); a raised
+    limit is on trial until a round confirms it, and one held-up call (1.6x or more) brings it back, with twice the rounds needed next
+    time. Once confirmed, two held-up calls in the last four lower it. 429, 503 or a cut call halves it. Calls under 10 s never lower it.
+  - `LLM_SERVER_CONCURRENCY` is only a ceiling (default 16). A health probe waits until the server has had no real work for a minute.
+- **A reading is never lost to a destination change** (owner mission, 2026-12-14). Destination fields (project, area path, parent) are
+  not part of any reading's key. What the destination decides is the engine, so it decides which readings are needed: the Semantic
+  Structure Engine builds from the structure reading, the legacy engine from the layout reading (and the study that uses its rulebook).
+  - With an activation scope the engine is settled only once the chosen area path's answer is in (`/jobs/structure/status` says
+    `scoped`); until then the structure reading starts at upload (it is the long one), nothing waits on the layout reading, and Start
+    stays closed with "Checking which engine this area path uses."
+  - Crossing the boundary asks only for the reading now missing and says why in one line; the other reading is kept, so changing back
+    asks nothing. A job submits only the reading made for its engine: a structure reading never rides along into a legacy job.
+  - A locked parent is looked up again by its ID when the area path changes: kept (refreshed) while it is still a valid parent there,
+    cleared with "#ID cannot be the parent in this area path (reason)" when it is not. The parent can be found and locked while the file
+    is read; "What it will build" names it ("Under #ID · Title") above the tree, while reading and when ready.
+- **Each reason Start is closed carries its fix:** "Choose the project / area path / parent" moves focus to that field (the parent ID
+  field, not the placement toggle), and a failed reading's "Go to the failed reading" moves focus to that step's own Read again (one
+  action per thing, never two buttons with the same name). Below `sm` the Start bar is not sticky: at 375 px a docked bar covered the
+  parent picker and Read again, so there it is the page's last block.
+- **A structure answer that places text twice** is fixed in code only when the fix is unambiguous (a section or requirement listed
+  twice; a section titled with a non-heading unit a requirement claims whole, its code in the text). Otherwise the one re-ask names the
+  conflict by unit and character range ("unit 80: section 0 (characters 0-79) and requirement 0 (characters 0-79)"), and a second
+  failure is "The model placed the same text twice in part N of the file, even when asked again. Nothing was kept." with Read again.
+- **A part never re-declares an earlier part's section.** The sections earlier parts left open reach the next part only as parents to
+  use. A section listed again under one of their keys is dropped before validation: its title is in the earlier part, and in this part
+  it could only take text that belongs to something else (seen on qwen3.6:35b, run 6, 2026-12-14).
+- **The study waits for the model apart from its budget.** Its time budget starts when the model takes its first call, not while it
+  waits behind another reading ("waiting for the model: another reading goes first"); a wait past 15 minutes stops it as "the model
+  was busy", which does not hold Start.
+- **The Start bar names what is left:** "Start opens when the file is read (about 7 min left)." or "Start needs … : try again above."; the button says "Reading the file…" while any reading runs, then "Looks right, start job" (no em dash).
+- **"What it will build" is back for the Semantic Structure Engine.** The rail shows the Epics and Features the job builds from the
+  structure reading, by the job's own builder on the server (`reading_outline`), each with its requirement count; a Feature the Azure
+  DevOps projection adds over requirements placed directly under an Epic is marked "added for Azure DevOps". While the reading runs the
+  card says the tree shows once the sections and requirements are found. (It had been drawn only from the legacy pre-study since
+  2026-12-01.)
+- **Less at once.** The card is titled "This file". The overview lines and "What the model learned" fold under one "More about this
+  file"; the left-out list and the legacy "How items are built" (whose warnings ask for action) stay in view.
+- **Plain words and type:** the file strip counts paragraphs, tables and figures (zeros left out; no parser "blocks", no heading count);
+  counts and estimates use the body font with `tabular-nums`, not monospace (model names and area paths, which are identifiers, keep
+  it); the lone "Both modes use AI to read the file." line is gone; no em dashes in this page's text.
+- **A sheet is described by its columns** ("Sheet “Requirements”: 12 rows; columns: ID, Section, Requirement."), never as a document
+  with "no section structure".
+- **Too many readings in a minute** says "Too many files were read in the last minute. Wait a minute, then try again." with Try again,
+  never the server's "ThrottlerException".
+- **Name.** The structure engine is called the Semantic Structure Engine (SSE) everywhere: a model reads the sections and requirements
+  once, and code builds the tree from that reading. Its setting value is `sse`; `candidate_c`, its working name, is still accepted.
+
 ### §11.3 — The running-job screen
 
 **Files:** `pages/JobDetail.tsx`, `components/JobLifecycleSteps.tsx`,
@@ -3533,6 +3615,22 @@ Issues: one line each, absent when clean ─────────────
   decision, 2026-11-26)), then **Under it**: the items directly under it, each opening on click, left-out ones struck through and marked, and
   a live line such as "3 Features · 13 requirements will be written".
 - **An empty Epic or Feature description says why:** "Empty. The file has no text of its own for this Feature, so no description is written."
+
+**Changes, 2026-12-13 (owner decisions)** (`NodeDetailPanel.tsx`, `EvidenceStrip.tsx`, `QualityRow.tsx`, `SourcePane.tsx`, `ParentSections.tsx`):
+
+- **The Source column is the location only:** the file, the section and the pages. The quote is no longer shown beside the item (it overloaded
+  the dialog); this replaces "the source quote ... above the fold" above. An Epic or Feature keeps its "Section text" disclosure.
+- **A Requirement's quality is one row** under its text, before notes: "Quality", the score ("95/100"), a short bar (decoration; the numbers
+  are in the text), the band in words ("Solid", "Needs review", "Needs rework"), and "Weakest: <category> 75/100" only when a criterion is
+  below its maximum. A score from before the last edit says "Scored before your last edit". The action that changes the score sits on the
+  same row: Not scored yet + Score this item, Re-check quality, or, after a failed request, "Scoring did not finish. ..." + Try again.
+  **Details** opens the breakdown, the score explanation, the source-wording match and the knowledge-base references directly under the
+  row, with no box around it. This replaces the boxed "How this was scored" disclosure for a Requirement.
+- **An Epic or Feature opens on what is under it:** "Under it" with a sentence count ("2 Features and 4 requirements will be written") and
+  its items with the project's own type icons, then Parent and Move to, then notes, then the section text.
+- **Notes start as one "Add note for the author" button** when nothing is parked; it opens the form with the box focused.
+- **"Suggest from its items"** sits next to an empty Epic or Feature description when items under it will be written: it sends the chat's
+  "Restate it from its items" request; the answer is a suggestion, applied only on Accept.
 
 #### §11.4.6 — Reviewing an assistant's suggestion next to the original (2026-11-20)
 

@@ -102,3 +102,26 @@ describe('sourceRefRows', () => {
     expect(joined).not.toContain('\u2013'); // en dash
   });
 });
+
+// Plan S8: the file type in words, then where in the file; a format that records no location says so.
+describe('sourceDetailRows', () => {
+  it('names the format and keeps the location rows after it', async () => {
+    const { sourceDetailRows } = await import('./sourceRef');
+    expect(sourceDetailRows({ documentPath: 'specs/Radar.pdf', startOffset: 0, endOffset: 1, page: 12, sectionPath: ['3 Power'] })).toEqual([
+      { label: 'Format', value: 'PDF' },
+      { label: 'Section', value: '3 Power' },
+      { label: 'Page', value: '12' },
+    ]);
+  });
+
+  it('says the location is not recorded for a spreadsheet row, and names no type for an unknown extension', async () => {
+    const { sourceDetailRows } = await import('./sourceRef');
+    expect(sourceDetailRows({ documentPath: 'Tracker.xlsx', startOffset: 0, endOffset: 1, page: null })).toEqual([
+      { label: 'Format', value: 'Spreadsheet' },
+      { label: 'Where', value: 'Not recorded for this file type' },
+    ]);
+    expect(sourceDetailRows({ documentPath: 'notes.xyz', startOffset: 0, endOffset: 1, page: null })).toEqual([
+      { label: 'Where', value: 'Not recorded for this file type' },
+    ]);
+  });
+});

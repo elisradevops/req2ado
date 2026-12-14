@@ -135,6 +135,18 @@ describe('study call details', () => {
     expect((error as UpstreamHttpError).upstreamStatus).toBe(504);
   });
 
+  // Owner finding 2026-12-13: a structure part on a slow model ran past the proxy's cut and was sent again. It is bounded like a study rung.
+  it('a structure part that runs out of time ends as a 504, sent once', async () => {
+    proxy = await startFakeProxy({ m: { ...BEHAVIORS.claudeOpus, latencyMs: 1_500, answer: ANSWER } });
+    const client = clientFor('m');
+    (client as unknown as { config: { LLM_REQUEST_TIMEOUT_MS: number } }).config.LLM_REQUEST_TIMEOUT_MS = 600_000;
+    (client as unknown as { rungTimeout: () => { timeout: number } }).rungTimeout = () => ({ timeout: 300 });
+    const error = await client.chat(msg, { model: 'm', maxTokens: 100, budgetKind: 'structure' }).catch((e) => e);
+    expect(error).toBeInstanceOf(UpstreamHttpError);
+    expect((error as UpstreamHttpError).upstreamStatus).toBe(504);
+    expect(hits('m')).toHaveLength(1);
+  });
+
   it('a request timeout at or under the rung cut is left alone, and default chat sends no budget fields', async () => {
     proxy = await startFakeProxy({ m: { ...BEHAVIORS.claudeOpus, answer: ANSWER } });
     const client = clientFor('m'); // 10 s
@@ -147,16 +159,34 @@ describe('study call details', () => {
 });
 
 describe('what counts as real work on a backend, and cancelling a call', () => {
+  // Owner finding 2026-12-13: a server that answers one request at a time got every call at once; the reading's parts waited inside it.
+  it('with LLM_SERVER_CONCURRENCY=1 the server gets one call at a time, a structure part first, and the others count as work waiting', async () => {
+    proxy = await startFakeProxy({ m: { ...BEHAVIORS.claudeOpus, latencyMs: 150, answer: ANSWER } });
+    const client = clientFor('m');
+    (client as unknown as { config: { LLM_SERVER_CONCURRENCY: number } }).config.LLM_SERVER_CONCURRENCY = 1;
+    const ask = (content: string, extra: Record<string, unknown> = {}) => client.chat([{ role: 'user', content }], { model: 'm', maxTokens: 100, ...extra });
+    const running = ask('first');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const summary = ask('summary');
+    const part = ask('part', { budgetKind: 'structure' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(await client.activeWorkCalls()).toBe(3);
+    expect(hits('m')).toHaveLength(1); // the others wait here, not inside the server
+    await Promise.all([running, summary, part]);
+    expect(hits('m').map((r) => (r.body.messages as { content: string }[]).at(-1)!.content)).toEqual(['first', 'part', 'summary']);
+    expect(await client.activeWorkCalls()).toBe(1); // nothing runs, but a call ended under a minute ago: a health probe still waits
+  });
+
   it('counts a call while it runs, but not a background probe, and a cancelled call stops at the proxy', async () => {
     proxy = await startFakeProxy({ m: { ...BEHAVIORS.claudeOpus, latencyMs: 400, answer: ANSWER } });
     const client = clientFor('m');
-    expect(client.activeWorkCalls()).toBe(0);
+    expect(await client.activeWorkCalls()).toBe(0);
     const real = client.chat(msg, { model: 'm', maxTokens: 100 });
     const probe = client.chat(msg, { model: 'm', maxTokens: 100, background: true });
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(client.activeWorkCalls()).toBe(1);
+    expect(await client.activeWorkCalls()).toBe(1);
     await Promise.all([real, probe]);
-    expect(client.activeWorkCalls()).toBe(0);
+    expect(await client.activeWorkCalls()).toBe(1); // ended under a minute ago
 
     const controller = new AbortController();
     const cancelled = client.chat(msg, { model: 'm', maxTokens: 100, signal: controller.signal }).catch((e) => e);
@@ -165,6 +195,6 @@ describe('what counts as real work on a backend, and cancelling a call', () => {
     await cancelled;
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(proxy.aborted).toContain('m');
-    expect(client.activeWorkCalls()).toBe(0);
+    expect(await client.activeWorkCalls()).toBe(1); // the slot is free; the last finished call is still under a minute old
   });
 });

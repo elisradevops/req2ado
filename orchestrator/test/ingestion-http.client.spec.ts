@@ -13,6 +13,45 @@ describe('IngestionHttpClient', () => {
     global.fetch = jest.fn();
   });
 
+  // Owner finding 2026-12-13: the structure reading was cut at fetch's default 5 minutes for the answer. Streamed, with the idle-bounded agent.
+  describe('readStructure, streamed', () => {
+    const ndjson = (...lines: object[]) => ({
+      ok: true,
+      headers: { get: () => 'application/x-ndjson' },
+      body: (async function* () {
+        for (const line of lines) yield new TextEncoder().encode(`${JSON.stringify(line)}\n`);
+      })(),
+    });
+
+    it('asks for the stream with the long-running agent, reports each part and returns the result', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        ndjson({ type: 'heartbeat', elapsed: 2, partsDone: 0, partsTotal: 4, secondsLeft: null }, { type: 'heartbeat', elapsed: 4, partsDone: 2, partsTotal: 5, secondsLeft: 240, sectionsFound: 6, requirementsFound: 31 }, {
+          type: 'result', session_id: 's-1', expires_at: 9, model: 'm', contract: { sections: [] }, outline: { rows: [] },
+        }),
+      );
+      const progress: object[] = [];
+      const controller = new AbortController();
+      const reading = await new IngestionHttpClient('http://ing').readStructure(MINIMAL_DOC, 'h', 'm', 'u', { onProgress: (p) => progress.push(p), signal: controller.signal });
+      expect(reading).toEqual({ sessionId: 's-1', expiresAt: 9, model: 'm', contract: { sections: [] }, outline: { rows: [] } });
+      expect(progress).toEqual([{ done: 0, total: 4 }, { done: 2, total: 5, secondsLeft: 240, sectionsFound: 6, requirementsFound: 31 }]);
+      const [url, options] = (global.fetch as jest.Mock).mock.calls[0];
+      expect(url).toBe('http://ing/structure/reading');
+      expect(options.headers.Accept).toBe('application/x-ndjson');
+      expect(options.dispatcher).toBeDefined(); // never fetch's default 5-minute limit
+      expect(options.signal).toBe(controller.signal);
+    });
+
+    it('turns an error line into the same error the plain route gives', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(ndjson({ type: 'error', status: 422, detail: { code: 'read_failed', problems: ['x'] } }));
+      await expect(new IngestionHttpClient('http://ing').readStructure(MINIMAL_DOC, 'h', 'm', 'u')).rejects.toMatchObject({ status: 422, code: 'read_failed' });
+    });
+
+    it('says so when the stream ends without an answer', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(ndjson({ type: 'heartbeat', elapsed: 2 }));
+      await expect(new IngestionHttpClient('http://ing').readStructure(MINIMAL_DOC, 'h', 'm', 'u')).rejects.toThrow('The reading ended without an answer.');
+    });
+  });
+
   it('POSTs a multipart file to /ingest and returns the parsed CanonicalDoc', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       ok: true,
@@ -1080,18 +1119,18 @@ describe('IngestionHttpClient: model-backed item calls', () => {
   });
 });
 
-describe('IngestionHttpClient.structureStatus (Candidate C as the default engine)', () => {
+describe('IngestionHttpClient.structureStatus (SSE as the default engine)', () => {
   const realFetch = global.fetch;
   afterEach(() => {
     global.fetch = realFetch;
   });
 
-  it('reads the engine, the storage switch and the scope, and reads anything but "legacy" as Candidate C', async () => {
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'candidate_c', storage_authorized: true, scope: ['P\\T', 3] }) }) as any;
+  it('reads the engine, the storage switch and the scope, and reads anything but "legacy" as SSE', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'sse', storage_authorized: true, scope: ['P\\T', 3] }) }) as any;
     const client = new IngestionHttpClient('http://ingestion.internal');
-    await expect(client.structureStatus()).resolves.toEqual({ engine: 'candidate_c', storageAuthorized: true, scope: ['P\\T'] });
+    await expect(client.structureStatus()).resolves.toEqual({ engine: 'sse', storageAuthorized: true, scope: ['P\\T'] });
     global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'something-new' }) }) as any;
-    await expect(client.structureStatus()).resolves.toEqual({ engine: 'candidate_c', storageAuthorized: false, scope: [] });
+    await expect(client.structureStatus()).resolves.toEqual({ engine: 'sse', storageAuthorized: false, scope: [] });
     global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'legacy' }) }) as any;
     expect((await client.structureStatus()).engine).toBe('legacy');
   });

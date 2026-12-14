@@ -1,4 +1,4 @@
-"""Candidate C in the job pipeline, offline: the reading session, both modes building from one reading, the canonical guard, the
+"""SSE in the job pipeline, offline: the reading session, both modes building from one reading, the canonical guard, the
 written text, the Azure DevOps projection, model qualification and the HTTP routes. Synthetic documents and an in-memory Redis only."""
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def _doc_and_contract(name: str):  # noqa: ANN202
 
 @pytest.fixture
 def engine_on(monkeypatch):  # noqa: ANN001, ANN201
-    monkeypatch.setattr(settings, "structure_engine", "candidate_c")
+    monkeypatch.setattr(settings, "structure_engine", "sse")
     monkeypatch.setattr(settings, "structure_reading_storage_authorized", True)
 
 
@@ -242,18 +242,28 @@ def test_a_coded_line_that_is_not_a_requirement_still_blocks_the_write(engine_on
 client = TestClient(main.app)
 
 
-def test_candidate_c_is_the_default_engine_and_reading_storage_stays_an_explicit_separate_switch() -> None:
+def test_the_engine_s_earlier_name_still_selects_it(monkeypatch) -> None:  # noqa: ANN001
+    # Owner, 2026-12-13: "Candidate C" is now called by its real name; a deployment whose values still say "candidate_c" keeps the engine.
+    from app.config import Settings
+
+    monkeypatch.setenv("STRUCTURE_ENGINE", "candidate_c")
+    assert Settings().structure_engine == "sse"
+    monkeypatch.setenv("STRUCTURE_ENGINE", "legacy")
+    assert Settings().structure_engine == "legacy"
+
+
+def test_sse_is_the_default_engine_and_reading_storage_stays_an_explicit_separate_switch() -> None:
     from app.config import Settings
 
     defaults = Settings()
-    assert (defaults.structure_engine, defaults.structure_reading_storage_authorized, defaults.structure_engine_scope) == ("candidate_c", False, [])
+    assert (defaults.structure_engine, defaults.structure_reading_storage_authorized, defaults.structure_engine_scope) == ("sse", False, [])
     assert defaults.structure_reading_ttl_seconds == 3600
 
 
 def test_without_authorised_storage_a_reading_is_refused_clearly_never_switched_to_the_legacy_engine(monkeypatch) -> None:  # noqa: ANN001
     doc, _ = _doc_and_contract("d5_multi")
     body = {"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"}
-    monkeypatch.setattr(settings, "structure_engine", "candidate_c")
+    monkeypatch.setattr(settings, "structure_engine", "sse")
     monkeypatch.setattr(settings, "structure_reading_storage_authorized", False)  # storage not authorised: no reading is kept
     response = client.post("/structure/reading", json=body)
     assert response.status_code == 409 and response.json()["detail"]["code"] == "storage_not_authorized"
@@ -270,10 +280,10 @@ def test_the_explicit_legacy_rollback_refuses_readings(monkeypatch) -> None:  # 
 
 
 def test_the_status_route_is_the_one_source_for_the_engine_the_storage_switch_and_the_scope(monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setattr(settings, "structure_engine", "candidate_c")
+    monkeypatch.setattr(settings, "structure_engine", "sse")
     monkeypatch.setattr(settings, "structure_reading_storage_authorized", True)
     monkeypatch.setattr(settings, "structure_engine_scope", ["Proj\\Test"])
-    assert client.get("/structure/status").json() == {"engine": "candidate_c", "storage_authorized": True, "scope": ["Proj\\Test"]}
+    assert client.get("/structure/status").json() == {"engine": "sse", "storage_authorized": True, "scope": ["Proj\\Test"]}
 
 
 def test_preview_then_submit_takes_the_same_reading_through_the_routes(engine_on, monkeypatch) -> None:  # noqa: ANN001
@@ -292,6 +302,199 @@ def test_preview_then_submit_takes_the_same_reading_through_the_routes(engine_on
     assert client.post("/structure/reading/complete", json={"session_id": session_id, "user_id": "u", "job_id": "j"}).status_code == 200
     expired = client.post("/structure/reading/claim", json={"session_id": session_id, "user_id": "u", "file_sha256": "h", "model": "m", "job_id": "j"})
     assert expired.status_code == 410
+
+
+# Owner finding 2026-12-13: a long reading showed only a spinner, then "fetch failed" at 5 minutes while the model kept reading. Streamed,
+# the reading says how far it is, gives the same answer as the plain route, and an invalid reading is an error line the page can say.
+def _streamed(body: dict) -> list[dict]:
+    import json
+
+    response = client.post("/structure/reading", json=body, headers={"Accept": "application/x-ndjson"})
+    assert response.status_code == 200 and response.headers["content-type"].startswith("application/x-ndjson")
+    return [json.loads(line) for line in response.text.splitlines() if line.strip()]
+
+
+def test_a_streamed_reading_reports_its_parts_and_ends_with_the_same_answer(engine_on, monkeypatch) -> None:  # noqa: ANN001
+    doc, contract = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(main, "_reading_sessions", ReadingSessionStore(FakeRedis(), 3600))
+    monkeypatch.setattr(main, "STUDY_HEARTBEAT_SECONDS", 0.001)
+    units = E.units_of(doc)
+    oracle = oracle_ask(units, truth_of("d5_multi"))
+
+    def slow_ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        import time
+
+        time.sleep(0.05)  # long enough for heartbeats between parts
+        return oracle(system, user, schema)
+
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: slow_ask)
+    lines = _streamed({"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"})
+    beats = [line for line in lines if line["type"] == "heartbeat"]
+    assert beats and all(b["partsDone"] <= b["partsTotal"] for b in beats) and beats[-1]["partsTotal"] >= 1
+    assert all({"secondsLeft", "sectionsFound", "requirementsFound"} <= set(b) for b in beats)
+    result = lines[-1]
+    assert result["type"] == "result" and result["contract"] == contract and result["session_id"] and result["outline"]["rows"]
+
+
+def test_a_job_reads_the_structure_itself_and_no_session_is_kept(engine_on, monkeypatch) -> None:  # noqa: ANN001
+    # Plan S3: after Start the job reads the structure; nothing is stored in a reading session (D1 pending).
+    doc, contract = _doc_and_contract("d5_multi")
+    store = ReadingSessionStore(FakeRedis(), 3600)
+    monkeypatch.setattr(main, "_reading_sessions", store)
+    created: list[object] = []
+    monkeypatch.setattr(store, "create", lambda *a, **k: created.append(a) or ("s", 0))
+    units = E.units_of(doc)
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: oracle_ask(units, truth_of("d5_multi")))
+    lines = _streamed({"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u", "job_id": "job-1"})
+    result = lines[-1]
+    assert result["type"] == "result" and result["session_id"] is None and created == []
+    assert result["reading"]["contract"] == contract and result["reading"]["file_sha256"] == "h" and result["reading"]["model"] == "m"
+    assert result["reading"]["schema_version"] and result["reading"]["engine_version"]
+
+
+def test_a_job_s_own_reading_needs_no_storage_authorisation_and_still_keeps_nothing(monkeypatch) -> None:  # noqa: ANN001
+    """Owner, 2026-12-14: the storage authorisation covers stored readings only. A job's reading is never kept, so it runs with the
+    switch off; a preview (which would be kept) and a claim (which hands a kept one out) stay refused."""
+    doc, contract = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(settings, "structure_engine", "sse")
+    monkeypatch.setattr(settings, "structure_reading_storage_authorized", False)
+    store = ReadingSessionStore(FakeRedis(), 3600)
+    monkeypatch.setattr(main, "_reading_sessions", store)
+    created: list[object] = []
+    monkeypatch.setattr(store, "create", lambda *a, **k: created.append(a) or ("s", 0))
+    units = E.units_of(doc)
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: oracle_ask(units, truth_of("d5_multi")))
+    body = {"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"}
+    lines = _streamed({**body, "job_id": "job-1"})
+    assert lines[-1]["type"] == "result" and lines[-1]["session_id"] is None and lines[-1]["reading"]["contract"] == contract
+    plain = client.post("/structure/reading", json={**body, "job_id": "job-2"})
+    assert plain.status_code == 200 and plain.json()["session_id"] is None and plain.json()["contract"] == contract
+    assert created == []  # nothing was kept, with the switch off as with it on
+    preview = client.post("/structure/reading", json=body)
+    assert preview.status_code == 409 and preview.json()["detail"]["code"] == "storage_not_authorized"
+    claim = {"session_id": "s", "user_id": "u", "file_sha256": "h", "model": "m", "job_id": "j"}
+    assert client.post("/structure/reading/claim", json=claim).json()["detail"]["code"] == "storage_not_authorized"
+    assert created == []
+
+
+def test_the_legacy_rollback_still_refuses_a_job_s_own_reading(monkeypatch) -> None:  # noqa: ANN001
+    doc, _ = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(settings, "structure_engine", "legacy")
+    monkeypatch.setattr(settings, "structure_reading_storage_authorized", False)
+    body = {"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u", "job_id": "job-1"}
+    response = client.post("/structure/reading", json=body)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "disabled"
+
+
+def test_a_streamed_reading_that_fails_ends_with_an_error_line_that_says_why(engine_on, monkeypatch) -> None:  # noqa: ANN001
+    doc, _ = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(main, "_reading_sessions", ReadingSessionStore(FakeRedis(), 3600))
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: lambda system, user, schema: ({"sections": "not a list"}, {}))
+    lines = _streamed({"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"})
+    assert lines[-1]["type"] == "error" and lines[-1]["status"] == 422 and lines[-1]["detail"]["code"] == "read_failed"
+
+
+def test_a_failed_reading_is_logged_with_its_category_part_and_codes_never_its_text(engine_on, monkeypatch, caplog) -> None:  # noqa: ANN001
+    # Plan S0 (B16): a failed reading's category was unrecoverable afterwards, because the problems were never logged.
+    import logging
+
+    doc, _ = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(main, "_reading_sessions", ReadingSessionStore(FakeRedis(), 3600))
+    units = E.units_of(doc)
+
+    def unusable(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        # A requirement whose start is not in its unit, plus a problem that is not a plain code: never logged as given.
+        first = int(next(line[1 : line.index("]")] for line in user.splitlines() if line.startswith("[") and "]" in line))
+        answer = {"sections": [], "requirements": [{"key": "r", "unit": first, "end_unit": first, "start": "zzqx nowhere", "end": "", "code": None, "parent": None}], "attachments": [], "left_out": []}
+        return answer, {"finishReason": "stop"}
+
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: unusable)
+    real_validate = E.validate
+    monkeypatch.setattr(E, "validate", lambda *a, **k: [*real_validate(*a, **k), "Secret Title Text"])
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        lines = _streamed({"doc": doc.model_dump(mode="json"), "file_sha256": "abcdef0123456789ffff", "model": "m", "user_id": "u"})
+    assert lines[-1]["type"] == "error" and lines[-1]["detail"]["code"] == "read_failed"
+    failed = [r.getMessage() for r in caplog.records if r.getMessage().startswith("structure reading failed")]
+    assert failed == ["structure reading failed: category=read_failed part=1 problems=start_not_found,other model=m file=abcdef012345"]
+    # No unit's text reaches the log, whatever the logger.
+    assert not any(u.text.strip() and u.text.strip()[:40] in caplog.text for u in units)
+    assert "Secret Title Text" not in caplog.text and "zzqx" not in caplog.text
+
+
+def test_a_part_too_slow_for_the_model_is_its_own_error(engine_on, monkeypatch) -> None:  # noqa: ANN001
+    doc, _ = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(main, "_reading_sessions", ReadingSessionStore(FakeRedis(), 3600))
+
+    def too_slow(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        raise E.CallTimedOut()
+
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: too_slow)
+    lines = _streamed({"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"})
+    assert lines[-1]["type"] == "error" and lines[-1]["detail"]["code"] == "part_too_slow"
+
+
+def test_text_placed_twice_even_when_asked_again_is_its_own_error_naming_the_part(engine_on, monkeypatch) -> None:  # noqa: ANN001
+    # Owner finding 2026-12-14: a part whose answer still places the same text twice on the second try (the conflict named) stops the reading.
+    doc, _ = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(main, "_reading_sessions", ReadingSessionStore(FakeRedis(), 3600))
+    asked: list[str] = []
+
+    def places_twice(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        asked.append(user)
+        # Every unit left out, and a paragraph also a section title: never resolvable in code (a heading titled and left out is the
+        # section's, resolved since the owner run of 2026-12-14; a paragraph's owner is not certain).
+        units = [int(line[1 : line.index("]")]) for line in user.splitlines() if line.startswith("[") and "]" in line]
+        first = next(int(line[1 : line.index("]")]) for line in user.splitlines() if line.startswith("[") and "] paragraph" in line)
+        answer = {"sections": [{"key": "s", "title_unit": first, "title": None, "parent": None}], "requirements": [], "attachments": [], "left_out": [{"from_unit": first, "to_unit": units[-1]}]}
+        return answer, {"finishReason": "stop"}
+
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: places_twice)
+    lines = _streamed({"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"})
+    assert lines[-1]["type"] == "error"
+    assert lines[-1]["detail"]["code"] == "overlap_unresolved" and lines[-1]["detail"]["part"] == 1
+    assert len(asked) == 2 and "never two of them" in asked[1]
+
+
+def test_a_streamed_reading_the_caller_leaves_is_cancelled(engine_on, monkeypatch) -> None:  # noqa: ANN001
+    # The stream closing cancels the run's token: the model call in flight is aborted and no further part is asked.
+    import threading
+
+    from app import job_cancel
+
+    doc, _ = _doc_and_contract("d5_multi")
+    monkeypatch.setattr(main, "_reading_sessions", ReadingSessionStore(FakeRedis(), 3600))
+    monkeypatch.setattr(main, "STUDY_HEARTBEAT_SECONDS", 0.01)
+    asked: list[int] = []
+    stopped = threading.Event()
+
+    def ask_until_cancelled(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        asked.append(1)
+        try:
+            while True:
+                job_cancel.sleep(0.01)  # raises JobCancelled once the run's token is cancelled
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(E, "client_ask", lambda client, user_id: ask_until_cancelled)
+    from anyio.from_thread import start_blocking_portal
+
+    body = main.StructureReadingRequest.model_validate({"doc": doc.model_dump(mode="json"), "file_sha256": "h", "model": "m", "user_id": "u"})
+
+    class _Req:
+        headers = {"accept": "application/x-ndjson"}
+        url = "/structure/reading"
+
+    async def leave_after_first_heartbeat() -> bytes:
+        response = await main.structure_reading(_Req(), body)  # type: ignore[arg-type]
+        stream = response.body_iterator
+        first = await stream.__anext__()
+        await stream.aclose()  # the caller left
+        return first
+
+    with start_blocking_portal() as portal:  # the route's own event loop, shut down cleanly when the test ends
+        first = portal.call(leave_after_first_heartbeat)
+        assert b"heartbeat" in first
+        assert stopped.wait(5.0) and asked == [1]  # the one call in flight stopped; no part after it was asked
 
 
 # -- figures and tables: by containment only, never by nearness, never dropped ------------------------------------------------------
@@ -383,7 +586,9 @@ def test_a_reading_of_the_tables_fixture_keeps_every_table() -> None:
     tree = I.canonical_tree(_with_reading(doc, contract), WorkItemMode.BASELINE)
     attached = {t for n in tree.nodes for t in n.table_ids}
     listed = {t for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED for t in w.detail["table_ids"]}
-    assert attached | listed == {t.id for t in doc.tables} and attached  # every table attached or listed, none dropped
+    # A table whose rows are read as requirements is where they came from: written into them, attached to none (owner finding 2026-12-13).
+    read_as_requirements = {I._table_of(r["source"]) for q in contract["requirements"] for r in q["statement_refs"] if I._table_of(r["source"])}
+    assert attached | listed | read_as_requirements == {t.id for t in doc.tables} and attached  # every table placed, none dropped
 
 
 # -- the whole flow, offline: preview -> claim -> queue data -> /level in either mode -> finalize (synthetic file, oracle reading) ----
@@ -422,7 +627,7 @@ def test_the_whole_flow_builds_every_job_from_the_one_reading_the_preview_showed
 
     # With the engine off, the routes refuse (an open wizard's submit is refused, never served from the legacy flow silently).
     assert client.post("/structure/reading/claim", json=claim).json()["detail"]["code"] == "disabled"
-    monkeypatch.setattr(settings, "structure_engine", "candidate_c")
+    monkeypatch.setattr(settings, "structure_engine", "sse")
     # The submit completed the session: a second job, or a retry after expiry, never silently gets a new reading.
     assert client.post("/structure/reading/complete", json={k: claim[k] for k in ("session_id", "user_id", "job_id")}).status_code == 200
     assert client.post("/structure/reading/claim", json={**claim, "job_id": "job-2"}).status_code == 410
@@ -484,3 +689,81 @@ def test_requirements_before_the_first_heading_get_a_wrapper_only_in_the_project
     assert not any(n.mapping_artifact for n in tree.nodes if n.local_id.startswith("c_"))  # no source node is ever marked generated
     again = build_baseline_tree(_with_reading(doc.model_copy(deep=True), contract))
     assert [g.identity_hash for g in generated] == [n.identity_hash for n in again.nodes if n.mapping_artifact]
+
+
+def test_repeated_mid_table_header_in_requirement_table_is_not_written_as_stray_table(engine_on) -> None:  # noqa: ANN001
+    from app.canonical.model import Block, BlockKind, CanonicalDoc, Document, DocumentFormat, SourceRef, Table, TableCell
+    from app.workitem.model import WorkItemMode
+
+    at = lambda n: SourceRef(document_path="sub.docx", start_offset=n * 10, end_offset=n * 10 + 5, page=8)  # noqa: E731
+    hdr = [TableCell(text="Requirement ID", is_header=True), TableCell(text="Requirement", is_header=True), TableCell(text="Status/owner", is_header=True)]
+    row1 = [TableCell(text="004.1-01"), TableCell(text="The housing shall withstand 20 G shock."), TableCell(text="Approved / Mech Lead")]
+    # Simulated repeated header row after a page break (even without is_header=True flag)
+    rep_hdr = [TableCell(text="Requirement ID"), TableCell(text="Requirement"), TableCell(text="Status/owner")]
+    row2 = [TableCell(text="004.1-02"), TableCell(text="The chassis mass shall not exceed 12.5 kg."), TableCell(text="Open / Systems")]
+    doc = CanonicalDoc(
+        document=Document(format=DocumentFormat.DOCX, path="sub.docx", sha256="a" * 64),
+        blocks=[
+            Block(id="h0", kind=BlockKind.HEADING, heading_level=1, text="4 Requirements", source_ref=at(0)),
+            Block(id="h1", kind=BlockKind.HEADING, heading_level=2, text="4.1 Mass and Structure", source_ref=at(1)),
+        ],
+        tables=[Table(id="T1", cells=[hdr, row1, rep_hdr, row2], source_ref=at(2))],
+        figures=[],
+    )
+    ref = lambda source, text: {"source": source, "page": 8, "start": 0, "end": len(text), "text": text}  # noqa: E731
+    contract = {
+        "sections": [
+            {"key": "s4", "title": "4 Requirements", "parent": None, "title_ref": ref("block:h0", "4 Requirements")},
+            {"key": "s41", "title": "4.1 Mass and Structure", "parent": "s4", "title_ref": ref("block:h1", "4.1 Mass and Structure")},
+        ],
+        "requirements": [
+            {
+                "key": "r1", "customer_id": "004.1-01", "customer_id_ref": ref("table:T1:row:1", "004.1-01"),
+                "statement": "The housing shall withstand 20 G shock.",
+                "statement_refs": [ref("table:T1:row:1", "The housing shall withstand 20 G shock.")],
+                "notes": [], "trace": [], "parent": "s41", "parent_kind": "section",
+                "section_path": ["4 Requirements", "4.1 Mass and Structure"],
+            },
+            {
+                "key": "r2", "customer_id": "004.1-02", "customer_id_ref": ref("table:T1:row:3", "004.1-02"),
+                "statement": "The chassis mass shall not exceed 12.5 kg.",
+                "statement_refs": [ref("table:T1:row:3", "The chassis mass shall not exceed 12.5 kg.")],
+                "notes": [], "trace": [], "parent": "s41", "parent_kind": "section",
+                "section_path": ["4 Requirements", "4.1 Mass and Structure"],
+            },
+        ],
+        "context": [
+            {"section": "s41", **ref("table:T1:row:0", "Requirement ID | Requirement | Status/owner")},
+            {"section": "s41", **ref("table:T1:row:2", "Requirement ID | Requirement | Status/owner")},
+        ],
+        "left_out": [],
+        "findings": [],
+    }
+    tree = I.canonical_tree(_with_reading(doc, contract), WorkItemMode.BASELINE)
+    by_id = {n.local_id: n for n in tree.nodes}
+    assert by_id["c_r1"].customer_id == "004.1-01"
+    assert by_id["c_r2"].customer_id == "004.1-02"
+    # The row's other columns are the requirement's own (owner decision 2026-12-13: "Column: value" lines after the requirement cell).
+    assert by_id["c_r1"].description == "The housing shall withstand 20 G shock.\n\nStatus/owner: Approved / Mech Lead"
+    assert "<table>" not in by_id["c_s41"].description
+    assert "T1" not in by_id["c_s41"].table_ids
+
+
+def test_duplicate_customer_id_in_sse_preserves_both_rows_and_emits_warning() -> None:
+    from app.main import _enforce_requirement_only_fields
+    from app.workitem.model import SourceRef, WorkItemMode, WorkItemNode, WorkItemTree, WorkItemType
+
+    ref = lambda n: SourceRef(document_path="sub.docx", start_offset=n, end_offset=n + 1)  # noqa: E731
+    tree = WorkItemTree(
+        nodes=[
+            WorkItemNode(local_id="c_s1", type=WorkItemType.EPIC, parent_local_id=None, title="4 Requirements", description="4 Requirements", source_ref=ref(0), fidelity_hash="h0", identity_hash="i0", mode=WorkItemMode.SURVEY),
+            WorkItemNode(local_id="c_r1", type=WorkItemType.REQUIREMENT, parent_local_id="c_s1", title="Req 1", description="A", statement="A", customer_id="DUP-01", source_ref=ref(1), fidelity_hash="h1", identity_hash="i1", mode=WorkItemMode.SURVEY),
+            WorkItemNode(local_id="c_r2", type=WorkItemType.REQUIREMENT, parent_local_id="c_s1", title="Req 2", description="B", statement="B", customer_id="DUP-01", source_ref=ref(2), fidelity_hash="h2", identity_hash="i2", mode=WorkItemMode.SURVEY),
+        ],
+    )
+    enforced = _enforce_requirement_only_fields(tree)
+    assert len([n for n in enforced.nodes if n.type == WorkItemType.REQUIREMENT]) == 2
+    assert all(n.customer_id is None for n in enforced.nodes if n.type == WorkItemType.REQUIREMENT)
+    [dup_warning] = [w for w in enforced.warnings if w.kind == WarningKind.DUPLICATE_CUSTOMER_ID]
+    assert dup_warning.detail["duplicateValue"] == "DUP-01"
+    assert sorted(dup_warning.node_ids) == ["c_r1", "c_r2"]

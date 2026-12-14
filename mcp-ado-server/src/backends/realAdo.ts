@@ -117,7 +117,9 @@ function escapeWiqlValue(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function buildWiqlQuery(fieldMatch: Record<string, string>): string {
+const WIQL_KEYSET_PAGE_SIZE = 10_000;
+
+function buildWiqlWhere(fieldMatch: Record<string, string>): string {
   // System.AreaPath uses UNDER, not = -- callers querying "everything under
   // this area path" (e.g. backfill.service.ts) need the whole subtree, not
   // just an exact-match node; confirmed via Microsoft's WIQL docs that
@@ -125,10 +127,34 @@ function buildWiqlQuery(fieldMatch: Record<string, string>): string {
   // ladder already resolves there for a real Server 2022.1 instance -- see
   // config/env.ts), with no on-prem-vs-cloud quirk for this operator. Every
   // other field keeps exact-match semantics -- unrelated to this bug.
-  const conditions = Object.entries(fieldMatch)
-    .map(([field, value]) => `[${field}] ${field === 'System.AreaPath' ? 'UNDER' : '='} '${escapeWiqlValue(value)}'`)
+  // A key ending in "~" asks for the words anywhere in the field (WIQL CONTAINS: a substring match, supported on every server, unlike
+  // CONTAINS WORDS which needs full-text search): the parent picker's typed title search (2026-12-14). Every other key is exact.
+  return Object.entries(fieldMatch)
+    .map(([key, value]) => {
+      const contains = key.endsWith('~');
+      const field = contains ? key.slice(0, -1) : key;
+      const op = contains ? 'CONTAINS' : field === 'System.AreaPath' ? 'UNDER' : '=';
+      return `[${field}] ${op} '${escapeWiqlValue(value)}'`;
+    })
     .join(' AND ');
-  return `SELECT [System.Id] FROM WorkItems WHERE ${conditions}`;
+}
+
+function buildWiqlQuery(fieldMatch: Record<string, string>): string {
+  const where = buildWiqlWhere(fieldMatch);
+  return where ? `SELECT [System.Id] FROM WorkItems WHERE ${where}` : 'SELECT [System.Id] FROM WorkItems';
+}
+
+function buildWiqlKeysetQuery(fieldMatch: Record<string, string>, lastId: number): string {
+  const where = buildWiqlWhere(fieldMatch);
+  const keyset = where ? `${where} AND [System.Id] > ${lastId}` : `[System.Id] > ${lastId}`;
+  return `SELECT [System.Id] FROM WorkItems WHERE ${keyset} ORDER BY [System.Id] asc`;
+}
+
+function isWiqlResultLimitError(error: unknown): boolean {
+  const res = (error as { response?: { status?: number; data?: unknown }; message?: string } | null)?.response;
+  if (res?.status !== 400) return false;
+  const serialized = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? {});
+  return serialized.includes('VS402337');
 }
 
 /**
@@ -356,14 +382,32 @@ export class RealAdoBackend implements AdoBackend {
     const proj = this.resolveProject(project);
     const version = await this.getApiVersion();
     const url = `${this.credential.orgUrl.replace(/\/$/, '')}/${proj}/_apis/wit/wiql${versionQueryParam(version)}`;
-    const response = await retryWithBackoff(() =>
-      this.httpClient.post(
-        url,
-        { query: buildWiqlQuery(fieldMatch) },
-        { headers: { Authorization: this.authHeader(), 'Content-Type': 'application/json' } },
-      ),
-    );
-    return response.data.workItems.map((item: { id: number }) => item.id);
+    const headers = { Authorization: this.authHeader(), 'Content-Type': 'application/json' };
+    try {
+      const response = await retryWithBackoff(() =>
+        this.httpClient.post(url, { query: buildWiqlQuery(fieldMatch) }, { headers }),
+      );
+      return (response.data.workItems as { id: number }[]).map((item) => item.id);
+    } catch (error) {
+      if (!isWiqlResultLimitError(error)) throw error;
+      // ADO WIQL hard-caps unpaged queries at 20,000 items with VS402337:
+      // fall back to [System.Id] keyset pagination with $top=10000.
+      const pagedUrl = `${url}${version === 'none' ? '?' : '&'}$top=${WIQL_KEYSET_PAGE_SIZE}`;
+      const allIds: number[] = [];
+      let lastId = 0;
+      for (;;) {
+        const response = await retryWithBackoff(() =>
+          this.httpClient.post(pagedUrl, { query: buildWiqlKeysetQuery(fieldMatch, lastId) }, { headers }),
+        );
+        const pageIds = (response.data.workItems as { id: number }[]).map((item) => item.id);
+        allIds.push(...pageIds);
+        if (pageIds.length < WIQL_KEYSET_PAGE_SIZE) break;
+        const maxId = pageIds[pageIds.length - 1];
+        if (maxId <= lastId) break;
+        lastId = maxId;
+      }
+      return allIds;
+    }
   }
 
   async setFields(id: number, fields: Record<string, string>): Promise<void> {
@@ -441,13 +485,28 @@ export class RealAdoBackend implements AdoBackend {
 
   async discoverProjects(): Promise<AdoProject[]> {
     // Collection-level endpoint -- no project segment in the URL, unlike
-    // every other real call here.
+    // every other real call here. Follow x-ms-continuationtoken when the
+    // org holds more than one page of projects.
     const version = await this.getApiVersion();
-    const url = `${this.credential.orgUrl.replace(/\/$/, '')}/_apis/projects${versionQueryParam(version)}`;
-    const response = await retryWithBackoff(() =>
-      this.httpClient.get(url, { headers: { Authorization: this.authHeader() } }),
-    );
-    return (response.data.value as { id: string; name: string }[]).map((p) => ({ id: p.id, name: p.name }));
+    const baseUrl = `${this.credential.orgUrl.replace(/\/$/, '')}/_apis/projects${versionQueryParam(version)}`;
+    const sep = version === 'none' ? '?' : '&';
+    const projects: AdoProject[] = [];
+    const seenTokens = new Set<string>();
+    let token: string | undefined;
+    for (;;) {
+      const url = token ? `${baseUrl}${sep}continuationToken=${encodeURIComponent(token)}` : baseUrl;
+      const response = await retryWithBackoff(() =>
+        this.httpClient.get(url, { headers: { Authorization: this.authHeader() } }),
+      );
+      const page = (response.data.value as { id: string; name: string }[]).map((p) => ({ id: p.id, name: p.name }));
+      projects.push(...page);
+      const rawNext = response.headers?.['x-ms-continuationtoken'];
+      const nextToken = typeof rawNext === 'string' && rawNext.length > 0 ? rawNext : undefined;
+      if (!nextToken || seenTokens.has(nextToken)) break;
+      seenTokens.add(nextToken);
+      token = nextToken;
+    }
+    return projects;
   }
 
   async discoverWorkItemTypes(project?: string): Promise<WorkItemTypeDefinition[]> {

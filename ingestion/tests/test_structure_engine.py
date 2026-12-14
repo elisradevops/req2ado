@@ -374,3 +374,151 @@ def test_the_answer_budget_is_the_models_own(monkeypatch) -> None:
     monkeypatch.setattr(caps, "output_token_budget", lambda model: 8_192 if model == "some-model" else 20_000)
     E.client_ask(Client(), "u1")("s", "u", {})
     assert sent == [8_192]
+
+
+# Owner finding 2026-12-13: a long reading (several model calls of minutes each) showed nothing but a spinner, then failed at 5 minutes.
+# The reading says how far it is: parts done of the parts known so far (a part cut off is read as two, so the total can grow).
+def test_the_reading_reports_each_part_as_it_is_done(units) -> None:
+    name = "d7_large_nested"
+    progress: list[tuple[int, int]] = []
+    st = E.read_structure(units[name], oracle_ask(units[name], truth_of(name)), max_chars=1500, on_progress=lambda d, t, *_: progress.append((d, t)))
+    assert progress[0][0] == 0 and progress[0][1] > 1  # said before the first model call
+    assert [d for d, _ in progress] == list(range(len(progress)))  # one step per part, none skipped
+    assert progress[-1] == (st.windows, st.windows)  # ends at every part read
+    assert all(d <= t for d, t in progress)
+
+
+# Owner finding 2026-12-13: on a slow model one part's call ran past the route's time limit (production's proxy cuts a call at about 300 s)
+# and was sent again, identical, for minutes. A part that runs out of time is read as two smaller ones, never sent again as it was.
+def test_a_part_that_runs_out_of_time_is_read_as_two_and_the_reading_is_the_same(units) -> None:
+    name = "d7_large_nested"
+    good = oracle_ask(units[name], truth_of(name))
+    sizes: list[int] = []
+
+    def slow_on_large_parts(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        size = user.count("\n[")
+        sizes.append(size)
+        if size > 60:
+            raise E.CallTimedOut()
+        return good(system, user, schema)
+
+    whole = read(units, name, window=12_000)
+    split = E.read_structure(units[name], slow_on_large_parts, max_chars=12_000)
+    assert split.windows > whole.windows
+    assert [(r.code, _label(split, r.parent) if r.parent else None) for r in split.requirements] == [
+        (r.code, _label(whole, r.parent) if r.parent else None) for r in whole.requirements
+    ]
+    # Never the same part twice: every part that timed out was followed by its first half.
+    for before, after in zip(sizes, sizes[1:]):
+        if before > 60:
+            assert after == before // 2
+
+
+def test_a_part_too_slow_even_alone_stops_the_reading_saying_so(units) -> None:
+    def always_slow(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        raise E.CallTimedOut()
+
+    with pytest.raises(E.StructureReadFailed) as failed:
+        E.read_structure(units["d5_multi"], always_slow)
+    assert failed.value.problems == ["too_slow"]
+
+
+def test_a_structure_call_is_a_bounded_kind_and_its_time_out_is_its_own_error(monkeypatch) -> None:
+    import app.leveling.model_caps as caps
+
+    params_sent: list[dict] = []
+
+    class Client:
+        _model = "some-model"
+
+        def _params(self, schema=None, max_tokens=None):  # noqa: ANN001, ANN202
+            return {"maxTokens": max_tokens}
+
+        def _post_chat(self, call, params, user_id):  # noqa: ANN001, ANN202
+            params_sent.append(params)
+
+            class R:
+                status_code = 504
+
+                def raise_for_status(self) -> None:
+                    raise AssertionError("a timed-out part is its own error, not an HTTP failure")
+
+            return R()
+
+    monkeypatch.setattr(caps, "output_token_budget", lambda model: 8_192)
+    with pytest.raises(E.CallTimedOut):
+        E.client_ask(Client(), "u1")("s", "u", {})
+    assert params_sent[0]["budgetKind"] == "structure"
+
+
+# Parts sized by the model's measured speed: each is meant to take about the target time, well inside the call's time limit, so a slow
+# model reads in more, smaller parts instead of running out of time; the same speed says how long the rest will take.
+def _timed(units, name: str, seconds_per_kchar: float, clock: list[float]):
+    good = oracle_ask(units[name], truth_of(name))
+    sizes: list[int] = []
+
+    def ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        sizes.append(len(user))
+        clock[0] += seconds_per_kchar * len(user) / 1000
+        return good(system, user, schema)
+
+    return ask, sizes
+
+
+def test_an_unmeasured_model_reads_a_small_first_part_then_parts_sized_by_its_speed(units) -> None:
+    name = "d7_large_nested"
+    clock = [0.0]
+    ask, sizes = _timed(units, name, seconds_per_kchar=10.0, clock=clock)
+    recorded: list[float] = []
+    pace = E.Pace(seconds_per_kchar=None, target_seconds=60.0, record=recorded.append, clock=lambda: clock[0])
+    st = E.read_structure(units[name], ask, max_chars=12_000, pace=pace)
+    assert sizes[0] <= E.FIRST_PART_CHARS + 2_000  # the part's text plus the prompt's open hierarchy
+    # At 10 s per 1,000 characters a 60 s part is about 6,000 characters: never the 12,000 a fast model would get.
+    assert max(sizes[1:]) <= 6_000 + 2_000
+    assert len(recorded) == st.windows and all(8.0 <= r <= 11.0 for r in recorded)  # the prompt around the part adds a little
+    assert len(st.requirements) == 400  # the same reading
+
+
+def test_a_measured_fast_model_keeps_the_full_part_size(units) -> None:
+    name = "d7_large_nested"
+    clock = [0.0]
+    ask, sizes = _timed(units, name, seconds_per_kchar=0.5, clock=clock)
+    pace = E.Pace(seconds_per_kchar=0.5, target_seconds=60.0, record=lambda s: None, clock=lambda: clock[0])
+    E.read_structure(units[name], ask, max_chars=12_000, pace=pace)
+    assert max(sizes) > 10_000  # 60 s at 0.5 s per 1,000 characters is far more than the 12,000 cap: the cap applies
+
+
+def test_the_reading_says_how_long_the_rest_will_take_once_the_speed_is_known(units) -> None:
+    name = "d7_large_nested"
+    clock = [0.0]
+    ask, _ = _timed(units, name, seconds_per_kchar=2.0, clock=clock)
+    left: list[float | None] = []
+    pace = E.Pace(seconds_per_kchar=None, target_seconds=60.0, record=lambda s: None, clock=lambda: clock[0])
+    E.read_structure(units[name], ask, max_chars=12_000, pace=pace, on_progress=lambda d, t, s=None, *_: left.append(s))
+    assert left[0] is None  # nothing measured yet: no figure invented
+    known = [s for s in left[1:-1] if s is not None]
+    assert known and all(a >= b for a, b in zip(known, known[1:]))  # counts down
+    assert left[-1] == 0
+
+
+def test_a_part_that_ran_out_of_time_teaches_the_pace_at_least_its_limit(units) -> None:
+    clock = [0.0]
+    recorded: list[float] = []
+
+    def slow(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        clock[0] += 280.0
+        raise E.CallTimedOut()
+
+    pace = E.Pace(seconds_per_kchar=None, target_seconds=60.0, record=recorded.append, clock=lambda: clock[0])
+    with pytest.raises(E.StructureReadFailed):
+        E.read_structure(units["d5_multi"], slow, pace=pace)
+    assert recorded and all(r > 0 for r in recorded)
+
+
+def test_the_reading_says_what_it_has_found_so_far(units) -> None:
+    name = "d7_large_nested"
+    found: list[tuple[int, int]] = []
+    st = E.read_structure(units[name], oracle_ask(units[name], truth_of(name)), max_chars=1500, on_progress=lambda d, t, s, f: found.append(f))
+    assert found[0] == (0, 0)
+    assert all(a[0] <= b[0] and a[1] <= b[1] for a, b in zip(found, found[1:]))  # only grows
+    assert found[-1][1] == len(st.requirements)

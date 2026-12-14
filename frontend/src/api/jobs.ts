@@ -316,7 +316,8 @@ export class StudyPreviewError extends Error {
 // browser stream over as it arrives). `onProgress` gets the windows read so far as each heartbeat line arrives; aborting `signal` stops it.
 export async function previewStudy(
   input: { file: File; mode: 'baseline' | 'survey'; model?: string; rulebookId?: string },
-  onProgress: (done: number, total: number) => void,
+  // waitingForModel: the study's first call still waits in the model server's queue (another reading goes first): not reading yet.
+  onProgress: (done: number, total: number, waitingForModel?: boolean) => void,
   signal?: AbortSignal,
 ): Promise<StudyPreviewResult> {
   const form = new FormData();
@@ -332,6 +333,8 @@ export async function previewStudy(
   }
   if (!response.ok || !response.body) {
     let message = `The document could not be read (status ${response.status}).`;
+    // The server limits readings per minute: say so in words, never its "ThrottlerException: Too Many Requests".
+    if (response.status === 429) throw new StudyPreviewError('Too many files were read in the last minute. Wait a minute, then try again.', 429);
     try {
       const body = (await response.json()) as { message?: unknown };
       if (typeof body?.message === 'string') message = body.message;
@@ -351,8 +354,8 @@ export async function previewStudy(
       buffered = buffered.slice(newline + 1);
       newline = buffered.indexOf('\n');
       if (!text) continue;
-      const line = JSON.parse(text) as { type: string; windowsDone?: number; windowsTotal?: number; study?: DocumentStudy; status?: number; detail?: string };
-      if (line.type === 'heartbeat' && typeof line.windowsTotal === 'number' && line.windowsTotal > 0) onProgress(line.windowsDone ?? 0, line.windowsTotal);
+      const line = JSON.parse(text) as { type: string; windowsDone?: number; windowsTotal?: number; waitingForModel?: boolean; study?: DocumentStudy; status?: number; detail?: string };
+      if (line.type === 'heartbeat' && typeof line.windowsTotal === 'number' && line.windowsTotal > 0) onProgress(line.windowsDone ?? 0, line.windowsTotal, line.waitingForModel === true);
       else if (line.type === 'skipped') return { kind: 'skipped' };
       else if (line.type === 'result' && line.study) return { kind: 'study', study: line.study };
       else if (line.type === 'error') throw new StudyPreviewError(line.detail || 'The document could not be read.', line.status ?? 502);
@@ -407,11 +410,15 @@ export interface SubmitJobParams {
   documentOverview?: DocumentOverview | null;
   // The stored rulebook the wizard showed (RulebookView.id): the job is built from exactly it. Unset: the file is not studied for this job.
   rulebookId?: string;
-  // Candidate C: the structure reading the preview made (previewStructure). The job takes exactly that reading.
+  // SSE: the structure reading the preview made (previewStructure). The job takes exactly that reading.
   readingSessionId?: string;
+  // Plan S1: the setup screen's key for this file; the same key again returns the same job.
+  intakeKey?: string;
+  // Optional existing Azure DevOps parent work item id (links the document's single root item under this parent).
+  parentWorkItemId?: number | null;
 }
 
-// Candidate C (inactive unless the server enables it): the structure preview. The server reads the file's structure once with the chosen model
+// SSE (inactive unless the server enables it): the structure preview. The server reads the file's structure once with the chosen model
 // and keeps the reading for this user for a short time, for the job to take at submit. A 409 with code 'structure_engine_disabled' means the
 // legacy flow applies.
 export interface StructurePreview {
@@ -421,6 +428,25 @@ export interface StructurePreview {
   contract: { sections: unknown[]; requirements: unknown[]; findings: unknown[] };
   // The reading's figures and tables, from the same attachment the job makes (counts only). Absent from an older server.
   assets?: StructureAssets;
+  // The tree the job builds from this reading (the page's "What it will build"). Absent from an older server or when it could not be built.
+  outline?: StructureOutline;
+}
+
+export interface StructureOutlineRow {
+  title: string;
+  type: 'Epic' | 'Feature';
+  depth: number;
+  requirements: number;
+  // A Feature Azure DevOps needs over requirements placed directly under an Epic: structure only, it repeats the Epic's title.
+  bridge: boolean;
+}
+
+export interface StructureOutline {
+  rows: StructureOutlineRow[];
+  more: number;
+  epics: number;
+  features: number;
+  requirements: number;
 }
 
 export interface StructureAssets {
@@ -435,20 +461,98 @@ export interface StructureAssets {
   model_calls: number;
 }
 
-export async function previewStructure(file: File, model: string | undefined, signal?: AbortSignal): Promise<StructurePreview> {
+/** How far a structure reading is: parts read of the parts known, the time the rest should take at the model's measured speed (absent
+ *  while nothing is measured), and the sections and requirements found so far. */
+export interface StructureReadingProgress {
+  done: number;
+  total: number;
+  secondsLeft?: number;
+  sectionsFound?: number;
+  requirementsFound?: number;
+}
+
+/** Why a structure reading stopped, shaped like an HTTP client error (`response.status`, `response.data.code` / `.message`) so the page reads
+ *  a streamed failure and a refused request the same way. */
+export class StructurePreviewError extends Error {
+  readonly response: { status: number; data: { code?: string; message?: string } };
+  constructor(status: number, data: { code?: string; message?: string }) {
+    super(data.message ?? `The structure could not be read (status ${status}).`);
+    this.response = { status, data };
+  }
+}
+
+// The structure reading, streamed (fetch, not axios: axios cannot hand a browser stream over as it arrives). A file of many parts takes
+// several model calls of minutes each: `onProgress` gets the parts read so far as each line arrives; aborting `signal` stops the reading.
+export async function previewStructure(
+  file: File,
+  model: string | undefined,
+  signal?: AbortSignal,
+  onProgress?: (progress: StructureReadingProgress) => void,
+): Promise<StructurePreview> {
   const form = new FormData();
   form.append('file', file);
   if (model) form.append('model', model);
-  const response = await httpClient.post('/jobs/preview/structure', form, { signal });
-  return response.data;
+  const { apiBaseUrl } = await loadRuntimeConfig();
+  const response = await fetch(`${apiBaseUrl}/jobs/preview/structure/stream`, { method: 'POST', body: form, credentials: 'include', signal });
+  if (response.status === 401) {
+    useAuthStore.getState().logout(); // the same expired-session handling httpClient's interceptor gives every other call
+    window.location.assign('/login');
+  }
+  if (!response.ok || !response.body) {
+    let data: { code?: string; message?: string } = {};
+    try {
+      const body = (await response.json()) as { code?: unknown; message?: unknown };
+      data = {
+        ...(typeof body?.code === 'string' ? { code: body.code } : {}),
+        ...(typeof body?.message === 'string' ? { message: body.message } : Array.isArray(body?.message) ? { message: body.message.join('; ') } : {}),
+      };
+    } catch {
+      // not JSON: the page says its plain sentence
+    }
+    throw new StructurePreviewError(response.status, data);
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffered = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buffered += value;
+    let newline = buffered.indexOf('\n');
+    while (newline >= 0) {
+      const text = buffered.slice(0, newline).trim();
+      buffered = buffered.slice(newline + 1);
+      newline = buffered.indexOf('\n');
+      if (!text) continue;
+      const line = JSON.parse(text) as { type: string; status?: number; code?: string; message?: string } & Partial<StructureReadingProgress> &
+        Partial<StructurePreview>;
+      if (line.type === 'progress' && typeof line.total === 'number' && line.total > 0) {
+        onProgress?.({
+          done: line.done ?? 0,
+          total: line.total,
+          ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
+          ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
+          ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
+        });
+      }
+      else if (line.type === 'result') {
+        const { type: _type, ...reading } = line;
+        return reading as StructurePreview;
+      } else if (line.type === 'error') {
+        throw new StructurePreviewError(line.status ?? 502, { ...(line.code ? { code: line.code } : {}), ...(line.message ? { message: line.message } : {}) });
+      }
+    }
+    if (done) throw new StructurePreviewError(502, { message: 'The reading ended without an answer.' });
+  }
 }
 
-// Which structure engine a job for this area path gets (the server's own rule at submit): Candidate C (the default), or the legacy
+// Which structure engine a job for this area path gets (the server's own rule at submit): SSE (the default), or the legacy
 // engine on the explicit rollback or outside the initial activation scope. An empty area path asks about the deployment as a whole.
 export interface StructureEngineStatus {
-  engine: 'candidate_c' | 'legacy';
+  // 'sse': the Semantic Structure Engine. An older server says 'candidate_c' (its working name): read anything but 'legacy' as SSE.
+  engine: 'sse' | 'legacy' | 'candidate_c';
   reason: 'default' | 'rollback' | 'outside_scope';
   storageAuthorized: boolean;
+  /** The engine depends on the area path (an activation scope): with no area path chosen, this answer does not settle it. */
+  scoped?: boolean;
 }
 
 export async function getStructureStatus(areaPath: string, signal?: AbortSignal): Promise<StructureEngineStatus> {
@@ -473,7 +577,9 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.model) form.append('model', params.model);
   if (params.documentOverview) form.append('documentOverview', JSON.stringify(params.documentOverview));
   if (params.rulebookId) form.append('rulebookId', params.rulebookId);
+  if (params.intakeKey) form.append('intakeKey', params.intakeKey);
   if (params.readingSessionId) form.append('readingSessionId', params.readingSessionId);
+  if (params.parentWorkItemId != null) form.append('parentWorkItemId', String(params.parentWorkItemId));
   const response = await httpClient.post('/jobs', form);
   return response.data;
 }
@@ -506,10 +612,13 @@ export async function getJob(id: string): Promise<JobDetail> {
 }
 
 // `startStateNotes`: one line per type whose workflow lacks the job's chosen state, so its items started in their own default state.
+// `reviewed` (plan S2): the versions of the write summary the person approved. The server refuses the write (409 review_changed or
+// destination_changed) when the plan changed since, so what is written is what was approved.
 export async function confirmJob(
   id: string,
+  reviewed: { diffVersion: number; destinationVersion: number },
 ): Promise<{ status: string; createdCount: number; linkedInsteadCount?: number; startStateNotes?: string[] }> {
-  const response = await httpClient.post(`/jobs/${id}/confirm`);
+  const response = await httpClient.post(`/jobs/${id}/confirm`, { diffVersion: reviewed.diffVersion, destinationVersion: reviewed.destinationVersion });
   return response.data;
 }
 
@@ -545,6 +654,14 @@ export async function getEventHistory(id: string): Promise<JobEventRecord[]> {
   return response.data;
 }
 
+export async function setRequirementMetadata(
+  jobId: string,
+  patch: { requirementType?: string | null; discipline?: string | null; localIds?: string[] },
+): Promise<{ dryRunDiff: unknown }> {
+  const response = await httpClient.patch(`/jobs/${jobId}/diff/requirement-metadata`, patch);
+  return response.data;
+}
+
 export async function editDiffEntry(
   jobId: string,
   localId: string,
@@ -554,6 +671,8 @@ export async function editDiffEntry(
     customerId?: string | null;
     tags?: string[];
     seCoverageRef?: string | null;
+    requirementType?: string | null;
+    discipline?: string | null;
     // Applying an assistant's suggestion: keep what it replaces (for Undo) and mark that suggestion accepted.
     snapshot?: boolean;
     suggestionId?: string;
@@ -785,6 +904,32 @@ export async function deleteJob(id: string): Promise<{ deleted: true }> {
 // source job is untouched. Same sourceHash as the original, so confirm()
 // reuses existing ADO items via IdempotencyMapping rather than duplicating
 // them -- expected, not a bug, but worth the caller surfacing that copy.
+// Plan S7 (D5): the server's one upload limit, in bytes. null when it cannot be read: the server still refuses a larger file.
+export async function getUploadConfig(): Promise<{ maxUploadBytes: number } | null> {
+  try {
+    const response = await httpClient.get<{ maxUploadBytes: number }>('/jobs/config');
+    return typeof response.data?.maxUploadBytes === 'number' && response.data.maxUploadBytes > 0 ? response.data : null;
+  } catch {
+    return null;
+  }
+}
+
+// Plan S6: changes the parent or the area path of a job without reading the file again. destinationVersion is the one the page shows;
+// a newer one on the server refuses the change (409 destination_changed).
+export async function changeJobDestination(
+  id: string,
+  change: { destinationVersion: number; parentWorkItemId?: number | null; areaPath?: string },
+): Promise<{ destinationVersion: number; attempt: number; restarted: boolean }> {
+  const response = await httpClient.patch<{ destinationVersion: number; attempt: number; restarted: boolean }>(`/jobs/${id}/destination`, change);
+  return response.data;
+}
+
+// Plan S3/S4: runs a failed or stopped job again as a new attempt of the same job, from its kept file (optionally on another model).
+export async function retryJob(id: string, model?: string): Promise<{ jobId: string; attempt: number }> {
+  const response = await httpClient.post<{ jobId: string; attempt: number }>(`/jobs/${id}/retry`, model ? { model } : {});
+  return response.data;
+}
+
 export async function resubmitJob(id: string): Promise<{ jobId: string }> {
   const response = await httpClient.post(`/jobs/${id}/resubmit`);
   return response.data;
@@ -821,6 +966,9 @@ export interface WritePreview {
   // Set by the server: the write has anything left to do, and only figures are left.
   hasWork: boolean;
   figuresOnly: boolean;
+  // Plan S2: the versions of the plan this summary describes; Write sends them back (absent from an older orchestrator).
+  diffVersion?: number;
+  destinationVersion?: number;
 }
 
 export async function getWritePreview(id: string): Promise<WritePreview> {

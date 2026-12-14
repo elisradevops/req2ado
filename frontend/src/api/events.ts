@@ -29,9 +29,16 @@ export type JobStage =
   // The write finished: tells a page still showing 'writing' (it did not start the write, or its confirm request was cut) to reload the job.
   | 'succeeded'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  // Plan S3: the job reads the file's sections and requirements itself (the Semantic Structure Engine).
+  | 'structure';
 
 export interface NarrationEvent {
+  // Plan S3/S1: the structure reading's counts ('structure' phase) and the attempt the event belongs to.
+  sectionsFound?: number;
+  requirementsFound?: number;
+  secondsLeft?: number;
+  attempt?: number;
   // Client-side annotation, not part of the server payload: when the server recorded the event (from the stored history) or
   // when this page received it live. Lets the activity feed show real times (DESIGN.md section 11.3.2).
   at?: string;
@@ -46,6 +53,8 @@ export interface NarrationEvent {
     // figure-heavy document with zero prior visibility), parse_done once
     // parsing finishes with real block/table/figure counts.
     | 'describe_figure'
+    // Plan S3: the job's own structure reading (blocksDone/blocksTotal = parts), published by the orchestrator.
+    | 'structure'
     | 'parse_done'
     // Fired once per Table found during parsing, right after parse_done --
     // answers "did my tables ingest correctly" before analysis/scoring.
@@ -297,7 +306,7 @@ export const INGESTION_NARRATION_PHASES = [
 // published by the orchestrator, not ingestion. Excluded from
 // INGESTION_NARRATION_PHASES above by design, not an oversight -- the sync
 // test only checks ingestion's own Phase Literal against the list above.
-const NON_INGESTION_NARRATION_PHASES = ['infer_hierarchy', 'generate_requirements', 'dedup_check', 'writing', 'primer'] as const;
+const NON_INGESTION_NARRATION_PHASES = ['infer_hierarchy', 'generate_requirements', 'dedup_check', 'writing', 'primer', 'structure'] as const;
 
 const KNOWN_NARRATION_PHASES: readonly string[] = [
   ...INGESTION_NARRATION_PHASES,
@@ -316,6 +325,7 @@ const KNOWN_JOB_STAGES: readonly JobStage[] = [
   'succeeded',
   'failed',
   'cancelled',
+  'structure',
 ];
 
 // Previously a blind `JSON.parse(...) as NarrationEvent`/`as { stage:
@@ -454,7 +464,7 @@ function parseJson(event: Event): unknown {
 export function subscribeToJobEvents(
   jobId: string,
   baseUrl: string,
-  onStage: (stage: JobStage) => void,
+  onStage: (stage: JobStage) => boolean | void,
   onNarration?: (narration: NarrationEvent) => void,
   // Real gap this closes: EventSource has no onerror handling at all --
   // an expired session (401) or a dropped connection previously became a
@@ -468,7 +478,14 @@ export function subscribeToJobEvents(
   // server sends these events only when its LIVE_PROGRESS flag is on, and a
   // build that does not know them simply never registers the listeners.
   liveHandlers?: LiveRunHandlers,
+  // Plan S1/S4: the attempt the page shows. An event that names an older attempt (a run superseded by Retry) is ignored.
+  currentAttempt?: () => number | undefined,
 ): () => void {
+  const stale = (payload: unknown): boolean => {
+    const attempt = (payload as { attempt?: unknown } | null)?.attempt;
+    const current = currentAttempt?.();
+    return typeof attempt === 'number' && typeof current === 'number' && attempt < current;
+  };
   // withCredentials: true -- required for the session cookie to be sent at
   // all. EventSource defaults to NOT sending cookies (even same-origin in
   // some browsers, and never cross-origin, which this dev/docker topology
@@ -484,7 +501,9 @@ export function subscribeToJobEvents(
       console.error('Received a malformed SSE stage event, skipping', payload);
       return;
     }
-    onStage(payload.stage);
+    if (stale(payload)) return;
+    const accepted = onStage(payload.stage);
+    if (accepted === false) return;
     // The server ends the stream on a final stage; closing here stops the browser's automatic reconnect to a finished job.
     if (payload.stage === 'diff_ready' || payload.stage === 'succeeded' || payload.stage === 'failed' || payload.stage === 'cancelled') source.close();
   });
@@ -494,6 +513,7 @@ export function subscribeToJobEvents(
       console.error('Received a malformed SSE narration event, skipping', payload);
       return;
     }
+    if (stale(payload)) return;
     onNarration?.(payload);
   });
   source.addEventListener('error', () => {

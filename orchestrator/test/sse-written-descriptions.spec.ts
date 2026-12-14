@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { composeAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
 import { attachableFigureIds } from '../src/modules/pipeline/write-plan';
 
-// What Azure DevOps receives for a Candidate C job's items, from exactly what ingestion writes for them: the shared vector is produced
+// What Azure DevOps receives for an SSE job's items, from exactly what ingestion writes for them: the shared vector is produced
 // and drift-checked by ingestion/tests/test_structure_format_parity.py (a synthetic Word file with a descriptive table, a table of
 // requirements with an image in a cell, a figure after a requirement and a figure another section refers to). No Azure DevOps call: the
 // description HTML and the figures each item would upload are computed by the write path's own functions.
@@ -19,7 +19,7 @@ interface VectorItem {
   table_ids: string[];
 }
 
-const vector = JSON.parse(readFileSync(join(__dirname, '..', '..', 'shared', 'test-vectors', 'candidate-c-written-descriptions.json'), 'utf8')) as {
+const vector = JSON.parse(readFileSync(join(__dirname, '..', '..', 'shared', 'test-vectors', 'sse-written-descriptions.json'), 'utf8')) as {
   items: VectorItem[];
 };
 const item = (title: string): VectorItem => {
@@ -31,7 +31,7 @@ const html = (title: string): string => composeAdoDescriptionHtml({ description:
 const figures = (title: string): string[] =>
   attachableFigureIds({ localId: title, figureIds: item(title).figure_ids, uncaptionedFigureIds: item(title).uncaptioned_figure_ids } as any);
 
-describe('a Candidate C job as Azure DevOps receives it', () => {
+describe('an SSE job as Azure DevOps receives it', () => {
   it('writes a section\'s descriptive table as a real table, with every value', () => {
     const power = html('Power');
     expect(power).toContain('<table');

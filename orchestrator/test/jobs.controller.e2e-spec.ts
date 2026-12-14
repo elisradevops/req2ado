@@ -64,7 +64,7 @@ describe('JobsController (e2e)', () => {
     process.env.EMBED_MODEL = 'test-embed-model';
     process.env.CREDENTIAL_ENC_KEY = 'test-credential-enc-key';
 
-    // Request handling of submit and resubmit, on the explicit legacy engine (no ingestion runs here); the Candidate C rules (a reading
+    // Request handling of submit and resubmit, on the explicit legacy engine (no ingestion runs here); the SSE rules (a reading
     // required, storage authorised, the activation scope) are tested in jobs.controller.spec.ts.
     const { IngestionHttpClient } = await import('../src/modules/pipeline/ingestion-http.client');
     jest.spyOn(IngestionHttpClient.prototype, 'structureStatus').mockResolvedValue({ engine: 'legacy', storageAuthorized: false, scope: [] });
@@ -210,6 +210,9 @@ describe('JobsController (e2e)', () => {
       workItemTypeCatalog: {},
       workItemTypeCategoryLabels: { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' },
       requirementClassificationField: null,
+      requirementDisciplineField: null,
+      externalParent: null,
+      externalParentError: null,
     });
   });
 
@@ -275,39 +278,51 @@ describe('JobsController (e2e)', () => {
 
   it('POST /jobs/:id/confirm triggers the write and returns the result', async () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 2 });
-    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm');
+    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
     expect(res.body).toEqual({ status: 'succeeded', createdCount: 2 });
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined);
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 });
   });
 
   it('POST /jobs/:id/confirm resolves the ADO credential from the vault by session userId, not request headers', async () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 1 });
     fakeAdoCredentialResolver.resolve.mockResolvedValue({ orgUrl: 'https://ado.example.com/tfs', pat: 'secret-pat' });
-    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm');
+    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
     expect(fakeAdoCredentialResolver.resolve).toHaveBeenCalledWith(TEST_USER_ID);
     expect(fakeJobsService.confirm).toHaveBeenCalledWith(
       'job-1',
       { orgUrl: 'https://ado.example.com/tfs', pat: 'secret-pat' },
       undefined,
+      { diffVersion: 3, destinationVersion: 1 },
     );
   });
 
   it('POST /jobs/:id/confirm passes undefined when the caller has no vaulted credential', async () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 0 });
-    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm');
+    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined);
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 });
   });
 
   it('POST /jobs/:id/confirm forwards selectedLocalIds from the request body', async () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 1 });
     const res = await authedRequest(app.getHttpServer())
       .post('/jobs/job-1/confirm')
-      .send({ selectedLocalIds: ['n0', 'n2'] });
+      .send({ selectedLocalIds: ['n0', 'n2'], diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, ['n0', 'n2']);
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, ['n0', 'n2'], { diffVersion: 3, destinationVersion: 1 });
+  });
+
+  // Plan S2: a confirm that does not name the review it approved is refused, and nothing is written.
+  it('POST /jobs/:id/confirm without the reviewed versions is a 400 and never writes', async () => {
+    fakeJobsService.confirm.mockClear();
+    for (const body of [{}, { diffVersion: 3 }, { diffVersion: '3', destinationVersion: 1 }, { diffVersion: -1, destinationVersion: 0 }]) {
+      const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.code ?? res.body.message?.code).toBeDefined();
+    }
+    expect(fakeJobsService.confirm).not.toHaveBeenCalled();
   });
 
   it('POST /jobs/:id/reject rejects the job', async () => {
@@ -412,9 +427,9 @@ describe('JobsController (e2e)', () => {
 
   it('POST /jobs/:id/confirm forwards an empty selection as an empty array, not undefined', async () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 0 });
-    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ selectedLocalIds: [] });
+    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ selectedLocalIds: [], diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, []);
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, [], { diffVersion: 3, destinationVersion: 1 });
   });
 
   it('POST /jobs/:id/confirm rejects selectedLocalIds null with 400 and never writes', async () => {

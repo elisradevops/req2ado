@@ -5,6 +5,9 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  UnprocessableEntityException,
+  PayloadTooLargeException,
+  ServiceUnavailableException,
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
@@ -24,7 +27,7 @@ import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
 import { buildExclusionChecker, filterExcludedDiffEntries, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
-import { attachableFigureIds, buildWritePreview, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
+import { attachableFigureIds, buildWritePreview, checkExternalParentRoots, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
 import {
   ACKNOWLEDGE_ONLY_KINDS,
   COUNTED_ACK_KINDS,
@@ -39,6 +42,8 @@ import {
   REQUIREMENT_TAG_PRIORITY,
   REQUIREMENT_TAG_TO_ADO_VALUE,
 } from '../../config/requirement-type-fields';
+import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
+import { resolveExternalParentById } from './external-parent';
 import { DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES } from '../../config/se-coverage-ref-fields';
 import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, normalizeAdoStoredHtml } from './description-html';
 import type { JobEventsPublisher, JobStage } from './job-events.publisher';
@@ -66,6 +71,7 @@ export interface SubmitJobInput {
   // hard-fails once it reaches confirm()'s actual write path (never
   // silently defaulted there).
   adoProject?: string | null;
+  parentWorkItemId?: number | null;
   // The submitting user's stable ADO identity -- the Knowledge Base scope
   // key ingestion's /level uses for KB grounding, kept separate from
   // areaPath (ADO write-back destination + idempotency key only). Nullable:
@@ -105,10 +111,39 @@ export interface SubmitJobInput {
   // from exactly this. Absent: the file was not studied for this job (SURVEY then asks the model itself; BASELINE reads only the conventions it recognises).
   fileRulebook?: Record<string, unknown> | null;
   fileRulebookHash?: string | null;
-  // Candidate C: the job's id, chosen by the caller so the reading session can be claimed for it before the job exists, and the reading
+  // SSE: the job's id, chosen by the caller so the reading session can be claimed for it before the job exists, and the reading
   // it claimed (contract and bindings). The reading rides to the worker in the queue data only, never in another store.
   jobId?: string;
   structureReading?: Record<string, unknown> | null;
+  // Durable Start (plan S1): the key the setup screen made when the file was chosen. The same key again returns the same job.
+  intakeKey?: string | null;
+}
+
+// What the worker needs to run a job: rebuilt from the Job row and its stored file, so a job saved but never queued (or retried) can be
+// queued again with exactly what Start gave it. The structure reading is the one exception: it is never stored (D1), so a re-queued SSE
+// job reads the structure itself (plan S3).
+export function queuePayloadOf(
+  job: Pick<Job, 'id' | 'areaPath' | 'adoProject' | 'parentWorkItemId' | 'userId' | 'dedupScope' | 'mode' | 'originalFilename' | 'requestedModel' | 'documentOverview' | 'fileRulebook' | 'fileRulebookHash' | 'attempt'>,
+  file: Buffer,
+  structureReading?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const overview = job.documentOverview as DocumentOverview | null;
+  return {
+    id: job.id,
+    attempt: job.attempt,
+    areaPath: job.areaPath,
+    adoProject: job.adoProject ?? null,
+    parentWorkItemId: job.parentWorkItemId ?? null,
+    userId: job.userId,
+    dedupScope: job.dedupScope === 'project' ? 'project' : 'area_path',
+    mode: job.mode,
+    fileBufferBase64: file.toString('base64'),
+    filename: job.originalFilename,
+    ...(job.requestedModel ? { model: job.requestedModel } : {}),
+    ...(job.mode === 'survey' && overview?.structureHint ? { structureHint: overview.structureHint } : {}),
+    ...(job.fileRulebook ? { fileRulebook: job.fileRulebook, fileRulebookHash: job.fileRulebookHash ?? null } : {}),
+    ...(structureReading ? { structureReading } : {}),
+  };
 }
 
 export interface JobSummary {
@@ -160,6 +195,15 @@ export function decorateStoredDiff(diff: unknown, writtenLocalIds: Iterable<stri
 export interface JobDetail {
   id: string;
   status: string;
+  // Plan S1/S2: the run this page shows (events of older attempts are ignored), the review versions Confirm must name, whether the
+  // job is in the work queue yet, and which phases of this attempt have finished.
+  attempt: number;
+  diffVersion: number;
+  destinationVersion: number;
+  queued: boolean;
+  phasesDone: string[];
+  // Plan S4: the phase this attempt has started and not finished ('structure' while the file is read), or null.
+  phaseRunning: string | null;
   mode: string;
   dryRunDiff: unknown;
   // Union with `string` is the back-compat seam: a job persisted before
@@ -195,6 +239,7 @@ export interface JobDetail {
   // "team project" display value from the real column instead of
   // re-deriving it from areaPath client-side.
   adoProject: string | null;
+  parentWorkItemId: number | null;
   // Real Job columns (schema.prisma) that were fetched here all along
   // (findUnique with no select clause) but silently dropped by this
   // method's own narrow return object -- the frontend's DestinationBar
@@ -319,6 +364,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly seCoverageRefFieldCandidates: string[] = DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES,
     // Trailing, same placement reasoning as above. Absent: delete() leaves the cached results to expire on their own.
     private readonly cachedResults?: { forget(jobId: string): Promise<void> },
+    // Trailing, same placement reasoning as requirementTypeFieldCandidates above.
+    private readonly disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
   ) {
     this.queue = logQueueErrors(new Queue('req2ado-pipeline', { connection: { url: redisUrl } as any }), 'req2ado-pipeline');
   }
@@ -373,6 +420,20 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       for (const job of orphanCandidates) {
         const bullJob = await this.queue.getJob(job.id);
         if (bullJob) continue; // still tracked by a real queue entry, not orphaned
+        // Durable Start (plan S1): a job that never ran, or whose run was lost with the queue, is the reconciler's to queue again (from its
+        // row and stored file), never failed for it. A running one restarts as a new attempt: its partial work is not kept.
+        if (job.status === 'pending' || job.status === 'running') {
+          const requeued = await this.prisma.job.updateMany({
+            where: { id: job.id, status: job.status },
+            data: job.status === 'running' ? { status: 'pending', enqueuedAt: null, attempt: { increment: 1 } } : { enqueuedAt: null },
+          });
+          if (requeued.count === 1) {
+            await this.prisma.auditEntry.create({
+              data: { jobId: job.id, message: job.status === 'running' ? 'Restarting after an interruption: the run was lost with the queue' : 'Not in the queue after a restart: the reconciler queues it' },
+            });
+          }
+          continue;
+        }
         if (job.status === 'writing') {
           // A write interrupted by a restart can be retried: CreatedItemMapping is written just after each create/link, so confirm() skips
           // those; only the creates in flight at the time of the crash can be duplicated (same recovery as confirm()'s own failure path).
@@ -420,74 +481,173 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async submit(input: SubmitJobInput): Promise<{ jobId: string }> {
-    const job = await this.prisma.job.create({
-      data: {
-        ...(input.jobId ? { id: input.jobId } : {}),
-        mode: input.mode,
-        status: 'pending',
-        sourceHash: input.sourceHash,
-        areaPath: input.areaPath,
-        adoProject: input.adoProject ?? null,
-        userId: input.userId,
-        dedupScope: input.dedupScope ?? 'area_path',
-        // '' = the user chose "Default": no state is sent, so every created item starts in ITS OWN type's default state from the project's
-        // process (a single hard-coded state is wrong for most processes, and the three types' workflows differ).
-        state: input.state ?? '',
-        iterationPath: input.iterationPath ?? null,
-        originalFilename: input.filename,
-        batchId: input.batchId ?? null,
-        documentOverview: input.documentOverview
-          ? (input.documentOverview as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        fileRulebook: input.fileRulebook ? (input.fileRulebook as Prisma.InputJsonValue) : Prisma.DbNull,
-        fileRulebookHash: input.fileRulebookHash ?? null,
-      },
-    });
-    // BullMQ persists job data as JSON in Redis. JSON.stringify(Buffer)
-    // produces {type:'Buffer', data:[...]}, which is NOT a Buffer instance
-    // once read back on the worker side — base64-encoding here and decoding
-    // in pipeline-worker.main.ts round-trips the exact bytes through JSON
-    // safely. Found via the golden E2E script: every real upload was
-    // silently producing an empty WorkItemTree with no error surfaced.
-    // jobId option: makes BullMQ's own internal job id equal to our Prisma
-    // Job.id, so cancel() below can look it up directly via queue.getJob(id)
-    // instead of scanning for a data.id match. Previously omitted -- BullMQ
-    // auto-assigned an unrelated internal id, which cancel() has no use for.
-    await this.queue.add(
-      'ingest-and-level',
-      {
-        id: job.id,
-        areaPath: input.areaPath,
-        adoProject: input.adoProject ?? null,
-        userId: input.userId,
-        dedupScope: input.dedupScope ?? 'area_path',
-        mode: input.mode,
-        fileBufferBase64: input.fileBuffer.toString('base64'),
-        filename: input.filename,
-        ...(input.model ? { model: input.model } : {}),
-        ...(input.mode === 'survey' && input.documentOverview?.structureHint ? { structureHint: input.documentOverview.structureHint } : {}),
-        ...(input.fileRulebook ? { fileRulebook: input.fileRulebook, fileRulebookHash: input.fileRulebookHash ?? null } : {}),
-        ...(input.structureReading ? { structureReading: input.structureReading } : {}),
-      },
-      { jobId: job.id },
-    );
+    // Durable Start (plan S1). The file is kept with the job, in the same write: a job whose file could not be kept is never created
+    // (it could not be queued again, retried or recovered). The upload limit and this cap are the same value, so no accepted upload is
+    // refused here in practice; the check keeps that true if they ever differ.
+    if (input.fileBuffer.length > this.maxStoredSourceBytes) {
+      throw new PayloadTooLargeException(`file exceeds the ${Math.round(this.maxStoredSourceBytes / 1024 / 1024)}MB limit for a kept upload`);
+    }
+    if (input.intakeKey && input.userId) {
+      const existing = await this.findByIntakeKey(input.userId, input.intakeKey);
+      if (existing) return { jobId: existing };
+    }
+    let job: Job;
+    try {
+      job = await this.prisma.job.create({
+        data: {
+          ...(input.jobId ? { id: input.jobId } : {}),
+          mode: input.mode,
+          status: 'pending',
+          sourceHash: input.sourceHash,
+          areaPath: input.areaPath,
+          adoProject: input.adoProject ?? null,
+          parentWorkItemId: input.parentWorkItemId ?? null,
+          userId: input.userId,
+          dedupScope: input.dedupScope ?? 'area_path',
+          // '' = the user chose "Default": no state is sent, so every created item starts in ITS OWN type's default state from the project's
+          // process (a single hard-coded state is wrong for most processes, and the three types' workflows differ).
+          state: input.state ?? '',
+          iterationPath: input.iterationPath ?? null,
+          originalFilename: input.filename,
+          batchId: input.batchId ?? null,
+          documentOverview: input.documentOverview
+            ? (input.documentOverview as unknown as Prisma.InputJsonValue)
+            : Prisma.DbNull,
+          fileRulebook: input.fileRulebook ? (input.fileRulebook as Prisma.InputJsonValue) : Prisma.DbNull,
+          fileRulebookHash: input.fileRulebookHash ?? null,
+          intakeKey: input.intakeKey ?? null,
+          requestedModel: input.model ?? null,
+          // One write with the job (a nested create is one transaction): no job exists without its file.
+          sourceFile: { create: { bytes: input.fileBuffer } },
+        },
+      });
+    } catch (error) {
+      // The same key sent twice at once: the other request made the job; this one returns it.
+      if (input.intakeKey && input.userId && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const existing = await this.findByIntakeKey(input.userId, input.intakeKey);
+        if (existing) return { jobId: existing };
+      }
+      if (error instanceof Prisma.PrismaClientKnownRequestError || error instanceof Prisma.PrismaClientUnknownRequestError) {
+        throw new ServiceUnavailableException({ code: 'file_not_kept', message: 'Could not keep the file, so no job was started. Upload it again.' });
+      }
+      throw error;
+    }
     await this.prisma.auditEntry.create({
       data: { jobId: job.id, message: `Job submitted: ${input.filename}, areaPath=${input.areaPath}` },
     });
-    // Retention for resubmit() below -- best-effort: a failure here must
-    // never fail the job submission itself, it only means this particular
-    // job won't be resubmit-able later (the same degraded state as an
-    // upload over maxStoredSourceBytes, or one ingested before this existed).
-    if (input.fileBuffer.length <= this.maxStoredSourceBytes) {
+    // Queued only after the job and its file are saved. A failure here leaves a saved, unqueued job, which the watchdog's reconciler
+    // queues within about a minute (enqueuedAt stays null): Start still succeeded, and the job is not lost.
+    await this.enqueue(job, input.fileBuffer, input.structureReading ?? null).catch((error: unknown) => {
+      // eslint-disable-next-line no-console -- operational visibility; the reconciler retries
+      console.error(`Job ${job.id}: saved but not queued yet; the reconciler will queue it:`, error);
+    });
+    return { jobId: job.id };
+  }
+
+  /** The job a user already started with this intake key, if any. */
+  async findByIntakeKey(userId: string, intakeKey: string): Promise<string | null> {
+    const row = await this.prisma.job.findUnique({ where: { userId_intakeKey: { userId, intakeKey } }, select: { id: true } });
+    return row?.id ?? null;
+  }
+
+  /**
+   * Puts a saved job in the work queue (BullMQ job id = the job's id, so a second add of the same job is refused by BullMQ itself), then
+   * marks it queued. Used by Start, the reconciler and Retry.
+   */
+  async enqueue(job: Job, file?: Buffer, structureReading?: Record<string, unknown> | null): Promise<void> {
+    let bytes = file;
+    if (!bytes) {
+      const stored = await this.prisma.jobSourceFile.findUnique({ where: { jobId: job.id } });
+      if (!stored) throw new NotFoundException({ code: 'source_not_kept', message: 'The original file is no longer kept: upload it again.' });
+      bytes = Buffer.from(stored.bytes);
+    }
+    // BullMQ id = job id (cancel() looks it up directly). See the base64 note in pipeline.processor.ts: a Buffer does not survive JSON.
+    await this.queue.add('ingest-and-level', queuePayloadOf(job, bytes, structureReading), { jobId: job.id });
+    await this.prisma.job.updateMany({ where: { id: job.id, attempt: job.attempt }, data: { enqueuedAt: new Date() } });
+  }
+
+  /**
+   * The reconciler (plan S1), run by the watchdog: a pending job saved more than `minAgeMs` ago and never marked queued is queued now
+   * (idempotent: BullMQ refuses a second job with the same id, and a job already in the queue is only marked).
+   * Returns the ids it queued.
+   */
+  async reconcileUnqueued(minAgeMs: number, giveUpAfterMs: number): Promise<string[]> {
+    const cutoff = new Date(Date.now() - minAgeMs);
+    const rows = await this.prisma.job.findMany({ where: { status: 'pending', enqueuedAt: null, createdAt: { lt: cutoff } } });
+    const queued: string[] = [];
+    for (const row of rows) {
       try {
-        await this.prisma.jobSourceFile.create({ data: { jobId: job.id, bytes: input.fileBuffer } });
+        const existing = await this.queue.getJob(row.id);
+        const existingState = existing ? await existing.getState() : null;
+        if (existingState === 'active') continue; // a superseded run is still stopping: the next sweep queues the new attempt
+        if (existing && existingState !== 'completed' && existingState !== 'failed') {
+          await this.prisma.job.updateMany({ where: { id: row.id, enqueuedAt: null }, data: { enqueuedAt: new Date() } });
+        } else {
+          // A finished queue entry of an earlier attempt holds the job's id: it is removed so the new attempt can be queued under it.
+          if (existing) await existing.remove();
+          await this.enqueue(row);
+          await this.prisma.auditEntry.create({ data: { jobId: row.id, message: 'Queued by the reconciler (Start had saved the job but not queued it)' } });
+        }
+        queued.push(row.id);
       } catch (error) {
-        // Not fatal (see comment above), but a job whose upload was not kept cannot be re-run from it: say so.
-        // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
-        console.error(`Could not store the uploaded file for job ${job.id}; it cannot be re-run from the original:`, error);
+        if (Date.now() - row.createdAt.getTime() > giveUpAfterMs || (error instanceof NotFoundException)) {
+          await this.prisma.job.updateMany({
+            where: { id: row.id, status: 'pending', enqueuedAt: null },
+            data: { status: 'failed', failedStage: 'start', failureClass: 'start_failed', failureMessage: 'Could not start the job. Retry, or upload the file again.' },
+          });
+        }
+        // eslint-disable-next-line no-console -- operational visibility; the next sweep retries
+        console.error(`Reconciler: job ${row.id} could not be queued:`, error);
       }
     }
-    return { jobId: job.id };
+    return queued;
+  }
+
+  /**
+   * Retry (plan S3/S4): runs a failed or stopped job again as a new attempt of the SAME job, from its stored file. Events of the older
+   * attempt are ignored from here on. The structure reading is read again (it is not kept, D1); the file study is reused when the
+   * stored rulebook matches.
+   */
+  async retry(id: string, model?: string): Promise<{ jobId: string; attempt: number }> {
+    const job = await this.prisma.job.findUnique({ where: { id } });
+    if (!job) throw new NotFoundException(`Job ${id} not found`);
+    if (job.status !== 'failed' && job.status !== 'cancelled') {
+      throw new ConflictException({ code: 'not_retryable', message: `Job ${id} cannot be retried from status '${job.status}'` });
+    }
+    // Never after a write: a job that put items in Azure DevOps is not re-run (its review would be rebuilt over written items).
+    if ((await this.prisma.createdItemMapping.count({ where: { jobId: id } })) > 0) {
+      throw new ConflictException({ code: 'not_retryable', message: 'Items of this job were already written; start a new job instead.' });
+    }
+    const stored = await this.prisma.jobSourceFile.findUnique({ where: { jobId: id }, select: { jobId: true } });
+    if (!stored) throw new NotFoundException({ code: 'source_not_kept', message: 'The original file is no longer kept: upload it again.' });
+    const old = await this.queue.getJob(id);
+    if (old) {
+      const state = await old.getState();
+      if (state === 'active') throw new ConflictException({ code: 'still_stopping', message: 'The previous run is still stopping. Try again in a moment.' });
+      await old.remove();
+    }
+    const claimed = await this.prisma.job.updateMany({
+      where: { id, status: job.status, attempt: job.attempt },
+      data: {
+        status: 'pending',
+        attempt: { increment: 1 },
+        enqueuedAt: null,
+        failedStage: null,
+        failureClass: null,
+        failureMessage: null,
+        dryRunDiff: Prisma.DbNull,
+        diffReadyAt: null,
+        ...(model ? { requestedModel: model } : {}),
+      },
+    });
+    if (claimed.count === 0) throw new ConflictException({ code: 'not_retryable', message: 'The job changed; reload it.' });
+    const next = await this.prisma.job.findUniqueOrThrow({ where: { id } });
+    await this.prisma.auditEntry.create({ data: { jobId: id, message: `Retry: attempt ${next.attempt}` } });
+    await this.enqueue(next).catch((error: unknown) => {
+      // eslint-disable-next-line no-console -- the reconciler queues it
+      console.error(`Job ${id}: retry saved but not queued yet; the reconciler will queue it:`, error);
+    });
+    return { jobId: id, attempt: next.attempt };
   }
 
   // Re-runs a job's ORIGINAL upload under a brand-new Job row (never
@@ -511,6 +671,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       adoProject: job.adoProject,
       userId: job.userId,
       dedupScope: job.dedupScope === 'project' ? 'project' : 'area_path',
+      ...(job.parentWorkItemId != null ? { parentWorkItemId: job.parentWorkItemId } : {}),
       mode: job.mode as 'baseline' | 'survey',
       fileBuffer: Buffer.from(sourceFile.bytes),
       filename: job.originalFilename,
@@ -539,6 +700,89 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       fileRulebook: job.fileRulebook as Record<string, unknown> | null,
       fileRulebookHash: job.fileRulebookHash,
     });
+  }
+
+  /**
+   * Plan S6: changes where the items land, without reading the file again where the change does not need it (plan section 5).
+   * - Parent: any time before the write; review decisions are kept. Bumps the destination version (and the diff version in review), so a
+   *   write approved before the change is refused (S2).
+   * - Area path: only before review is ready (D6), and only until the duplicate check starts (the worker reads it once more there). Same
+   *   project only. When the new area path uses the other engine, the job restarts as a new attempt (`restart`).
+   * The caller (the controller) checks the parent's eligibility in the destination and decides `restart` from the engine.
+   */
+  private async phasesOf(jobId: string, attempt: number): Promise<{ phasesDone: string[]; phaseRunning: string | null }> {
+    if (!this.prisma.jobPhase) return { phasesDone: [], phaseRunning: null };
+    const phases = (await this.prisma.jobPhase
+      .findMany({ where: { jobId, attempt }, select: { phase: true, status: true }, orderBy: { finishedAt: 'asc' } })
+      .catch(() => [])) as Array<{ phase: string; status?: string }>;
+    return {
+      phasesDone: phases.filter((p) => p.status !== 'running').map((p) => p.phase),
+      phaseRunning: phases.find((p) => p.status === 'running')?.phase ?? null,
+    };
+  }
+
+  async changeDestination(
+    id: string,
+    change: { parentWorkItemId?: number | null; areaPath?: string; expectedVersion: number; restart?: boolean },
+  ): Promise<{ destinationVersion: number; attempt: number; restarted: boolean }> {
+    const job = await this.prisma.job.findUnique({ where: { id } });
+    if (!job) throw new NotFoundException(`Job ${id} not found`);
+    if (!['pending', 'running', 'diff_ready', 'failed', 'cancelled'].includes(job.status)) {
+      throw new ConflictException({ code: 'destination_locked', message: 'Where the items land can no longer change: the write has started or the job is closed.' });
+    }
+    if (change.expectedVersion !== (job.destinationVersion ?? 0)) {
+      throw new ConflictException({ code: 'destination_changed', message: 'Where the items land changed in the meantime. Reload and try again.', destinationVersion: job.destinationVersion ?? 0 });
+    }
+    const areaChanges = change.areaPath !== undefined && change.areaPath !== job.areaPath;
+    if (areaChanges) {
+      const project = job.adoProject ?? job.areaPath.split('\\')[0];
+      if (change.areaPath!.split('\\')[0] !== project) {
+        throw new BadRequestException({ code: 'project_fixed', message: 'The team project cannot change after Start. Start a new job with this file for another project.' });
+      }
+      if (job.status === 'diff_ready') {
+        throw new ConflictException({ code: 'area_path_in_review', message: 'In review the area path is fixed: the duplicate check was made for it. Start a new job with this file to use another area path.' });
+      }
+      if (job.status === 'running') {
+        const dedupStarted = await this.prisma.jobPhase.count({ where: { jobId: id, attempt: job.attempt, phase: 'level' } });
+        if (dedupStarted > 0) {
+          throw new ConflictException({ code: 'area_path_too_late', message: 'The duplicate check has started for the current area path. Wait for review, then start a new job if needed.' });
+        }
+      }
+    }
+    const parentChanges = change.parentWorkItemId !== undefined && change.parentWorkItemId !== job.parentWorkItemId;
+    if (!areaChanges && !parentChanges) return { destinationVersion: job.destinationVersion ?? 0, attempt: job.attempt, restarted: false };
+    const restart = Boolean(areaChanges && change.restart && (job.status === 'pending' || job.status === 'running'));
+    // P0 2026-12-14: for a running job, the "duplicate check not started" condition is part of the same write, so a check that starts
+    // between the count above and this write refuses the change instead of letting it land after the worker read the area path.
+    const beforeDedup = areaChanges && job.status === 'running' ? { phases: { none: { phase: 'level', attempt: job.attempt } } } : {};
+    const updated = await this.prisma.job.updateMany({
+      where: { id, destinationVersion: job.destinationVersion ?? 0, status: job.status, ...beforeDedup },
+      data: {
+        ...(areaChanges ? { areaPath: change.areaPath! } : {}),
+        ...(parentChanges ? { parentWorkItemId: change.parentWorkItemId ?? null } : {}),
+        destinationVersion: { increment: 1 },
+        ...(job.status === 'diff_ready' ? { diffVersion: { increment: 1 } } : {}),
+        ...(restart ? { status: 'pending', attempt: { increment: 1 }, enqueuedAt: null } : {}),
+      },
+    });
+    if (updated.count === 0) {
+      if (areaChanges && job.status === 'running' && (await this.prisma.jobPhase.count({ where: { jobId: id, attempt: job.attempt, phase: 'level' } })) > 0) {
+        throw new ConflictException({ code: 'area_path_too_late', message: 'The duplicate check has started for the current area path. Wait for review, then start a new job if needed.' });
+      }
+      throw new ConflictException({ code: 'destination_changed', message: 'The job changed in the meantime. Reload and try again.' });
+    }
+    if (restart) {
+      const queued = await this.queue.getJob(id);
+      if (queued && ['waiting', 'delayed', 'prioritized'].includes(await queued.getState())) await queued.remove();
+    }
+    const parts = [
+      areaChanges ? `area path ${job.areaPath} -> ${change.areaPath}` : null,
+      parentChanges ? `parent ${job.parentWorkItemId ?? 'none'} -> ${change.parentWorkItemId ?? 'none'}` : null,
+    ].filter(Boolean);
+    await this.prisma.auditEntry.create({
+      data: { jobId: id, message: `Destination changed: ${parts.join('; ')}${restart ? ' (another engine: the analysis restarts as a new attempt)' : ''}` },
+    });
+    return { destinationVersion: (job.destinationVersion ?? 0) + 1, attempt: job.attempt + (restart ? 1 : 0), restarted: restart };
   }
 
   async getAuditTrail(id: string): Promise<{ id: string; message: string; createdAt: Date }[]> {
@@ -682,6 +926,22 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
+  private async resolveDisciplineField(
+    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
+    workItemType: string,
+    project: string,
+    credential?: { orgUrl: string; pat: string },
+  ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
+    const fields = await this.fieldsFor(fieldsByType, workItemType, project, credential);
+    for (const candidate of this.disciplineFieldCandidates) {
+      const match = fields.find((f) => f.referenceName === candidate);
+      if (match) {
+        return { referenceName: match.referenceName, allowedValues: match.allowedValues };
+      }
+    }
+    return null;
+  }
+
   // Collapses a Requirement's classification tags (WorkItemNode.tags, up to
   // 11 possible values) into the single value ADO's picklist-constrained
   // field can actually hold. Matched case/whitespace-insensitively against
@@ -778,6 +1038,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       createdAt: job.createdAt,
       areaPath: job.areaPath,
       adoProject: job.adoProject,
+      parentWorkItemId: job.parentWorkItemId ?? null,
       iterationPath: job.iterationPath,
       state: job.state,
       originalFilename: job.originalFilename,
@@ -790,6 +1051,11 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         referenceName: f.referenceName,
       })),
       createdItemCount: job._count.createdItemMappings,
+      attempt: job.attempt ?? 1,
+      diffVersion: job.diffVersion ?? 0,
+      destinationVersion: job.destinationVersion ?? 0,
+      queued: job.enqueuedAt != null || job.status !== 'pending',
+      ...(await this.phasesOf(job.id, job.attempt ?? 1)),
       writtenLocalIds,
       writtenItems,
       dedupScope: job.dedupScope === 'project' ? 'project' : 'area_path',
@@ -1642,6 +1908,32 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async setRequirementMetadata(
+    id: string,
+    patch: { requirementType?: string | null; discipline?: string | null; localIds?: string[] },
+  ): Promise<DryRunDiffEntry[]> {
+    const written = await this.prisma.createdItemMapping.findMany({ where: { jobId: id }, select: { localId: true } });
+    const writtenSet = new Set(written.map((m) => m.localId));
+    const targetIds = patch.localIds ? new Set(patch.localIds) : null;
+    return this.mutateDiffVersioned(id, (diff) => {
+      const isExcluded = buildExclusionChecker(diff);
+      return diff.map((entry) => {
+        if (entry.type !== 'Requirement' || entry.action !== 'create') return entry;
+        if (writtenSet.has(entry.localId)) return entry;
+        if (targetIds !== null) {
+          if (!targetIds.has(entry.localId)) return entry;
+        } else if (isExcluded(entry)) {
+          return entry;
+        }
+        return {
+          ...entry,
+          ...(patch.requirementType !== undefined ? { requirementType: patch.requirementType } : {}),
+          ...(patch.discipline !== undefined ? { discipline: patch.discipline } : {}),
+        };
+      });
+    });
+  }
+
   async editDiffEntry(
     id: string,
     localId: string,
@@ -1651,6 +1943,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       customerId?: string | null;
       tags?: string[];
       seCoverageRef?: string | null;
+      requirementType?: string | null;
+      discipline?: string | null;
       // Applying an assistant's suggestion: keep what it replaces (scores included) so Undo can put it back, and mark the suggestion accepted.
       snapshot?: boolean;
       suggestionId?: string;
@@ -1672,6 +1966,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         customerId?: string | null;
         tags?: string[];
         seCoverageRef?: string | null;
+        requirementType?: string | null;
+        discipline?: string | null;
       } = {};
       if (patch.title !== undefined) definedPatch.title = patch.title;
       if (patch.description !== undefined) definedPatch.description = patch.description;
@@ -1702,6 +1998,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           throw new BadRequestException('seCoverageRef can only be set on a Requirement entry');
         }
         definedPatch.seCoverageRef = patch.seCoverageRef;
+      }
+      if (patch.requirementType !== undefined) {
+        if (diff[index].type !== 'Requirement') {
+          throw new BadRequestException('requirementType can only be set on a Requirement entry');
+        }
+        definedPatch.requirementType = patch.requirementType;
+      }
+      if (patch.discipline !== undefined) {
+        if (diff[index].type !== 'Requirement') {
+          throw new BadRequestException('discipline can only be set on a Requirement entry');
+        }
+        definedPatch.discipline = patch.discipline;
       }
       // CR-7d rescore: quality scoring judges `description` text only (see
       // ingestion's _apply_quality_scores) -- a title-only edit changes
@@ -1787,6 +2095,11 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // document -- nothing to reuse either way, same failure mode a
     // persisted-but-never-written column would also hit).
     const categoryChecklist = this.resolveCategoryChecklist(diff, index);
+    // A checklist with no quality category (only the completeness gate, which every checklist carries) has no score to compute: the
+    // overall score is the mean of the quality categories. Said as such, before any model call, instead of a failed rescore.
+    const noQualityCategories = (keys: string[] | null | undefined): boolean =>
+      Array.isArray(keys) && keys.length > 0 && keys.every((key) => key === 'completeness_as_requirement');
+    if (noQualityCategories(categoryChecklist)) throw JobsService.noQualityCategoriesError();
     // The exact text the LLM is about to judge. Re-checked against the
     // freshly-read array inside the mutator below: the /score-item call takes
     // seconds, and a concurrent editDiffEntry landing in that window would
@@ -1839,6 +2152,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // handleRescoreClick) handles this exactly like any other failure --
     // the entry (and its qualityStale flag) stays untouched.
     if (result.qualityScore == null) {
+      if (noQualityCategories(Object.keys(result.qualityCategoryScores ?? {}))) throw JobsService.noQualityCategoriesError();
       throw new BadGatewayException('Rescore did not return a usable score -- the item was left unchanged.');
     }
     // result.qualityConfidence is only typed as `string | null` on
@@ -2062,6 +2376,16 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       }
       throw err;
     }
+  }
+
+  private static noQualityCategoriesError(): UnprocessableEntityException {
+    return new UnprocessableEntityException({
+      statusCode: 422,
+      code: 'no_quality_categories',
+      message:
+        'No quality score for this job: its checklist has no quality category to score against (only the check that the text is a ' +
+        'requirement). The item and its last score are unchanged.',
+    });
   }
 
   private resolveCategoryChecklist(diff: DryRunDiffEntry[], index: number): string[] | null {
@@ -2414,7 +2738,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // What confirm() would do for this job right now, computed by the same rules confirm() uses (write-plan.ts). Read-only. Items and parent links a
   // failed earlier attempt already wrote are counted as done, as a retry would treat them. Trace links that succeeded are not recorded, so a
   // retry re-plans them (backlog item 33).
-  async getWritePreview(id: string, selectedLocalIds?: string[]): Promise<WritePreview | null> {
+  async getWritePreview(id: string, selectedLocalIds?: string[]): Promise<(WritePreview & { diffVersion: number; destinationVersion: number }) | null> {
     const job = await this.prisma.job.findUnique({ where: { id } });
     if (!job) return null;
     const diff = ((job.dryRunDiff as unknown as WritePlanEntry[] | null) ?? []);
@@ -2422,11 +2746,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     this.assertValidSelection(diff, new Map(mappings.map((m) => [m.localId, m.adoWorkItemId] as const)), selectedLocalIds);
     // A figure file is deleted once uploaded, so the rows still stored are exactly the attachments a confirm() would upload.
     const figureFiles = await this.prisma.jobFigureFile.findMany({ where: { jobId: id }, select: { figureId: true } });
-    return buildWritePreview(diff, {
+    const preview = buildWritePreview(diff, {
       resumedAdoIdByLocalId: new Map(mappings.map((m) => [m.localId, m.adoWorkItemId] as const)),
       alreadyLinkedLocalIds: new Set(mappings.filter((m) => m.linked).map((m) => m.localId)),
       pendingFigureIds: new Set(figureFiles.map((f) => f.figureId)),
+      externalParentAdoId: job.parentWorkItemId ?? null,
     }, selectedLocalIds);
+    // Plan S2: the versions of the plan this summary describes; the page sends them back with the write it approves.
+    return { ...preview, diffVersion: job.diffVersion ?? 0, destinationVersion: job.destinationVersion ?? 0 };
   }
 
   // The same check for confirm() and the write preview: a selection must name only rows of the diff, and must not keep a new child while
@@ -2474,21 +2801,67 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         | {
             localId: string;
             parentLocalId: string | null;
+            type?: string;
             title: string;
             description: string;
             action: 'create' | 'reuse' | 'dedup_skip';
             existingAdoId: number | null;
+            requirementType?: string | null;
+            discipline?: string | null;
+            duplicateOverride?: { linkTree: boolean };
           }[]
         | null) ?? [];
     const diffByLocalId = new Map(diff.map((entry) => [entry.localId, entry]));
 
-    const items = await this.mcpClient.getWorkItemsBatch(
-      mappings.map((m) => m.adoWorkItemId),
-      credential,
+    const batchIds = Array.from(
+      new Set([
+        ...mappings.map((m) => m.adoWorkItemId),
+        ...(job.parentWorkItemId != null ? [job.parentWorkItemId] : []),
+      ]),
     );
+    const items = await this.mcpClient.getWorkItemsBatch(batchIds, credential);
     const itemById = new Map(items.map((item) => [item.id, item]));
 
+    let resolvedReqTypeField: { referenceName: string; allowedValues: string[] } | null = null;
+    let resolvedDisciplineField: { referenceName: string; allowedValues: string[] } | null = null;
+    const needsFieldCheck =
+      Boolean(job.adoProject) &&
+      mappings.some((m) => {
+        const entry = diffByLocalId.get(m.localId);
+        return entry?.type === 'Requirement' && (Boolean(entry.requirementType) || Boolean(entry.discipline));
+      });
+    if (needsFieldCheck && job.adoProject) {
+      try {
+        const categories = await this.mcpClient.discoverWorkItemTypeCategories(job.adoProject, credential);
+        const reqTypeName = categories.Requirement ?? 'Requirement';
+        const fieldsByType = new Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>();
+        if (mappings.some((m) => Boolean(diffByLocalId.get(m.localId)?.requirementType))) {
+          resolvedReqTypeField = await this.resolveRequirementTypeField(fieldsByType, reqTypeName, job.adoProject, credential);
+        }
+        if (mappings.some((m) => Boolean(diffByLocalId.get(m.localId)?.discipline))) {
+          resolvedDisciplineField = await this.resolveDisciplineField(fieldsByType, reqTypeName, job.adoProject, credential);
+        }
+      } catch {
+        // Best-effort metadata read during tree validation: never masks title/description/parent checks.
+      }
+    }
+
     const mismatches: { localId: string; adoWorkItemId: number; field: string; expected: string; actual: string }[] = [];
+    if (job.parentWorkItemId != null && !itemById.has(job.parentWorkItemId)) {
+      const rootMapping = mappings.find((m) => {
+        const entry = diffByLocalId.get(m.localId);
+        return entry?.parentLocalId === null && entry.duplicateOverride?.linkTree !== false;
+      });
+      if (rootMapping) {
+        mismatches.push({
+          localId: rootMapping.localId,
+          adoWorkItemId: job.parentWorkItemId,
+          field: 'parentWorkItemId',
+          expected: `parent work item #${job.parentWorkItemId} exists in ADO`,
+          actual: 'not found',
+        });
+      }
+    }
     for (const mapping of mappings) {
       const entry = diffByLocalId.get(mapping.localId);
       const item = itemById.get(mapping.adoWorkItemId);
@@ -2506,16 +2879,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           field: 'System.Title', expected: entry.title, actual: item.fields['System.Title'] ?? '',
         });
       }
-      // Compared against the SAME conversion the create call applies (see
-      // toAdoDescriptionHtml's own doc comment) -- ADO actually stores the
-      // converted HTML, not entry.description verbatim, so comparing raw
-      // would false-positive a mismatch on every single audited item.
-      // normalizeAdoStoredHtml additionally undoes ADO's OWN write-time
-      // re-serialization (confirmed via a real round-trip spike, see
-      // docs/superpowers/specs/2026-08-12-table-fidelity-design.md's Phase
-      // 0 findings) -- without it, this comparison false-positived on
-      // EVERY item, table or not (even a plain `<p>text</p>` description
-      // came back as `<p>text </p>`).
       const expectedDescriptionHtml = composeAdoDescriptionHtml(entry);
       const actualDescriptionHtml = normalizeAdoStoredHtml(item.fields['System.Description'] ?? '');
       if (canonicalizeForCompare(actualDescriptionHtml) !== canonicalizeForCompare(expectedDescriptionHtml)) {
@@ -2524,26 +2887,47 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           field: 'System.Description', expected: expectedDescriptionHtml, actual: item.fields['System.Description'] ?? '',
         });
       }
-      // Same two-source resolution attachFigureToAdo's own doc comment
-      // spells out: a reuse/dedup_skip parent's real ADO id is known
-      // directly from existingAdoId (this job never created it, so it has
-      // no CreatedItemMapping row at all) -- adoIdByLocalId alone only
-      // covers a 'create' parent. Real bug this fixes: every created child
-      // of a matched parent previously computed expectedParentAdoId as
-      // null (a miss on adoIdByLocalId, silently defaulted), false-flagging
-      // a correctly-written item as a parentId mismatch on every confirm.
       const parentEntry = entry.parentLocalId !== null ? diffByLocalId.get(entry.parentLocalId) : undefined;
+      // selectEntriesToLink omits parent links for standalone duplicate overrides (`linkTree: false`) and their direct children.
+      const standaloneLinkOmitted =
+        entry.duplicateOverride?.linkTree === false || parentEntry?.duplicateOverride?.linkTree === false;
       const expectedParentAdoId =
-        entry.parentLocalId === null
+        standaloneLinkOmitted
           ? null
-          : parentEntry && (parentEntry.action === 'reuse' || parentEntry.action === 'dedup_skip') && parentEntry.existingAdoId !== null
-            ? parentEntry.existingAdoId
-            : (adoIdByLocalId.get(entry.parentLocalId) ?? null);
+          : entry.parentLocalId === null
+            ? (job.parentWorkItemId ?? null)
+            : parentEntry && (parentEntry.action === 'reuse' || parentEntry.action === 'dedup_skip') && parentEntry.existingAdoId !== null
+              ? parentEntry.existingAdoId
+              : (adoIdByLocalId.get(entry.parentLocalId) ?? null);
       if (expectedParentAdoId !== item.parentId) {
         mismatches.push({
           localId: mapping.localId, adoWorkItemId: mapping.adoWorkItemId,
           field: 'parentId', expected: String(expectedParentAdoId), actual: String(item.parentId),
         });
+      }
+      if (entry.type === 'Requirement' && entry.requirementType && resolvedReqTypeField) {
+        const expectedReqType = JobsService.resolveStatedValue(entry.requirementType, resolvedReqTypeField.allowedValues);
+        if (expectedReqType !== null && item.fields[resolvedReqTypeField.referenceName] !== expectedReqType) {
+          mismatches.push({
+            localId: mapping.localId,
+            adoWorkItemId: mapping.adoWorkItemId,
+            field: resolvedReqTypeField.referenceName,
+            expected: expectedReqType,
+            actual: item.fields[resolvedReqTypeField.referenceName] ?? '',
+          });
+        }
+      }
+      if (entry.type === 'Requirement' && entry.discipline && resolvedDisciplineField) {
+        const expectedDiscipline = JobsService.resolveStatedValue(entry.discipline, resolvedDisciplineField.allowedValues);
+        if (expectedDiscipline !== null && item.fields[resolvedDisciplineField.referenceName] !== expectedDiscipline) {
+          mismatches.push({
+            localId: mapping.localId,
+            adoWorkItemId: mapping.adoWorkItemId,
+            field: resolvedDisciplineField.referenceName,
+            expected: expectedDiscipline,
+            actual: item.fields[resolvedDisciplineField.referenceName] ?? '',
+          });
+        }
       }
     }
 
@@ -2841,6 +3225,65 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // this job already wrote (a retry after a partial write), and one the reviewer chose to create anyway. A hit is never trusted blindly: the dry run
   // verifies its matches against Azure DevOps, so this does too, and a mapping whose item was deleted is forgotten, not linked. Best effort and
   // fail-open in every step (a lookup or verification error means "create as planned"). Returns how many were linked.
+  // An item an earlier job wrote under a position identity two items of its file shared (before 2026-12-14 those identities could collide;
+  // ingestion now gives such items identities of their own). The old identity cannot say which of the two items it was, so creating them
+  // again could duplicate one, and reusing it could take one for the other. The write is refused before anything is claimed, naming the
+  // items, so the reviewer excludes the ones already in Azure DevOps (or deletes the old copy) and writes again. A lookup failure refuses too:
+  // a duplicate is never written silently.
+  private async refuseAmbiguousEarlierWrites(
+    diff: WritePlanEntry[],
+    areaPath: string,
+    selectedLocalIds: string[] | undefined,
+    credential: { orgUrl: string; pat: string } | undefined,
+  ): Promise<void> {
+    const isExcluded = buildExclusionChecker(diff);
+    const selected = selectedLocalIds ? new Set(selectedLocalIds) : null;
+    const legacyOf = (entry: WritePlanEntry): string | null => {
+      const ref = (entry as { sourceRef?: { documentPath?: string; startOffset?: number; endOffset?: number } | null }).sourceRef;
+      if (!ref || typeof ref.documentPath !== 'string' || typeof ref.startOffset !== 'number' || typeof ref.endOffset !== 'number') return null;
+      const legacy = createHash('sha256').update(`${ref.documentPath}\u0000${ref.startOffset}\u0000${ref.endOffset}`).digest('hex');
+      return legacy !== (entry as { sourceHash?: string }).sourceHash ? legacy : null;
+    };
+    const candidates = diff
+      .filter((entry) => entry.action === 'create' && !isExcluded(entry as never) && (selected === null || selected.has(entry.localId)) && !String(entry.localId).startsWith('synth_'))
+      .map((entry) => ({ entry, legacy: legacyOf(entry) }))
+      .filter((c): c is { entry: WritePlanEntry; legacy: string } => c.legacy !== null);
+    // Only an identity two entries shared: the ones ingestion disambiguated.
+    const count = new Map<string, number>();
+    for (const c of candidates) count.set(c.legacy, (count.get(c.legacy) ?? 0) + 1);
+    const ambiguous = candidates.filter((c) => (count.get(c.legacy) ?? 0) > 1);
+    if (ambiguous.length === 0) return;
+    let found: Map<string, number>;
+    let existing: Set<number>;
+    try {
+      found = await this.idempotencyService.lookupMany(ambiguous.map((c) => ({ sourceHash: c.legacy, areaPath })));
+      const ids = [...new Set(ambiguous.map((c) => found.get(idempotencyMapKey(c.legacy, areaPath))).filter((id): id is number => id !== undefined))];
+      if (ids.length === 0) return;
+      existing = new Set((await this.mcpClient.getWorkItemsBatch(ids, credential)).map((item) => item.id));
+    } catch (error) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'earlier_write_unchecked',
+        message: `Could not check whether an earlier write of this file already created some of these items (${error instanceof Error ? error.message : String(error)}). Nothing was written; try again.`,
+      });
+    }
+    const hits = ambiguous.filter((c) => {
+      const id = found.get(idempotencyMapKey(c.legacy, areaPath));
+      return id !== undefined && existing.has(id);
+    });
+    if (hits.length === 0) return;
+    const items = hits.map((c) => ({ localId: c.entry.localId, title: c.entry.title, customerId: (c.entry as { customerId?: string | null }).customerId ?? null, earlierAdoId: found.get(idempotencyMapKey(c.legacy, areaPath)) }));
+    throw new ConflictException({
+      statusCode: 409,
+      code: 'ambiguous_earlier_write',
+      message:
+        `${hits.length} ${hits.length === 1 ? 'item' : 'items'} may already be in Azure DevOps from an earlier write of this file, but which item ` +
+        `it was cannot be told apart (${items.map((i) => (i.customerId ? `${i.customerId}` : `"${i.title}"`) + ` → #${i.earlierAdoId}`).join(', ')}). ` +
+        'Nothing was written. Check those work items in Azure DevOps, exclude the items already there from this write, then write again.',
+      items,
+    });
+  }
+
   private async linkItemsWrittenByAnotherJob(
     diff: { localId: string; type?: string; action: string; existingAdoId: number | null; sourceHash: string; identityHashV2?: string | null; duplicateOf?: unknown }[],
     isExcluded: (entry: never) => boolean,
@@ -2848,6 +3291,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     selectedLocalIds: string[] | undefined,
     alreadyWrittenLocalIds: ReadonlySet<string>,
     credential: { orgUrl: string; pat: string } | undefined,
+    ownAdoIds: ReadonlySet<number> = new Set(),
   ): Promise<number> {
     const selected = selectedLocalIds ? new Set(selectedLocalIds) : null;
     const candidates = diff.filter(
@@ -2878,10 +3322,23 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       warn('Write-time duplicate re-check skipped', error);
       return 0;
     }
+    // An identity two entries of this diff share names neither of them, and an item this job created (a retry after a partial write) was
+    // written for another of its own entries, never by another job (owner acceptance run 2026-12-14: on a retry, a requirement whose
+    // position identity another row shared was linked to that row's item and never created, and the write reported success).
+    const shared = new Map<string, number>();
+    for (const entry of diff) {
+      for (const key of [entry.sourceHash, entry.type === 'Requirement' ? entry.identityHashV2 : null]) {
+        if (key) shared.set(key, (shared.get(key) ?? 0) + 1);
+      }
+    }
+    const trusted = (key: string | null | undefined): number | undefined => {
+      if (!key || (shared.get(key) ?? 0) > 1) return undefined;
+      const id = found.get(idempotencyMapKey(key, areaPath));
+      return id !== undefined && !ownAdoIds.has(id) ? id : undefined;
+    };
     // The item another job wrote for this entry: by its position hash first, then (a Requirement) by its v2 identity.
     const matchOf = (entry: (typeof candidates)[number]): number | undefined =>
-      found.get(idempotencyMapKey(entry.sourceHash, areaPath)) ??
-      (entry.type === 'Requirement' && entry.identityHashV2 ? found.get(idempotencyMapKey(entry.identityHashV2, areaPath)) : undefined);
+      trusted(entry.sourceHash) ?? (entry.type === 'Requirement' ? trusted(entry.identityHashV2) : undefined);
     const hits = candidates.filter((entry) => matchOf(entry) !== undefined);
     if (hits.length === 0) return 0;
     const ids = [...new Set(hits.map((entry) => matchOf(entry) as number))];
@@ -2931,12 +3388,26 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // is independent of, and additive with, the persistent `excluded` flag
     // set via setDiffEntryExcluded below -- either mechanism can drop a node.
     selectedLocalIds?: string[],
+    // Plan S2: the review the person approved (the diff and destination versions their page showed). A different current version means
+    // the plan changed after they looked: nothing is written, and they are asked to check and approve again.
+    approved?: { diffVersion: number; destinationVersion: number },
   ): Promise<{ status: string; createdCount: number }> {
     // Everything that can reject the request runs BEFORE the claim below: a throw after the claim and before the try (which reverts the status)
     // would leave the job stuck in 'writing'. The claim then pins the diffVersion read here, so a diff edit landing in between is not written.
     const toConfirm = await this.prisma.job.findUnique({ where: { id } });
     if (!toConfirm) throw new Error(`Job ${id} not found`);
     if (toConfirm.status !== 'diff_ready') throw new ConflictException(`Job ${id} is not in a confirmable state`);
+    if (approved && (approved.diffVersion !== toConfirm.diffVersion || approved.destinationVersion !== (toConfirm.destinationVersion ?? 0))) {
+      const destinationChanged = approved.destinationVersion !== (toConfirm.destinationVersion ?? 0);
+      throw new ConflictException({
+        code: destinationChanged ? 'destination_changed' : 'review_changed',
+        message: destinationChanged
+          ? 'Where the items land changed since you reviewed: check and approve again.'
+          : 'The proposed items changed since you reviewed: check and approve again.',
+        diffVersion: toConfirm.diffVersion,
+        destinationVersion: toConfirm.destinationVersion ?? 0,
+      });
+    }
     // Loaded once up front (see the resume comment below): what was already durably written before this call started.
     const existingMappings = await this.prisma.createdItemMapping.findMany({ where: { jobId: id } });
     const resumedAdoIdByLocalId = new Map(existingMappings.map((m) => [m.localId, m.adoWorkItemId]));
@@ -2958,14 +3429,66 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         });
       }
     }
-    let plan = buildWritePreview(plannedDiff, { resumedAdoIdByLocalId, alreadyLinkedLocalIds }, selectedLocalIds);
+    if (existingMappings.length === 0) {
+      await this.refuseAmbiguousEarlierWrites(plannedDiff, toConfirm.areaPath, selectedLocalIds, credential);
+    }
+    if (toConfirm.parentWorkItemId != null) {
+      const targetProject = toConfirm.adoProject ?? toConfirm.areaPath.split('\\')[0];
+      const preCheckExclusion = buildExclusionChecker(plannedDiff);
+      const rootCheck = checkExternalParentRoots(plannedDiff, preCheckExclusion, toConfirm.parentWorkItemId, selectedLocalIds);
+      if (rootCheck.status === 'ambiguous_roots') {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'ambiguous_document_root',
+          message: `Multiple top-level items (${rootCheck.roots.length}: ${rootCheck.roots.map((r) => `"${r.title ?? r.localId}"`).join(', ')}) are included, so it is ambiguous which root attaches to parent #${toConfirm.parentWorkItemId}. Leave out other sections or group them under one root item before writing.`,
+        });
+      }
+      const parentCheck = await resolveExternalParentById(
+        this.mcpClient,
+        toConfirm.parentWorkItemId,
+        targetProject,
+        toConfirm.areaPath,
+        credential,
+        rootCheck.status === 'ok' ? rootCheck.root.type : 'Epic',
+      );
+      if (!parentCheck.item || !parentCheck.item.eligible) {
+        throw new ConflictException(
+          parentCheck.error ??
+            parentCheck.item?.ineligibleReason ??
+            `Parent work item #${toConfirm.parentWorkItemId} could not be verified.`,
+        );
+      }
+      if (
+        rootCheck.status === 'ok' &&
+        (rootCheck.root.action === 'reuse' || rootCheck.root.action === 'dedup_skip') &&
+        rootCheck.root.existingAdoId !== null
+      ) {
+        const existingItems = await this.mcpClient.getWorkItemsBatch([rootCheck.root.existingAdoId], credential);
+        const existingRoot = existingItems.find((item) => item.id === rootCheck.root.existingAdoId);
+        if (existingRoot && existingRoot.parentId !== null && existingRoot.parentId !== toConfirm.parentWorkItemId) {
+          throw new ConflictException(
+            `Existing root "${(rootCheck.root as { title?: string }).title ?? rootCheck.root.localId}" (#${rootCheck.root.existingAdoId}) is already linked to parent #${existingRoot.parentId}, not #${toConfirm.parentWorkItemId}.`,
+          );
+        }
+      }
+    }
+    let plan = buildWritePreview(
+      plannedDiff,
+      { resumedAdoIdByLocalId, alreadyLinkedLocalIds, externalParentAdoId: toConfirm.parentWorkItemId ?? null },
+      selectedLocalIds,
+    );
     // Nothing to create or link, and nothing written before (a resume that only has to finish is allowed): the figure files are the last thing
     // that can still make this a real write, so they are only read when everything else comes up empty.
     if (!planHasWork(plan) && plan.alreadyWritten === 0) {
       const figureFiles = await this.prisma.jobFigureFile.findMany({ where: { jobId: id }, select: { figureId: true } });
       plan = buildWritePreview(
         plannedDiff,
-        { resumedAdoIdByLocalId, alreadyLinkedLocalIds, pendingFigureIds: new Set(figureFiles.map((f) => f.figureId)) },
+        {
+          resumedAdoIdByLocalId,
+          alreadyLinkedLocalIds,
+          pendingFigureIds: new Set(figureFiles.map((f) => f.figureId)),
+          externalParentAdoId: toConfirm.parentWorkItemId ?? null,
+        },
         selectedLocalIds,
       );
       if (!planHasWork(plan)) throw new BadRequestException('Nothing to write: no work item to create, link or attach');
@@ -2977,7 +3500,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // where-clause is evaluated by Postgres as part of the single UPDATE,
     // so only the first caller's claim can ever match count: 1.
     const claim = await this.prisma.job.updateMany({
-      where: { id, status: 'diff_ready', diffVersion: toConfirm.diffVersion },
+      where: { id, status: 'diff_ready', diffVersion: toConfirm.diffVersion, destinationVersion: toConfirm.destinationVersion ?? 0 },
       data: { status: 'writing' },
     });
     if (claim.count === 0) {
@@ -3067,6 +3590,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // What the file states (see DryRunDiffEntry): written to System.Tags and the Requirement Type field. Absent on older diffs.
       fileTags?: string[];
       requirementType?: string | null;
+      discipline?: string | null;
       excluded?: boolean;
       traceLinks?: {
         sourceLocalId: string;
@@ -3145,12 +3669,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // resolveRequirementTypeField's own doc comment for why this ALSO
     // carries allowedValues, not just a field name.
     const requirementTypeFieldByType = new Map<string, { referenceName: string; allowedValues: string[] } | null>();
+    const disciplineFieldByType = new Map<string, { referenceName: string; allowedValues: string[] } | null>();
     // Requirements whose tags carried at least one category the resolved
     // field's real allowedValues couldn't represent -- collected across the
     // whole create loop into ONE warning below, matching this codebase's
     // established one-per-run dedup convention (see traceLinkFailures'
     // own warning below).
     const unmappableClassificationLocalIds: string[] = [];
+    const unmappableDisciplineLocalIds: string[] = [];
     // Requirements that carried an extracted customerId but whose project
     // exposes no candidate Customer ID field at all (NEW-06 correction):
     // previously dropped silently, same "drop, don't tag" precedent as
@@ -3205,6 +3731,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         selectedLocalIds,
         new Set(resumedAdoIdByLocalId.keys()),
         credential,
+        new Set(resumedAdoIdByLocalId.values()),
       );
       const { toCreate, resolvedAdoIdByLocalId } = selectEntriesToCreate(diff, isExcluded, { resumedAdoIdByLocalId, selectedLocalIds });
       for (const [localId, adoId] of resolvedAdoIdByLocalId) adoIdByLocalId.set(localId, adoId);
@@ -3279,6 +3806,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         // separate mode check.
         if (entry.type === 'Requirement' && ((entry.tags?.length ?? 0) > 0 || entry.requirementType) && !requirementTypeFieldByType.has(entry.type)) {
           requirementTypeFieldByType.set(entry.type, await this.resolveRequirementTypeField(fieldsByType, realType(entry.type), project, credential));
+        }
+        if (entry.type === 'Requirement' && entry.discipline && !disciplineFieldByType.has(entry.type)) {
+          disciplineFieldByType.set(entry.type, await this.resolveDisciplineField(fieldsByType, realType(entry.type), project, credential));
         }
       }
 
@@ -3412,6 +3942,20 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             } else {
               unmappableClassificationLocalIds.push(entry.localId);
             }
+          } else if (entry.requirementType) {
+            unmappableClassificationLocalIds.push(entry.localId);
+          }
+        }
+        if (entry.type === 'Requirement' && entry.discipline) {
+          const disciplineField = disciplineFieldByType.get(entry.type);
+          const value =
+            disciplineField != null
+              ? JobsService.resolveStatedValue(entry.discipline, disciplineField.allowedValues)
+              : null;
+          if (value !== null) {
+            fields[disciplineField!.referenceName] = value;
+          } else {
+            unmappableDisciplineLocalIds.push(entry.localId);
           }
         }
         // The tags the file itself states (an ADO-export Tags column) go to System.Tags, which every work-item type has. Nothing derived is
@@ -3607,7 +4151,40 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // one child work item's parent relation) -- safe to run with the same
       // bounded concurrency as the create phase, once ALL creates above
       // have finished (adoIdByLocalId is fully populated by this point).
-      const toLink = selectEntriesToLink(diff, isExcluded, adoIdByLocalId, alreadyLinkedLocalIds);
+      const toLink = selectEntriesToLink(diff, isExcluded, adoIdByLocalId, alreadyLinkedLocalIds, job.parentWorkItemId ?? null, selectedLocalIds);
+      // Destination-state reconciliation before linking resumed items: if a prior
+      // attempt already committed a link in Azure DevOps whose response was lost,
+      // recognize the existing parentId and reconcile local state without calling
+      // linkParentChild again; if the item already has a different parent, stop
+      // and surface the mismatch before changing anything.
+      const resumedEntriesInToLink = toLink.filter((entry) => resumedAdoIdByLocalId.has(entry.localId));
+      const alreadyLinkedInDestination = new Set<string>();
+      if (resumedEntriesInToLink.length > 0 && typeof this.mcpClient.getWorkItemsBatch === 'function') {
+        const resumedChildIds = resumedEntriesInToLink.map((entry) => adoIdByLocalId.get(entry.localId) as number);
+        const actualChildren = await this.mcpClient.getWorkItemsBatch(resumedChildIds, credential);
+        const actualChildById = new Map(actualChildren.map((item) => [item.id, item]));
+        for (const entry of resumedEntriesInToLink) {
+          const childAdoId = adoIdByLocalId.get(entry.localId) as number;
+          const intendedParentId =
+            entry.parentLocalId === null
+              ? (job.parentWorkItemId as number)
+              : (adoIdByLocalId.get(entry.parentLocalId as string) as number);
+          const actual = actualChildById.get(childAdoId);
+          if (!actual) {
+            throw new ConflictException(
+              `Work item #${childAdoId} ("${entry.title}") from an earlier write attempt was not found in Azure DevOps. Verify the destination before retrying.`,
+            );
+          }
+          if (actual.parentId !== null && actual.parentId !== intendedParentId) {
+            throw new ConflictException(
+              `Cannot link "${entry.title}" (#${childAdoId}) to parent #${intendedParentId}: it is already linked to a different parent (#${actual.parentId}) in Azure DevOps.`,
+            );
+          }
+          if (actual.parentId === intendedParentId) {
+            alreadyLinkedInDestination.add(entry.localId);
+          }
+        }
+      }
       // Unconditional kick-off, even when toLink is empty -- previously
       // nothing published at all for an empty toLink, leaving the ticker
       // frozen on the last 'create' narration for the rest of this phase
@@ -3621,11 +4198,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         message: `Linking parent/child relations -- 0 of ${toLink.length}`,
       });
       const linkResults = await mapWithConcurrency(toLink, this.writeConcurrency, async (entry) => {
-        await this.mcpClient.linkParentChild(
-          adoIdByLocalId.get(entry.localId) as number,
-          adoIdByLocalId.get(entry.parentLocalId as string) as number,
-          credential,
-        );
+        const childAdoId = adoIdByLocalId.get(entry.localId) as number;
+        const parentAdoId =
+          entry.parentLocalId === null
+            ? (job.parentWorkItemId as number)
+            : (adoIdByLocalId.get(entry.parentLocalId as string) as number);
+        if (!alreadyLinkedInDestination.has(entry.localId)) {
+          await this.mcpClient.linkParentChild(childAdoId, parentAdoId, credential);
+        }
         // Durable resume state (P4b): written immediately per successful
         // link, same rationale as the create-phase upsert above.
         await this.prisma.createdItemMapping.update({
@@ -3886,6 +4466,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           nodeIds: Array.from(new Set(unmappableClassificationLocalIds)),
           detail: {},
           raw: `${unmappableClassificationLocalIds.length} Requirement(s) had a classification with no matching value in this project's Requirement Type field -- left at its default; review and set it manually if needed.`,
+        } satisfies WarningRecord,
+      ];
+    }
+    if (unmappableDisciplineLocalIds.length > 0) {
+      updatedWarnings = [
+        ...updatedWarnings,
+        {
+          kind: 'discipline_not_representable',
+          severity: 'needs_review',
+          nodeIds: Array.from(new Set(unmappableDisciplineLocalIds)),
+          detail: {},
+          raw: `${unmappableDisciplineLocalIds.length} Requirement(s) had a Discipline value with no matching field or allowed value in this project -- left unset in Azure DevOps.`,
         } satisfies WarningRecord,
       ];
     }

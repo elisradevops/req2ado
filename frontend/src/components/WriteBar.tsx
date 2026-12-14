@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Upload, X } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { Tooltip } from '../ui/Tooltip';
@@ -11,6 +12,7 @@ export function WriteBar({
   blockedCount,
   blockedConflicts = 0,
   blockedConflictItems = 0,
+  externalBlocker = null,
   onWrite,
   onReject,
   busy,
@@ -18,6 +20,7 @@ export function WriteBar({
   includedCount,
   leftOutCount = 0,
   destination,
+  parentSummary,
   nothingToWrite = false,
   reviewedCount = 0,
   reviewableCount = 0,
@@ -27,6 +30,8 @@ export function WriteBar({
   // Confirmed conflicts still to acknowledge (one per conflict), and the items they cover: counted apart from the items above.
   blockedConflicts?: number;
   blockedConflictItems?: number;
+  // Blocker at the destination / external-parent boundary (e.g. multiple top-level Epics still included).
+  externalBlocker?: { buttonLabel: string; reason: string } | null;
   onWrite: () => void;
   onReject: () => void;
   // A job-level mutation is in flight: both decisions wait for it.
@@ -37,6 +42,7 @@ export function WriteBar({
   includedCount?: number;
   leftOutCount?: number;
   destination?: string;
+  parentSummary?: string;
   // No new item is left to create (every one is excluded or already exists), from the diff as it stands. Said only when Write is otherwise
   // available. Write stays enabled: the Write dialog's server preview is the authority (it may still have links or figures to write).
   nothingToWrite?: boolean;
@@ -45,14 +51,24 @@ export function WriteBar({
   reviewedCount?: number;
   reviewableCount?: number;
 }): React.ReactElement {
-  const blocked = blockedCount + blockedConflicts > 0;
+  const itemBlocked = blockedCount + blockedConflicts > 0;
+  const blocked = itemBlocked || Boolean(externalBlocker);
   const itemsText = blockedCount > 0 ? `${blockedCount.toLocaleString()} ${blockedCount === 1 ? 'item' : 'items'}` : '';
   const conflictsText =
     blockedConflicts > 0 ? `${blockedConflicts.toLocaleString()} ${blockedConflicts === 1 ? 'conflict' : 'conflicts'}` : '';
-  const buttonText = blockedCount > 0 ? `Fix ${[itemsText, conflictsText].filter(Boolean).join(', ')}` : `Acknowledge ${conflictsText}`;
+  const buttonText = externalBlocker
+    ? externalBlocker.buttonLabel
+    : blockedCount > 0
+      ? `Fix ${[itemsText, conflictsText].filter(Boolean).join(', ')}`
+      : `Acknowledge ${conflictsText}`;
   const showNothingToWrite = nothingToWrite && !blocked && canWriteToAdo;
   const describedBy =
-    [blocked ? 'write-blocked-reason' : null, !canWriteToAdo ? 'write-ado-reason' : null, showNothingToWrite ? 'write-nothing-reason' : null]
+    [
+      externalBlocker ? 'write-external-reason' : null,
+      itemBlocked ? 'write-blocked-reason' : null,
+      !canWriteToAdo ? 'write-ado-reason' : null,
+      showNothingToWrite ? 'write-nothing-reason' : null,
+    ]
       .filter(Boolean)
       .join(' ') || undefined;
   // One button that names the next step (owner decision, 2026-11-25): "Fix 1 item" while something blocks the write -- plain, not the yellow
@@ -84,17 +100,33 @@ export function WriteBar({
       </Button>
     </span>
   );
+  // Its measured height, so a toast sits above it at every width (ToastProvider reads --dock-h); a toast never covers Approve or Reject.
+  const dockRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const el = dockRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const root = document.documentElement;
+    const publish = () => root.style.setProperty('--dock-h', `${Math.ceil(el.getBoundingClientRect().height)}px`);
+    publish();
+    const observer = new ResizeObserver(publish);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty('--dock-h');
+    };
+  }, []);
   return (
     // Its own panel at the end of the review (DESIGN.md §11.3.5): inset from the card above, bordered, with its own shadow. On a phone it clears the home indicator.
     // Sticky to the bottom of the screen (owner decision, 2026-11-25: the write bar ends the tree and stays in reach). Being positioned also keeps
     // its screen-reader text inside it: unpositioned, that absolute text sat at its place in the scrolled page and made the window scroll.
     <section
+      ref={dockRef}
       aria-label="Review decision"
       data-dock
       className="sticky bottom-0 z-10 mx-2 flex flex-wrap items-center justify-end gap-x-3 gap-y-2 rounded-md border border-hairline-strong bg-surface px-3.5 py-2.5 shadow-dock max-md:mx-0 max-md:mb-[env(safe-area-inset-bottom)] max-md:flex-col max-md:items-stretch md:mx-4"
     >
       {(includedCount !== undefined || blocked || !canWriteToAdo || showNothingToWrite) && (
-        <div className="mr-auto flex min-w-0 flex-col gap-0.5 max-md:mr-0">
+        <div className="mr-auto flex min-w-0 flex-col gap-0.5 max-md:mr-0 max-md:w-full">
           {includedCount !== undefined && (
             <>
               <p className="text-xs font-semibold text-ink-1">
@@ -104,13 +136,19 @@ export function WriteBar({
                 )}
               </p>
               {destination && (
-                <p className="min-w-0 truncate text-xs text-ink-2" title={destination}>
+                <p className="min-w-0 text-xs text-ink-2 max-md:break-words md:truncate" title={parentSummary ? `${destination} (${parentSummary})` : destination}>
                   to <bdi>{destination}</bdi>
+                  {parentSummary && <span className="text-ink-3">{` · ${parentSummary}`}</span>}
                 </p>
               )}
             </>
           )}
-          {blocked && (
+          {externalBlocker && (
+            <p id="write-external-reason" className="text-xs text-warning-ink">
+              {externalBlocker.reason}
+            </p>
+          )}
+          {itemBlocked && (
             // The count ticks to its new value as items are decided (research #2); the sentence is the text equivalent, and number-flow
             // snaps under reduced motion.
             <p id="write-blocked-reason" className="text-xs text-danger">

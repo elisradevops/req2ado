@@ -7,6 +7,7 @@ import { LlmStatusController } from './llm-status.controller';
 import { LlmConnectionController } from './llm-connection.controller';
 import { LlmProxyBearerGuard } from './llm-proxy-bearer.guard';
 import Redis from 'ioredis';
+import { createLimitStore } from './server-limiter';
 import { Queue } from 'bullmq';
 import { logQueueErrors } from '../../common/queue-errors';
 import { OpenWebUiClientFactory, type OpenWebUiGlobalConfig } from './openwebui-client.factory';
@@ -58,6 +59,9 @@ import { AuthModule } from '../auth/auth.module';
           FILES_UPLOAD_PATH: config.get<string>('FILES_UPLOAD_PATH')!,
           FILES_STATUS_PATH: config.get<string>('FILES_STATUS_PATH')!,
           LLM_REQUEST_TIMEOUT_MS: config.get<number>('LLM_REQUEST_TIMEOUT_MS')!,
+          LLM_SERVER_CONCURRENCY: config.get<number>('LLM_SERVER_CONCURRENCY') ?? 0,
+          // The model server's slots and limit, shared with the pipeline worker (server-limiter.ts). Connects on first use.
+          LLM_SERVER_LIMIT_STORE: createLimitStore(config.get<string>('REDIS_URL')!),
         };
         return new OpenWebUiClientFactory(globalConfig, llmConfigResolver);
       },

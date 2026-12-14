@@ -47,6 +47,8 @@ export function liveStageFor(
 }
 
 const NARRATION_KEY: Record<NarrationEvent['phase'], LifecycleKey | null> = {
+  // The structure reading follows the parse and comes before the analysis: part of reading the file.
+  structure: 'parse',
   describe_figure: 'parse',
   primer: 'parse',
   parse_done: 'parse',

@@ -10,6 +10,12 @@ export interface JobReportInput {
   createdAt: string | null;
   project: string | null;
   areaPath: string | null;
+  parentWorkItem?: {
+    id: number;
+    title?: string | null;
+    areaPath?: string | null;
+    ancestry?: { id: number; title: string; type: string }[];
+  } | null;
   iterationPath: string | null;
   workItemState: string | null;
   items: DryRunDiffEntry[];
@@ -40,6 +46,12 @@ export function jobReport(input: JobReportInput): string {
   lines.push(...row('File', input.fileName), ...row('Mode', input.mode?.toUpperCase() ?? null), ...row('Status', humanStatus(input.status)));
   lines.push(...row('Started', input.createdAt ? formatDate(input.createdAt) : null));
   lines.push(...row('Destination', destination(input.project, input.areaPath)));
+  if (input.parentWorkItem) {
+    const chain = input.parentWorkItem.ancestry?.map((a) => a.title).join(' › ');
+    const label = `#${input.parentWorkItem.id}${input.parentWorkItem.title ? ` ${input.parentWorkItem.title}` : ''}`;
+    const details = [chain, input.parentWorkItem.areaPath].filter(Boolean).join(' · ');
+    lines.push(...row('Parent work item', details ? `${label} (${details})` : label));
+  }
   lines.push(...row('Iteration', input.iterationPath), ...row('Work item state', input.workItemState));
   lines.push(...row('Job id', input.jobId), ...row('Report made', formatDate(input.generatedAt)));
   lines.push('');

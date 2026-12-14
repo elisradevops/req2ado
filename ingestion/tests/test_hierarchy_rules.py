@@ -314,3 +314,54 @@ def test_a_second_run_does_not_duplicate_an_epics_same_title_feature() -> None:
     ensure_ladder(nodes, "Doc Title", [])
     ids = [n.local_id for n in nodes]
     assert len(ids) == len(set(ids)) and late.parent_local_id == "synth_feature_a"
+
+
+# -- P0 2026-12-14: a generated Feature only where the file gives none, and always marked --------------------------------------------
+
+
+def _typed(spec: list[tuple[str, str | None, str, WorkItemType]]) -> list[WorkItemNode]:
+    nodes = _tree([(i, p, t) for i, p, t, _ in spec])
+    for node, (_, _, _, kind) in zip(nodes, spec):
+        node.type = kind
+    return nodes
+
+
+def _project(nodes: list[WorkItemNode]):  # noqa: ANN202
+    from app.structure.integration import project_for_ado
+    from app.workitem.model import WorkItemTree
+
+    tree = WorkItemTree(nodes=nodes, warnings=[])
+    project_for_ado(tree, "Doc Title")
+    return tree
+
+
+def test_no_feature_is_generated_when_the_file_gives_every_requirement_a_feature() -> None:
+    tree = _project(_typed([
+        ("e1", None, "Power", E), ("f1", "e1", "Supply", F), ("r1", "f1", "The unit shall run on 28 V.", R),
+        ("f2", "e1", "Monitoring", F), ("r2", "f2", "The unit shall report its current.", R),
+    ]))
+    assert not [n for n in tree.nodes if n.mapping_artifact]
+    assert {n.local_id: n.parent_local_id for n in tree.nodes} == {"e1": None, "f1": "e1", "r1": "f1", "f2": "e1", "r2": "f2"}
+    assert not [w for w in tree.warnings if w.kind == WarningKind.BRIDGE_FEATURE_SYNTHESIZED]
+
+
+def test_a_section_with_requirements_directly_under_it_gets_one_marked_feature_and_its_explicit_features_are_kept() -> None:
+    tree = _project(_typed([
+        ("e1", None, "Mechanical", E),
+        ("r0", "e1", "The unit shall weigh under 3 kg.", R),  # directly under the chapter: the hierarchy needs a Feature here
+        ("f1", "e1", "Enclosure", F), ("r1", "f1", "The enclosure shall be sealed.", R),
+    ]))
+    generated = [n for n in tree.nodes if n.mapping_artifact]
+    assert [(n.type, n.parent_local_id) for n in generated] == [(F, "e1")]
+    by_id = {n.local_id: n for n in tree.nodes}
+    assert by_id["r0"].parent_local_id == generated[0].local_id and by_id["r0"].canonical_parent_local_id == "e1"
+    assert by_id["r1"].parent_local_id == "f1" and not by_id["f1"].mapping_artifact  # the file's own Feature is untouched
+    assert generated[0].description == ""  # structure only: no text of its own
+    assert [w.detail["featureId"] for w in tree.warnings if w.kind == WarningKind.BRIDGE_FEATURE_SYNTHESIZED] == [generated[0].local_id]
+
+
+def test_loose_requirements_with_no_section_get_a_marked_epic_and_feature_from_the_document_name() -> None:
+    tree = _project(_typed([("r1", None, "The unit shall start.", R), ("r2", None, "The unit shall stop.", R)]))
+    generated = {n.type: n for n in tree.nodes if n.mapping_artifact}
+    assert set(generated) == {E, F} and generated[E].title == "Doc Title"
+    assert all(n.parent_local_id == generated[F].local_id for n in tree.nodes if n.type == R)

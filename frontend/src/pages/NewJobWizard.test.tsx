@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, within, act } from '@testing-library/react';
+import { render, screen, waitFor, within, act, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Routes, Route, Link } from 'react-router-dom';
 import { NewJobWizard } from './NewJobWizard';
@@ -19,7 +19,7 @@ vi.mock('../api/kb');
 // BASELINE starts the job from step 2 ("Check and start"), once the file's conventions have been read there; SURVEY from step 3.
 async function startBaselineJob(): Promise<void> {
   expect(screen.queryByRole('button', { name: /^continue$/i })).not.toBeInTheDocument();
-  const start = await screen.findByRole('button', { name: /looks right/i });
+  const start = await screen.findByRole('button', { name: /^start analysis$/i });
   await waitFor(() => expect(start).not.toBeDisabled());
   await userEvent.click(start);
 }
@@ -27,11 +27,13 @@ async function startBaselineJob(): Promise<void> {
 beforeEach(() => {
   localStorage.clear();
   useNewJobDraftStore.getState().reset();
-  // By default the server does not read structure (Candidate C off): the legacy flow, as before.
+  // By default the server does not read structure (SSE off): the legacy flow, as before.
   vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 409, data: { code: 'structure_engine_disabled' } } });
   vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
-  // These tests cover the flow both engines share and the legacy pre-study, on the explicit rollback; the Candidate C tests below
-  // switch to Candidate C (the default engine).
+  // Plan S7: the server's upload limit (25 MB here, the server default).
+  vi.spyOn(jobsApi, 'getUploadConfig').mockResolvedValue({ maxUploadBytes: 25 * 1024 * 1024 });
+  // These tests cover the flow both engines share and the legacy pre-study, on the explicit rollback; the SSE tests below
+  // switch to SSE (the default engine).
   vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'legacy', reason: 'rollback', storageAuthorized: false });
   // Both modes load the model list now (one model choice for the reading and the job): by default it is empty, so "Default" is used.
   vi.spyOn(jobsApi, 'listModels').mockResolvedValue({ models: [], recommended: null, details: [] });
@@ -272,8 +274,8 @@ describe('NewJobWizard Step 1', () => {
     await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
     await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
     // One page in both modes (owner decision, 2026-11-25): Start is on step 2.
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
 
     await waitFor(() =>
       expect(jobsApi.submitJob).toHaveBeenCalledWith(
@@ -568,13 +570,16 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     await userEvent.type(screen.getByLabelText(/area path/i), 'Project\\Area1');
     expect(screen.queryByRole('button', { name: /^continue$/i })).not.toBeInTheDocument(); // one page: nothing to continue to
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('New job, step 2 of 2');
-    expect(screen.getByText(/this file and how it will be read/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'This file' })).toBeInTheDocument();
     expect(screen.getByTestId('file-reading-card')).toBeInTheDocument();
+    // The overview is folded (owner finding 2026-12-13: too much information at once).
+    expect(screen.queryByText(/About a backplane/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
     expect(screen.getByText(/About a backplane/)).toBeInTheDocument();
     expect(screen.queryByText(/your knowledge base/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /write it again/i })).not.toBeInTheDocument();
     expect(jobsApi.previewSummary).not.toHaveBeenCalled();
-    const start = await screen.findByRole('button', { name: /looks right/i });
+    const start = await screen.findByRole('button', { name: /^start analysis$/i });
     await waitFor(() => expect(start).not.toBeDisabled());
     await userEvent.click(start);
 
@@ -702,14 +707,20 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
 
   describe('the optional AI summary', () => {
     const withInput = { ...OVERVIEW, profile: { summaryInput: 'Sections: 1 Scope' } };
+    // Plan S5: the summary is written only on request ("Write a summary"); nothing is asked of the model before that.
+    async function openStep3AndAsk(overview: typeof withInput): Promise<void> {
+      await openStep3(overview);
+      expect(jobsApi.previewSummary).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole('button', { name: 'Write a summary' }));
+    }
 
     it('shows the summary, labelled as written by a model from the headings, opening text and a few requirements, once it is ready, without blocking Start', async () => {
       let resolve!: (value: string | null) => void;
       vi.spyOn(jobsApi, 'previewSummary').mockReturnValue(new Promise((r) => { resolve = r; }));
-      await openStep3(withInput);
+      await openStep3AndAsk(withInput);
 
-      expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled(); // not waiting on it
-      expect(screen.getByRole('status')).toHaveTextContent(/writing an ai summary/i);
+      expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled(); // not waiting on it
+      expect(screen.getByTestId('ai-summary-pending')).toHaveTextContent(/writing an ai summary/i);
       resolve('A backplane ICD covering power and thermal limits.');
 
       await waitFor(() => expect(screen.getByText('A backplane ICD covering power and thermal limits.')).toBeInTheDocument());
@@ -717,24 +728,25 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
       expect(screen.getByText(/check it against the file/i)).toBeInTheDocument();
       // The input also carries a few of the requirements (production probe 2026-11-30, F5): the label says so.
       expect(screen.getByText(/headings, opening text and a few of its requirements/i)).toBeInTheDocument();
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('ai-summary-pending')).not.toBeInTheDocument();
       expect(jobsApi.previewSummary).toHaveBeenCalledWith({ summaryInput: 'Sections: 1 Scope', model: undefined }, expect.any(AbortSignal));
     });
 
     it('takes the waiting note away when there is no summary and says so in one line, instead of just vanishing', async () => {
       vi.spyOn(jobsApi, 'previewSummary').mockResolvedValue(null);
-      await openStep3(withInput);
-      await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+      await openStep3AndAsk(withInput);
+      await waitFor(() => expect(screen.queryByTestId('ai-summary-pending')).not.toBeInTheDocument());
       expect(screen.getByText('No AI summary this time. You can continue.')).toBeInTheDocument();
       expect(screen.queryByText(/written by a model/i)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
       expect(screen.getByText(/About a backplane/)).toBeInTheDocument();
     });
 
     it('says how long the wait can be and what starting now means, while it waits', async () => {
       vi.spyOn(jobsApi, 'previewSummary').mockReturnValue(new Promise(() => {}));
-      await openStep3(withInput);
-      expect(screen.getByRole('status')).toHaveTextContent(/up to about 90 seconds/i);
-      expect(screen.getByRole('status')).toHaveTextContent(/start now.*without/i);
+      await openStep3AndAsk(withInput);
+      expect(screen.getByTestId('ai-summary-pending')).toHaveTextContent(/up to about 90 seconds/i);
+      expect(screen.getByTestId('ai-summary-pending')).toHaveTextContent(/start now.*without/i);
     });
 
     it('asks for no summary when the preview carries no input for one', async () => {
@@ -746,7 +758,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     it('cancels the request when the user leaves the page for the upload', async () => {
       let signal: AbortSignal | undefined;
       vi.spyOn(jobsApi, 'previewSummary').mockImplementation((_params, s) => { signal = s; return new Promise(() => {}); });
-      await openStep3(withInput);
+      await openStep3AndAsk(withInput);
       await userEvent.click(screen.getByRole('button', { name: 'Back' }));
       expect(signal?.aborted).toBe(true);
     });
@@ -757,15 +769,15 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
       // the fake clock must exist before the wizard sets its give-up timer; it also runs in real time so the page stays usable
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
-        await openStep3(withInput);
-        expect(screen.getByRole('status')).toBeInTheDocument();
+        await openStep3AndAsk(withInput);
+        expect(screen.getByTestId('ai-summary-pending')).toBeInTheDocument();
         await act(async () => {
           await vi.advanceTimersByTimeAsync(91_000);
         });
       } finally {
         vi.useRealTimers();
       }
-      await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.queryByTestId('ai-summary-pending')).not.toBeInTheDocument());
       expect(screen.getByText('No AI summary this time. You can continue.')).toBeInTheDocument();
     });
 
@@ -773,7 +785,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
       vi.spyOn(jobsApi, 'previewSummary').mockResolvedValue('A backplane ICD covering power and thermal limits.');
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
-        await openStep3(withInput);
+        await openStep3AndAsk(withInput);
         await waitFor(() => expect(screen.getByText('A backplane ICD covering power and thermal limits.')).toBeInTheDocument());
         await act(async () => {
           await vi.advanceTimersByTimeAsync(120_000);
@@ -787,7 +799,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
 
     it('offers to write the summary again once it is ready, and asks the model a second time', async () => {
       const spy = vi.spyOn(jobsApi, 'previewSummary').mockResolvedValueOnce('First wording.').mockResolvedValueOnce('Second wording.');
-      await openStep3(withInput);
+      await openStep3AndAsk(withInput);
       await waitFor(() => expect(screen.getByText('First wording.')).toBeInTheDocument());
 
       await userEvent.click(screen.getByRole('button', { name: /write it again/i }));
@@ -797,27 +809,37 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
       expect(spy).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps the button on screen and focusable but inert while a summary is being written, so focus is not lost', async () => {
-      vi.spyOn(jobsApi, 'previewSummary').mockReturnValue(new Promise(() => {}));
-      await openStep3(withInput);
-      const button = screen.getByRole('button', { name: /write it again/i });
-      expect(button).toHaveAttribute('aria-disabled', 'true');
+    // Owner finding 2026-12-13: "Write it again" showed while the first summary was still being written, one more thing that looked pending.
+    it('offers no button while the first summary is written, and keeps it focusable but inert while a rewrite it asked for is written', async () => {
+      vi.spyOn(jobsApi, 'previewSummary').mockResolvedValueOnce('A first summary.').mockReturnValue(new Promise(() => {}));
+      await openStep3AndAsk(withInput);
+      const button = await screen.findByRole('button', { name: /write it again/i });
       await userEvent.click(button);
-      expect(jobsApi.previewSummary).toHaveBeenCalledTimes(1); // pressing it while writing asks nothing new
+      expect(screen.getByRole('button', { name: /write it again/i })).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(screen.getByRole('button', { name: /write it again/i }));
+      expect(jobsApi.previewSummary).toHaveBeenCalledTimes(2); // pressing it while writing asks nothing new
+    });
+
+    it('while the summary the reviewer asked for is written, its button stays but does nothing (keyboard focus is kept)', async () => {
+      vi.spyOn(jobsApi, 'previewSummary').mockReturnValue(new Promise(() => {}));
+      await openStep3AndAsk(withInput);
+      expect(screen.getByTestId('ai-summary-pending')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /write it again/i })).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.queryByRole('button', { name: 'Write a summary' })).not.toBeInTheDocument();
     });
 
     it('offers it after a failed attempt', async () => {
       vi.spyOn(jobsApi, 'previewSummary').mockResolvedValue(null);
-      await openStep3(withInput);
+      await openStep3AndAsk(withInput);
       await waitFor(() => expect(screen.getByRole('button', { name: /write it again/i })).toBeInTheDocument());
     });
 
     it('submits a ready summary with the job, so the job page can show it; nothing when there is none', async () => {
       vi.spyOn(jobsApi, 'previewSummary').mockResolvedValue('A backplane ICD covering power and thermal limits.');
       vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-1' });
-      await openStep3(withInput);
+      await openStep3AndAsk(withInput);
       await waitFor(() => expect(screen.getByText(/covering power and thermal/)).toBeInTheDocument());
-      await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+      await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
       expect(jobsApi.submitJob).toHaveBeenCalledWith(
         expect.objectContaining({ documentOverview: expect.objectContaining({ aiSummary: 'A backplane ICD covering power and thermal limits.' }) }),
       );
@@ -826,8 +848,8 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     it('starts the job without a summary when it is not ready yet, and never waits for it', async () => {
       vi.spyOn(jobsApi, 'previewSummary').mockReturnValue(new Promise(() => {}));
       vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-1' });
-      await openStep3(withInput);
-      await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+      await openStep3AndAsk(withInput);
+      await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
       const sent = (jobsApi.submitJob as any).mock.calls[0][0].documentOverview;
       expect(sent).not.toHaveProperty('aiSummary');
     });
@@ -846,10 +868,11 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
   it('SURVEY selection advances to step 3 and shows the overview lines at once, with no study of the document', async () => {
     await openStep3();
 
+    await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
     expect(screen.getByText(/About a backplane/)).toBeInTheDocument();
     expect(screen.getByText(/Unresolved values: TBD ×2/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument(); // no spinner: nothing is being waited for
+    expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled();
+    expect(screen.queryByTestId('reading-progress')).not.toBeInTheDocument(); // nothing is being waited for
     expect((jobsApi as Record<string, unknown>).previewExposition).toBeUndefined();
   });
 
@@ -857,6 +880,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     await openStep3();
     expect(screen.getByText(/check what was read from the file before it runs/i)).toBeInTheDocument();
     expect(screen.queryByText(/confirm the ai understood/i)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
     expect(screen.getByText('From the file’s text and structure')).toBeInTheDocument();
   });
 
@@ -864,6 +888,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const lines = [...Array.from({ length: 11 }, (_v, i) => `Line ${i + 1}.`), 'Line 1.'];
     await openStep3({ ...OVERVIEW, lines });
+    await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
     expect(screen.getAllByText(/^Line \d+\.$/)).toHaveLength(5);
     await userEvent.click(screen.getByRole('button', { name: /show all 12 lines/i }));
     expect(screen.getAllByText(/^Line \d+\.$/)).toHaveLength(12);
@@ -873,7 +898,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
 
   it('says on step 3, beside the Start button, that starting writes nothing', async () => {
     await openStep3();
-    expect(screen.getByRole('button', { name: /looks right/i }).parentElement).toHaveTextContent(/nothing reaches azure devops until you approve the proposed diff/i);
+    expect(screen.getByRole('button', { name: /^start analysis$/i }).parentElement).toHaveTextContent(/nothing reaches azure devops until you approve the proposed diff/i);
   });
 
   it('shows two steps in both modes, with no mode tag; switching mode on step 2 keeps the same page (owner decision, 2026-11-25)', async () => {
@@ -910,7 +935,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
 
   it('keeps the Start button in view: the action bar is sticky', async () => {
     await openStep3();
-    const bar = screen.getByRole('button', { name: /looks right/i }).parentElement?.className ?? '';
+    const bar = screen.getByRole('button', { name: /^start analysis$/i }).parentElement?.className ?? '';
     expect(bar).toMatch(/sticky/);
     // The same dock as the Write bar: its own surface, border and shadow above the content, so rows do not show through.
     expect(bar).toMatch(/z-10/);
@@ -927,7 +952,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-1' });
     await openStep3();
 
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
 
     expect(jobsApi.submitJob).toHaveBeenCalledWith(
       expect.objectContaining({ mode: 'survey', documentOverview: { synopsis: OVERVIEW.synopsis, caveat: null, lines: OVERVIEW.lines, structureHint: OVERVIEW.structureHint } }),
@@ -1016,16 +1041,17 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     it('shows the mode cards, the destination, the overview and the reading of the file, with Start in the sticky bar and not in the rail', async () => {
       await openCheckAndStart();
       expect(screen.getByRole('radiogroup', { name: 'Analysis mode' })).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
       expect(screen.getByText(/About a backplane/)).toBeInTheDocument();
       expect(screen.getByTestId('file-reading-card')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /back to configure/i })).not.toBeInTheDocument();
-      const start = screen.getByRole('button', { name: /start job|reading the file/i });
+      const start = screen.getByRole('button', { name: /start analysis|reading the file/i });
       const bar = start.parentElement as HTMLElement;
       expect(bar.className).toMatch(/sticky/);
       expect(bar).toHaveTextContent('Nothing reaches Azure DevOps until you approve the proposed diff.');
       expect(within(bar).getByRole('button', { name: 'Back' })).toBeInTheDocument();
       const rail = screen.getByRole('complementary', { name: 'This run' });
-      expect(within(rail).queryByRole('button', { name: /start job|reading the file|continue/i })).not.toBeInTheDocument();
+      expect(within(rail).queryByRole('button', { name: /start analysis|reading the file|continue/i })).not.toBeInTheDocument();
     });
 
     it('puts what was read from the file first, then the modes, then the destination: the approved order, for the keyboard and a screen reader too', async () => {
@@ -1054,7 +1080,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
 
     it('holds Start until a destination is chosen, and says so beside it', async () => {
       await openCheckAndStart();
-      const start = await screen.findByRole('button', { name: /looks right/i });
+      const start = await screen.findByRole('button', { name: /^start analysis$/i });
       expect(start).toBeDisabled();
       expect(start.parentElement).toHaveTextContent('Choose an area path to start.');
       await userEvent.type(screen.getByLabelText(/area path/i), 'Project\\Area1');
@@ -1072,7 +1098,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
       expect(heading).toHaveTextContent('New job, step 2 of 2');
       expect(document.title).toBe('Step 2 of 2: Check and start - New job');
       expect(screen.queryByRole('button', { name: /^continue$/i })).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /looks right|reading the/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /start analysis|reading the/i })).toBeInTheDocument();
       expect(screen.queryByTestId('file-study-panel') ?? screen.queryByTestId('file-reading-card')).toBeInTheDocument();
     });
 
@@ -1124,6 +1150,7 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
     await userEvent.click(screen.getByRole('radio', { name: /With AI review/i }));
     await userEvent.type(screen.getByLabelText(/area path/i), 'Project\\Area1');
+    await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
     await waitFor(() => expect(screen.getByText(/About document A/)).toBeInTheDocument());
 
     await userEvent.click(screen.getByRole('button', { name: 'Back' }));
@@ -1132,9 +1159,10 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: /configure|check and start/i })).not.toBeDisabled());
     await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
 
+    await userEvent.click(screen.getByRole('button', { name: /more about this file/i }));
     await waitFor(() => expect(screen.getByText(/About document B/)).toBeInTheDocument());
     expect(screen.queryByText(/About document A/)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     expect(jobsApi.submitJob).toHaveBeenCalledWith(
       expect.objectContaining({ documentOverview: expect.objectContaining({ lines: [expect.stringContaining('About document B'), OVERVIEW.lines[2]] }) }),
     );
@@ -1144,8 +1172,9 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-1' });
     await openStep3(null); // no overview in the preview
 
-    expect(screen.getByText(/no overview available/i)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /start job|looks right/i }));
+    // No overview: nothing folded to open, and Start is not held.
+    expect(screen.queryByRole('button', { name: /more about this file/i })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
 
     expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ documentOverview: null }));
   });
@@ -1203,8 +1232,9 @@ describe('NewJobWizard step 2 layout (DESIGN.md §11.2.5)', () => {
     await reachStep2();
     const strip = screen.getByTestId('file-strip');
     expect(strip).toHaveTextContent('AirPro_ICD.docx');
-    expect(strip).toHaveTextContent('682 blocks');
-    expect(strip).toHaveTextContent('24 sections');
+    // Plain words (owner finding 2026-12-13): paragraphs, not the parser's "blocks"; the sections are the reading's to say.
+    expect(strip).toHaveTextContent('682 paragraphs');
+    expect(strip).not.toHaveTextContent('sections');
     expect(strip).toHaveTextContent('39 figures');
     expect(screen.getByRole('complementary', { name: 'This run' })).not.toHaveTextContent('AirPro_ICD.docx');
   });
@@ -1226,19 +1256,21 @@ describe('NewJobWizard step 2 layout (DESIGN.md §11.2.5)', () => {
   it('keeps the primary action and the safety line together in the sticky bar, in both modes (one page)', async () => {
     await reachStep2();
     await userEvent.click(screen.getByRole('radio', { name: /With AI review/i }));
-    const bar = screen.getByRole('button', { name: /looks right|reading the/i }).parentElement as HTMLElement;
+    const bar = screen.getByRole('button', { name: /start analysis|reading the/i }).parentElement as HTMLElement;
     expect(bar.className).toMatch(/sticky/);
     expect(bar).toHaveTextContent('Nothing reaches Azure DevOps until you approve the proposed diff.');
     expect(within(screen.getByRole('complementary', { name: 'This run' })).queryByRole('button', { name: /continue|looks right/i })).toBeNull();
   });
 
-  it('folds iteration, state and duplicate scope under a closed "More options" that reads their values back', async () => {
+  it('puts the initial state and the iteration in the destination, and folds only the duplicate scope under "More options" (plan S5)', async () => {
     await reachStep2();
+    const destination = screen.getByRole('region', { name: 'Where do the items land?' });
+    expect(within(destination).getByLabelText(/state \(optional\)/i)).toBeInTheDocument();
+    expect(within(destination).getByLabelText(/iteration path/i)).toBeInTheDocument();
     const summary = screen.getByText('More options').closest('summary') as HTMLElement;
     const details = summary.closest('details') as HTMLDetailsElement;
     expect(details.open).toBe(false);
-    expect(summary).toHaveTextContent('Iteration: project default');
-    expect(summary).toHaveTextContent('State: default');
+    expect(summary).not.toHaveTextContent('Iteration');
     expect(summary).toHaveTextContent('Duplicates: this area path and below');
     expect(details).toHaveTextContent('Search for duplicates in');
   });
@@ -1254,7 +1286,7 @@ describe('NewJobWizard step 2 layout (DESIGN.md §11.2.5)', () => {
   it('says beside Start why it is disabled while no destination is chosen, in both modes', async () => {
     await reachStep2();
     await userEvent.click(screen.getByRole('radio', { name: /With AI review/i }));
-    const start = screen.getByRole('button', { name: /looks right|reading the/i });
+    const start = screen.getByRole('button', { name: /start analysis|reading the/i });
     expect(start).toBeDisabled();
     expect(start.parentElement).toHaveTextContent('Choose an area path to start.');
   });
@@ -1334,8 +1366,8 @@ describe('NewJobWizard: remembers the last job\'s destination, and labels its mo
     await userEvent.click(screen.getByLabelText(/team project/i));
     await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
     await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalled());
 
     expect(JSON.parse(localStorage.getItem('req2ado-last-job:user-descriptor-1') ?? 'null')).toEqual({
@@ -1447,17 +1479,17 @@ describe('NewJobWizard keeps the "This run" rail beside Start (J4, owner decisio
     await userEvent.click(screen.getByLabelText(/team project/i));
     await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
     await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeInTheDocument());
 
     const rail = screen.getByRole('complementary', { name: 'This run' });
     expect(within(screen.getByTestId('file-strip')).getByText('req.docx')).toBeInTheDocument(); // the file is said once, in the strip
     expect(within(rail).getByText(/With AI review/)).toBeInTheDocument();
     expect(within(rail).getByText(/Project/)).toBeInTheDocument();
     // The step's own actions stay in the main column, not the rail.
-    expect(within(rail).queryByRole('button', { name: /looks right/i })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /looks right/i })).toBeInTheDocument();
+    expect(within(rail).queryByRole('button', { name: /^start analysis$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeInTheDocument();
     // On a phone the rail comes after the action bar, so the bar says where it lands itself (hidden from lg up, where the rail is beside it).
-    const start = screen.getByRole('button', { name: /looks right/i });
+    const start = screen.getByRole('button', { name: /^start analysis$/i });
     const bar = start.parentElement as HTMLElement;
     expect(within(bar).getByText(/^Lands in /)).toHaveClass('lg:hidden');
     expect(within(bar).getByText(/^Lands in /)).toHaveTextContent('Project');
@@ -1540,7 +1572,7 @@ describe('NewJobWizard re-run of a file (P5)', () => {
     expect(within(rail).getByText(/already ran a file with this name/i)).toBeInTheDocument();
     expect(within(rail).getByRole('link', { name: /4270e8be/ })).toHaveAttribute('href', '/jobs/4270e8be-1979-4cd3-94ea-a0a0d5ef6ed0');
     await userEvent.type(screen.getByLabelText(/area path/i), 'Project');
-    await screen.findByRole('button', { name: /looks right/i });
+    await screen.findByRole('button', { name: /^start analysis$/i });
     const rail3 = screen.getByRole('complementary', { name: 'This run' });
     expect(within(rail3).getByText(/already ran a file with this name/i)).toBeInTheDocument();
   });
@@ -1572,8 +1604,10 @@ describe('NewJobWizard re-run of a file (P5)', () => {
   });
 
   it('asks the model afresh on "Write it again", and lets the server answer from its cache the first time', async () => {
-    // One page: the summary is asked as soon as With AI review is chosen.
+    // Plan S5: the summary is asked only on request.
     await toStep2(false, 'A summary of the file.');
+    expect(jobsApi.previewSummary).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole('button', { name: 'Write a summary' }));
     await screen.findByText('A summary of the file.');
     expect(vi.mocked(jobsApi.previewSummary).mock.calls[0][0]).not.toHaveProperty('fresh');
     await userEvent.click(screen.getByRole('button', { name: /write it again/i }));
@@ -1623,7 +1657,7 @@ describe('NewJobWizard token forecast', () => {
       await userEvent.click(await screen.findByRole('option', { name: pickModel }));
     }
     await userEvent.type(screen.getByLabelText(/area path/i), 'Project');
-    await screen.findByRole('button', { name: /looks right/i });
+    await screen.findByRole('button', { name: /^start analysis$/i });
   }
 
   it('asks the server for the forecast with the document size', async () => {
@@ -1646,7 +1680,7 @@ describe('NewJobWizard token forecast', () => {
 
   it('starts at once when the forecast is below the threshold', async () => {
     await toStep3(forecast({ requiresConfirmation: false }));
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('Start a large With AI review run?')).not.toBeInTheDocument();
   });
@@ -1654,7 +1688,7 @@ describe('NewJobWizard token forecast', () => {
   it('asks first when the forecast is above the threshold, starts only on confirmation, and not at all on cancel', async () => {
     await toStep3(forecast({ requiresConfirmation: true, costUsd: { low: 4.2, high: 18 } }));
 
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('Start a large With AI review run?')).toBeInTheDocument();
     expect(dialog).toHaveTextContent('690k – 2.1M model tokens (input and output), about $4.20 – $18');
@@ -1666,14 +1700,14 @@ describe('NewJobWizard token forecast', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(jobsApi.submitJob).not.toHaveBeenCalled();
 
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Start the run' }));
     await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledTimes(1));
   });
 
   it('names the chosen model, and says no price is set when the server has none for it', async () => {
     await toStep3(forecast({ requiresConfirmation: true }), false, 'm1');
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('With m1, this run');
     expect(dialog).toHaveTextContent('690k – 2.1M model tokens (input and output), no price is set for this model.');
@@ -1686,7 +1720,7 @@ describe('NewJobWizard token forecast', () => {
     await within(rail).findByText('A few seconds');
     expect(within(rail).queryByText(/tokens/)).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
     await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('Start a large With AI review run?')).not.toBeInTheDocument();
   });
@@ -1741,7 +1775,7 @@ describe('NewJobWizard: how the file is read (the pre-study)', () => {
     await toStepTwo();
   }
   async function startJob(): Promise<void> {
-    const start = await screen.findByRole('button', { name: /looks right/i });
+    const start = await screen.findByRole('button', { name: /^start analysis$/i });
     await waitFor(() => expect(start).not.toBeDisabled());
     await userEvent.click(start);
   }
@@ -1924,11 +1958,11 @@ describe('NewJobWizard: how the file is read (the pre-study)', () => {
     const learn = vi.spyOn(jobsApi, 'previewRules').mockResolvedValue(SKIPPED);
     await toCheckAndStart();
     expect(await screen.findByTestId('file-rules-skipped')).toBeInTheDocument();
-    const start = screen.getByRole('button', { name: /looks right/i });
+    const start = screen.getByRole('button', { name: /^start analysis$/i });
     expect(start).toBeDisabled();
     expect(screen.getByTestId('start-needs-model')).toHaveTextContent('An AI model is needed to read the file, in both modes.');
     await userEvent.click(screen.getByRole('radio', { name: /With AI review/i }));
-    expect(screen.getByRole('button', { name: /looks right/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: 'Read the file again' }));
     await waitFor(() => expect(learn).toHaveBeenCalledTimes(2));
     expect(learn.mock.calls[1][2]).toBe(true);
@@ -1942,7 +1976,7 @@ describe('NewJobWizard: how the file is read (the pre-study)', () => {
     const start = await screen.findByRole('button', { name: /reading the file/i });
     expect(start).toBeDisabled();
     await act(async () => finish(VIEW));
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled());
   });
 
   it('a failed study holds Start and says why, with no bare server error; Try again asks again and a success frees Start (owner decision, 2026-11-25)', async () => {
@@ -1955,8 +1989,8 @@ describe('NewJobWizard: how the file is read (the pre-study)', () => {
     expect(screen.getByRole('heading', { name: 'The file could not be studied' })).toBeInTheDocument();
     expect(failed).toHaveTextContent('The model did not finish reading the file. Start waits until the study succeeds.');
     expect(failed).not.toHaveTextContent(/internal server error/i);
-    expect(screen.getByTestId('start-study-failed')).toHaveTextContent('Start waits for the file study.');
-    expect(screen.getByRole('button', { name: /looks right/i })).toBeDisabled();
+    expect(screen.getByTestId('start-waits')).toHaveTextContent("Start needs reading the file's layout: try again above.");
+    expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeDisabled();
     await userEvent.click(within(failed).getByRole('button', { name: 'Try again' }));
     expect(learn).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(screen.queryByTestId('file-study-failed')).not.toBeInTheDocument());
@@ -2026,7 +2060,8 @@ describe('NewJobWizard: how the file is read (the pre-study)', () => {
   it('too many readings in a minute says so plainly', async () => {
     vi.spyOn(jobsApi, 'previewRules').mockRejectedValue({ response: { status: 429, data: { message: 'ThrottlerException: Too Many Requests' } } });
     await toCheckAndStart();
-    expect(await screen.findByText(/too many reads in a minute\. try again shortly\./i)).toBeInTheDocument();
+    expect(await screen.findByText(/too many files were read in the last minute\. wait a minute, then try again\./i)).toBeInTheDocument();
+    expect(screen.queryByText(/ThrottlerException/)).not.toBeInTheDocument();
   });
 });
 
@@ -2076,136 +2111,27 @@ describe('NewJobWizard: reading and analyzing the document (the Study)', () => {
     await userEvent.type(screen.getByLabelText(/area path/i), 'Project\\Area1');
   }
 
-  it('reads with the rulebook shown and the job\'s model, and Start waits for it, showing the parts read', async () => {
-    let progress: (done: number, total: number) => void = () => undefined;
-    let finish: (value: { kind: 'study'; study: typeof STUDY }) => void = () => undefined;
-    const read = vi.spyOn(jobsApi, 'previewStudy').mockImplementation((_input, onProgress) => {
-      progress = onProgress;
-      return new Promise((resolve) => (finish = resolve as never));
-    });
-    await toCheckAndStart();
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    expect(read.mock.calls[0][0]).toMatchObject({ mode: 'baseline', model: undefined, rulebookId: 'rb1' });
-    const start = screen.getByRole('button', { name: /reading the document/i });
-    expect(start).toBeDisabled();
-    act(() => progress(2, 4));
-    expect(await within(screen.getByTestId('file-reading-card')).findByText(/part 3 of 4/)).toBeInTheDocument();
-    act(() => finish({ kind: 'study', study: STUDY }));
-    await userEvent.click(await screen.findByRole('button', { name: /what the model learned from reading the document/i }));
-    expect(await screen.findByText('The radio')).toBeInTheDocument();
-    expect(screen.getByText(/found 2 verification statements · 1 defined term · 1 open-value marker/i)).toBeInTheDocument();
-    const ready = screen.getByRole('button', { name: /looks right/i });
-    await waitFor(() => expect(ready).toBeEnabled());
-    await userEvent.click(ready);
-    expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ rulebookId: 'rb1' }));
-  });
-
-  it('a reading that fails frees Start and says the job will say so', async () => {
-    vi.spyOn(jobsApi, 'previewStudy').mockRejectedValue(new Error('The model route did not answer.'));
-    await toCheckAndStart();
-    expect(await screen.findByText(/the model route did not answer\. the job can start without it/i)).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).toBeEnabled());
-  });
-
+  // Owner finding 2026-12-14: on a one-at-a-time model server the study waited behind a structure part and the page said it was reading.
+  // Owner finding 2026-12-13: switching to With AI review cancelled the study in progress and started the same one again.
   it('shows nothing and holds nothing when the job reads no Study', async () => {
     vi.spyOn(jobsApi, 'previewStudy').mockResolvedValue({ kind: 'skipped' });
     await toCheckAndStart();
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeEnabled());
     expect(screen.queryByTestId('document-study-card')).not.toBeInTheDocument();
   });
 });
 
 
-describe('NewJobWizard: the structure reading (Candidate C)', () => {
+describe('NewJobWizard: the structure reading (SSE)', () => {
   const reading = { readingSessionId: 'session-1', expiresAt: 1_900_000_000, model: 'claude-opus-5-5', contract: { sections: [{}], requirements: [{}, {}], findings: [] } };
   beforeEach(() => {
-    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'candidate_c', reason: 'default', storageAuthorized: true });
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'sse', reason: 'default', storageAuthorized: true });
   });
 
   it('shows nothing while the server does not read structure (the legacy flow)', async () => {
     renderWizardForStructure();
-    await waitForPreviewCall();
-    expect(screen.queryByTestId('structure-reading')).toBeNull();
-  });
-
-  it('reads the structure once for the uploaded file, with the model chosen ("Default": the server freezes the connection\'s)', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
-    renderWizardForStructure();
-    await waitForPreviewCall();
-    expect(jobsApi.previewStructure).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(jobsApi.previewStructure).mock.calls[0][1]).toBeUndefined();
-  });
-
-  it('keeps a finished reading when the wizard is left, and takes it back for the same file instead of reading again (F-SSE2)', async () => {
-    // Production, 2026-12-02: three readings of the same file in two minutes, one per visit to New job.
-    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({ ...reading, expiresAt: Math.floor(Date.now() / 1000) + 600 });
-    const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
-    const first = renderWizardForStructure();
-    await waitForPreviewCall();
-    await waitFor(() => expect(vi.mocked(jobsApi.previewStructure).mock.results[0]?.type).toBe('return'));
-    await waitFor(() => expect(useNewJobDraftStore.getState().draft.parseStatus).toBe('parsed'));
-    await Promise.resolve();
-    first.unmount();
-    expect(cancel).not.toHaveBeenCalled();
-    expect(useNewJobDraftStore.getState().draft.reading?.sessionId).toBe('session-1');
-    // Back to New job with the same file: the reading is taken back, no second reading.
-    const second = render(
-      <ToastProvider>
-        <MemoryRouter>
-          <NewJobWizard />
-        </MemoryRouter>
-      </ToastProvider>,
-    );
-    await waitFor(() => expect(useNewJobDraftStore.getState().draft.reading).toBeUndefined());
-    expect(jobsApi.previewStructure).toHaveBeenCalledTimes(1);
-    second.unmount();
-    expect(cancel).not.toHaveBeenCalled(); // left again: kept again
-    expect(useNewJobDraftStore.getState().draft.reading?.sessionId).toBe('session-1');
-  });
-
-  it('never takes back a kept reading that has expired: it reads the file again and deletes the old one', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({ ...reading, expiresAt: Math.floor(Date.now() / 1000) + 600 });
-    const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
-    const first = renderWizardForStructure();
-    await waitForPreviewCall();
-    await waitFor(() => expect(vi.mocked(jobsApi.previewStructure).mock.results[0]?.type).toBe('return'));
-    await waitFor(() => expect(useNewJobDraftStore.getState().draft.parseStatus).toBe('parsed'));
-    await Promise.resolve();
-    first.unmount();
-    const kept = useNewJobDraftStore.getState().draft.reading!;
-    useNewJobDraftStore.getState().patch({ reading: { ...kept, expiresAt: Math.floor(Date.now() / 1000) - 1 } });
-    render(
-      <ToastProvider>
-        <MemoryRouter>
-          <NewJobWizard />
-        </MemoryRouter>
-      </ToastProvider>,
-    );
-    await waitFor(() => expect(jobsApi.previewStructure).toHaveBeenCalledTimes(2));
-    expect(cancel).toHaveBeenCalledWith('session-1');
-  });
-
-  it('says what the reading kept of the figures and tables, which need a decision, and a table read as the file states it', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue({
-      ...reading,
-      assets: { figures: 3, tables: 2, unattached: 2, to_decide: 1, references_unresolved: 1, tables_read_by_code: 1, model_calls: 0, sections_not_items: 2 },
-    });
-    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
-    render(
-      <ToastProvider>
-        <MemoryRouter>
-          <NewJobWizard />
-        </MemoryRouter>
-      </ToastProvider>,
-    );
-    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
-    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
-    const line = await screen.findByTestId('structure-reading');
-    expect(line).toHaveTextContent('1 table states its own work items and was read as the file states it, without AI.');
-    expect(line).toHaveTextContent('3 figures and 2 tables kept; 1 is in no item, and you decide where it goes before writing.');
-    expect(line).toHaveTextContent('1 reference to a figure or table matches no single caption.');
-    expect(line).toHaveTextContent('2 sections hold no requirement (front matter, lists, matrices): kept as the document\'s context, not written as items.');
+    await waitFor(() => expect(jobsApi.getStructureStatus).toHaveBeenCalled());
+    expect(screen.queryByTestId('reading-step-structure')).toBeNull();
   });
 
   it('never names what the legacy preview tree leaves out as left out of a job that takes the reading', async () => {
@@ -2227,75 +2153,11 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     await waitFor(() => expect(jobsApi.getStructureStatus).toHaveBeenCalled());
     expect(screen.queryByText(/Left out, not requirements/)).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
-    await screen.findByTestId('structure-reading');
+    await screen.findByRole('button', { name: /start analysis|reading the/i });
     expect(screen.queryByText(/Left out: not requirements/)).toBeNull();
   });
 
-  it('keeps Start disabled until the reading of this file is ready, and again when it fails or expires (F-SSE1)', async () => {
-    // Production, 2026-12-02: Start was enabled while the reading was still running; the job was refused (409 structure_reading_required).
-    let finish: (value: typeof reading) => void = () => undefined;
-    vi.spyOn(jobsApi, 'previewStructure').mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
-    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
-    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
-    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
-    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
-    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
-    render(
-      <ToastProvider>
-        <MemoryRouter>
-          <NewJobWizard />
-        </MemoryRouter>
-      </ToastProvider>,
-    );
-    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
-    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
-    await userEvent.click(screen.getByLabelText(/team project/i));
-    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
-    await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
-    // Reading in flight: Start stays disabled and says why.
-    expect(await screen.findByTestId('start-waits-structure')).toHaveTextContent('to finish reading the document');
-    expect(screen.getByRole('button', { name: /reading the document|looks right/i })).toBeDisabled();
-    // Ready: Start is enabled.
-    await act(async () => finish({ ...reading, expiresAt: Math.floor(Date.now() / 1000) + 2 }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
-    // Expired: disabled again, with Read again.
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right|reading the document/i })).toBeDisabled(), { timeout: 4000 });
-    expect(screen.getByTestId('start-waits-structure')).toHaveTextContent('read the file again');
-  });
-
-  it('submits the job with the reading it showed, and keeps the reading for the job (no cancel after submit)', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
-    const cancel = vi.spyOn(jobsApi, 'cancelStructure').mockResolvedValue(undefined);
-    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
-    vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-99' });
-    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
-    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
-    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
-    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
-    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
-    const { unmount } = render(
-      <ToastProvider>
-        <MemoryRouter>
-          <NewJobWizard />
-        </MemoryRouter>
-      </ToastProvider>,
-    );
-    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
-    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
-    expect(await screen.findByTestId('structure-reading')).toHaveTextContent('Structure read with claude-opus-5-5: 2 requirements in 1 section.');
-    await userEvent.click(screen.getByLabelText(/team project/i));
-    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
-    await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
-    await userEvent.click(screen.getByRole('button', { name: /looks right/i }));
-    await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ readingSessionId: 'session-1' })));
-    unmount();
-    expect(cancel).not.toHaveBeenCalled();
-  });
-
+  // Owner finding 2026-12-13: "What it will build" was lost when this reading became the default (it was drawn from the older reading).
   async function toFinalStepWith(area: string) {
     vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
     vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-99' });
@@ -2319,12 +2181,12 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     await userEvent.type(await screen.findByLabelText(/area path/i), area);
   }
 
-  it('never runs the legacy file pre-study when Candidate C applies everywhere, and names the engine', async () => {
+  it('never runs the legacy file pre-study when SSE applies everywhere, and names the engine', async () => {
     vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
     const rules = vi.spyOn(jobsApi, 'previewRules');
     await toFinalStepWith('Project');
     expect(await screen.findByTestId('structure-engine')).toHaveTextContent('Structure engine: Semantic Structure Engine (SSE).');
-    await waitFor(() => expect(screen.getByRole('button', { name: /looks right/i })).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled());
     expect(rules).not.toHaveBeenCalled();
   });
 
@@ -2338,15 +2200,19 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
     expect(await screen.findByTestId('structure-engine')).toHaveTextContent('outside the Semantic Structure Engine (SSE) activation scope');
   });
 
-  it('says clearly when reading storage is not authorised, instead of a generic failure', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 409, data: { code: 'reading_storage_not_authorized' } } });
-    await toFinalStepWith('Project');
-    expect(await screen.findByTestId('structure-reading')).toHaveTextContent('reading storage is not authorised on this deployment');
-  });
-
-  it('says the model is not available to the user when the server refuses it, instead of a generic failure', async () => {
-    vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 403, data: { code: 'model_not_offered' } } });
-    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+  // Real gap this closes: after an administrator authorised storage, the page kept the refusal, with no way to ask again but a reload.
+  // Owner finding 2026-12-13: a long reading showed only a spinner, then failed at 5 minutes with "could not be read".
+  it('warns on an empty 0-block document instead of claiming nothing unusual was found', async () => {
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(reading);
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({
+      blockCount: 0,
+      sectionCount: 0,
+      tableCount: 0,
+      figureCount: 0,
+      fileType: 'txt',
+      openTbdCount: 0,
+      documentMap: [],
+    } as any);
     render(
       <ToastProvider>
         <MemoryRouter>
@@ -2354,10 +2220,9 @@ describe('NewJobWizard: the structure reading (Candidate C)', () => {
         </MemoryRouter>
       </ToastProvider>,
     );
-    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
-    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
-    expect(await screen.findByTestId('structure-reading')).toHaveTextContent('This model is not available to you');
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File([''], 'empty.txt'));
+    expect(await screen.findByText(/No readable text, tables, or figures were found/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing unusual found/i)).not.toBeInTheDocument();
   });
 });
 
@@ -2376,6 +2241,149 @@ function renderWizardForStructure() {
   return rendered;
 }
 
-async function waitForPreviewCall() {
-  await waitFor(() => expect(jobsApi.previewStructure).toHaveBeenCalled());
-}
+// Owner mission 2026-12-14: the destination can be chosen, and a parent confirmed, while the file is read; a destination change that keeps
+// the engine sends no new reading; crossing the engine boundary asks only for the reading now missing, says why, and never submits a reading
+// made for the other engine.
+describe('NewJobWizard: the destination while the file is read', () => {
+  const READING = {
+    readingSessionId: 'session-1',
+    expiresAt: 1_900_000_000,
+    model: 'claude-opus-5-5',
+    contract: { sections: [{}], requirements: [{}, {}], findings: [] },
+    outline: { rows: [{ type: 'Epic', title: 'Radio', depth: 0, requirements: 2 }], epics: 1, features: 0, requirements: 2, more: 0 },
+  } as never;
+  const PARENT = { id: 1234, title: 'Radio Epic', type: 'Epic', areaPath: 'Project', ancestry: [], eligible: true } as never;
+
+  async function openWith(area: string): Promise<void> {
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({ blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [] } as any);
+    vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-99' });
+    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
+    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    await userEvent.click(screen.getByLabelText(/team project/i));
+    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
+    if (area) await userEvent.type(await screen.findByLabelText(/area path/i), area);
+  }
+
+  async function setArea(area: string): Promise<void> {
+    const field = screen.getByLabelText(/area path/i);
+    await userEvent.clear(field);
+    await userEvent.type(field, area);
+  }
+
+  async function confirmParent(id: number): Promise<void> {
+    await userEvent.click(screen.getByRole('button', { name: 'Attach under existing parent' }));
+    await userEvent.type(screen.getByLabelText('Find parent'), String(id));
+    await userEvent.click(screen.getByTestId('lookup-parent-id-btn'));
+    await userEvent.click(await screen.findByTestId(`select-parent-${id}`));
+  }
+
+  it('confirms a parent, keeps it across a same-engine area path change, and starts with it and an intake key: no reading before Start (plan S5)', async () => {
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'sse', reason: 'default', storageAuthorized: true });
+    const structure = vi.spyOn(jobsApi, 'previewStructure');
+    const study = vi.spyOn(jobsApi, 'previewStudy');
+    vi.spyOn(adoApi, 'lookupParentWorkItems').mockResolvedValue({ mode: 'id', item: PARENT });
+    await openWith('Project');
+    await confirmParent(1234);
+    expect(screen.getByTestId('locked-parent-summary')).toHaveTextContent('Locked parent');
+    await setArea('Project\\Radio');
+    await waitFor(() => expect(adoApi.lookupParentWorkItems).toHaveBeenCalledWith(expect.objectContaining({ id: 1234, areaPath: 'Project\\Radio' }), expect.anything()));
+    expect(screen.getByTestId('locked-parent-summary')).toBeInTheDocument();
+    await setArea('Project');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeEnabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
+    await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledTimes(1));
+    const sent = vi.mocked(jobsApi.submitJob).mock.calls[0][0];
+    expect(sent).toMatchObject({ parentWorkItemId: 1234, areaPath: 'Project', intakeKey: expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/) });
+    expect(sent).not.toHaveProperty('readingSessionId');
+    expect(structure).not.toHaveBeenCalled();
+    expect(study).not.toHaveBeenCalled();
+  });
+
+  it('a Start repeated after a lost response sends the same intake key, so the server returns the first job, not a second (plan S1/S5)', async () => {
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'sse', reason: 'default', storageAuthorized: true });
+    vi.spyOn(adoApi, 'lookupParentWorkItems').mockResolvedValue({ mode: 'id', item: null });
+    await openWith('Project');
+    vi.mocked(jobsApi.submitJob).mockRejectedValueOnce(Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' })).mockResolvedValueOnce({ jobId: 'job-99' });
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeEnabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeEnabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
+    await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledTimes(2));
+    const [first, second] = vi.mocked(jobsApi.submitJob).mock.calls.map((call) => call[0].intakeKey);
+    expect(first).toBeTruthy();
+    expect(second).toBe(first);
+  });
+
+  it('clears a confirmed parent that is not valid in the new area path, says so, and Start says what is needed', async () => {
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'sse', reason: 'default', storageAuthorized: true });
+    vi.spyOn(jobsApi, 'previewStructure').mockResolvedValue(READING);
+    vi.spyOn(adoApi, 'lookupParentWorkItems').mockImplementation(async (params) =>
+      params.areaPath === 'Elsewhere' ? { mode: 'id', item: null, error: 'Not an eligible parent here' } : { mode: 'id', item: PARENT },
+    );
+    await openWith('Project');
+    await confirmParent(1234);
+    await setArea('Elsewhere');
+    expect(await screen.findByTestId('parent-notice')).toHaveTextContent('#1234 cannot be the parent in this area path (Not an eligible parent here).');
+    expect(screen.queryByTestId('locked-parent-summary')).not.toBeInTheDocument();
+    expect(screen.getByTestId('start-needs-parent')).toBeInTheDocument();
+    expect(jobsApi.previewStructure).not.toHaveBeenCalled();
+  });
+
+  it('each reason Start is closed has one action that moves focus to the control that resolves it', async () => {
+    vi.spyOn(jobsApi, 'getStructureStatus').mockResolvedValue({ engine: 'sse', reason: 'default', storageAuthorized: true });
+    vi.spyOn(jobsApi, 'previewStructure').mockRejectedValue({ response: { status: 502 } });
+    vi.spyOn(adoApi, 'lookupParentWorkItems').mockResolvedValue({ mode: 'id', item: null });
+    await openWith('');
+    const destination = await screen.findByTestId('start-needs-destination');
+    await userEvent.click(within(destination).getByRole('button', { name: 'Choose the area path' }));
+    expect(screen.getByLabelText(/area path/i)).toHaveFocus();
+    await userEvent.type(screen.getByLabelText(/area path/i), 'Project');
+    await userEvent.click(screen.getByRole('button', { name: 'Attach under existing parent' }));
+    const parent = await screen.findByTestId('start-needs-parent');
+    await userEvent.click(within(parent).getByRole('button', { name: 'Choose the parent' }));
+    expect(screen.getByLabelText('Find parent')).toHaveFocus();
+    // Plan S5: no reading is made before Start, so none holds it.
+    expect(screen.queryByTestId('start-waits')).not.toBeInTheDocument();
+    expect(jobsApi.previewStructure).not.toHaveBeenCalled();
+  });
+
+  it('crossing the engine boundary: the legacy engine studies the file here (labelled), the SSE job reads it after Start (plan S5, D2)', async () => {
+    // An activation scope: the deployment answers "it depends on the area path"; Project\Old is outside it.
+    vi.spyOn(jobsApi, 'getStructureStatus').mockImplementation(async (area: string) =>
+      area === '' || area.startsWith('Project\\Old')
+        ? { engine: 'legacy', reason: 'outside_scope', storageAuthorized: true, scoped: true }
+        : { engine: 'sse', reason: 'default', storageAuthorized: true, scoped: true },
+    );
+    const structure = vi.spyOn(jobsApi, 'previewStructure');
+    const layout = vi.spyOn(jobsApi, 'previewRules');
+    await openWith('');
+    expect(layout).not.toHaveBeenCalled(); // nothing waits on the layout until the engine is known
+    await setArea('Project');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeEnabled());
+    expect(layout).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('legacy-engine-note')).not.toBeInTheDocument();
+    await setArea('Project\\Old');
+    await waitFor(() => expect(layout).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId('legacy-engine-note')).toHaveTextContent('This area path uses the legacy engine');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeEnabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
+    await waitFor(() => expect(jobsApi.submitJob).toHaveBeenCalledTimes(1));
+    const sent = vi.mocked(jobsApi.submitJob).mock.calls[0][0];
+    expect(sent).not.toHaveProperty('readingSessionId');
+    expect(sent).toMatchObject({ areaPath: 'Project\\Old', rulebookId: 'rb-default' });
+    expect(structure).not.toHaveBeenCalled();
+  });
+});

@@ -2150,6 +2150,21 @@ def test_a_chat_call_leaves_no_cancel_hook_behind_when_it_finishes() -> None:
         assert token._callbacks == []
 
 
+def test_a_structure_part_that_ran_out_of_time_is_not_re_sent(monkeypatch) -> None:
+    # Owner finding 2026-12-13: the reading splits a part that ran out of time; the same part again would only run out again.
+    monkeypatch.setattr(orchestrator_llm_client_module.time, "sleep", lambda _seconds: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(504, json={"message": "Upstream did not answer within the per-attempt time bound"})
+
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="test-bearer")
+    client._transport = httpx.MockTransport(handler)
+    assert client._post_chat(_CALL, {"budgetKind": "structure"}, None).status_code == 504
+    assert calls["n"] == 1
+
+
 def test_a_study_call_is_not_re_sent_after_a_504_because_the_study_treats_it_as_overload(
     monkeypatch,
 ) -> None:

@@ -39,12 +39,14 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from app.config import settings
+from app.survey.orchestrator_llm_client import last_queue_wait_seconds, llm_call_id
 from app.job_cancel import (
     CancelToken,
     JobCancelled,
@@ -165,7 +167,7 @@ class LeasedStudyClient:
         model: str | None,
         scope: str,
         deadline_clock: Callable[[], float],
-        deadline: float,
+        deadline: float | Callable[[], float],
         max_wait: float,
     ) -> None:
         self._inner = inner
@@ -178,7 +180,8 @@ class LeasedStudyClient:
         self.deadline_exceeded = False
 
     def _time_left(self) -> float:
-        left = self._deadline - self._clock()
+        deadline = self._deadline() if callable(self._deadline) else self._deadline
+        left = deadline - self._clock()
         if left <= 0:
             self.deadline_exceeded = True
             raise StudyDeadlineExceeded("the study's time budget is spent")
@@ -268,7 +271,24 @@ class StudyHandle:
         clock: Callable[[], float] = time.monotonic,
         poll_seconds: float = _POLL_SECONDS,
         on_progress: Callable[[int, int], None] | None = None,
+        dispatch_probe: Callable[[str], dict | None] | None = None,
+        queue_wait_max_seconds: float | None = None,
+        budget_for: Callable[[int], float] | None = None,
+        on_waiting: Callable[[bool], None] | None = None,
     ) -> None:
+        # The time budget is for reading, not for waiting in the model server's queue (owner finding 2026-12-14: behind a structure part on a
+        # one-at-a-time server the study spent 85 of its 151 s waiting, and read nothing). With `dispatch_probe` (where a call stands, by its id:
+        # the orchestrator's GET /llm/calls/{id}) the budget clock starts when the first call is sent; until then the wait alone is bounded by
+        # `queue_wait_max_seconds`. `budget_for(concurrency)` then resizes the budget for the calls the server takes at once. Without a probe
+        # the clock starts at start(), as before.
+        self._dispatch_probe = dispatch_probe
+        self._queue_wait_max_seconds = queue_wait_max_seconds if queue_wait_max_seconds is not None else settings.study_queue_wait_max_seconds
+        self._budget_for = budget_for
+        self._on_waiting = on_waiting
+        self._dispatched_at: float | None = None  # when the first model call was sent (clock time)
+        self._asked: dict[str, float] = {}  # call id -> when it was asked, until the first one is sent
+        self._dispatch_lock = threading.Lock()
+        self._last_probe = float("-inf")
         self._on_progress = on_progress  # (windows accounted for, windows to read): what a caller shows while the study runs (the coordinator's alone)
         self._render_text = render_text
         self._client = client
@@ -442,7 +462,7 @@ class StudyHandle:
         stats = study.read_stats if study else StudyReadStats()
         logger.info(
             "Document study finished: stopped_by=%s windows_total=%d studied=%d cached=%d retried=%d split=%d failed=%d breaker_opened=%s "
-            "budget_stopped=%s seconds=%.1f workers_final=%d",
+            "budget_stopped=%s seconds=%.1f queued_seconds=%.1f workers_final=%d",
             outcome.stopped_by,
             study.windows_total if study else self._windows_total,
             study.windows_studied if study else 0,
@@ -453,6 +473,7 @@ class StudyHandle:
             stats.breaker_opened,
             stats.budget_stopped,
             self._clock() - self._started_at,
+            (self._dispatched_at if self._dispatched_at is not None else self._clock()) - self._started_at,
             self._workers,
         )
 
@@ -506,29 +527,99 @@ class StudyHandle:
             failed=stats.windows_failed,
         )
 
+    @property
+    def waiting_for_model(self) -> bool:
+        """Calls are out and none has been sent by the model server's queue yet."""
+        return self._dispatch_probe is not None and self._dispatched_at is None and bool(self._asked)
+
+    def _budget_start(self) -> float:
+        """When the reading time started: the first call's dispatch, or start() when that is not known."""
+        if self._dispatch_probe is None:
+            return self._started_at
+        return self._dispatched_at if self._dispatched_at is not None else float("inf")
+
+    def _deadline_at(self) -> float:
+        start = self._budget_start()
+        if start == float("inf"):  # nothing sent yet: the queue wait alone is bounded, and the whole budget is still ahead
+            return self._started_at + self._queue_wait_max_seconds + self._deadline_seconds
+        return start + self._deadline_seconds
+
+    def _sent(self, asked_at: float, waited_seconds: float, server_limit: object = None) -> None:
+        with self._dispatch_lock:
+            if self._dispatched_at is not None:
+                return
+            self._dispatched_at = min(self._clock(), asked_at + max(0.0, waited_seconds))
+            self._asked.clear()
+        queued = self._dispatched_at - self._started_at
+        if self._budget_for is not None and isinstance(server_limit, int) and server_limit > 0:
+            self._deadline_seconds = self._budget_for(min(self._concurrency, server_limit))
+        logger.info(
+            "Document study: first call sent after %.1fs in the model server's queue; reading budget %.0fs (server takes %s at once)",
+            queued,
+            self._deadline_seconds,
+            server_limit if server_limit is not None else "an unknown number",
+        )
+        self._report_waiting(False)
+
+    def _report_waiting(self, waiting: bool) -> None:
+        if self._on_waiting is None:
+            return
+        try:
+            self._on_waiting(waiting)
+        except Exception:  # noqa: BLE001 -- for a viewer only
+            logger.debug("study waiting callback failed", exc_info=True)
+
+    def _check_dispatch(self) -> None:
+        """Asks (at most once per poll) whether a call that is out has been sent by the model server's queue."""
+        if self._dispatch_probe is None or self._dispatched_at is not None or self._clock() - self._last_probe < self._poll_seconds:
+            return
+        self._last_probe = self._clock()
+        with self._dispatch_lock:
+            asked = list(self._asked.items())
+        for call_id, asked_at in asked:
+            state = self._dispatch_probe(call_id)
+            if state is None:
+                continue
+            if state.get("state") in ("sent", "done"):
+                self._sent(asked_at, float(state.get("waitedMs") or 0) / 1000, state.get("serverLimit"))
+                return
+        self._report_waiting(bool(asked))
+
     def _stop_reason(self) -> str | None:
         if self._parent is not None and self._parent.cancelled:
             return "cancelled"
         if self._stop.is_set():
             return "stopped"
-        if self._clock() - self._started_at >= self._deadline_seconds:
+        self._check_dispatch()
+        if self._dispatch_probe is not None and self._dispatched_at is None:
+            if self._clock() - self._started_at >= self._queue_wait_max_seconds:
+                return "queue"  # the model server never took a call: bounded, never a hang
+            return None
+        if self._clock() - self._budget_start() >= self._deadline_seconds:
             return "deadline"
         return None
 
     def _read_one(self, window: str) -> _Read:
         """Runs in a worker thread."""
-        deadline = self._started_at + self._deadline_seconds
         leased = LeasedStudyClient(
             self._client,
             self._limiter,
             self._model,
             self._scope,
             self._clock,
-            deadline,
+            self._deadline_at,
             self._lease_max_wait_seconds,
         )
+        call_id = uuid.uuid4().hex
+        asked_at = self._clock()
+        if self._dispatched_at is None:
+            with self._dispatch_lock:
+                self._asked[call_id] = asked_at
         try:
-            read = read_window(leased, window, self._user_id, self._sleep, self._rng)
+            with llm_call_id(call_id):
+                read = read_window(leased, window, self._user_id, self._sleep, self._rng)
+                if self._dispatched_at is None:  # answered: it was sent, whatever the probe saw (or without one)
+                    self._sent(asked_at, last_queue_wait_seconds())
         except JobCancelled:
             raise
         except Exception as error:  # noqa: BLE001 -- one window's unexpected failure is data: that window is failed, the run goes on

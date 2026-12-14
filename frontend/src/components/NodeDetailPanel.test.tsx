@@ -348,8 +348,9 @@ describe('NodeDetailPanel', () => {
       // The entry prop itself never changes (this component doesn't own
       // persistence) -- it's still stale, the button is usable again, and
       // no fabricated "Rescored" confirmation appears.
-      expect(screen.getByText(/edited since this was scored/i)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /re-check/i })).not.toBeDisabled();
+      // The failure is said in place, with a retry (owner finding 2026-12-13: a toast alone left the score line looking unchanged).
+      expect(await screen.findByTestId('score-failed')).toHaveTextContent('Scoring did not finish. The item and its last score are unchanged.');
+      expect(screen.getByRole('button', { name: /try again/i })).not.toBeDisabled();
       expect(screen.queryByText('Rescored.')).not.toBeInTheDocument();
     });
 

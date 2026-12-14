@@ -23,7 +23,9 @@ export type JobStage =
   // a proxy timeout -- learns it is over, instead of staying on 'writing' until it is reloaded.
   | 'succeeded'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  // Plan S3: the job reads the file's sections and requirements itself (the Semantic Structure Engine), after the parse.
+  | 'structure';
 
 // Fine-grained progress WITHIN dedup_check/writing -- same wire shape and
 // same Redis channel/key convention as ingestion's own narration events
@@ -34,7 +36,11 @@ export type JobStage =
 // match frontend NarrationEvent's existing convention exactly -- no new
 // per-phase fields needed for a plain N-of-M counter.
 export interface OrchestratorNarration {
-  phase: 'dedup_check' | 'writing' | 'primer';
+  phase: 'dedup_check' | 'writing' | 'primer' | 'structure';
+  // 'structure' only (plan S3): what the reading has found so far and, once the model's speed is measured, the seconds it should still take.
+  sectionsFound?: number;
+  requirementsFound?: number;
+  secondsLeft?: number;
   blocksDone: number;
   blocksTotal: number;
   // 'writing' only -- confirm() is not one flat write burst but several
@@ -94,6 +100,20 @@ export class JobEventsPublisher implements OnModuleDestroy {
     this.redis.disconnect();
   }
 
+  // The attempt (plan S1) each job's events belong to, set by the worker when a run starts: events carry it, so an older attempt's late
+  // events are dropped by persistence and by the page.
+  private readonly attempts = new Map<string, number>();
+
+  setAttempt(jobId: string, attempt: number | undefined): void {
+    if (attempt === undefined) this.attempts.delete(jobId);
+    else this.attempts.set(jobId, attempt);
+  }
+
+  private attemptField(jobId: string): { attempt?: number } {
+    const attempt = this.attempts.get(jobId);
+    return attempt === undefined ? {} : { attempt };
+  }
+
   async publish(jobId: string, stage: JobStage): Promise<void> {
     // Real gap this closes: JobEventPersistenceService's own
     // backfillMissedEvents() has no way to know when an event ACTUALLY
@@ -102,7 +122,7 @@ export class JobEventsPublisher implements OnModuleDestroy {
     // making a long-dead job look recently active to the stale-job
     // watchdog. This is the one place a stage transition's real origin time
     // can be captured, at the moment it's actually emitted.
-    const payload = JSON.stringify({ stage, emittedAt: new Date().toISOString() });
+    const payload = JSON.stringify({ stage, emittedAt: new Date().toISOString(), ...this.attemptField(jobId) });
     // Pub/sub only reaches subscribers connected AT THE MOMENT of publish --
     // a client that opens the SSE stream after this event (e.g. the user
     // left the job page mid-run and came back) would otherwise see nothing
@@ -135,6 +155,7 @@ export class JobEventsPublisher implements OnModuleDestroy {
       kbGrounded: false,
       kbCitations: [],
       emittedAt: new Date().toISOString(),
+      ...this.attemptField(jobId),
       ...narration,
     });
     // A bounded LIST (not the old single-key SET-overwrite) so a
