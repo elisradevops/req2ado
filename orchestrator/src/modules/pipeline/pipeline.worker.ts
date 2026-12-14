@@ -699,7 +699,8 @@ export async function runPipelineJob(
     // (resolveDefaultChatModel's own fallback chain never returns empty),
     // so without this guard every BASELINE row would falsely record a
     // model it never used.
-    await updateUnlessCancelled(deps.prisma, job.id, { status: 'running', startedAt: new Date(), model: job.mode === 'survey' ? model : null });
+    // readsStructure: the engine this run uses, stored with 'running' so the page's steps never change shape mid-run (finding 2026-12-14).
+    await updateUnlessCancelled(deps.prisma, job.id, { status: 'running', startedAt: new Date(), model: job.mode === 'survey' ? model : null, readsStructure: sseJob });
     await deps.jobEventsPublisher.publish(job.id, 'parse');
     reachedStage = 'parse';
     // Resolved BEFORE ingest (rather than after, as before) so it's ready

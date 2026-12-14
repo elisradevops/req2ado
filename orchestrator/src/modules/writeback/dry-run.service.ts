@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { idempotencyMapKey, type IdempotencyService } from './idempotency.service';
 import { mapWithConcurrency } from '../pipeline/map-with-concurrency';
 import { stripHtmlTags } from './backfill.service';
-import { toAdoDescriptionHtml, type DiffProposal } from '../pipeline/description-html';
+import { toAdoDescriptionHtml, withoutAiLabel, type DiffProposal } from '../pipeline/description-html';
 
 export interface DryRunSourceRef {
   documentPath: string;
@@ -549,7 +549,7 @@ export async function verifyExistingAdoIdsStillExist(
     if (!options.compareText || typeof adoDescription !== 'string') {
       return checked;
     }
-    const writtenText = stripHtmlTags(adoDescription);
+    const writtenText = stripHtmlTags(withoutAiLabel(adoDescription)); // the label req2ado adds is not the item's text
     const currentText = normaliseText(stripHtmlTags(toAdoDescriptionHtml(entry.description)));
     // A prefix, not equal and not merely contained: an accepted acceptance-criteria section is written AFTER the description, so what was
     // written starts with the current text. Words cut from it, or text before it, mean the item says something else now.

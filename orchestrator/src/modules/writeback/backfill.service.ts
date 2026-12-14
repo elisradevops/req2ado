@@ -4,6 +4,7 @@ import type { McpClient, AdoRequestCredential } from '../pipeline/mcp.client';
 import type { IngestionHttpClient } from '../pipeline/ingestion-http.client';
 import type { IdempotencyService } from './idempotency.service';
 import { mapWithConcurrency } from '../pipeline/map-with-concurrency';
+import { withoutAiLabel } from '../pipeline/description-html';
 
 /**
  * Closes the "pre-existing work items not created by this app are
@@ -165,7 +166,8 @@ export class BackfillService {
       // hashed/embedded content for a req2ado-created item); a manually
       // created item may have left Description blank, in which case Title
       // is the only real content available.
-      const description = item.fields['System.Description'] || item.fields['System.Title'];
+      // Without the AI label req2ado adds to what it writes: the same sentence in every item would pull their embeddings together.
+      const description = withoutAiLabel(item.fields['System.Description'] ?? '') || item.fields['System.Title'];
       if (!description) {
         return { kind: 'skipped', reason: 'no title or description' };
       }

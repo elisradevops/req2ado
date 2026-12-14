@@ -2529,6 +2529,28 @@ describe('JobDetail', () => {
     expect(within(screen.getByTestId('leave-while-running')).getByRole('link', { name: 'Back to Jobs' })).toHaveAttribute('href', '/jobs');
   });
 
+  // Finding 2026-12-14 (live): the rail drew the legacy steps ("Parse") while the file's layout was read, then switched to "File read" and
+  // "Sections" once the reading began. The job's stored decision draws the right steps from the first frame.
+  it.each([
+    [true, ['File read', 'Sections'], 'Parse'],
+    [false, ['Parse'], 'Sections'],
+  ])('a job whose run reads the structure = %s shows its own steps from the first frame, before any reading progress', async (reads, shown, absent) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.mocked(jobsApi.getEventHistory).mockReset().mockResolvedValue([]);
+    vi.mocked(jobsApi.getJob).mockReset();
+    const events = await import('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockReset().mockImplementation(() => () => {});
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: `job-first-${reads}`, status: 'running', mode: 'survey', dryRunDiff: null, areaPath: 'Project\\Area1', teamProject: 'Project', attempt: 1,
+      queued: false, phasesDone: [], phaseRunning: 'parse', readsStructure: reads, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(),
+    } as any);
+    renderAt(`job-first-${reads}`);
+    const tabs = await screen.findAllByRole('tab', {}, { timeout: 5000 });
+    const names = tabs.map((tab) => tab.textContent ?? '');
+    for (const name of shown) expect(names.some((n) => n.startsWith(name))).toBe(true);
+    expect(names.some((n) => n.startsWith(absent))).toBe(false);
+  });
+
   it('writes nothing and says "check and approve again" when the plan changed since the summary (plan S2)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-s2', status: 'diff_ready', dryRunDiff: [], areaPath: 'Project\\Area1' } as any);

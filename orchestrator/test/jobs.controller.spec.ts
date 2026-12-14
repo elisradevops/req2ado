@@ -2023,6 +2023,15 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     expect(jobsService.submit).not.toHaveBeenCalled();
   });
 
+  it('stores the engine it decided on the job, so the page draws the right steps while the job waits (finding 2026-12-14)', async () => {
+    for (const [engine, reads] of [['sse', true], ['legacy', false]] as const) {
+      const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine, storageAuthorized: true, scope: [] }) };
+      const { controller, jobsService } = build(ingestion);
+      await submitWith(controller);
+      expect(jobsService.submit.mock.calls[0][0]).toMatchObject({ readsStructure: reads });
+    }
+  });
+
   it('builds a job without a reading only on the explicit legacy rollback, exactly as before', async () => {
     const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'legacy', storageAuthorized: true, scope: [] }) };
     const { controller, jobsService } = build(ingestion);

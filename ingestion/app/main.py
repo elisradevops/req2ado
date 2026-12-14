@@ -4305,6 +4305,11 @@ async def kb_sharepoint_status(body: KbSharePointStatusRequest) -> KbSharePointS
         await run_in_threadpool(graph_client.validate)
     except GraphApiError as exc:
         status = "invalid" if exc.status in (401, 403) else "unreachable"
+        # Why the check failed, for whoever investigates a "not reachable" badge: the kind (tls, dns, timeout, network, http) and the
+        # status. The message names at most the Graph host and the TLS verifier's reason (graph_client._transport_error); never the token.
+        logger.warning(
+            "SharePoint status check failed: result=%s kind=%s status=%s reason=%s", status, exc.kind, exc.status, exc
+        )
         return KbSharePointStatusResult(status=status, expires_in_seconds=expires_in_seconds)
     return KbSharePointStatusResult(status="valid", expires_in_seconds=expires_in_seconds)
 

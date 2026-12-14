@@ -246,6 +246,26 @@ export function JobDetail(): React.ReactElement {
   const [destinationOpen, setDestinationOpen] = useState(false);
   const [destinationVersion, setDestinationVersion] = useState(0);
   const [storedFailure, setStoredFailure] = useState<{ failureClass?: string | null; failureMessage?: string | null; failedStage?: string | null } | null>(null);
+  // The run's own record of whether it reads the structure (null until it starts, and for older jobs): the steps are drawn from it, never guessed.
+  const [storedReads, setStoredReads] = useState<boolean | null>(null);
+  // The worker records its own decision when a run starts (pipeline.worker.ts; it differs from submit's only when the engine changed in the
+  // meantime). A page that saw the job waiting reads it once when the run starts; a page opened on a running job already has it.
+  const statusSeenRef = useRef<string | null>(null);
+  useEffect(() => {
+    const before = statusSeenRef.current;
+    statusSeenRef.current = status;
+    if (!id || status !== 'running' || before === null || before === 'running') return;
+    let stale = false;
+    getJob(id).then(
+      (job) => {
+        if (!stale && (job.attempt ?? 1) === (attemptRef.current ?? job.attempt ?? 1)) setStoredReads(job.readsStructure ?? null);
+      },
+      () => undefined, // the stored value or the inference stays; nothing else depends on this read
+    );
+    return () => {
+      stale = true;
+    };
+  }, [id, status]);
   // DESIGN.md §11.3.5: null = follow the live phase; a key = the user is reading that phase and nothing moves the view.
   const [pickedPhase, setPickedPhase] = useState<LifecycleKey | null>(null);
   const [excludedTableIds, setExcludedTableIds] = useState<string[]>([]);
@@ -535,6 +555,7 @@ export function JobDetail(): React.ReactElement {
         setWrittenLocalIds(job.writtenLocalIds ?? []);
         setWrittenItems(job.writtenItems ?? []);
         setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+        setStoredReads(job.readsStructure ?? null);
         attemptRef.current = job.attempt;
         setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
         setDestinationVersion(job.destinationVersion ?? 0);
@@ -776,6 +797,7 @@ export function JobDetail(): React.ReactElement {
               // captions become available.
               setWrittenItems(job.writtenItems ?? []);
               setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+              setStoredReads(job.readsStructure ?? null);
               attemptRef.current = job.attempt;
               setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
               setTableDescriptions(job.tableDescriptions ?? []);
@@ -1283,6 +1305,7 @@ export function JobDetail(): React.ReactElement {
     attemptRef.current = job.attempt ?? result.attempt;
     setJobRun({ attempt: job.attempt ?? result.attempt, queued: job.queued ?? false, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
     setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+    setStoredReads(job.readsStructure ?? null);
     setStatus(job.status);
     showToast(model ? `Retrying with ${model}.` : 'Retrying the analysis.', 'success');
   }
@@ -3172,8 +3195,11 @@ export function JobDetail(): React.ReactElement {
   const reviewLayout = !isLive && !!mode && !!status;
   const railOrientation = phaseRailOrientation(status);
   // Plan S4 / 2026-12-14: a job that reads its file's structure shows that reading as its own step (File read, then Sections).
+  // The run's stored decision when there is one (finding 2026-12-14: inferring it from the reading's progress drew the legacy steps until the
+  // reading began, then switched); a job from before it was stored keeps the inference.
   const readsStructure =
-    jobRun.phasesDone.includes('structure') || jobRun.phaseRunning === 'structure' || stage === 'structure' || storedFailure?.failedStage === 'structure' || narrations.some((n) => n.phase === 'structure');
+    storedReads ??
+    (jobRun.phasesDone.includes('structure') || jobRun.phaseRunning === 'structure' || stage === 'structure' || storedFailure?.failedStage === 'structure' || narrations.some((n) => n.phase === 'structure'));
   const phaseModel =
     liveLayout || reviewLayout
       ? lifecyclePhases(mode as 'baseline' | 'survey', status as string, effectiveStage, latestPhaseForSteps, {

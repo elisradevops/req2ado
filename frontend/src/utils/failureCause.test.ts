@@ -85,6 +85,12 @@ describe('describeStoredFailure', () => {
     expect(cause?.detail).toBe('boom');
   });
 
+  it('shows an internal error in plain words only: the exception text means nothing to the reader', () => {
+    const cause = describeStoredFailure({ failureClass: 'internal_error', failureMessage: "Ingestion /level request failed: 't1'", failedStage: 'level' });
+    expect(cause?.summary).toBe('The run stopped because of an unexpected error in req2ado, not in your file. Retry; if it fails again, report this job to your administrator.');
+    expect(cause?.detail).toBe('');
+  });
+
   it('is null for a job that failed before the cause was stored, so the audit text is used', () => {
     expect(describeStoredFailure({ failureClass: null, failureMessage: null, failedStage: null })).toBeNull();
     expect(describeStoredFailure({})).toBeNull();

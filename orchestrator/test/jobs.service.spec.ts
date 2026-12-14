@@ -3,7 +3,10 @@ import { Prisma } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { JobsService, buildFigureAttachmentFilename, decorateDiffForRead } from '../src/modules/pipeline/jobs.service';
 import { isFlaggedDiffEntry } from '../src/modules/pipeline/diff-summary';
-import { toAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
+import { AI_LABEL_HTML, toAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
+
+// What req2ado writes for a description: its HTML, then the AI label (owner decision 2026-12-14).
+const written = (text: string): string => `${toAdoDescriptionHtml(text)}${AI_LABEL_HTML}`;
 import { IngestionHttpError } from '../src/modules/pipeline/ingestion-http.client';
 import { makeConfirmPrismaMock } from './helpers/prismaMock';
 
@@ -474,7 +477,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
         'Custom.CustomerRequirementId': 'CUST-1',
@@ -562,7 +565,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
       },
@@ -644,7 +647,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
         'Custom.SourceDocument': '/tmp/doc.docx#offset=10-20',
@@ -691,7 +694,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
       },
@@ -1969,8 +1972,8 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('reports valid:true when every ADO field/parent matches the dry-run diff', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: 100 },
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': written('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d1') }, parentId: 100 },
     ]);
     const service = makeService(
       {
@@ -1995,9 +1998,9 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('treats standalone duplicateOverride (linkTree: false) and its direct child as unlinked (expected parentId null)', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Standalone', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: null },
-      { id: 102, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d2') }, parentId: null },
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': written('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Standalone', 'System.Description': written('d1') }, parentId: null },
+      { id: 102, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d2') }, parentId: null },
     ]);
     const service = makeService(
       {
@@ -2034,7 +2037,7 @@ describe('JobsService.validateCreatedTree', () => {
   // resolution rule.
   it('does not false-positive a parentId mismatch when a created child\'s parent is a reuse-matched (not created-by-this-job) entry', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: 100 },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d1') }, parentId: 100 },
     ]);
     const service = makeService(
       {
@@ -2067,7 +2070,7 @@ describe('JobsService.validateCreatedTree', () => {
         fields: {
           'System.Title': 'Table 1',
           'System.Description':
-            '<table><thead><tr><th colspan=3 style="text-align:center;">Config</th></tr></thead><tbody><tr><td rowspan=2>GPU </td><td>60 </td><td>3 </td></tr><tr><td>85 </td><td>2 </td></tr></tbody></table>',
+            '<table><thead><tr><th colspan=3 style="text-align:center;">Config</th></tr></thead><tbody><tr><td rowspan=2>GPU </td><td>60 </td><td>3 </td></tr><tr><td>85 </td><td>2 </td></tr></tbody></table><p data-r2a="ai-label">AI-generated content may be incorrect </p>',
         },
         parentId: null,
       },
@@ -2094,7 +2097,7 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('does not false-positive on ADO entity/space/style re-serialization, but still flags a changed word', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': "<p>The SRUs' locations&nbsp;are: </p>\n<table style=\"width:100%;border-collapse:collapse;\"><tr><td>x </td></tr></table>" }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': "<p>The SRUs' locations&nbsp;are: </p>\n<table style=\"width:100%;border-collapse:collapse;\"><tr><td>x </td></tr></table><p data-r2a=\"ai-label\">AI-generated content may be incorrect </p>" }, parentId: null },
       { id: 101, type: 'Requirement', fields: { 'System.Title': 'U', 'System.Description': '<p>changed word </p>' }, parentId: null },
     ]);
     const service = makeService(
@@ -2116,7 +2119,7 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('reports a mismatch when the real ADO title differs from the dry-run diff', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'Truncated Ti', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'Truncated Ti', 'System.Description': written('d0') }, parentId: null },
     ]);
     const service = makeService(
       { id: 'job-1', dryRunDiff: [{ localId: 'n0', parentLocalId: null, title: 'Truncated Title', description: 'd0' }] },
@@ -2134,8 +2137,8 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('reports a mismatch when the real ADO parent link differs from the dry-run diff', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: null },
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': written('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d1') }, parentId: null },
     ]);
     const service = makeService(
       {
@@ -6355,6 +6358,7 @@ describe('JobsService.getById', () => {
       failedStage: null,
       failureClass: null,
       failureMessage: null,
+      readsStructure: null,
       // Plan S1/S2 fields: a historical row has the defaults.
       attempt: 1,
       diffVersion: 0,
@@ -6948,21 +6952,21 @@ describe('JobsService.confirm — proposal review gate (P9d)', () => {
   }
 
   it('does not write an unaccepted proposal (the default)', async () => {
-    expect(await descriptionWritten({ proposal: criteria })).toBe(toAdoDescriptionHtml('D'));
+    expect(await descriptionWritten({ proposal: criteria })).toBe(written('D'));
   });
 
   it('writes an accepted proposal after the description, as real HTML', async () => {
-    expect(await descriptionWritten({ proposal: criteria, proposalAccepted: true })).toBe(`${toAdoDescriptionHtml('D')}${criteria.html}`);
+    expect(await descriptionWritten({ proposal: criteria, proposalAccepted: true })).toBe(`${toAdoDescriptionHtml('D')}${criteria.html}${AI_LABEL_HTML}`);
   });
 
   it('never writes a needs-input note', async () => {
     const note = { kind: 'needs-input' as const, html: '<div data-r2a="needs-input"></div>' };
-    expect(await descriptionWritten({ proposal: note, proposalAccepted: true })).toBe(toAdoDescriptionHtml('D'));
+    expect(await descriptionWritten({ proposal: note, proposalAccepted: true })).toBe(written('D'));
   });
 
   it('does not leak a section left inside the description of an older diff', async () => {
-    const written = await descriptionWritten({ description: `D\n${criteria.html}` });
-    expect(written).toBe(toAdoDescriptionHtml('D'));
+    const stored = await descriptionWritten({ description: `D\n${criteria.html}` });
+    expect(stored).toBe(written('D'));
   });
 });
 
@@ -6970,7 +6974,7 @@ describe('JobsService.validateCreatedTree — accepted proposal (P9d)', () => {
   it('expects the accepted proposal HTML in the stored description', async () => {
     const html = '<div data-r2a="criteria"><ul><li>Given X</li></ul></div>';
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': `${toAdoDescriptionHtml('d0')}${html}` }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': `${toAdoDescriptionHtml('d0')}${html}${AI_LABEL_HTML}` }, parentId: null },
     ]);
     const prisma = {
       job: { findUnique: jest.fn().mockResolvedValue({ id: 'job-1', dryRunDiff: [{ localId: 'n0', parentLocalId: null, title: 'T', description: 'd0', proposal: { kind: 'criteria', html }, proposalAccepted: true }] }) },
@@ -7928,7 +7932,7 @@ describe('JobsService.confirm — discussion (System.History)', () => {
     const fields = await fieldsWritten({ discussion: [{ id: 'a', proposedTitle: 'PT', proposedDescription: 'PD', createdAt: 'now' }] });
     expect(fields['System.History']).toContain('To be discussed');
     expect(fields['System.History']).toContain('PT');
-    expect(fields['System.Description']).toBe(toAdoDescriptionHtml('D'));
+    expect(fields['System.Description']).toBe(written('D'));
     expect(fields['System.Title']).toBe('T');
   });
 
@@ -8995,6 +8999,11 @@ describe('JobsService.changeDestination', () => {
     const other = harness({ ...row, status: 'running' });
     await expect(other.service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2, restart: true })).resolves.toEqual({ destinationVersion: 3, attempt: 2, restarted: true });
     expect(other.prisma.job.updateMany.mock.calls[0][0].data).toEqual({ areaPath: 'P\\B', destinationVersion: { increment: 1 }, status: 'pending', attempt: { increment: 1 }, enqueuedAt: null });
+
+    // The other engine: the stored decision flips with the restart, so the steps shown while it waits are the new engine's.
+    const stored = harness({ ...row, status: 'running', readsStructure: true });
+    await stored.service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2, restart: true });
+    expect(stored.prisma.job.updateMany.mock.calls[0][0].data).toMatchObject({ status: 'pending', readsStructure: false });
   });
 
   it('P0 race: the duplicate check starting between the check and the write refuses the change as too late, never lands it', async () => {

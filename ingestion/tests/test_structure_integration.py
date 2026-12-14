@@ -767,3 +767,91 @@ def test_duplicate_customer_id_in_sse_preserves_both_rows_and_emits_warning() ->
     [dup_warning] = [w for w in enforced.warnings if w.kind == WarningKind.DUPLICATE_CUSTOMER_ID]
     assert dup_warning.detail["duplicateValue"] == "DUP-01"
     assert sorted(dup_warning.node_ids) == ["c_r1", "c_r2"]
+
+
+# -- front matter: read from the whole file, left out of the job's document ------------------------------------------------------------
+
+
+def _front_matter_doc():  # noqa: ANN202
+    """A cover with a logo, a revision history table before the first numbered section, and two body figures. The reading was made on
+    the whole file, so it refers to the revision table (as its heading's context) and to the cover blocks (left out)."""
+    from app.canonical.model import Block, BlockKind, Figure, SourceRef, Table, TableCell
+
+    doc, _ = _doc_and_contract("d3_tables")
+    at = lambda n, page: SourceRef(document_path=doc.document.path, start_offset=n * 10, end_offset=n * 10 + 5, page=page, section_path=[])  # noqa: E731
+    block = lambda i, kind, text, n, page, level=None: Block(id=i, kind=kind, text=text, heading_level=level, source_ref=at(n, page))  # noqa: E731
+    H, P, F = BlockKind.HEADING, BlockKind.PARAGRAPH, BlockKind.FIGURE  # noqa: N806
+    doc.blocks = [
+        block("cover", H, "Power Supply Specification", 0, 1, 1),
+        block("fig-logo", F, "[FIGURE: Company logo]", 1, 1),
+        block("rev", H, "Revision History", 2, 2, 1),
+        block("s1", H, "1 Power", 4, 3, 1),
+        block("s11", H, "1.1 Input", 5, 3, 2),
+        block("p1", P, "The PSU shall accept 28 V DC input.", 6, 3),
+        block("fig-wiring", F, "[FIGURE: Wiring diagram]", 7, 3),
+        block("s12", H, "1.2 Output", 8, 4, 2),
+        block("p2", P, "The PSU shall deliver 5 V DC output.", 9, 4),
+        block("fig-block", F, "[FIGURE: Block diagram]", 10, 4),
+    ]
+    doc.figures = [
+        Figure(id="F-logo", caption="Company logo", source_ref=at(1, 1)),
+        Figure(id="F-wiring", caption="Wiring diagram", source_ref=at(7, 3)),
+        Figure(id="F-block", caption="Block diagram", source_ref=at(10, 4)),
+    ]
+    cells = [[TableCell(text="Rev"), TableCell(text="Date")], [TableCell(text="A"), TableCell(text="2026-01-01")]]
+    doc.tables = [Table(id="t1", cells=cells, source_ref=at(3, 2))]
+    ref = lambda source: {"source": source, "page": 1, "start": 0, "end": 1, "text": "x"}  # noqa: E731
+    section = lambda key, title, parent, at_block: {"key": key, "title": title, "parent": parent, "title_ref": ref(f"block:{at_block}")}  # noqa: E731
+    requirement = lambda key, statement, parent, path, at_block, figure: {  # noqa: E731
+        "key": key, "customer_id": None, "customer_id_ref": None, "statement": statement, "statement_refs": [ref(f"block:{at_block}")],
+        "notes": [ref(f"block:{figure}")], "trace": [], "parent": parent, "parent_kind": "section", "section_path": path,
+    }  # fmt: skip
+    contract = {
+        "sections": [section("s0", "Revision History", None, "rev"), section("s1", "Power", None, "s1"),
+                     section("s11", "Input", "s1", "s11"), section("s12", "Output", "s1", "s12")],  # fmt: skip
+        "requirements": [requirement("r1", "The PSU shall accept 28 V DC input.", "s11", ["Power", "Input"], "p1", "fig-wiring"),
+                         requirement("r2", "The PSU shall deliver 5 V DC output.", "s12", ["Power", "Output"], "p2", "fig-block")],  # fmt: skip
+        "context": [{"section": "s0", **ref("table:t1:row:1")}],
+        "left_out": [ref("block:cover"), ref("block:fig-logo")],
+        "findings": [],
+    }
+    return doc, contract
+
+
+def _figures_of(tree) -> dict[str, list[str]]:  # noqa: ANN001
+    return {n.local_id: [*n.figure_ids, *n.uncaptioned_figure_ids] for n in tree.nodes if n.figure_ids or n.uncaptioned_figure_ids}
+
+
+def test_a_front_matter_table_the_reading_refers_to_does_not_fail_the_job_and_is_still_listed(engine_on) -> None:  # noqa: ANN001
+    # Production 0.3.52: AI Review left the revision table out of the job's document while the reading (of the whole file) still
+    # referred to it, and the job failed with KeyError 't1'.
+    survey = build_survey_tree(_with_reading(*_front_matter_doc()), object(), _NoScores())
+    assert _figures_of(survey) == {"c_r1": ["F-wiring"], "c_r2": ["F-block"]}
+    assert all("t1" not in n.table_ids for n in survey.nodes if n.local_id != "c_s0")
+    [listed] = [w for w in survey.warnings if w.kind == WarningKind.ASSETS_UNATTACHED]
+    assert "t1" in listed.detail["table_ids"]  # left out of the items, never dropped: the reviewer still sees it
+    baseline = build_baseline_tree(_with_reading(*_front_matter_doc()))
+    assert _figures_of(baseline) == _figures_of(survey)
+
+
+@pytest.mark.parametrize("mode", ["baseline", "survey"])
+def test_a_cover_figure_left_out_with_the_front_matter_does_not_shift_the_body_figures(monkeypatch, mode: str) -> None:  # noqa: ANN001
+    # Figures pair with their blocks by position: a cover logo kept without its block put each body figure on the item before.
+    monkeypatch.setattr(settings, "structure_engine", "legacy")
+    doc, _ = _front_matter_doc()
+    tree = build_baseline_tree(doc) if mode == "baseline" else build_survey_tree(doc, object(), _NoScores())
+    by_title = {n.title: [*n.figure_ids, *n.uncaptioned_figure_ids] for n in tree.nodes}
+    assert by_title["1.1 Input"] == ["F-wiring"] and by_title["1.2 Output"] == ["F-block"]
+    assert all("F-logo" not in figures for figures in by_title.values())
+
+
+def test_leaving_out_the_front_matter_takes_each_figure_with_its_own_block() -> None:
+    from app.leveling.document_layout import find_front_matter, without_front_matter
+    from app.leveling.tree_builder import figure_id_by_block_id
+
+    doc, _ = _front_matter_doc()
+    front = find_front_matter(doc)
+    assert {"cover", "fig-logo", "rev"} - {front.title_block_id} <= front.block_ids and front.table_ids == {"t1"}
+    body = without_front_matter(doc, front)
+    assert [f.id for f in body.figures] == ["F-wiring", "F-block"] and [t.id for t in body.tables] == []
+    assert figure_id_by_block_id(body) == {"fig-wiring": "F-wiring", "fig-block": "F-block"}

@@ -117,6 +117,8 @@ export interface SubmitJobInput {
   structureReading?: Record<string, unknown> | null;
   // Durable Start (plan S1): the key the setup screen made when the file was chosen. The same key again returns the same job.
   intakeKey?: string | null;
+  // Whether the job reads its file's structure, as submit decided (structure-engine.ts); the worker records its own decision at start.
+  readsStructure?: boolean;
 }
 
 // What the worker needs to run a job: rebuilt from the Job row and its stored file, so a job saved but never queued (or retried) can be
@@ -278,6 +280,8 @@ export interface JobDetail {
   failedStage: string | null;
   failureClass: string | null;
   failureMessage: string | null;
+  // Whether this run reads the file's structure (Job.readsStructure); null before the run starts and for older jobs.
+  readsStructure: boolean | null;
   documentOverview: DocumentOverview | null;
 }
 
@@ -516,6 +520,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           fileRulebook: input.fileRulebook ? (input.fileRulebook as Prisma.InputJsonValue) : Prisma.DbNull,
           fileRulebookHash: input.fileRulebookHash ?? null,
           intakeKey: input.intakeKey ?? null,
+          // The engine submit decided (jobs.controller.ts), so the page draws the right steps while the job waits; the worker confirms it at start.
+          readsStructure: input.readsStructure ?? null,
           requestedModel: input.model ?? null,
           // One write with the job (a nested create is one transaction): no job exists without its file.
           sourceFile: { create: { bytes: input.fileBuffer } },
@@ -762,7 +768,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         ...(parentChanges ? { parentWorkItemId: change.parentWorkItemId ?? null } : {}),
         destinationVersion: { increment: 1 },
         ...(job.status === 'diff_ready' ? { diffVersion: { increment: 1 } } : {}),
-        ...(restart ? { status: 'pending', attempt: { increment: 1 }, enqueuedAt: null } : {}),
+        // A restart is the other engine (the controller decides it from the engine): the stored decision flips with it, in the same write.
+        ...(restart ? { status: 'pending', attempt: { increment: 1 }, enqueuedAt: null, ...(typeof job.readsStructure === 'boolean' ? { readsStructure: !job.readsStructure } : {}) } : {}),
       },
     });
     if (updated.count === 0) {
@@ -1062,6 +1069,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       failedStage: job.failedStage ?? null,
       failureClass: job.failureClass ?? null,
       failureMessage: job.failureMessage ?? null,
+      readsStructure: job.readsStructure ?? null,
       documentOverview: job.documentOverview as DocumentOverview | null,
     };
   }

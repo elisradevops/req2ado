@@ -1,4 +1,5 @@
 import { classifyFailure, describeFailure, FAILURE_CLASSES } from '../src/modules/pipeline/failure-reason';
+import { IngestionHttpError } from '../src/modules/pipeline/ingestion-http.client';
 
 describe('describeFailure', () => {
   it('adds the network cause that Node hides behind "fetch failed"', () => {
@@ -54,6 +55,14 @@ describe('classifyFailure', () => {
 
   it('names an answer that could not be read', () => {
     expect(classifyFailure(new SyntaxError('Unexpected token < in JSON at position 0'))).toBe('unreadable_response');
+  });
+
+  it('names an unexpected error inside the ingestion service, never a timeout or refusal it reports, never another 5xx', () => {
+    // Production 0.3.52: a front-matter table failed the job with KeyError 't1', shown to the user as raw text.
+    expect(classifyFailure(new IngestionHttpError(500, "Ingestion /level request failed: 't1'"))).toBe('internal_error');
+    expect(classifyFailure(new IngestionHttpError(504, 'Ingestion /level request failed: upstream timed out'))).toBe('timeout');
+    expect(classifyFailure(new IngestionHttpError(422, 'Ingestion /level request failed: the file has no text'))).toBe('unknown');
+    expect(classifyFailure(Object.assign(new Error("'t1'"), { status: 500 }))).toBe('unknown');
   });
 
   it('says unknown for everything else, and never throws on a hostile value', () => {

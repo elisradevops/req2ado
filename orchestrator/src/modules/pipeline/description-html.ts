@@ -99,7 +99,20 @@ export function composeAdoDescriptionHtml(entry: { description: string; proposal
   const text = legacy ? legacy.description : entry.description;
   const body = toAdoDescriptionHtml(text);
   const accepted = entry.proposalAccepted === true && entry.proposal?.kind === 'criteria';
-  return accepted ? `${body}${entry.proposal!.html}` : body;
+  return `${accepted ? `${body}${entry.proposal!.html}` : body}${AI_LABEL_HTML}`;
+}
+
+/** The notice every item req2ado writes carries (owner decision 2026-12-14: this exact English text, no other language). */
+export const AI_LABEL_TEXT = 'AI-generated content may be incorrect';
+// Last in the description, after any accepted criteria: what was written still starts with the item's own text, which the "changed since
+// written" check relies on (dry-run.service.ts). Marked like the generated sections, so readers of an item's text can take it off exactly.
+export const AI_LABEL_HTML = `<p data-r2a="ai-label">${AI_LABEL_TEXT}</p>`;
+// ADO re-serializes what it stores (normalizeAdoStoredHtml): a space may be added before `</p>`, and a leading newline may separate it.
+const AI_LABEL_PATTERN = /\s*<p data-r2a="ai-label">\s*AI-generated content may be incorrect\s*<\/p>\s*$/;
+
+/** A stored description without the AI label, for anything that reads an item's own text (duplicate matching, "changed since written"). */
+export function withoutAiLabel(html: string): string {
+  return typeof html === 'string' ? html.replace(AI_LABEL_PATTERN, '') : html;
 }
 
 function escapeHtml(text: string): string {

@@ -479,6 +479,21 @@ describe('runPipelineJob', () => {
       await runPipelineJob(job, deps);
       expect(readStructure).not.toHaveBeenCalled();
     });
+
+    it('records with "running" whether this run reads the structure, before the parse, so the page never changes its steps (finding 2026-12-14)', async () => {
+      fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+      fakeIngestionClient.level.mockResolvedValue({ nodes: [] });
+      fakeDryRunService.diff.mockResolvedValue([]);
+      const reading = { session_id: null, model: 'gemma4:12b', contract: { requirements: [] } };
+      for (const [engine, reads] of [['sse', true], ['legacy', false]] as const) {
+        const update = jest.fn().mockResolvedValue({});
+        const deps = sseDeps(jest.fn().mockResolvedValue({ contract: reading.contract, reading }), { job: { ...fakePrisma.job, update } });
+        deps.ingestionClient.structureStatus.mockResolvedValue({ engine, storageAuthorized: true, scope: [] });
+        await runPipelineJob(job, deps);
+        expect(update.mock.calls[0][0].data).toMatchObject({ status: 'running', readsStructure: reads });
+        expect(update.mock.invocationCallOrder[0]).toBeLessThan(fakeIngestionClient.ingest.mock.invocationCallOrder.at(-1)!);
+      }
+    });
   });
 
   describe('the pre-study runs for every job that the wizard gave no rulebook', () => {
@@ -663,7 +678,7 @@ describe('runPipelineJob', () => {
     // all; a SURVEY job would record the effective model instead.
     expect(fakePrisma.job.update).toHaveBeenNthCalledWith(1, {
       where: { id: 'job-1', status: { not: 'cancelled' } },
-      data: { status: 'running', startedAt: expect.any(Date), model: null },
+      data: { status: 'running', startedAt: expect.any(Date), model: null, readsStructure: false },
     });
     expect(fakeJobEventsPublisher.publish).toHaveBeenNthCalledWith(1, 'job-1', 'parse');
   });

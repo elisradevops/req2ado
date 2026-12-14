@@ -1,4 +1,7 @@
-import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, normalizeAdoStoredHtml, splitProposal, toAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
+import { AI_LABEL_HTML, AI_LABEL_TEXT, canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, normalizeAdoStoredHtml, splitProposal, toAdoDescriptionHtml, withoutAiLabel } from '../src/modules/pipeline/description-html';
+
+// Every written description ends with the AI label (owner decision 2026-12-14).
+const written = (text: string): string => `${toAdoDescriptionHtml(text)}${AI_LABEL_HTML}`;
 
 describe('toAdoDescriptionHtml', () => {
   it('wraps plain prose in a paragraph', () => {
@@ -295,25 +298,25 @@ describe('composeAdoDescriptionHtml', () => {
   const criteria = '<div data-r2a="criteria"><p><b>Proposed acceptance criteria</b></p><ul><li>Given X</li></ul></div>';
 
   it('writes only the description when a proposal exists but was not accepted', () => {
-    expect(composeAdoDescriptionHtml({ description: 'Text.', proposal: { kind: 'criteria', html: criteria } })).toBe(toAdoDescriptionHtml('Text.'));
-    expect(composeAdoDescriptionHtml({ description: 'Text.', proposal: { kind: 'criteria', html: criteria }, proposalAccepted: false })).toBe(toAdoDescriptionHtml('Text.'));
+    expect(composeAdoDescriptionHtml({ description: 'Text.', proposal: { kind: 'criteria', html: criteria } })).toBe(written('Text.'));
+    expect(composeAdoDescriptionHtml({ description: 'Text.', proposal: { kind: 'criteria', html: criteria }, proposalAccepted: false })).toBe(written('Text.'));
   });
 
   it('appends the proposal as real HTML (not escaped) once accepted', () => {
     const html = composeAdoDescriptionHtml({ description: 'Text.', proposal: { kind: 'criteria', html: criteria }, proposalAccepted: true });
-    expect(html).toBe(`${toAdoDescriptionHtml('Text.')}${criteria}`);
+    expect(html).toBe(`${toAdoDescriptionHtml('Text.')}${criteria}${AI_LABEL_HTML}`);
     expect(html).not.toContain('&lt;div');
   });
 
   it('never writes a needs-input note, even if flagged accepted', () => {
     const html = composeAdoDescriptionHtml({ description: 'Text.', proposal: { kind: 'needs-input', html: '<div data-r2a="needs-input"></div>' }, proposalAccepted: true });
-    expect(html).toBe(toAdoDescriptionHtml('Text.'));
+    expect(html).toBe(written('Text.'));
   });
 
   it('strips a generated section still inside the description of an older diff (no proposal field) and never writes it', () => {
     const html = composeAdoDescriptionHtml({ description: `Text.\n${criteria}` });
-    expect(html).toBe(toAdoDescriptionHtml('Text.'));
-    expect(html).not.toContain('data-r2a');
+    expect(html).toBe(written('Text.'));
+    expect(html).not.toContain('data-r2a="criteria"');
     expect(html).not.toContain('&lt;div');
   });
 });
@@ -322,11 +325,30 @@ describe('composeAdoDescriptionHtml — text that only looks like a generated se
   const lookalike = 'Pasted: <div data-r2a="criteria"><p>x</p></div>';
 
   it('keeps it when the entry carries an explicit null proposal (a current diff with no proposal)', () => {
-    expect(composeAdoDescriptionHtml({ description: lookalike, proposal: null })).toBe(toAdoDescriptionHtml(lookalike));
+    expect(composeAdoDescriptionHtml({ description: lookalike, proposal: null })).toBe(written(lookalike));
   });
 
   it('keeps it for a manually added entry', () => {
-    expect(composeAdoDescriptionHtml({ description: lookalike, isManual: true })).toBe(toAdoDescriptionHtml(lookalike));
+    expect(composeAdoDescriptionHtml({ description: lookalike, isManual: true })).toBe(written(lookalike));
+  });
+});
+
+describe('the AI label on every written item (owner decision 2026-12-14)', () => {
+  it('ends every written description with exactly this text, once, whatever the entry', () => {
+    expect(AI_LABEL_TEXT).toBe('AI-generated content may be incorrect');
+    const criteria = { kind: 'criteria' as const, html: '<div data-r2a="criteria"><ul><li>Given X</li></ul></div>' };
+    for (const entry of [{ description: 'Text.' }, { description: 'Mine.', isManual: true }, { description: 'Text.', proposal: criteria, proposalAccepted: true }, { description: '' }]) {
+      const html = composeAdoDescriptionHtml(entry);
+      expect(html.endsWith(AI_LABEL_HTML)).toBe(true);
+      expect(html.split(AI_LABEL_TEXT)).toHaveLength(2);
+    }
+  });
+
+  it('comes off exactly as ADO stores it, leaving the item text and an author sentence that merely says the same', () => {
+    const stored = normalizeAdoStoredHtml('<p>The unit shall boot. </p>\n<p data-r2a="ai-label">AI-generated content may be incorrect </p>');
+    expect(withoutAiLabel(stored)).toBe('<p>The unit shall boot.</p>');
+    expect(withoutAiLabel(`<p>${AI_LABEL_TEXT}</p>`)).toBe(`<p>${AI_LABEL_TEXT}</p>`);
+    expect(withoutAiLabel(`${written('A')}<p>B</p>`)).toBe(`${written('A')}<p>B</p>`); // only a label at the very end is req2ado's
   });
 });
 

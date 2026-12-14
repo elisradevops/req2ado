@@ -74,6 +74,11 @@ describe('WriteSummary', () => {
     expect(screen.getByRole('alert')).not.toHaveTextContent('count above');
   });
 
+  it('says, before writing, that every item carries the AI notice (owner decision 2026-12-14)', () => {
+    render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
+    expect(screen.getByTestId('write-ai-label')).toHaveTextContent('Each item’s description ends with “AI-generated content may be incorrect”.');
+  });
+
   it('shows the breakdown once, and lists the exclusions apart, once, with their count', () => {
     render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
     expect(screen.getByTestId('write-breakdown')).toHaveTextContent('3 new work items: 1 Feature, 2 Requirements.');

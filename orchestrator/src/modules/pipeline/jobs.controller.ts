@@ -495,6 +495,7 @@ export class JobsController {
       ...(dedupScope ? { dedupScope } : {}),
       ...(storedRulebook ? { fileRulebook: storedRulebook.rulebook, fileRulebookHash: storedRulebook.hash } : {}),
       ...(intakeKey ? { intakeKey } : {}),
+      readsStructure: engine.engine === 'sse',
       });
     } catch (err) {
       if (readingSessionId) await this.ingestionClient.releaseReading(readingSessionId, user.userId, jobId!).catch(() => undefined);

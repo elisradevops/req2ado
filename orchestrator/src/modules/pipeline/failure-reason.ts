@@ -1,3 +1,5 @@
+import { IngestionHttpError } from './ingestion-http.client';
+
 const MAX_LENGTH = 500;
 const MAX_CAUSES = 3;
 
@@ -49,6 +51,9 @@ export const FAILURE_CLASSES = [
   'start_failed',
   // P0 2026-12-14: the area path changed while the duplicate check ran; its results were not offered for review.
   'destination_changed',
+  // An unexpected error inside the ingestion service (a 5xx carrying its exception text, e.g. KeyError 't1'): a fault of req2ado, not of the
+  // file or a connection. The page says so in plain words; the raw text stays in the job record, the audit trail and the server log.
+  'internal_error',
   'unknown',
 ] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -71,5 +76,7 @@ export function classifyFailure(error: unknown): FailureClass {
   } catch {
     return 'unknown';
   }
-  return CLASS_PATTERNS.find((entry) => entry.test.test(text))?.failureClass ?? 'unknown';
+  const named = CLASS_PATTERNS.find((entry) => entry.test.test(text))?.failureClass;
+  if (named) return named;
+  return error instanceof IngestionHttpError && error.status >= 500 ? 'internal_error' : 'unknown';
 }

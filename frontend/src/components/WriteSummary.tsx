@@ -161,6 +161,10 @@ export function WriteSummary({
               {warnings.handled.toLocaleString()} {warnings.handled === 1 ? 'warning' : 'warnings'} marked handled.
             </li>
           )}
+          {/* Every written item carries this notice (orchestrator description-html.ts, owner decision 2026-12-14): said before writing. */}
+          <li className="text-ink-2" data-testid="write-ai-label">
+            Each item&rsquo;s description ends with &ldquo;AI-generated content may be incorrect&rdquo;.
+          </li>
         </ul>
       )}
       {/* Before the review state is known, the warnings still say what is open (they are counted from the page, not the preview). */}
