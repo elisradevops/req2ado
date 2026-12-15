@@ -75,6 +75,52 @@ def test_a_word_or_value_the_requirement_does_not_state_is_still_refused(stateme
     assert checked_title(title, statement) is None
 
 
+# Owner finding (2026-12-15, job 2aeb811b): 5 of 6 power-supply requirements kept their whole sentence as their title, because a title that
+# names what the requirement's own values measure ("voltage" for 18 V to 32 V, "temperature" for degrees Celsius, "range" for from X to Y)
+# was refused as ungrounded. Such a word is grounded by the value itself; it states no fact the requirement does not.
+@pytest.mark.parametrize(
+    ("statement", "title"),
+    [
+        ("The unit shall accept an input voltage from 18 V to 32 V DC.", "Input voltage range"),
+        ("The unit shall withstand 50 V transients lasting up to 50 ms.", "Transient voltage withstand"),
+        ("The unit shall withstand 50 V transients lasting up to 50 ms.", "50 V transient duration"),
+        ("The unit shall operate between -40 and +71 degrees Celsius.", "Operating temperature range"),
+        ("The unit shall deliver 28 V DC within 1 percent at full load.", "Voltage tolerance at full load"),
+        ("The television set shall be stored at temperatures from -20 °C to 60 °C.", "Storage temperature range"),
+        ("The receiver shall connect to a home network over Ethernet at 100 Mbit/s.", "Ethernet data rate"),
+        ("The tuner shall receive in the 470 MHz to 694 MHz band.", "Tuner frequency range"),
+        ("The heater shall draw no more than 2 A at 230 V.", "Heater current and voltage"),
+        ("The unit shall dissipate at most 15 W.", "Power dissipation"),
+        # The model's own titles in the live re-run (job 6d92651f): a value the unit delivers is its output, one it accepts its input; a
+        # tolerance within a percentage is its regulation; "provision" is a form of "provide"; "capability" states nothing.
+        ("The unit shall deliver 28 V DC within 1 percent at full load.", "Output voltage regulation at full load"),
+        ("The unit shall accept an input of 18 V to 32 V DC.", "Input voltage range"),
+        ("The unit shall provide one RS-422 serial port.", "RS-422 serial port provision"),
+        ("The unit shall withstand 50 V transients lasting up to 50 ms.", "Transient withstand capability"),
+    ],
+)
+def test_a_word_naming_what_the_requirements_own_value_measures_is_grounded(statement: str, title: str) -> None:
+    assert checked_title(title, statement) == title
+
+
+@pytest.mark.parametrize(
+    ("statement", "title"),
+    [
+        ("The unit shall accept the mains supply.", "Input voltage range"),  # no value in volts, no range: both words would be invented
+        ("The unit shall operate at altitudes up to 3 000 m.", "Operating temperature range"),  # a length, not a temperature
+        ("The unit shall deliver 28 V DC within 1 percent at full load.", "Output current tolerance"),  # volts back voltage, not current
+        ("The unit shall accept an input voltage from 18 V to 32 V DC.", "Input voltage range up to 40 V"),  # another number
+        ("The unit shall accept an input voltage from 18 V to 32 V DC.", "Wide input voltage range"),  # "wide" is a judgement it does not state
+        ("The unit shall report a power-good discrete signal.", "Power-good signal frequency"),  # no frequency stated
+        ("The unit shall deliver 28 V DC within 1 percent at full load.", "Input voltage regulation"),  # it delivers 28 V: an output
+        ("The unit shall accept an input voltage from 18 V to 32 V DC.", "Output voltage range"),  # it accepts 18 V to 32 V: an input
+        ("The unit shall report a power-good discrete signal.", "Power-good signal regulation"),  # no percentage stated
+    ],
+)
+def test_a_measured_word_without_its_value_is_still_refused(statement: str, title: str) -> None:
+    assert checked_title(title, statement) is None
+
+
 def test_a_title_that_only_repeats_its_parents_title_keeps_the_extracted_title() -> None:
     """dsp_6 (probe, 2026-11-26): a requirement under "Picture modes" titled "Picture modes" tells a reader nothing its parent does not."""
     from app.canonical.model import SourceRef

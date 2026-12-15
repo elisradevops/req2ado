@@ -3,7 +3,8 @@
 A requirement exported from a requirements tool is a code and a sentence; its title was the sentence cut at a word boundary, which a
 project manager cannot scan. One batched model call per chunk writes a short title per requirement; code keeps it only when it is
 grounded -- every significant word of the title is a word of the requirement's own text (by its stem: "receives" for "shall receive"),
-so no code and no invented fact; no obligation word; a few words -- and otherwise keeps the extracted title. The description is never touched: it stays the
+or names what one of its own values measures ("voltage" for 18 V, "temperature" for 70 °C, "range" for from 18 V to 32 V), so no code and
+no invented fact; no obligation word; a few words -- and otherwise keeps the extracted title. The description is never touched: it stays the
 document's words.
 
 Fail-open: a failed or partial answer keeps the extracted titles of the requirements it did not cover, with one warning per failed chunk.
@@ -26,19 +27,52 @@ from app.workitem.model import IntegrityWarning, WarningKind, WorkItemNode, Work
 logger = logging.getLogger(__name__)
 
 # Bump when the prompt or the checks below change meaning: part of every cached answer's key.
-TITLE_PASS_VERSION = "3"
+TITLE_PASS_VERSION = "4"
 CHUNK_SIZE = 150
 MAX_TITLE_WORDS = 14  # the prompt asks for 2-6 (v2; v1 asked for 3-10 with values, which count as words)
 MAX_TITLE_CHARS = 90
 
 # Words a title may use to join the requirement's own words ("Speakers mute when headphones are plugged in"): never a fact of their own.
 _JOINING = frozenset("a an the of to in on at for and or by with its it be is are from as into than per up under over not does both when re".split())
+# Nouns that only name a requirement as such ("Transient withstand capability"): like the joining words, they claim nothing (live re-run,
+# 2026-12-15).
+_NAMING = frozenset("capability capabilities support".split())
 # Another form of the same word (owner probe, 2026-11-26: "Ethernet connection" for "shall connect", "Storage" for "be stored", "while held"
 # for "is held" were refused): derivational endings, and the few irregular verb forms requirements use. Never a word of its own.
 _DERIVED = ("ion", "age", "ment", "able", "ance", "ence")  # "operation" -> "operat", as "operate" -> "operat"
-_IRREGULAR = {"held": "hold", "holding": "hold", "holds": "hold", "sent": "send", "kept": "keep", "built": "build", "made": "make", "ran": "run", "shown": "show"}
+_IRREGULAR = {"provision": "provid", "provisions": "provid", "held": "hold", "holding": "hold", "holds": "hold", "sent": "send", "kept": "keep", "built": "build", "made": "make", "ran": "run", "shown": "show"}
 _DIGIT_GROUP = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}\b)")
 _OBLIGATION = re.compile(r"\b(shall|must|should|will)\b", re.IGNORECASE)
+
+
+# What a stated value measures, named by the value itself (owner finding 2026-12-15: "Input voltage range" for "from 18 V to 32 V" was refused,
+# so 5 of 6 power-supply requirements kept their sentence as their title). Each word is grounded only when the requirement states such a
+# value (a number with its unit, or a range of numbers): it then names that value, it adds no fact. Another number, unit or claim stays
+# refused ("Output current" for a value in volts, "Wide range").
+_NUMBER = r"[-+]?\d+(?:[.,]\d+)?"
+_VALUE_WORDS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(rf"{_NUMBER}\s*[mkM]?V\b|\bvolts?\b"), ("voltage", "volt")),
+    (re.compile(rf"{_NUMBER}\s*[mµu]?A\b|\bamp(?:ere)?s?\b"), ("current",)),
+    (re.compile(rf"{_NUMBER}\s*[mkM]?W\b|\bwatts?\b"), ("power",)),
+    (re.compile(rf"{_NUMBER}\s*[kMG]?Hz\b|\bhertz\b", re.IGNORECASE), ("frequency",)),
+    (re.compile(r"°\s*[CF]\b|\bdegrees? (?:Celsius|Fahrenheit)\b|\bkelvin\b", re.IGNORECASE), ("temperature",)),
+    (re.compile(rf"{_NUMBER}\s*(?:ms|µs|us|ns|s|sec|min|h)\b|\b(?:milli|micro)?seconds?\b|\bminutes?\b|\bhours?\b"), ("duration", "time")),
+    (re.compile(rf"{_NUMBER}\s*(?:mm|cm|m|km)\b"), ("length", "distance")),
+    (re.compile(rf"{_NUMBER}\s*(?:mg|g|kg)\b"), ("weight", "mass")),
+    (re.compile(rf"{_NUMBER}\s*[kMG]?(?:bit|B)/s\b|\b[kMG]?bps\b"), ("data", "rate", "throughput")),
+    (re.compile(rf"{_NUMBER}\s*(?:k|M)?Pa\b|{_NUMBER}\s*(?:bar|psi)\b"), ("pressure",)),
+    (re.compile(rf"{_NUMBER}\s*(?:%|percent\b)"), ("tolerance", "accuracy", "percentage", "regulation")),
+    # A value the unit delivers is its output, one it accepts its input ("shall deliver 28 V", "shall accept 18 V to 32 V").
+    (re.compile(rf"\b(?:deliver|supply|supplie|output|provide)s?\b[^.]*?{_NUMBER}", re.IGNORECASE), ("output",)),
+    (re.compile(rf"\b(?:accept|receive|draw|take)s?\b[^.]*?{_NUMBER}", re.IGNORECASE), ("input",)),
+    # A range of values: "from 18 V to 32 V", "between -40 and +71", "470 MHz to 694 MHz".
+    (re.compile(rf"\bfrom\s+{_NUMBER}.*?\bto\s+{_NUMBER}|\bbetween\s+{_NUMBER}.*?\band\s+{_NUMBER}|{_NUMBER}\s*\S*\s+to\s+{_NUMBER}", re.IGNORECASE), ("range",)),
+)
+
+
+def _value_stems(statement: str) -> set[str]:
+    """The stems of the words that name what the statement's own values measure (_VALUE_WORDS)."""
+    return {_stem(word) for pattern, words in _VALUE_WORDS if pattern.search(statement) for word in words}
 
 
 class RequirementTitleClient(Protocol):
@@ -98,8 +132,8 @@ def refusal(title: object, statement: str) -> str | None:
     # No separate code check: the requirement's code is not part of its text (it is the Customer ID), so a code in the title is ungrounded.
     if _OBLIGATION.search(text):
         return "obligation"
-    wanted = _stems(text) - {_stem(w) for w in _JOINING}
-    return None if wanted and wanted <= _stems(statement) else "ungrounded"
+    wanted = _stems(text) - {_stem(w) for w in _JOINING | _NAMING}
+    return None if wanted and wanted <= _stems(statement) | _value_stems(statement) else "ungrounded"
 
 
 def checked_title(title: object, statement: str) -> str | None:
