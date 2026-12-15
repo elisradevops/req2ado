@@ -91,6 +91,16 @@ describe('describeStoredFailure', () => {
     expect(cause?.detail).toBe('');
   });
 
+  it('names every stored class in its own words, never the generic line (finding 2026-12-14: a structure stop said "stopped with an error")', () => {
+    for (const failureClass of ['structure_read_failed', 'structure_part_too_slow', 'structure_overlap_unresolved', 'start_failed', 'destination_changed']) {
+      const cause = describeStoredFailure({ failureClass, failureMessage: 'The model placed the same text twice in part 1, even when asked again.' });
+      expect(cause?.summary).not.toBe('The run stopped with an error.');
+    }
+    expect(describeStoredFailure({ failureClass: 'structure_overlap_unresolved', failureMessage: 'x' })?.summary).toBe(
+      'The model placed the same text in two places, even when asked again. Retry reading, or choose another model.',
+    );
+  });
+
   it('is null for a job that failed before the cause was stored, so the audit text is used', () => {
     expect(describeStoredFailure({ failureClass: null, failureMessage: null, failedStage: null })).toBeNull();
     expect(describeStoredFailure({})).toBeNull();

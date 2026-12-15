@@ -1,5 +1,6 @@
 import { plural } from '../utils/plural';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { foldRepeatedEntries } from '../utils/foldRepeatedEntries';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import axios from 'axios';
 import {
@@ -4455,13 +4456,15 @@ export function JobDetail(): React.ReactElement {
 }
 
 function AuditEntryList({ entries, className }: { entries: AuditEntry[]; className?: string }): React.ReactElement | null {
+  const folded = useMemo(() => foldRepeatedEntries(entries), [entries]);
   if (entries.length === 0) return null;
   return (
     <div className={className ?? 'flex flex-col gap-1'}>
-      {entries.map((entry) => (
+      {folded.map(({ entry, repeat }) => (
         <p key={entry.id} className="flex gap-2.5 text-xs">
           <span className="flex-none text-ink-3">{formatDateTime(entry.createdAt)}</span>
           <span className="font-mono text-ink-2">{entry.message}</span>
+          {repeat > 1 && <span className="flex-none font-mono tabular-nums text-ink-3">×{repeat.toLocaleString()}</span>}
         </p>
       ))}
     </div>

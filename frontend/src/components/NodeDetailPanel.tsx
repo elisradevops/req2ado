@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Link2, RefreshCw, Upload, Check, X, Plus } from 'lucide-react';
 import { MoveToPicker, type MoveToPickerCandidate } from './MoveToPicker';
-import { getServerMessage } from '../lib/errorDetails';
+import { plainErrorMessage } from '../lib/errorDetails';
 import { TagChips } from './TagChips';
 import { resolveWinningTag } from '../utils/requirementClassification';
 import { REQUIREMENT_TAG_LABELS } from '../utils/labels';
@@ -574,7 +574,7 @@ export function NodeDetailPanel({
         return next;
       });
     } catch (err) {
-      const reason = getServerMessage(err) ?? (err instanceof Error && err.message ? err.message : null);
+      const reason = (plainErrorMessage(err, '') || null);
       setTableMoveError((prev) => ({ ...prev, [tableId]: reason ? `Could not move the table: ${reason}` : 'Could not move the table. Please try again.' }));
     }
   }
@@ -596,7 +596,7 @@ export function NodeDetailPanel({
         return next;
       });
     } catch (err) {
-      const reason = getServerMessage(err) ?? (err instanceof Error && err.message ? err.message : null);
+      const reason = (plainErrorMessage(err, '') || null);
       const isMove = targetLocalId != null && targetLocalId !== entry?.localId;
       const prefix = isMove ? 'Could not move the figure' : 'Could not change the figure';
       const message = reason ? `${prefix}: ${reason}` : `${prefix}. Please try again.`;

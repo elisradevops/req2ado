@@ -21,6 +21,12 @@ const SUMMARY = {
   refused: 'A request was refused: a sign-in or permission problem.',
   unreadable_response: 'A response could not be read.',
   internal_error: 'The run stopped because of an unexpected error in req2ado, not in your file. Retry; if it fails again, report this job to your administrator.',
+  // The structure reading's own stops (orchestrator failure-reason.ts): the stored message already says which part and why, in plain words.
+  structure_read_failed: 'The model could not read the file’s sections and requirements. Retry reading, or choose another model.',
+  structure_part_too_slow: 'A part of the file took the model too long to read. Retry reading, or choose a faster model.',
+  structure_overlap_unresolved: 'The model placed the same text in two places, even when asked again. Retry reading, or choose another model.',
+  start_failed: 'The job could not start. Retry, or upload the file again.',
+  destination_changed: 'Where the items land changed while the duplicate check ran. Retry runs the analysis for the new destination.',
   unknown: 'The run stopped with an error.',
 } as const;
 

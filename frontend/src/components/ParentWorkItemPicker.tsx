@@ -11,6 +11,7 @@ import { Button } from '../ui/Button';
 import { Spinner } from '../ui/Spinner';
 import { TextField } from '../ui/TextField';
 import { LABEL_MICRO } from '../utils/labelMicro';
+import { plainErrorMessage } from '../lib/errorDetails';
 
 export type ParentPlacementMode = 'top_level' | 'attach';
 
@@ -161,7 +162,7 @@ export function ParentWorkItemPicker({
         if (!controller.signal.aborted) {
           setStemLookup({
             loading: false,
-            error: err instanceof Error ? err.message : 'Could not check matching parents.',
+            error: plainErrorMessage(err, 'Could not check matching parents.'),
             result: null,
           });
         }
@@ -189,7 +190,7 @@ export function ParentWorkItemPicker({
           query: text.trim(),
         });
       } catch (err: unknown) {
-        setIdLookup({ loading: false, error: err instanceof Error ? err.message : 'Could not search for that title.', item: null });
+        setIdLookup({ loading: false, error: plainErrorMessage(err, 'Could not search for that title.'), item: null });
       }
       return;
     }
@@ -204,7 +205,7 @@ export function ParentWorkItemPicker({
     } catch (err: unknown) {
       setIdLookup({
         loading: false,
-        error: err instanceof Error ? err.message : 'Could not look up that work item ID.',
+        error: plainErrorMessage(err, 'Could not look up that work item ID.'),
         item: null,
       });
     }

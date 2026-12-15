@@ -58,6 +58,7 @@ import { formatRelativeTime } from '../utils/relativeTime';
 import { formatFileSize } from '../utils/fileSize';
 import { useOrgUrl, useUserId } from '../store/authStore';
 import { useToast } from '../components/ToastProvider';
+import { plainErrorMessage } from '../lib/errorDetails';
 import { PageHeader } from '../ui/PageHeader';
 import { SectionCard } from '../ui/SectionCard';
 import { KbReadinessStrip } from '../components/KbReadinessStrip';
@@ -1109,7 +1110,7 @@ export function NewJobWizard(): React.ReactElement {
       },
       (err: unknown) => {
         if (controller.signal.aborted) return;
-        setStudy({ status: 'error', done: 0, total: 0, view: null, error: err instanceof Error ? err.message : 'The document could not be read.' });
+        setStudy({ status: 'error', done: 0, total: 0, view: null, error: plainErrorMessage(err, 'The document could not be read.') });
       },
     );
     return () => controller.abort();
