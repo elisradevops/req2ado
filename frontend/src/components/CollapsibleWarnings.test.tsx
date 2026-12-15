@@ -151,6 +151,30 @@ describe('CollapsibleWarnings', () => {
     expect(screen.queryByText('Enhanced wording unavailable')).not.toBeInTheDocument();
   });
 
+  it('lists each knowledge-base entry the organisation overrode on its own line, and counts the entries', async () => {
+    renderWarnings([
+      warning({
+        kind: 'kb_conflicts_with_organisation', severity: 'needs_review',
+        raw: "2 of your knowledge-base entries were overridden by the organisation's.",
+        detail: {
+          conflicts: [
+            { kind: 'type_definition', name: 'epic', personal: 'Mission outcome', organisation: 'Large outcome' },
+            { kind: 'document', name: 'Std.pdf', personal: 'your copy', organisation: "the organisation's copy" },
+          ],
+        },
+      }),
+    ]);
+    await userEvent.click(screen.getByText('For your information (1)'));
+    const row = screen.getByText("Your knowledge base conflicts with the organisation's").closest('h3')!.parentElement!;
+    expect(row).toHaveTextContent('2 entries');
+    await userEvent.click(screen.getByText("Your knowledge base conflicts with the organisation's"));
+    const list = await screen.findByRole('list', { name: 'Overridden entries' });
+    expect(within(list).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      "Definition of “epic”: the organisation's “Large outcome” was used, not yours (“Mission outcome”)",
+      "File “Std.pdf”: the organisation's copy was used, not yours",
+    ]);
+  });
+
   it('shows the missing Customer ID record in plain words, not the pipeline\'s sentence', async () => {
     renderWarnings([
       warning({

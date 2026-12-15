@@ -178,3 +178,85 @@ describe('RubricPanel', () => {
     expect(await screen.findByText(/from your knowledge base/i)).toBeInTheDocument();
   });
 });
+
+describe('RubricPanel beside the organisation knowledge base', () => {
+  const ORG = { version: 'o1', categories: [{ name: 'Verifiable?', passCondition: 'A repeatable pass/fail method exists' }] };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('shows the organisation’s categories first, read only, and what every job is graded against', async () => {
+    vi.mocked(kbApi.getRubric).mockResolvedValue(rubric({ organisation: ORG, conflicts: [] }) as never);
+    renderPanel();
+    const section = (await screen.findByRole('heading', { name: "From your organisation's knowledge base" })).closest('section')!;
+    expect(within(section).getByText('Read only')).toBeInTheDocument();
+    expect(within(section).getByText('Every job is graded against these. Only an administrator can change them.')).toBeInTheDocument();
+    expect(within(section).getByText('Verifiable?')).toBeInTheDocument();
+    expect(within(section).getByText('A repeatable pass/fail method exists')).toBeInTheDocument();
+    expect(within(section).queryByRole('textbox')).toBeNull();
+    expect(within(section).queryByRole('checkbox')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Your own categories' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Pass condition of Testable')).toBeInTheDocument();
+  });
+
+  it('compares each difference, yours beside the organisation’s that is used, and marks an overridden category of the user’s', async () => {
+    vi.mocked(kbApi.getRubric).mockResolvedValue(
+      rubric({
+        organisation: ORG,
+        conflicts: [
+          { kind: 'category', name: 'Testable', personal: 'Can be verified', organisation: 'A repeatable pass/fail method exists' },
+          { kind: 'document', name: 'Std.pdf', personal: 'your copy', organisation: "the organisation's copy" },
+          { kind: 'removed', name: 'Short', personal: null, organisation: 'Under 40 words' },
+        ],
+      }) as never,
+    );
+    renderPanel();
+    const table = await screen.findByRole('table');
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['What', 'Yours', "Organisation's (used)"]);
+    const rows = within(table).getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('th, td')].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ['Category “Testable”', 'Can be verified', 'A repeatable pass/fail method exists'],
+      ['File “Std.pdf”', 'Your copy, not used', "The organisation's copy"],
+      ['Your removal of “Short”', 'Removed', 'Under 40 words'],
+    ]);
+    const testable = screen.getByLabelText('Pass condition of Testable').closest('li')!;
+    expect(within(testable).getByText("Overridden by the organisation's: not used in jobs.")).toBeInTheDocument();
+    const unambiguity = screen.getByLabelText('Pass condition of Unambiguity').closest('li')!;
+    expect(within(unambiguity).queryByText(/Overridden/)).toBeNull();
+  });
+
+  it('says the user has no categories of their own when the organisation’s are all there is', async () => {
+    vi.mocked(kbApi.getRubric).mockResolvedValue(rubric({ categories: [], organisation: ORG, conflicts: [] }) as never);
+    renderPanel();
+    expect(await screen.findByText('You have no categories of your own. Add one below, or add documents to your knowledge base.')).toBeInTheDocument();
+  });
+
+  it('without the organisation knowledge base shows the user’s rubric exactly as before', async () => {
+    vi.mocked(kbApi.getRubric).mockResolvedValue(rubric() as never);
+    renderPanel();
+    await screen.findByLabelText('Pass condition of Testable');
+    expect(screen.queryByRole('heading', { name: "From your organisation's knowledge base" })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Your own categories' })).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+});
+
+describe('RubricPanel order beside the organisation knowledge base', () => {
+  it('puts the differences first, where "Review differences" lands, then the organisation’s categories, then the user’s own', async () => {
+    vi.mocked(kbApi.getRubric).mockResolvedValue(
+      rubric({
+        organisation: { version: 'o1', categories: [{ name: 'Verifiable?', passCondition: 'x' }] },
+        conflicts: [{ kind: 'obligation_form', name: 'must', personal: 'must', organisation: 'shall' }],
+      }) as never,
+    );
+    renderPanel();
+    await screen.findByRole('table');
+    expect(screen.getAllByRole('heading', { level: 3 }).map((h) => h.textContent)).toEqual([
+      'Where yours differs',
+      "From your organisation's knowledge base",
+      'Your own categories',
+    ]);
+    expect(screen.queryByText(/Your own categories:/)).toBeNull();
+  });
+});

@@ -1,69 +1,26 @@
-import { useEffect, useState } from 'react';
-import { getRubric, type KbConflict } from '../api/kb';
+import type { KbConflict } from '../api/kb';
 import { Alert } from '../ui/Alert';
-
-// What each kind of conflict is, in the user's words.
-const KIND: Record<KbConflict['kind'], string> = {
-  category: 'Category',
-  pinned: 'Your pinned category',
-  removed: 'Your removed category',
-  type_definition: 'Definition of',
-  glossary: 'Term',
-  obligation_form: 'How an obligation is stated',
-  document: 'File',
-};
+import { Button } from '../ui/Button';
 
 // The entries of the user's own knowledge base that the organisation's overrides (owner decision 2026-12-15: the organisation's wins, and the
-// user is told). Read from the user's rubric, which lists them when the organisation knowledge base is on; nothing is shown when there are
-// none or they cannot be read (the job's own warning still says so). `refreshKey` changes after the user's knowledge base changes.
-export function KbConflictsNotice({ refreshKey = 0 }: { refreshKey?: number }): React.ReactElement | null {
-  const [conflicts, setConflicts] = useState<KbConflict[]>([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    getRubric()
-      .then((rubric) => {
-        if (!cancelled) setConflicts(rubric.conflicts ?? []);
-      })
-      .catch(() => {
-        if (!cancelled) setConflicts([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshKey]);
-
+// user is told). One line and one action: the comparison itself lives in the rubric dialog, where the categories are (DESIGN.md §11.7;
+// Carbon notification: one or two short sentences, one action, detail in a modal). Nothing is shown when nothing conflicts.
+export function KbConflictsNotice({ conflicts, onReview }: { conflicts: KbConflict[]; onReview: () => void }): React.ReactElement | null {
   if (conflicts.length === 0) return null;
+  const count = conflicts.length;
   return (
     <Alert severity="warning" data-testid="kb-conflicts-notice">
-      <p className="font-medium text-ink-1">
-        {conflicts.length === 1
-          ? "1 entry of your knowledge base conflicts with the organisation's"
-          : `${conflicts.length} entries of your knowledge base conflict with the organisation's`}
-      </p>
-      <p className="mt-0.5">The organisation's version is used in every job. Change your own documents or rubric to end the conflict.</p>
-      <ul aria-label="Conflicts with the organisation's knowledge base" className="mt-2 flex flex-col gap-1.5">
-        {conflicts.map((conflict, index) => (
-          <li key={`${conflict.kind}-${conflict.name}-${index}`}>
-            <span className="font-medium text-ink-1">
-              {KIND[conflict.kind] ?? conflict.kind} <bdi dir="auto">“{conflict.name}”</bdi>
-            </span>
-            {conflict.kind === 'document' ? (
-              // The same file in both: only the organisation's copy is read.
-              <span className="block text-ink-2">Also in the organisation's knowledge base: only its copy is used. Remove yours to end the conflict.</span>
-            ) : (
-              <>
-                <span className="block text-ink-2">
-                  Yours: <bdi dir="auto">{conflict.personal ?? (conflict.kind === 'removed' ? 'removed' : '—')}</bdi>
-                </span>
-                <span className="block text-ink-2">
-                  Organisation: <bdi dir="auto">{conflict.organisation ?? '—'}</bdi>
-                </span>
-              </>
-            )}
-          </li>
-        ))}
-      </ul>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <p>
+          <span className="font-medium text-ink-1">
+            {count === 1 ? "1 of your entries is overridden by the organisation's knowledge base." : `${count} of your entries are overridden by the organisation's knowledge base.`}
+          </span>{' '}
+          Jobs use the organisation's.
+        </p>
+        <Button size="sm" variant="outline" onClick={onReview}>
+          Review differences
+        </Button>
+      </div>
     </Alert>
   );
 }

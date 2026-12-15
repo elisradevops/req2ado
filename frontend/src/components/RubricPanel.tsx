@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Plus, RotateCcw, X } from 'lucide-react';
 import { getRubric, putRubric, type Rubric, type RubricCategory, type RubricInput } from '../api/kb';
+import { conflictEntry, conflictOrganisation, conflictYours } from '../utils/kbConflicts';
 import { useToast } from './ToastProvider';
 import { Alert } from '../ui/Alert';
 import { Button } from '../ui/Button';
@@ -128,13 +129,17 @@ export function RubricPanel(): React.ReactElement {
     }
   }
 
+  // With the organisation knowledge base (owner decisions 2026-12-15): its categories grade every job first and are read-only here; the user's
+  // own follow, and each of theirs that the organisation's overrides is marked and compared. The dialog's own description says what the
+  // rubric is, so the panel does not repeat it.
+  const organisation = rubric?.organisation;
+  const conflicts = rubric?.conflicts ?? [];
+  const overridden = new Set(conflicts.filter((c) => c.kind === 'category').map((c) => norm(c.name)));
+
   const header = (
     <>
-      <p className="text-sm text-ink-2">
-        What your jobs are graded against. A category you pin, edit or add stays exactly as you set it when your knowledge base changes.
-      </p>
       {rubric && (
-        <p className="mt-1 text-xs text-ink-3">
+        <p className="text-xs text-ink-3">
           {rubric.source === 'kb' ? 'From your knowledge base' : 'Built-in rubric'}
           {rubric.builtAt ? ` · built ${formatDate(rubric.builtAt)}` : ''}
           {rubric.source === 'default' && ' · Add documents to your knowledge base to grade against your own standard. You can still pin, edit, add and remove categories here.'}
@@ -146,6 +151,76 @@ export function RubricPanel(): React.ReactElement {
   return (
     <SectionCard title="Quality rubric">
       <div className="flex flex-col gap-3">
+        {organisation && conflicts.length > 0 && (
+          <section aria-labelledby="rubric-differences" className="flex flex-col gap-2">
+            <h3 id="rubric-differences" className="text-sm font-semibold text-ink-1">
+              Where yours differs
+            </h3>
+            <p className="text-xs text-ink-3">The organisation's is used in every job. Change your own documents or categories to end a difference.</p>
+            <div className="overflow-x-auto rounded-sm border border-hairline">
+              <table className="w-full text-xs">
+                <thead className="bg-surface-sunken text-left text-ink-2">
+                  <tr>
+                    <th scope="col" className="px-2.5 py-1.5 font-semibold">
+                      What
+                    </th>
+                    <th scope="col" className="px-2.5 py-1.5 font-semibold">
+                      Yours
+                    </th>
+                    <th scope="col" className="px-2.5 py-1.5 font-semibold">
+                      Organisation's (used)
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {conflicts.map((conflict, index) => (
+                    <tr key={`${conflict.kind}-${conflict.name}-${index}`} className="border-t border-hairline align-top">
+                      <th scope="row" dir="auto" className="px-2.5 py-1.5 text-left font-medium text-ink-1">
+                        {conflictEntry(conflict)}
+                      </th>
+                      <td dir="auto" className="px-2.5 py-1.5 text-ink-3 [overflow-wrap:anywhere]">
+                        {conflictYours(conflict)}
+                      </td>
+                      <td dir="auto" className="px-2.5 py-1.5 text-ink-1 [overflow-wrap:anywhere]">
+                        {conflictOrganisation(conflict)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+        {organisation && (
+          <section aria-labelledby="rubric-organisation" className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <h3 id="rubric-organisation" className="text-sm font-semibold text-ink-1">
+                From your organisation's knowledge base
+              </h3>
+              <Chip bg="var(--color-info-soft)" color="var(--color-info-ink)">
+                Read only
+              </Chip>
+            </div>
+            <p className="text-xs text-ink-3">Every job is graded against these. Only an administrator can change them.</p>
+            <ul aria-label="The organisation's categories" className="flex flex-col divide-y divide-hairline rounded-sm border border-hairline">
+              {organisation.categories.map((category) => (
+                <li key={category.name} className="flex flex-col gap-0.5 px-2.5 py-2">
+                  <span dir="auto" className="text-sm font-semibold text-ink-1">
+                    {category.name}
+                  </span>
+                  {category.passCondition && (
+                    <span dir="auto" className="text-xs text-ink-2">
+                      {category.passCondition}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        {organisation && (
+          <h3 className="text-sm font-semibold text-ink-1">Your own categories</h3>
+        )}
         {header}
         {loadFailed ? (
           <Alert severity="error">
@@ -164,6 +239,9 @@ export function RubricPanel(): React.ReactElement {
           </div>
         ) : (
           <>
+            {organisation && rows.length === 0 && (
+              <p className="text-xs text-ink-2">You have no categories of your own. Add one below, or add documents to your knowledge base.</p>
+            )}
             <ul className="flex flex-col gap-2">
               {rows.map((row) => (
                 <li key={row.name} className="flex flex-col gap-1 rounded-sm border border-hairline bg-surface-alt p-2.5">
@@ -184,6 +262,9 @@ export function RubricPanel(): React.ReactElement {
                   </div>
                   <TextArea aria-label={`Pass condition of ${row.name}`} value={row.passCondition} onChange={(e) => edit(row.name, e.target.value)} rows={2} fullWidth />
                   {row.mergedFrom.length > 1 && <p className="text-micro text-ink-3">Also written as: {row.mergedFrom.join(', ')}</p>}
+                  {organisation && [row.name, ...row.mergedFrom].some((name) => overridden.has(norm(name))) && (
+                    <p className="text-xs font-medium text-warning-ink">Overridden by the organisation's: not used in jobs.</p>
+                  )}
                 </li>
               ))}
             </ul>

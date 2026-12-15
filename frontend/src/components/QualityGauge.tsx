@@ -108,11 +108,11 @@ const KNOWN_CATEGORY_DESCRIPTIONS: Record<string, string> = {
 // never on the matched text being short.
 function categoryDescription(key: string, matchedChecklistText?: string): string {
   if (matchedChecklistText) {
-    return `Per your organization's document: "${matchedChecklistText}"`;
+    return `Per your knowledge base: "${matchedChecklistText}"`;
   }
   return (
     KNOWN_CATEGORY_DESCRIPTIONS[key.toLowerCase()] ??
-    "From your organization's own ingested quality-checklist standard."
+    "From your knowledge base's quality checklist."
   );
 }
 

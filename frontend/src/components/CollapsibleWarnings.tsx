@@ -14,6 +14,7 @@ import {
   kindProgress,
   retryableEnhancementBatches,
   warningRecordText,
+  kbConflictLines,
   type RetryablePass,
   type WarningGroup,
   type WarningKindGroup,
@@ -469,7 +470,20 @@ function KindDetails({
         {shownRecords.map((record, index) => (
           <li key={index} className="flex items-start gap-2 border-l-2 border-hairline pl-2.5 text-ink-2">
             <span className={cn('min-w-0 flex-1', record.acknowledged && 'text-ink-3 line-through decoration-hairline-strong')}>
-              {warningRecordText(record)}
+              {kbConflictLines(record).length > 0 ? (
+                <>
+                  {record.raw}
+                  <ul aria-label="Overridden entries" className="mt-1 flex list-disc flex-col gap-0.5 pl-4">
+                    {kbConflictLines(record).map((line) => (
+                      <li key={line} dir="auto">
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                warningRecordText(record)
+              )}
               {record.legacy && <span className="ml-1.5 text-xs opacity-60">(from an older run)</span>}
             </span>
             {canAckRecords && (

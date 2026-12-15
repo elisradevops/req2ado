@@ -1,5 +1,5 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpException, NotFoundException, Optional, Param, Post, Put, Query } from '@nestjs/common';
-import { BrowseFolderEntry, FolderIngestUrlResult, IngestedDocumentSummary, IngestUrlResult, KbProfileView, KbReconcileResult, KbService } from './kb.service';
+import { BrowseBeside, BrowseFolderEntry, FolderIngestUrlResult, IngestedDocumentSummary, IngestUrlResult, KbProfileView, KbReconcileResult, KbService } from './kb.service';
 import { IngestionHttpError, Rubric, SharePointStatus } from '../pipeline/ingestion-http.client';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
@@ -45,10 +45,12 @@ export class KbController {
     return user.userId;
   }
 
-  // On the user's own tab, the organisation's scope, so the folder browser marks the files it holds; none on the organisation's own tab.
-  private async organisationBeside(user: SessionUser, owner: string | KbOwner): Promise<string[]> {
-    const scope = typeof owner === 'string' && this.scopes ? await this.scopes.organisationOf(user) : null;
-    return scope ? [scope] : [];
+  // The other knowledge base the folder browser marks files of: on the user's own tab their organisation's (when it is on), on the
+  // organisation's tab the acting administrator's own. Nothing without the organisation knowledge base.
+  private async browseBeside(user: SessionUser, owner: string | KbOwner): Promise<BrowseBeside[]> {
+    if (typeof owner !== 'string') return [{ kind: 'own', scopeKey: owner.actorId }];
+    const scope = this.scopes ? await this.scopes.organisationOf(user) : null;
+    return scope ? [{ kind: 'organisation', scopeKey: scope }] : [];
   }
 
   // Whether the page offers the organisation's knowledge base, and whether this user may change it.
@@ -276,7 +278,7 @@ export class KbController {
     }
     try {
       const owner = await this.owner(user, scope, 'write');
-      return await this.kbService.browseFolder(url, owner, path ?? '', ...(await this.organisationBeside(user, owner)));
+      return await this.kbService.browseFolder(url, owner, path ?? '', ...(await this.browseBeside(user, owner)));
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));
@@ -298,7 +300,7 @@ export class KbController {
     }
     try {
       const owner = await this.owner(user, scope, 'write');
-      return await this.kbService.browseChildren(driveId, itemId, owner, path ?? '', ...(await this.organisationBeside(user, owner)));
+      return await this.kbService.browseChildren(driveId, itemId, owner, path ?? '', ...(await this.browseBeside(user, owner)));
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));

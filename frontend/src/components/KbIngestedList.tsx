@@ -38,11 +38,15 @@ export function KbIngestedList({
   onRemoved,
   organisation = false,
   canRemove = true,
+  inOrganisationToo,
 }: {
   refreshKey?: number;
   onRemoved?: (summary: { removed: number; failed: string[] }) => void;
   organisation?: boolean;
   canRemove?: boolean;
+  // On the user's own tab: names of their files that the organisation's knowledge base holds too. Only the organisation's copy is read, so
+  // the row says so, beside its Remove (shown where the file is: NN/g, indicators sit next to what they describe).
+  inOrganisationToo?: Set<string>;
 }): React.ReactElement {
   const where = organisation ? "the organisation's knowledge base" : 'your knowledge base';
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
@@ -153,6 +157,9 @@ export function KbIngestedList({
                     <span className="text-xs font-medium text-warning-ink" title={label.why}>
                       {label.word}
                     </span>
+                  )}
+                  {inOrganisationToo?.has(document.name) && (
+                    <span className="text-xs font-medium text-warning-ink">Also in the organisation's · yours is not used</span>
                   )}
                   <span className="text-xs text-ink-3">
                     {typeof document.chunkCount === 'number' ? plural(document.chunkCount, 'chunk') : 'chunks not counted'}

@@ -101,6 +101,12 @@ export interface FolderIngestUrlResult {
   files: FolderIngestFile[];
 }
 
+/** The other knowledge base a folder listing marks files of (see BrowseFolderEntry.inOrganisation / inOwn). */
+export interface BrowseBeside {
+  kind: 'organisation' | 'own';
+  scopeKey: string;
+}
+
 export interface BrowseFolderEntry {
   id: string;
   name: string;
@@ -130,6 +136,9 @@ export interface BrowseFolderEntry {
   // On the user's own tab: the organisation's knowledge base holds this file (matched by driveItemId too). Jobs read it from there,
   // so the page does not offer to add it to the user's own. Always false on the organisation's tab and with no organisation knowledge base.
   inOrganisation: boolean;
+  // On the organisation's tab: the acting administrator's own knowledge base holds this file. Adding it to the organisation's is allowed;
+  // their own copy is then no longer read. Always false on the user's own tab.
+  inOwn: boolean;
   // Files only -- Graph's pre-signed download URL, passed straight through
   // from ingestion so a tree row's ingest action can call POST
   // /kb/ingest-item without a share link for this specific file.
@@ -339,12 +348,13 @@ export class KbService {
    * IngestedDocument.name for a folder-ingested file stores its full
    * relative path, not just its own filename.
    */
-  // `organisationScope`: the user's organisation knowledge base, when browsing their own (KbScopeService.organisationOf); its files are marked.
-  async browseFolder(url: string, kbOwner: string | KbOwner, pathPrefix: string, organisationScope?: string | null): Promise<BrowseFolderEntry[]> {
+  // `beside`: the other knowledge base whose files are marked: the user's organisation's when browsing their own
+  // (KbScopeService.organisationOf), the administrator's own when browsing the organisation's.
+  async browseFolder(url: string, kbOwner: string | KbOwner, pathPrefix: string, beside?: BrowseBeside): Promise<BrowseFolderEntry[]> {
     const { scopeKey, actorId } = ownerOf(kbOwner);
     const graphToken = await this.requireGraphToken(actorId);
     const children = await this.ingestionClient.browseFolder(url, graphToken);
-    return this.withIngestedFlag(children, scopeKey, pathPrefix, organisationScope);
+    return this.withIngestedFlag(children, scopeKey, pathPrefix, beside);
   }
 
   async browseChildren(
@@ -352,27 +362,28 @@ export class KbService {
     itemId: string,
     kbOwner: string | KbOwner,
     pathPrefix: string,
-    organisationScope?: string | null,
+    beside?: BrowseBeside,
   ): Promise<BrowseFolderEntry[]> {
     const { scopeKey, actorId } = ownerOf(kbOwner);
     const graphToken = await this.requireGraphToken(actorId);
     const children = await this.ingestionClient.browseChildren(driveId, itemId, graphToken);
-    return this.withIngestedFlag(children, scopeKey, pathPrefix, organisationScope);
+    return this.withIngestedFlag(children, scopeKey, pathPrefix, beside);
   }
 
   private async withIngestedFlag(
     children: FolderChild[],
     scopeKey: string,
     pathPrefix: string,
-    organisationScope?: string | null,
+    beside?: BrowseBeside,
   ): Promise<BrowseFolderEntry[]> {
     const documents = await this.prisma.ingestedDocument.findMany({
       where: { scopeKey },
       select: { id: true, driveItemId: true, chunkCount: true, retrievalMode: true },
     });
-    const inOrganisation = new Set(
-      organisationScope && organisationScope !== scopeKey
-        ? (await this.prisma.ingestedDocument.findMany({ where: { scopeKey: organisationScope }, select: { driveItemId: true } })).map((d) => d.driveItemId)
+    const besideScope = beside && beside.scopeKey !== scopeKey ? beside : null;
+    const heldBeside = new Set(
+      besideScope
+        ? (await this.prisma.ingestedDocument.findMany({ where: { scopeKey: besideScope.scopeKey }, select: { driveItemId: true } })).map((d) => d.driveItemId)
         : [],
     );
     // Matched by driveItemId -- the stable Graph drive-item identity, which
@@ -393,7 +404,8 @@ export class KbService {
         ingestedDocumentId,
         chunkCount: ingestedDocumentId !== null ? (chunkCountByDriveItemId.get(child.id) ?? null) : null,
         retrievalMode: ingestedDocumentId !== null ? (retrievalModeByDriveItemId.get(child.id) ?? null) : null,
-        inOrganisation: !child.isFolder && inOrganisation.has(child.id),
+        inOrganisation: !child.isFolder && besideScope?.kind === 'organisation' && heldBeside.has(child.id),
+        inOwn: !child.isFolder && besideScope?.kind === 'own' && heldBeside.has(child.id),
       };
     });
   }

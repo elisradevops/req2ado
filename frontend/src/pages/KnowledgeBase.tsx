@@ -6,6 +6,8 @@ import { isAxiosError } from 'axios';
 import { FolderTree } from 'lucide-react';
 import {
   getKbScopes,
+  getRubric,
+  type KbConflict,
   setKbScope,
   type KbScope,
   type KbScopes,
@@ -33,6 +35,7 @@ import { KbConflictsNotice } from '../components/KbConflictsNotice';
 import { cn } from '../lib/cn';
 import { KbFileDetailPane } from '../components/KbFileDetailPane';
 import { RubricDialog } from '../components/RubricDialog';
+import { filesInBoth } from '../utils/kbConflicts';
 import { KbHealthSummary } from '../components/KbHealthSummary';
 import { KbIngestReport } from '../components/KbIngestReport';
 import { useKbProfile } from '../hooks/useKbProfile';
@@ -128,7 +131,9 @@ const SCOPES_OFF: KbScopes = { organisationEnabled: false, isAdmin: false };
 // appear, so the user's own content is not loaded twice.
 export function KnowledgeBase(): React.ReactElement {
   usePageTitle('Knowledge base');
-  const [scopes, setScopes] = useState<KbScopes>(SCOPES_OFF);
+  // null until /kb/scopes answers: the description depends on it, so a placeholder of its shape shows meanwhile, not a sentence that then
+  // changes under the reader (DESIGN.md: a known shape gets a Skeleton).
+  const [scopes, setScopes] = useState<KbScopes | null>(null);
   const [scope, setScope] = useState<KbScope>('own');
   useEffect(() => {
     let cancelled = false;
@@ -155,29 +160,35 @@ export function KnowledgeBase(): React.ReactElement {
   };
 
   const organisation = scope === 'organisation';
+  const known = scopes ?? SCOPES_OFF;
   return (
     <div className="flex flex-col gap-4">
       <PageHeader
         title="Knowledge base"
         description={
-          organisation
-            ? "Your organisation's reference documents. Every With AI review job in your organisation uses them for context."
+          scopes === null ? (
+            <span data-testid="kb-description-loading" aria-hidden="true">
+              <Skeleton className="inline-block h-4 w-[28rem] max-w-full align-middle" />
+            </span>
+          ) : organisation
+            ? // Said once, here: the administrator's view has no second banner saying the same (GOV.UK: combine messages).
+              "Your organisation's reference documents. Every With AI review job in your organisation uses them, including for people who cannot open them in SharePoint."
             : scopes.organisationEnabled
               ? "Your own reference documents. With AI review jobs you start use them beside your organisation's. Other users do not see them."
               : 'Your reference documents. With AI review jobs you start use them for context. Other users do not see them.'
         }
       />
-      {scopes.organisationEnabled && <KbScopeTabs scope={scope} onChange={choose} />}
+      {known.organisationEnabled && <KbScopeTabs scope={scope} onChange={choose} />}
       <div
         id="kb-scope-panel"
-        role={scopes.organisationEnabled ? 'tabpanel' : undefined}
-        aria-labelledby={scopes.organisationEnabled ? `kb-scope-tab-${scope}` : undefined}
+        role={known.organisationEnabled ? 'tabpanel' : undefined}
+        aria-labelledby={known.organisationEnabled ? `kb-scope-tab-${scope}` : undefined}
         className="flex flex-col gap-4"
       >
-        {organisation && !scopes.isAdmin ? (
+        {organisation && !known.isAdmin ? (
           <KbOrganisationReadOnly key="organisation-read" />
         ) : (
-          <KnowledgeBaseContent key={scope} scope={scope} organisationEnabled={scopes.organisationEnabled} />
+          <KnowledgeBaseContent key={scope} scope={scope} organisationEnabled={known.organisationEnabled} />
         )}
       </div>
     </div>
@@ -235,10 +246,7 @@ function KbScopeTabs({ scope, onChange }: { scope: KbScope; onChange: (scope: Kb
 function KbOrganisationReadOnly(): React.ReactElement {
   return (
     <>
-      <Alert severity="info">
-        Every With AI review job in your organisation uses these documents. Only an administrator can add or remove them: ask an
-        administrator.
-      </Alert>
+      <Alert severity="info">Only an administrator can add or remove these documents: ask an administrator.</Alert>
       <KbIngestedList organisation canRemove={false} />
     </>
   );
@@ -309,6 +317,25 @@ function KnowledgeBaseContent({ scope, organisationEnabled }: { scope: KbScope; 
   // The ingestion report and the grading rubric open as dialogs, from the batch panel and the health summary.
   const [reportOpen, setReportOpen] = useState(false);
   const [rubricOpen, setRubricOpen] = useState(false);
+  // On the user's own tab with the organisation knowledge base on: what of theirs the organisation's overrides (owner decision 2026-12-15),
+  // read from their rubric after any change to their knowledge base and each time the rubric dialog closes (they may have changed it there).
+  const [conflicts, setConflicts] = useState<KbConflict[]>([]);
+  const readsConflicts = scope === 'own' && organisationEnabled;
+  useEffect(() => {
+    if (!readsConflicts || rubricOpen) return;
+    let cancelled = false;
+    getRubric()
+      .then((value) => {
+        if (!cancelled) setConflicts(value?.conflicts ?? []);
+      })
+      .catch(() => {
+        // The notice only informs; a job's own warning still lists the conflicts.
+        if (!cancelled) setConflicts([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [readsConflicts, kbListVersion, rubricOpen]);
   // Set when the files being added are from a different SharePoint library than the ones already in the knowledge base: the user
   // is asked before the old files are removed, and `retry` repeats what they were doing once they have been.
   const [driveSwitch, setDriveSwitch] = useState<(DriveMismatch & { driveId: string; retry: () => Promise<unknown> }) | null>(null);
@@ -877,15 +904,10 @@ function KnowledgeBaseContent({ scope, organisationEnabled }: { scope: KbScope; 
 
   return (
     <>
-      {scope === 'organisation' && (
-        <Alert severity="info">
-          Everyone in your organisation uses the files you add here: their text guides every With AI review job, including for people without
-          access to them in SharePoint.
-        </Alert>
-      )}
-      {scope === 'own' && organisationEnabled && <KbConflictsNotice refreshKey={kbListVersion} />}
+      {readsConflicts && <KbConflictsNotice conflicts={conflicts} onReview={() => setRubricOpen(true)} />}
       <KbIngestedList
         organisation={scope === 'organisation'}
+        inOrganisationToo={readsConflicts ? filesInBoth(conflicts) : undefined}
         refreshKey={kbListVersion}
         onRemoved={({ removed, failed }) => {
           if (removed > 0) showToast(removed === 1 ? 'Removed 1 file from the knowledge base.' : `Removed ${removed} files from the knowledge base.`, 'success');

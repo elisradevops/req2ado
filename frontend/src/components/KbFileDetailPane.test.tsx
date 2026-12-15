@@ -19,7 +19,9 @@ function renderPane(entry: FolderTreeEntry): void {
 describe('KbFileDetailPane beside the organisation knowledge base', () => {
   it("says jobs already use a file the organisation's holds, and offers no add", () => {
     renderPane({ ...ENTRY, inOrganisation: true });
-    expect(screen.getByText("In organisation's knowledge base")).toBeInTheDocument();
+    const chip = screen.getByTitle("In the organisation's knowledge base");
+    expect(chip).toHaveTextContent("Organisation's knowledge base");
+    expect(chip).toHaveClass('whitespace-nowrap');
     expect(screen.getByText(/every With AI review job already uses it/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /add to knowledge base/i })).toBeNull();
   });

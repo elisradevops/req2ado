@@ -1,4 +1,6 @@
 import type { WarningRecord, WarningSeverity } from './warnings';
+import type { KbConflict } from '../api/kb';
+import { conflictEntry, conflictOrganisation, conflictYours } from './kbConflicts';
 
 // Grouped by what the reviewer has to DO, not by how bad the failure was
 // (that is `severity`, which ingestion owns and which stays visible as
@@ -825,14 +827,25 @@ function groupFromSeverity(severity: WarningSeverity | undefined): WarningGroup 
 // The sentence shown for one record. The record's own text (`raw`) is the pipeline's, kept as it is because "mark handled" matches on it; for the
 // missing Customer ID record the pipeline's sentence is written for engineers, so the panel says the same thing in plain words, from the items
 // the record names. A record that names none, and every other kind, shows its own text.
+// One line per overridden entry of a kb_conflicts_with_organisation record: what differs, yours, and the organisation's that was used.
+// Empty for any other record, or one with no readable details.
+export function kbConflictLines(record: WarningRecord): string[] {
+  if (record.kind !== 'kb_conflicts_with_organisation' || !Array.isArray(record.detail?.conflicts)) return [];
+  return (record.detail.conflicts as Partial<KbConflict>[])
+    .filter((c): c is KbConflict => typeof c?.name === 'string' && typeof c?.kind === 'string')
+    .map((c) =>
+      c.kind === 'document'
+        ? `${conflictEntry(c)}: the organisation's copy was used, not yours`
+        : `${conflictEntry(c)}: the organisation's “${conflictOrganisation(c)}” was used, not yours (“${conflictYours(c)}”)`,
+    );
+}
+
 export function warningRecordText(record: WarningRecord): string {
   if (record.kind === 'kb_conflicts_with_organisation') {
-    // Each overridden entry with both versions, so the job says what the organisation's replaced (owner decision 2026-12-15).
-    const conflicts = Array.isArray(record.detail?.conflicts) ? (record.detail.conflicts as { kind?: unknown; name?: unknown; personal?: unknown; organisation?: unknown }[]) : [];
-    const listed = conflicts
-      .filter((conflict) => typeof conflict?.name === 'string')
-      .map((conflict) => conflict.kind === 'document' ? `“${conflict.name as string}”: in both, the organisation's copy was used` : `“${conflict.name as string}”: yours ${typeof conflict.personal === 'string' ? `“${conflict.personal}”` : '(removed)'}, the organisation's ${typeof conflict.organisation === 'string' ? `“${conflict.organisation}”` : '(none)'}`);
-    return listed.length > 0 ? `${record.raw} ${listed.join('; ')}.` : record.raw;
+    // Each overridden entry, so the job says what the organisation's replaced (owner decision 2026-12-15). One string for the downloaded
+    // report; the panel shows the same lines as a list (kbConflictLines).
+    const lines = kbConflictLines(record);
+    return lines.length > 0 ? `${record.raw} ${lines.join('; ')}.` : record.raw;
   }
   if (record.kind === 'missing_source_reference' && record.nodeIds.length > 0) {
     const count = record.nodeIds.length;
@@ -909,7 +922,9 @@ export function buildKindGroups(warnings: WarningRecord[]): WarningKindGroup[] {
 
 export function kindGroupCount(entry: WarningKindGroup): { count: number; label: string } {
   const [singular, plural] = entry.nodeIds.length > 0 ? ['item', 'items'] : entry.meta.unit;
-  const count = entry.nodeIds.length > 0 ? entry.nodeIds.length : entry.records.length;
+  // A knowledge-base conflict record carries every overridden entry: count the entries, not the one record.
+  const conflictEntries = entry.records.reduce((sum, record) => sum + kbConflictLines(record).length, 0);
+  const count = entry.nodeIds.length > 0 ? entry.nodeIds.length : conflictEntries > 0 ? conflictEntries : entry.records.length;
   return { count, label: count === 1 ? singular : plural };
 }
 

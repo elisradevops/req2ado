@@ -288,6 +288,31 @@ describe('KbController', () => {
       expect(bound.some((b) => b.type === RouteParamtypes.QUERY)).toBe(false);
     });
 
+    it("marks the other knowledge base's files: the organisation's on the user's own tab, the administrator's own on the organisation's", async () => {
+      const kbService = { browseFolder: jest.fn().mockResolvedValue([]), browseChildren: jest.fn().mockResolvedValue([]) };
+      const scopes = {
+        owner: jest.fn(async (_user: unknown, scope?: string) => (scope === 'organisation' ? { scopeKey: 'org:abc', actorId: TEST_USER.userId } : TEST_USER.userId)),
+        organisationOf: jest.fn(async () => 'org:abc'),
+      };
+      const controller = new KbController(kbService as any, scopes as any);
+      const url = 'https://contoso.sharepoint.com/:f:/s/x/abc';
+
+      await controller.browseFolder(TEST_USER, url, undefined);
+      expect(kbService.browseFolder).toHaveBeenLastCalledWith(url, TEST_USER.userId, '', { kind: 'organisation', scopeKey: 'org:abc' });
+      await controller.browseFolder(TEST_USER, url, undefined, 'organisation');
+      expect(kbService.browseFolder).toHaveBeenLastCalledWith(url, { scopeKey: 'org:abc', actorId: TEST_USER.userId }, '', { kind: 'own', scopeKey: TEST_USER.userId });
+      await controller.browseChildren(TEST_USER, 'drive-1', 'item-1', 'Sub', 'organisation');
+      expect(kbService.browseChildren).toHaveBeenLastCalledWith('drive-1', 'item-1', { scopeKey: 'org:abc', actorId: TEST_USER.userId }, 'Sub', {
+        kind: 'own',
+        scopeKey: TEST_USER.userId,
+      });
+
+      // With the organisation knowledge base off, the own tab marks nothing.
+      scopes.organisationOf.mockResolvedValue(null as never);
+      await controller.browseFolder(TEST_USER, url, undefined);
+      expect(kbService.browseFolder).toHaveBeenLastCalledWith(url, TEST_USER.userId, '');
+    });
+
     it('delegates with the session userId, never one the client put in the body', async () => {
       const entries = [{ id: 'f1', name: 'a.docx' }];
       const kbService = { browseFolder: jest.fn().mockResolvedValue(entries) };

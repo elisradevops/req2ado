@@ -149,6 +149,9 @@ export interface FolderTreeEntry {
   // On the user's own tab: the organisation's knowledge base holds this file, and jobs read it from there, so it is not offered to add
   // (inOrganisationOnly). Absent from an older backend and on the organisation's own tab.
   inOrganisation?: boolean;
+  // On the organisation's tab: the administrator's own knowledge base holds this file. Adding it here is allowed; their own copy is then
+  // no longer read. Absent from an older backend and on the user's own tab.
+  inOwn?: boolean;
 }
 
 // A POST body, not a query string: the sharing link opens the folder (DESIGN.md §11.7.1) and a query string ends up in proxy and access
