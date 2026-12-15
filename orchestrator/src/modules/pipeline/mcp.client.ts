@@ -46,6 +46,17 @@ export interface AdoFieldDescriptor {
   referenceName: string;
   allowedValues: string[];
   alwaysRequired: boolean;
+  // The display name on this type, and whether the type gives the field a default (mcp-ado-server sends them when ADO does).
+  name?: string;
+  hasDefault?: boolean;
+}
+
+/** A field's collection-wide definition: its ADO data type (string, plainText, html, picklistString, ...) and whether it is read-only. */
+export interface AdoFieldType {
+  referenceName: string;
+  name: string;
+  type: string;
+  readOnly: boolean;
 }
 
 /**
@@ -208,6 +219,11 @@ export class McpClient {
     credential?: AdoRequestCredential,
   ): Promise<AdoFieldDescriptor[]> {
     return this.call('ado_discover_fields_detailed', { workItemType, project }, credential);
+  }
+
+  // Every field of the project's collection with its data type: one call, read by the target profile (target-profile.ts).
+  async discoverFieldTypes(project?: string, credential?: AdoRequestCredential): Promise<AdoFieldType[]> {
+    return this.call('ado_discover_field_types', { project }, credential);
   }
 
   async getWorkItemsBatch(

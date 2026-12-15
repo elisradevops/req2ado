@@ -75,6 +75,8 @@ def retrieve_context(
             # orchestrator/frontend) so a caller can build relevance-
             # verification snippets without a second vector-store query.
             "text": best_by_file[source_file]["text"],
+            # Which knowledge base it came from, when two were read (app.kb.scopes.TwoScopeKbReader); absent otherwise.
+            **({"scope": best_by_file[source_file]["scope"]} if "scope" in best_by_file[source_file] else {}),
         }
         for source_file in order
     ]
@@ -148,8 +150,16 @@ def fetch_always_include_context(
         # it's included unconditionally, so there is no similarity to
         # report. Fixed at the ceiling rather than omitted so downstream
         # display code (which expects a float) doesn't need a special case.
+        scope_of = getattr(vector_store, "scope_of", None)  # two knowledge bases read as one (app.kb.scopes)
+        scope = scope_of(user_id, name) if scope_of is not None else None
         citations.append(
-            {"source_file": name, "similarity": 1.0, "text": text, "truncated": truncated}
+            {
+                "source_file": name,
+                "similarity": 1.0,
+                "text": text,
+                "truncated": truncated,
+                **({"scope": scope} if scope is not None else {}),
+            }
         )
     if not texts:
         return None, []

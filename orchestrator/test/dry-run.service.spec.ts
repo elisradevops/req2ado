@@ -1468,6 +1468,14 @@ describe('verifyExistingAdoIdsStillExist text check (W1, mappings with no conten
     expect(entry.contentCheckPending).toBeUndefined();
   });
 
+  it('does not count the AI label req2ado wrote as the item\'s text, and never shows it as the old text', async () => {
+    const label = '\n<p data-r2a="ai-label">AI-generated content may be incorrect </p>';
+    const [same] = await verifyExistingAdoIdsStillExist([reuse()], ado(`<p>The unit shall respond within 1000 ms. </p>${label}`), undefined, { compareText: true });
+    expect(same.changedSinceWritten).toBeUndefined();
+    const [changed] = await verifyExistingAdoIdsStillExist([reuse()], ado(`<p>The unit shall respond within 100 ms. </p>${label}`), undefined, { compareText: true });
+    expect(changed).toMatchObject({ changedSinceWritten: true, writtenText: 'The unit shall respond within 100 ms.' });
+  });
+
   it('does not flag equal text (ADO\'s HTML and spacing ignored) and records the content as verified', async () => {
     const [entry] = await verifyExistingAdoIdsStillExist([reuse()], ado('<p>The unit shall respond within  1000 ms. </p>'), undefined, { compareText: true });
     expect(entry.changedSinceWritten).toBeUndefined();

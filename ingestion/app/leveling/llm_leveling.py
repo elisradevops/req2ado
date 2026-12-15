@@ -31,6 +31,11 @@ from app.leveling.acceptance_criteria import (
     skip_criteria_stage,
 )
 from app.leveling.baseline_structure import adopt_baseline_structure
+from app.leveling.business_impact import (
+    BusinessImpactClient,
+    draft_business_impact,
+    skip_impact_stage,
+)
 from app.leveling.conflict_detection import (
     ConflictJudgeClient,
     _detect_conflicting_duplicates,
@@ -251,7 +256,10 @@ def _resolve_kb_citations(
             relevance = KbCitationRelevance.UNKNOWN
         citations.append(
             KbCitation(
-                source_file=raw["source_file"], similarity=raw["similarity"], relevance=relevance
+                source_file=raw["source_file"],
+                similarity=raw["similarity"],
+                relevance=relevance,
+                scope=raw.get("scope"),
             )
         )
     return citations
@@ -295,6 +303,7 @@ def _merge_always_include_context(
                 similarity=c["similarity"],
                 relevance=KbCitationRelevance.RELEVANT,
                 inclusion="always",
+                scope=c.get("scope"),
             )
             for c in always_include_raw
         ),
@@ -1188,6 +1197,10 @@ def _build_survey_tree(
     rulebook: FileRulebook | None = None,
     # Picks one of the code-computed fixes for each item a stated table puts where the ladder does not allow (app.leveling.hierarchy_check).
     hierarchy_client: HierarchyFixClient | None = None,
+    # Business-impact drafts (app.leveling.business_impact) for the Azure DevOps field the job resolved: `business_impact_framing` is its key
+    # ("justification" / "impact_assessment"). None for either (the default) drafts nothing.
+    business_impact_client: BusinessImpactClient | None = None,
+    business_impact_framing: str | None = None,
 ) -> WorkItemTree:
     """The pipeline behind build_survey_tree (see its docstring); the public wrapper owns the document study."""
     # Real gap (confirmed live, 682-block AirPro ICD document): the
@@ -1478,6 +1491,18 @@ def _build_survey_tree(
         limiter=criteria_limiter,
         model=model,
     )
+    _draft_impact_step(
+        all_nodes,
+        doc,
+        business_impact_client,
+        business_impact_framing,
+        all_warnings,
+        progress_callback=progress_callback,
+        user_id=user_id,
+        background=primer_context,
+        limiter=criteria_limiter,
+        model=model,
+    )
     section_notice = requirement_heading_warning(all_nodes)
     if section_notice is not None:
         all_warnings.append(section_notice)
@@ -1524,6 +1549,9 @@ def build_survey_tree(
     rulebook: FileRulebook | None = None,
     # Picks one of the code-computed fixes for each item a stated table puts where the ladder does not allow (app.leveling.hierarchy_check).
     hierarchy_client: HierarchyFixClient | None = None,
+    # See _build_survey_tree.
+    business_impact_client: BusinessImpactClient | None = None,
+    business_impact_framing: str | None = None,
 ) -> WorkItemTree:
     """Builds the SURVEY work-item tree. Which items exist, their types and their nesting come from the document itself, never from
     the chat model, so the same file gives the same items whichever model runs and however often:
@@ -1634,6 +1662,37 @@ def build_survey_tree(
     if uses_canonical_reading(doc):
         tree = finalize_canonical(tree, doc)
     return assign_identity_v2(tree, doc)
+
+
+def _draft_impact_step(
+    nodes: list[WorkItemNode],
+    source_doc: CanonicalDoc,
+    client: BusinessImpactClient | None,
+    framing: str | None,
+    warnings: list[IntegrityWarning],
+    progress_callback: ProgressCallback | None = None,
+    user_id: str | None = None,
+    background: str | None = None,
+    limiter: LeaseLimiter | None = None,
+    model: str | None = None,
+) -> None:
+    """Runs the business-impact drafts (see app.leveling.business_impact) when the job names a field for them and a client is given."""
+    if client is None or framing is None:
+        skip_impact_stage()
+        return
+    tables_by_id = {t.id: t for t in source_doc.tables}
+
+    def table_text(table_id: str) -> str | None:
+        table = tables_by_id.get(table_id)
+        return _table_to_markdown(table) if table is not None else None
+
+    if progress_callback is not None:
+        progress_callback(
+            LevelingProgress(phase="draft_impact", branch_index=None, branch_count=0, blocks_done=0, blocks_total=0, kb_grounded=False, kb_citations=[])
+        )
+    draft_business_impact(
+        nodes, framing, client, warnings, table_text, user_id=user_id, background=background, limiter=limiter, model=model
+    )
 
 
 def _propose_criteria_step(

@@ -71,6 +71,7 @@ const NARRATION_KEY: Record<NarrationEvent['phase'], LifecycleKey | null> = {
   infer_trace_links: 'score',
   await_study: 'score',
   propose_criteria: 'score',
+  draft_impact: 'score',
   dedup_check: 'dedupCheck',
   writing: 'write',
   job_failed: null,
@@ -90,6 +91,7 @@ const COUNTED_KEY: Record<StageName, LifecycleKey> = {
   link: 'score',
   trace: 'score',
   criteria: 'score',
+  impact: 'score',
   dedup: 'dedupCheck',
   write_ado: 'write',
 };

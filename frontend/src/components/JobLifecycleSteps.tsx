@@ -108,7 +108,8 @@ function reachedKeyFor(
       // live), the exact bug this whole condition exists to prevent.
       latestNarrationPhase === 'infer_trace_links' ||
       latestNarrationPhase === 'await_study' ||
-      latestNarrationPhase === 'propose_criteria'
+      latestNarrationPhase === 'propose_criteria' ||
+      latestNarrationPhase === 'draft_impact'
     ) {
       key = 'score';
     } else if (stage === 'parse' || (latestNarrationPhase === 'primer' && stage === null)) {
@@ -141,7 +142,8 @@ function reachedKeyFor(
       latestNarrationPhase === 'regroup_roots' ||
       latestNarrationPhase === 'infer_trace_links' ||
       latestNarrationPhase === 'await_study' ||
-      latestNarrationPhase === 'propose_criteria'
+      latestNarrationPhase === 'propose_criteria' ||
+      latestNarrationPhase === 'draft_impact'
     ) {
       key = 'score';
     } else if (stage === 'parse') key = 'parse';
@@ -247,6 +249,8 @@ export function JobLifecycleSteps({
     tip = 'Waiting for the document reading to finish: the acceptance criteria use it.';
   } else if (reached === 'score' && latestNarrationPhase === 'propose_criteria') {
     tip = 'Writing acceptance criteria for the requirements.';
+  } else if (reached === 'score' && latestNarrationPhase === 'draft_impact') {
+    tip = 'Drafting the business impact of each requirement.';
   }
   if (status === 'cancelled') tip = 'Cancelled here.';
   else if (status === 'failed') tip = 'The job failed here.';

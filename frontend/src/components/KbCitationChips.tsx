@@ -11,7 +11,11 @@ export interface KbCitation {
   // scored against the section, so `similarity` is a placeholder, not a score.
   // Absent (older jobs) means 'retrieved'.
   inclusion?: 'retrieved' | 'always';
+  // Which knowledge base the file is in, when the organisation's was read beside the user's own. Absent: only the user's own was.
+  scope?: 'personal' | 'organisation';
 }
+
+const SCOPE_LABEL = { organisation: 'Organisation KB', personal: 'My KB' } as const;
 
 interface RelevancePresentation {
   bg: string;
@@ -88,7 +92,8 @@ export function KbCitationChips({ citations }: { citations: KbCitation[] | undef
             <Chip bg={presentation.bg} color={presentation.color} className="border" style={{ borderColor: presentation.border }}>
               {Icon && <Icon className="h-3 w-3" />}
               <bdi>
-                {chipLabel} · {citation.sourceFile}
+                {chipLabel} · {citation.scope ? `${SCOPE_LABEL[citation.scope]} · ` : ''}
+                {citation.sourceFile}
               </bdi>
             </Chip>
           </Tooltip>

@@ -1,5 +1,47 @@
 import { httpClient } from './httpClient';
 
+// ---- Which knowledge base: the user's own or their organisation's ----
+//
+// The Knowledge Base page shows one knowledge base at a time (a tab each) and sets which here when the tab changes, before the tab's content
+// mounts: every knowledge-base request below then goes to it. 'own' sends what it always did (no scope), so nothing changes for a user's
+// own. The library switch, the clean-up of orphans and the SharePoint connection are the user's own only and never carry a scope.
+export type KbScope = 'own' | 'organisation';
+let activeKbScope: KbScope = 'own';
+
+export function setKbScope(scope: KbScope): void {
+  activeKbScope = scope;
+}
+
+export function getKbScope(): KbScope {
+  return activeKbScope;
+}
+
+/** The request config with the organisation's scope added, or the config unchanged for the user's own. */
+function scoped<T extends { params?: Record<string, unknown> }>(config: T): T {
+  return activeKbScope === 'organisation' ? { ...config, params: { ...(config.params ?? {}), scope: 'organisation' } } : config;
+}
+
+/** The trailing config argument a request without one needs for the organisation's scope; none for the user's own. */
+function scopeArgs(): [] | [{ params: { scope: 'organisation' } }] {
+  return activeKbScope === 'organisation' ? [{ params: { scope: 'organisation' } }] : [];
+}
+
+/** The same for a POST without a body (the config is its third argument). */
+function bodilessPostScopeArgs(): [] | [undefined, { params: { scope: 'organisation' } }] {
+  return activeKbScope === 'organisation' ? [undefined, { params: { scope: 'organisation' } }] : [];
+}
+
+/** Whether the page offers the organisation's knowledge base, and whether this user may change it. */
+export interface KbScopes {
+  organisationEnabled: boolean;
+  isAdmin: boolean;
+}
+
+export async function getKbScopes(): Promise<KbScopes> {
+  const response = await httpClient.get<KbScopes>('/kb/scopes');
+  return response.data;
+}
+
 export interface IngestResult {
   documentName: string;
   driveitemId: string;
@@ -48,7 +90,7 @@ export interface FolderIngestResult {
 }
 
 export async function ingestUrl(url: string, userId: string, docType?: string): Promise<IngestResult> {
-  const response = await httpClient.post<IngestResult>('/kb/ingest-url', { url, userId, docType });
+  const response = await httpClient.post<IngestResult>('/kb/ingest-url', { url, userId, docType }, ...scopeArgs());
   return response.data;
 }
 
@@ -58,19 +100,19 @@ export async function ingestFolderUrl(
   docType?: string,
   recursive?: boolean,
 ): Promise<FolderIngestResult> {
-  const response = await httpClient.post<FolderIngestResult>('/kb/ingest-folder-url', { url, userId, docType, recursive });
+  const response = await httpClient.post<FolderIngestResult>('/kb/ingest-folder-url', { url, userId, docType, recursive }, ...scopeArgs());
   return response.data;
 }
 
 // No userId on either call: the session already says whose documents these are (the server reads it from there and ignores a query value),
 // and an identity claim in a URL ends up in logs and history.
 export async function listIngestedDocuments(): Promise<IngestedDocument[]> {
-  const response = await httpClient.get<IngestedDocument[]>('/kb/documents', { params: {} });
+  const response = await httpClient.get<IngestedDocument[]>('/kb/documents', scoped({ params: {} }));
   return response.data;
 }
 
 export async function deleteIngestedDocument(id: string): Promise<void> {
-  await httpClient.delete(`/kb/documents/${id}`);
+  await httpClient.delete(`/kb/documents/${id}`, ...scopeArgs());
 }
 
 // Switches an already-ingested file between similarity-gated retrieval and full-context injection (no re-ingest).
@@ -78,7 +120,7 @@ export async function deleteIngestedDocument(id: string): Promise<void> {
 export type KbRetrievalMode = 'retrieve' | 'always_include';
 
 export async function setRetrievalMode(id: string, retrievalMode: KbRetrievalMode): Promise<void> {
-  await httpClient.put(`/kb/documents/${id}/retrieval-mode`, { retrievalMode });
+  await httpClient.put(`/kb/documents/${id}/retrieval-mode`, { retrievalMode }, ...scopeArgs());
 }
 
 export interface FolderTreeEntry {
@@ -104,17 +146,21 @@ export interface FolderTreeEntry {
   // Files only -- lets a row's ingest action pull this exact file in via
   // POST /kb/ingest-item without a separate sharing link.
   downloadUrl: string | null;
+  // On the user's own tab: the organisation's knowledge base holds this file, and jobs read it from there, so it is not offered to add
+  // (inOrganisationOnly). Absent from an older backend and on the organisation's own tab.
+  inOrganisation?: boolean;
 }
 
 // A POST body, not a query string: the sharing link opens the folder (DESIGN.md §11.7.1) and a query string ends up in proxy and access
 // logs. The user id is not sent either: the server takes the user from the session. The parameter stays so callers need not change.
 export async function browseSharedFolder(url: string, _userId: string): Promise<FolderTreeEntry[]> {
-  const response = await httpClient.post<FolderTreeEntry[]>('/kb/browse-folder', { url });
+  // The scope in the body too: this route takes nothing from the query string.
+  const response = await httpClient.post<FolderTreeEntry[]>('/kb/browse-folder', activeKbScope === 'organisation' ? { url, scope: 'organisation' } : { url });
   return response.data;
 }
 
 export async function browseSubfolder(driveId: string, itemId: string, _userId: string, path: string, signal?: AbortSignal): Promise<FolderTreeEntry[]> {
-  const response = await httpClient.get<FolderTreeEntry[]>('/kb/browse-children', { params: { driveId, itemId, path }, signal });
+  const response = await httpClient.get<FolderTreeEntry[]>('/kb/browse-children', scoped({ params: { driveId, itemId, path }, signal }));
   return response.data;
 }
 
@@ -143,7 +189,7 @@ export async function ingestFolderItem(
     userId,
     retrievalMode,
     driveId,
-  });
+  }, ...scopeArgs());
   return response.data;
 }
 
@@ -210,6 +256,18 @@ export interface Rubric {
   builtAt: string | null;
   categories: RubricCategory[];
   removed: string[];
+  // With the organisation's knowledge base, on the user's own rubric: the organisation's categories (they grade every job first) and each
+  // entry of the user's own that the organisation's overrode. Absent without it.
+  organisation?: { version: string; categories: { name: string; passCondition: string | null }[] };
+  conflicts?: KbConflict[];
+}
+
+/** One entry of the user's own knowledge base that the organisation's overrode, with both values. */
+export interface KbConflict {
+  kind: 'category' | 'pinned' | 'removed' | 'type_definition' | 'glossary' | 'obligation_form' | 'document';
+  name: string;
+  personal: string | null;
+  organisation: string | null;
 }
 
 export interface RubricInput {
@@ -218,14 +276,14 @@ export interface RubricInput {
 }
 
 export async function getRubric(): Promise<Rubric> {
-  const response = await httpClient.get<Rubric>('/kb/rubric');
+  const response = await httpClient.get<Rubric>('/kb/rubric', ...scopeArgs());
   return response.data;
 }
 
 // Stores the user's pins (a category fixed, or one of their own) and removals; empty lists return to the derived rubric. Answers with the
 // rubric that results.
 export async function putRubric(input: RubricInput): Promise<Rubric> {
-  const response = await httpClient.put<Rubric>('/kb/rubric', input);
+  const response = await httpClient.put<Rubric>('/kb/rubric', input, ...scopeArgs());
   return response.data;
 }
 
@@ -293,7 +351,7 @@ export interface CreateKbIngestBatchInput {
 }
 
 export async function createKbIngestBatch(input: CreateKbIngestBatchInput): Promise<KbIngestBatch> {
-  const response = await httpClient.post<KbIngestBatch>('/kb/ingest-batches', input);
+  const response = await httpClient.post<KbIngestBatch>('/kb/ingest-batches', input, ...scopeArgs());
   return response.data;
 }
 
@@ -301,27 +359,27 @@ export async function listKbIngestBatches(options: { active?: boolean; limit?: n
   const params: Record<string, string | number> = {};
   if (options.active) params.active = 'true';
   if (options.limit !== undefined) params.limit = options.limit;
-  const response = await httpClient.get<KbIngestBatch[]>('/kb/ingest-batches', { params });
+  const response = await httpClient.get<KbIngestBatch[]>('/kb/ingest-batches', scoped({ params }));
   return response.data;
 }
 
 export async function getKbIngestBatch(id: string): Promise<KbIngestBatch> {
-  const response = await httpClient.get<KbIngestBatch>(`/kb/ingest-batches/${id}`);
+  const response = await httpClient.get<KbIngestBatch>(`/kb/ingest-batches/${id}`, ...scopeArgs());
   return response.data;
 }
 
 export async function cancelKbIngestBatch(id: string): Promise<KbIngestBatch> {
-  const response = await httpClient.post<KbIngestBatch>(`/kb/ingest-batches/${id}/cancel`);
+  const response = await httpClient.post<KbIngestBatch>(`/kb/ingest-batches/${id}/cancel`, ...bodilessPostScopeArgs());
   return response.data;
 }
 
 export async function retryFailedKbIngestBatch(id: string): Promise<KbIngestBatch> {
-  const response = await httpClient.post<KbIngestBatch>(`/kb/ingest-batches/${id}/retry-failed`);
+  const response = await httpClient.post<KbIngestBatch>(`/kb/ingest-batches/${id}/retry-failed`, ...bodilessPostScopeArgs());
   return response.data;
 }
 
 export async function resumeKbIngestBatch(id: string): Promise<KbIngestBatch> {
-  const response = await httpClient.post<KbIngestBatch>(`/kb/ingest-batches/${id}/resume`);
+  const response = await httpClient.post<KbIngestBatch>(`/kb/ingest-batches/${id}/resume`, ...bodilessPostScopeArgs());
   return response.data;
 }
 
@@ -352,6 +410,6 @@ export interface KbProfile {
 }
 
 export async function getKbProfile(): Promise<KbProfile> {
-  const response = await httpClient.get<KbProfile>('/kb/profile');
+  const response = await httpClient.get<KbProfile>('/kb/profile', ...scopeArgs());
   return response.data;
 }

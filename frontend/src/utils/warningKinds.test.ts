@@ -358,3 +358,43 @@ describe('proof checks: a tree that contradicts its document', () => {
     expect(KIND_META.text_unaccounted.unit).toEqual(['paragraph', 'paragraphs']);
   });
 });
+
+describe("the organisation knowledge base's conflicts on a job", () => {
+  const record = (detail: Record<string, unknown>): WarningRecord => ({
+    kind: 'kb_conflicts_with_organisation',
+    severity: 'needs_review',
+    nodeIds: [],
+    detail,
+    raw: "2 of your knowledge-base entries were overridden by the organisation's.",
+  });
+
+  it('names each overridden entry with both versions', () => {
+    expect(
+      warningRecordText(
+        record({
+          conflicts: [
+            { kind: 'category', name: 'Testable', personal: 'Has a test', organisation: 'Measurable' },
+            { kind: 'removed', name: 'Short', personal: null, organisation: 'Under 40 words' },
+          ],
+        }),
+      ),
+    ).toBe(
+      "2 of your knowledge-base entries were overridden by the organisation's. “Testable”: yours “Has a test”, the organisation's “Measurable”; “Short”: yours (removed), the organisation's “Under 40 words”.",
+    );
+  });
+
+  it('says a file in both was read from the organisation’s copy', () => {
+    expect(
+      warningRecordText(record({ conflicts: [{ kind: 'document', name: 'Standard.pdf', personal: 'your copy', organisation: "the organisation's copy" }] })),
+    ).toBe("2 of your knowledge-base entries were overridden by the organisation's. “Standard.pdf”: in both, the organisation's copy was used.");
+  });
+
+  it('says only the count when the details are missing', () => {
+    expect(warningRecordText(record({}))).toBe("2 of your knowledge-base entries were overridden by the organisation's.");
+  });
+
+  it('is an informational notice with its own title', () => {
+    expect(kindMeta('kb_conflicts_with_organisation').group).toBe('info');
+    expect(kindMeta('kb_conflicts_with_organisation').title).toBe("Your knowledge base conflicts with the organisation's");
+  });
+});

@@ -114,6 +114,7 @@ export interface NarrationEvent {
     // keep reading "resolving trace links" while they run.
     | 'await_study'
     | 'propose_criteria'
+    | 'draft_impact'
     // Parse's sub-step: the model reading the file's layout inside a job (only when no reading of the file is stored yet).
     | 'learn_layout'
     // Fired for a docx source only, after parsing, while deriving real page
@@ -293,6 +294,7 @@ export const INGESTION_NARRATION_PHASES = [
   'infer_trace_links',
   'await_study',
   'propose_criteria',
+  'draft_impact',
   'learn_layout',
   'page_alignment',
   'job_failed',

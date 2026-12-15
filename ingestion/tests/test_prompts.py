@@ -197,6 +197,7 @@ def test_load_prompt_raises_on_missing_file() -> None:
         "synthesize_leaf_requirements",
         "author_content",
         "propose_acceptance_criteria",
+        "draft_business_impact",
         "summarize_parent_nodes",
         "title_and_tags_for_rows",
         "fragment_chat_shape_requirement",

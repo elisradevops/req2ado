@@ -41,6 +41,8 @@ beforeEach(() => {
   vi.spyOn(kbApi, 'getSharePointStatus').mockResolvedValue({ status: 'valid', expiresInSeconds: 3600 });
   // By default the project's type catalog is empty, so "What it will build" keeps its built-in icons.
   vi.spyOn(adoApi, 'getWorkItemTypes').mockResolvedValue({ catalog: {}, labels: { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' } });
+  // What the picked project offers (target profile): by default no business-impact field and no required gaps, so nothing extra is asked.
+  vi.spyOn(adoApi, 'getTargetProfile').mockResolvedValue({ project: 'P', types: { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }, businessImpact: { options: [], chosen: null }, requiredGaps: [] });
   // By default the job reads no Study (as for a user with no model connection), so Start behaves as it did before the Study step.
   vi.spyOn(jobsApi, 'previewStudy').mockResolvedValue({ kind: 'skipped' });
   // By default the file study answers with rules but no reading (as for a spreadsheet, or a rulebook stored before readings were kept), so a
@@ -280,6 +282,59 @@ describe('NewJobWizard Step 1', () => {
     await waitFor(() =>
       expect(jobsApi.submitJob).toHaveBeenCalledWith(
         expect.objectContaining({ mode: 'survey', areaPath: 'Project' }),
+      ),
+    );
+  });
+
+  it('asks where the business impact goes when the project has two fields, holds Start until chosen, and sends the choice (owner decision 2026-12-15)', async () => {
+    vi.spyOn(jobsApi, 'previewJob').mockResolvedValue({
+      blockCount: 20, sectionCount: 3, fileType: 'docx', tableCount: 0, openTbdCount: 0, documentMap: [],
+    } as any);
+    vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-99' });
+    vi.spyOn(jobsApi, 'listModels').mockResolvedValue({ models: ['qwen2.5:1.5b'], recommended: null, details: [] });
+    vi.spyOn(adoApi, 'getProjects').mockResolvedValue([{ id: '1', name: 'Project' }]);
+    vi.spyOn(adoApi, 'getAreaPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getIterationPaths').mockResolvedValue({ path: 'Project', children: [] });
+    vi.spyOn(adoApi, 'getStates').mockResolvedValue(['Proposed', 'Active']);
+    vi.spyOn(adoApi, 'getTargetProfile').mockResolvedValue({
+      project: 'Project',
+      types: { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' },
+      businessImpact: {
+        options: [
+          { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', framing: 'justification' },
+          { referenceName: 'Microsoft.VSTS.CMMI.ImpactAssessmentHtml', name: 'Impact Assessment', framing: 'impact_assessment' },
+        ],
+        chosen: null,
+      },
+      requiredGaps: [],
+    });
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NewJobWizard />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await userEvent.upload(screen.getByLabelText(/upload/i), new File(['x'], 'req.docx'));
+    await waitFor(() => expect(screen.getByText(/20/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
+    await userEvent.click(screen.getByText('With AI review'));
+    await userEvent.click(screen.getByLabelText(/team project/i));
+    await userEvent.click(await screen.findByRole('option', { name: 'Project' }));
+    await userEvent.type(await screen.findByLabelText(/area path/i), 'Project');
+
+    expect(await screen.findByTestId('start-needs-impact-field')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^start analysis$/i })).toBeDisabled();
+    await userEvent.click(screen.getByRole('combobox', { name: /business impact goes to/i }));
+    await userEvent.click(screen.getByRole('option', { name: 'Justification' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
+
+    await waitFor(() =>
+      expect(jobsApi.submitJob).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: 'survey', businessImpactField: 'Microsoft.VSTS.CMMI.Justification' }),
       ),
     );
   });

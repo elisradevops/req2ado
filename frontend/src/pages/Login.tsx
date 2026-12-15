@@ -8,6 +8,7 @@ import { Button } from '../ui/Button';
 import { Alert } from '../ui/Alert';
 import { Spinner } from '../ui/Spinner';
 import { InfoTip } from '../ui/Tooltip';
+import { plainErrorMessage } from '../lib/errorDetails';
 
 /**
  * Single-step login: the ADO Server itself is the identity provider. The
@@ -55,7 +56,7 @@ export function Login(): JSX.Element {
       navigate('/jobs');
     } catch (err) {
       setStatus('error');
-      setErrorMessage(err instanceof Error ? err.message : 'Sign-in failed');
+      setErrorMessage(plainErrorMessage(err, 'Sign-in failed. Check your details and try again.'));
     } finally {
       isLoggingInRef.current = false;
     }

@@ -117,7 +117,7 @@ describe('KbService schedules a profile rebuild after a change of the knowledge 
     const prisma = {
       ingestedDocument: {
         upsert: jest.fn(async () => ({ id: 'row-1' })),
-        findUnique: jest.fn(async () => ({ id: 'row-1', userId: 'u1', name: 'a.pptx', driveItemId: 'd1' })),
+        findUnique: jest.fn(async () => ({ id: 'row-1', userId: 'u1', scopeKey: 'u1', name: 'a.pptx', driveItemId: 'd1' })),
         delete: jest.fn(async () => undefined),
       },
     };
@@ -143,7 +143,7 @@ describe('KbService audit trail', () => {
     const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     const prisma = {
       ingestedDocument: {
-        findUnique: jest.fn(async () => ({ id: 'row-1', userId: 'vstfs:///Framework/Identity/abc', name: 'a.pptx', driveItemId: 'd1' })),
+        findUnique: jest.fn(async () => ({ id: 'row-1', userId: 'vstfs:///Framework/Identity/abc', scopeKey: 'vstfs:///Framework/Identity/abc', name: 'a.pptx', driveItemId: 'd1' })),
         delete: jest.fn(async () => undefined),
       },
     };

@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import type {
   AdoBackend,
   AdoFieldDescriptor,
+  AdoFieldType,
   AdoProject,
   AreaPathNode,
   CreateWorkItemInput,
@@ -163,6 +164,19 @@ export class MockAdoBackend implements AdoBackend {
       }
       return { referenceName, allowedValues: [], alwaysRequired: false };
     });
+  }
+
+  async discoverFieldTypes(_project?: string): Promise<AdoFieldType[]> {
+    // The data types of the mock's own field set (see discoverFields), as the real collection reports them.
+    const types: Record<string, string> = {
+      'System.Title': 'string',
+      'System.Description': 'html',
+      'System.State': 'string',
+      'System.AreaPath': 'treePath',
+      'Microsoft.VSTS.CMMI.RequirementType': 'string',
+      'Custom.CustomerId': 'string',
+    };
+    return Object.entries(types).map(([referenceName, type]) => ({ referenceName, name: referenceName.split('.').pop()!, type, readOnly: false }));
   }
 
   async readAreaPaths(_depth: number, _project?: string): Promise<AreaPathNode> {

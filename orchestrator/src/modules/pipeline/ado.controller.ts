@@ -10,6 +10,7 @@ import {
   searchExternalParentCandidates,
   type ExternalParentSummary,
 } from './external-parent';
+import type { TargetProfile } from './target-profile';
 
 type CategoryLabels = Record<'Epic' | 'Feature' | 'Requirement', string>;
 const DEFAULT_LABELS: CategoryLabels = { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' };
@@ -140,6 +141,15 @@ export class AdoController {
       this.workItemTypeCatalogService.resolveRequirementDisciplineField(project, credential),
     ]);
     return { requirementType, discipline };
+  }
+
+  // What the chosen project offers (target-profile.ts): the real types, their fields with data types, where the business impact may go, and
+  // the always-required fields req2ado does not fill. New job asks as soon as a project is picked; null without a project or an ADO session.
+  @Get('target-profile')
+  async getTargetProfile(@CurrentUser() user: SessionUser, @Query('project') project: string | undefined): Promise<TargetProfile | null> {
+    if (!project || !this.workItemTypeCatalogService) return null;
+    const credential = await this.adoCredentialResolver.resolve(user.userId);
+    return this.workItemTypeCatalogService.resolveTargetProfile(project, credential);
   }
 
   @Get('parent-lookup')

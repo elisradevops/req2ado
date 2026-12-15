@@ -121,6 +121,26 @@ export interface RequirementFieldDescriptor {
   allowedValues: string[];
 }
 
+// What the chosen project offers, read before any work on the document (orchestrator target-profile.ts): where the business impact may go
+// on the Requirement type, and the always-required fields req2ado does not fill.
+export interface BusinessImpactOption {
+  referenceName: string;
+  name: string;
+  framing: 'justification' | 'impact_assessment';
+}
+
+export interface TargetProfile {
+  project: string;
+  types: Record<'Epic' | 'Feature' | 'Requirement', string>;
+  businessImpact: { options: BusinessImpactOption[]; chosen: BusinessImpactOption | null };
+  requiredGaps: { category: 'Epic' | 'Feature' | 'Requirement'; type: string; referenceName: string; name: string }[];
+}
+
+export async function getTargetProfile(project: string, signal?: AbortSignal): Promise<TargetProfile | null> {
+  const response = await httpClient.get('/ado/target-profile', { params: { project }, signal });
+  return response.data ?? null;
+}
+
 export async function getRequirementFields(
   project: string,
   signal?: AbortSignal,

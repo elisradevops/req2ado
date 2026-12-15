@@ -4,7 +4,7 @@ import { FileTypeIcon, fileTypeLabel } from './FileTypeIcon';
 import { formatFileSize } from '../utils/fileSize';
 import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
-import { KbIngestStatusChip } from './KbIngestStatusChip';
+import { KbIngestStatusChip, inOrganisationOnly } from './KbIngestStatusChip';
 import { InfoTip } from '../ui/Tooltip';
 import { Switch } from '../ui/Switch';
 import type { FolderTreeEntry } from '../api/kb';
@@ -80,8 +80,8 @@ export function KbFileDetailPane({
         </div>
         <div className="flex items-center justify-between gap-2">
           <dt className="text-ink-3">Knowledge base</dt>
-          <dd>
-            <KbIngestStatusChip ingested={ingested} chunkCount={chunkCount} />
+          <dd className="min-w-0 text-right">
+            <KbIngestStatusChip ingested={ingested} chunkCount={chunkCount} inOrganisation={!!entry.inOrganisation} className="whitespace-normal" />
           </dd>
         </div>
       </dl>
@@ -99,6 +99,8 @@ export function KbFileDetailPane({
             Remove from knowledge base
           </Button>
         </>
+      ) : inOrganisationOnly(entry, ingested) ? (
+        <p className="text-xs text-ink-3">The organisation's knowledge base has this file: every With AI review job already uses it.</p>
       ) : entry.downloadUrl ? (
         <Button size="sm" loading={isIngesting} onClick={onIngest}>
           Add to knowledge base

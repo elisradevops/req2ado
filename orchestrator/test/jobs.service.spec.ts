@@ -1,9 +1,12 @@
 import { BadGatewayException, BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Queue } from 'bullmq';
-import { JobsService, buildFigureAttachmentFilename, decorateDiffForRead } from '../src/modules/pipeline/jobs.service';
+import { JobsService, buildFigureAttachmentFilename, decorateDiffForRead, queuePayloadOf } from '../src/modules/pipeline/jobs.service';
 import { isFlaggedDiffEntry } from '../src/modules/pipeline/diff-summary';
-import { toAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
+import { AI_LABEL_HTML, toAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
+
+// What req2ado writes for a description: its HTML, then the AI label (owner decision 2026-12-14).
+const written = (text: string): string => `${toAdoDescriptionHtml(text)}${AI_LABEL_HTML}`;
 import { IngestionHttpError } from '../src/modules/pipeline/ingestion-http.client';
 import { makeConfirmPrismaMock } from './helpers/prismaMock';
 
@@ -474,7 +477,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
         'Custom.CustomerRequirementId': 'CUST-1',
@@ -562,7 +565,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
       },
@@ -644,7 +647,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
         'Custom.SourceDocument': '/tmp/doc.docx#offset=10-20',
@@ -691,7 +694,7 @@ describe('JobsService.confirm', () => {
       'Requirement',
       {
         'System.Title': 'T',
-        'System.Description': toAdoDescriptionHtml('D'),
+        'System.Description': written('D'),
         'System.State': 'Proposed',
         'System.AreaPath': 'Project\\Area1',
       },
@@ -1969,8 +1972,8 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('reports valid:true when every ADO field/parent matches the dry-run diff', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: 100 },
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': written('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d1') }, parentId: 100 },
     ]);
     const service = makeService(
       {
@@ -1995,9 +1998,9 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('treats standalone duplicateOverride (linkTree: false) and its direct child as unlinked (expected parentId null)', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Standalone', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: null },
-      { id: 102, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d2') }, parentId: null },
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': written('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Standalone', 'System.Description': written('d1') }, parentId: null },
+      { id: 102, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d2') }, parentId: null },
     ]);
     const service = makeService(
       {
@@ -2034,7 +2037,7 @@ describe('JobsService.validateCreatedTree', () => {
   // resolution rule.
   it('does not false-positive a parentId mismatch when a created child\'s parent is a reuse-matched (not created-by-this-job) entry', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: 100 },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d1') }, parentId: 100 },
     ]);
     const service = makeService(
       {
@@ -2067,7 +2070,7 @@ describe('JobsService.validateCreatedTree', () => {
         fields: {
           'System.Title': 'Table 1',
           'System.Description':
-            '<table><thead><tr><th colspan=3 style="text-align:center;">Config</th></tr></thead><tbody><tr><td rowspan=2>GPU </td><td>60 </td><td>3 </td></tr><tr><td>85 </td><td>2 </td></tr></tbody></table>',
+            '<table><thead><tr><th colspan=3 style="text-align:center;">Config</th></tr></thead><tbody><tr><td rowspan=2>GPU </td><td>60 </td><td>3 </td></tr><tr><td>85 </td><td>2 </td></tr></tbody></table><p data-r2a="ai-label">AI-generated content may be incorrect </p>',
         },
         parentId: null,
       },
@@ -2094,7 +2097,7 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('does not false-positive on ADO entity/space/style re-serialization, but still flags a changed word', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': "<p>The SRUs' locations&nbsp;are: </p>\n<table style=\"width:100%;border-collapse:collapse;\"><tr><td>x </td></tr></table>" }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': "<p>The SRUs' locations&nbsp;are: </p>\n<table style=\"width:100%;border-collapse:collapse;\"><tr><td>x </td></tr></table><p data-r2a=\"ai-label\">AI-generated content may be incorrect </p>" }, parentId: null },
       { id: 101, type: 'Requirement', fields: { 'System.Title': 'U', 'System.Description': '<p>changed word </p>' }, parentId: null },
     ]);
     const service = makeService(
@@ -2116,7 +2119,7 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('reports a mismatch when the real ADO title differs from the dry-run diff', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'Truncated Ti', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'Truncated Ti', 'System.Description': written('d0') }, parentId: null },
     ]);
     const service = makeService(
       { id: 'job-1', dryRunDiff: [{ localId: 'n0', parentLocalId: null, title: 'Truncated Title', description: 'd0' }] },
@@ -2134,8 +2137,8 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('reports a mismatch when the real ADO parent link differs from the dry-run diff', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': toAdoDescriptionHtml('d0') }, parentId: null },
-      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': toAdoDescriptionHtml('d1') }, parentId: null },
+      { id: 100, type: 'Feature', fields: { 'System.Title': 'Parent', 'System.Description': written('d0') }, parentId: null },
+      { id: 101, type: 'Requirement', fields: { 'System.Title': 'Child', 'System.Description': written('d1') }, parentId: null },
     ]);
     const service = makeService(
       {
@@ -6327,6 +6330,8 @@ describe('JobsService.getById', () => {
       dryRunDiff: [{ localId: 'n0', attachFigureIds: [] }],
       warnings: [],
       kbCitations: ['doc-a.docx'],
+      // A job without a target profile (every one before it existed) has no business-impact field.
+      businessImpactField: null,
       // A historical job predates the kbCoverage column -- null (unknown),
       // never an error or a fabricated zero.
       kbCoverage: null,
@@ -6355,6 +6360,7 @@ describe('JobsService.getById', () => {
       failedStage: null,
       failureClass: null,
       failureMessage: null,
+      readsStructure: null,
       // Plan S1/S2 fields: a historical row has the defaults.
       attempt: 1,
       diffVersion: 0,
@@ -6948,21 +6954,21 @@ describe('JobsService.confirm — proposal review gate (P9d)', () => {
   }
 
   it('does not write an unaccepted proposal (the default)', async () => {
-    expect(await descriptionWritten({ proposal: criteria })).toBe(toAdoDescriptionHtml('D'));
+    expect(await descriptionWritten({ proposal: criteria })).toBe(written('D'));
   });
 
   it('writes an accepted proposal after the description, as real HTML', async () => {
-    expect(await descriptionWritten({ proposal: criteria, proposalAccepted: true })).toBe(`${toAdoDescriptionHtml('D')}${criteria.html}`);
+    expect(await descriptionWritten({ proposal: criteria, proposalAccepted: true })).toBe(`${toAdoDescriptionHtml('D')}${criteria.html}${AI_LABEL_HTML}`);
   });
 
   it('never writes a needs-input note', async () => {
     const note = { kind: 'needs-input' as const, html: '<div data-r2a="needs-input"></div>' };
-    expect(await descriptionWritten({ proposal: note, proposalAccepted: true })).toBe(toAdoDescriptionHtml('D'));
+    expect(await descriptionWritten({ proposal: note, proposalAccepted: true })).toBe(written('D'));
   });
 
   it('does not leak a section left inside the description of an older diff', async () => {
-    const written = await descriptionWritten({ description: `D\n${criteria.html}` });
-    expect(written).toBe(toAdoDescriptionHtml('D'));
+    const stored = await descriptionWritten({ description: `D\n${criteria.html}` });
+    expect(stored).toBe(written('D'));
   });
 });
 
@@ -6970,7 +6976,7 @@ describe('JobsService.validateCreatedTree — accepted proposal (P9d)', () => {
   it('expects the accepted proposal HTML in the stored description', async () => {
     const html = '<div data-r2a="criteria"><ul><li>Given X</li></ul></div>';
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': `${toAdoDescriptionHtml('d0')}${html}` }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': `${toAdoDescriptionHtml('d0')}${html}${AI_LABEL_HTML}` }, parentId: null },
     ]);
     const prisma = {
       job: { findUnique: jest.fn().mockResolvedValue({ id: 'job-1', dryRunDiff: [{ localId: 'n0', parentLocalId: null, title: 'T', description: 'd0', proposal: { kind: 'criteria', html }, proposalAccepted: true }] }) },
@@ -7928,7 +7934,7 @@ describe('JobsService.confirm — discussion (System.History)', () => {
     const fields = await fieldsWritten({ discussion: [{ id: 'a', proposedTitle: 'PT', proposedDescription: 'PD', createdAt: 'now' }] });
     expect(fields['System.History']).toContain('To be discussed');
     expect(fields['System.History']).toContain('PT');
-    expect(fields['System.Description']).toBe(toAdoDescriptionHtml('D'));
+    expect(fields['System.Description']).toBe(written('D'));
     expect(fields['System.Title']).toBe('T');
   });
 
@@ -8995,6 +9001,11 @@ describe('JobsService.changeDestination', () => {
     const other = harness({ ...row, status: 'running' });
     await expect(other.service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2, restart: true })).resolves.toEqual({ destinationVersion: 3, attempt: 2, restarted: true });
     expect(other.prisma.job.updateMany.mock.calls[0][0].data).toEqual({ areaPath: 'P\\B', destinationVersion: { increment: 1 }, status: 'pending', attempt: { increment: 1 }, enqueuedAt: null });
+
+    // The other engine: the stored decision flips with the restart, so the steps shown while it waits are the new engine's.
+    const stored = harness({ ...row, status: 'running', readsStructure: true });
+    await stored.service.changeDestination('job-1', { areaPath: 'P\\B', expectedVersion: 2, restart: true });
+    expect(stored.prisma.job.updateMany.mock.calls[0][0].data).toMatchObject({ status: 'pending', readsStructure: false });
   });
 
   it('P0 race: the duplicate check starting between the check and the write refuses the change as too late, never lands it', async () => {
@@ -9015,5 +9026,117 @@ describe('JobsService.getById phases (plan S4)', () => {
     (service as any).prisma = { jobPhase: { findMany } };
     await expect((service as any).phasesOf('job-1', 2)).resolves.toEqual({ phasesDone: ['parse'], phaseRunning: 'structure' });
     expect(findMany.mock.calls[0][0].where).toEqual({ jobId: 'job-1', attempt: 2 });
+  });
+});
+
+describe('JobsService business impact (owner decisions 2026-12-15)', () => {
+  const JUSTIFICATION = 'Microsoft.VSTS.CMMI.Justification';
+  const chosen = { referenceName: JUSTIFICATION, name: 'Justification', framing: 'justification' };
+  const create = (localId: string, extra: object = {}) => ({
+    localId, parentLocalId: null, type: 'Requirement', title: localId, description: 'd', action: 'create',
+    existingAdoId: null, sourceHash: `h-${localId}`, customerId: null, ...extra,
+  });
+  const drafted = (localId: string, extra: object = {}) => create(localId, { impact: { text: 'Lets the operator isolate the channel.' }, ...extra });
+
+  const patchService = (diff: object[]) => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const prisma = {
+      job: { updateMany, findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 3, dryRunDiff: diff }) },
+      createdItemMapping: { findUnique: jest.fn().mockResolvedValue(null) },
+    };
+    return { service: new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused'), updateMany };
+  };
+
+  it('accepts and withdraws a drafted impact', async () => {
+    const { service } = patchService([drafted('n0')]);
+    const accepted = await service.setImpact('job-1', 'n0', { accepted: true });
+    expect(accepted[0]).toMatchObject({ impactAccepted: true, impact: { text: 'Lets the operator isolate the channel.' } });
+    expect(accepted[0].impact?.edited).toBeUndefined();
+  });
+
+  it('marks an edit as edited, keeps it AI-drafted in origin, and an empty text removes the draft', async () => {
+    const { service } = patchService([drafted('n0', { impactAccepted: true })]);
+    const edited = await service.setImpact('job-1', 'n0', { text: '  Keeps the bus up.  ' });
+    expect(edited[0]).toMatchObject({ impact: { text: 'Keeps the bus up.', edited: true }, impactAccepted: true });
+    const removed = await patchService([drafted('n0', { impactAccepted: true })]).service.setImpact('job-1', 'n0', { text: '' });
+    expect(removed[0]).toMatchObject({ impact: null, impactAccepted: false });
+  });
+
+  it('refuses an entry without an impact, a reuse entry, and an over-long text', async () => {
+    await expect(patchService([create('n0')]).service.setImpact('job-1', 'n0', { accepted: true })).rejects.toThrow(BadRequestException);
+    await expect(patchService([drafted('n0', { action: 'reuse' })]).service.setImpact('job-1', 'n0', { accepted: true })).rejects.toThrow(BadRequestException);
+    await expect(patchService([drafted('n0')]).service.setImpact('job-1', 'n0', { text: 'x'.repeat(4001) })).rejects.toThrow(/at most 4000/);
+  });
+
+  const confirmService = (entries: object[], targetProfile: unknown, requirementFields: string[]) => {
+    const createWorkItem = jest.fn().mockImplementation(async () => ({ id: 400 + createWorkItem.mock.calls.length }));
+    const update = jest.fn().mockResolvedValue(undefined);
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project', targetProfile, dryRunDiff: entries,
+        }),
+        update,
+      },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+    };
+    const discoverFieldsDetailed = jest.fn().mockResolvedValue(requirementFields.map((referenceName) => ({ referenceName, allowedValues: [], alwaysRequired: false })));
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem, linkParentChild: jest.fn(), discoverFieldsDetailed, discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) } as any,
+      'redis://unused',
+    );
+    return { service, createWorkItem, update };
+  };
+
+  it('writes an accepted impact to the field Start chose, as escaped HTML, and never into the description', async () => {
+    const { service, createWorkItem } = confirmService(
+      [drafted('n0', { impactAccepted: true, impact: { text: 'Keeps <the> bus up.', edited: true } }), drafted('n1')],
+      { businessImpact: { options: [chosen], chosen } },
+      ['System.Title', JUSTIFICATION],
+    );
+    await service.confirm('job-1');
+    const [first, second] = createWorkItem.mock.calls.map((c) => c[1]);
+    expect(first[JUSTIFICATION]).toBe('<p>Keeps &lt;the&gt; bus up.</p>');
+    expect(first['System.Description']).not.toContain('bus up');
+    expect(second).not.toHaveProperty(JUSTIFICATION); // drafted but not accepted: not written
+  });
+
+  it('writes nothing to the field, and warns once, when the type no longer has it', async () => {
+    const { service, createWorkItem, update } = confirmService(
+      [drafted('n0', { impactAccepted: true }), drafted('n1', { impactAccepted: true })],
+      { businessImpact: { options: [chosen], chosen } },
+      ['System.Title'],
+    );
+    await service.confirm('job-1');
+    expect(createWorkItem.mock.calls.every((c) => !(JUSTIFICATION in c[1]))).toBe(true);
+    const warnings = update.mock.calls.map((c) => c[0].data?.warnings).find(Boolean) as { kind: string; nodeIds: string[] }[];
+    const missing = warnings.filter((w) => w.kind === 'business_impact_field_missing');
+    expect(missing).toHaveLength(1);
+    expect(missing[0].nodeIds).toEqual(['n0', 'n1']);
+  });
+
+  it('a job without a stored choice writes no impact field', async () => {
+    const { service, createWorkItem } = confirmService([drafted('n0', { impactAccepted: true })], null, ['System.Title', JUSTIFICATION]);
+    await service.confirm('job-1');
+    expect(createWorkItem.mock.calls[0][1]).not.toHaveProperty(JUSTIFICATION);
+  });
+});
+
+describe('queuePayloadOf: the business-impact framing', () => {
+  const base = {
+    id: 'job-1', attempt: 1, areaPath: 'P\\A', adoProject: 'P', parentWorkItemId: null, userId: 'u', dedupScope: 'area_path', mode: 'survey',
+    originalFilename: 'f.docx', requestedModel: null, documentOverview: null, fileRulebook: null, fileRulebookHash: null,
+  } as any;
+  const chosen = { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', framing: 'justification' };
+
+  it('carries the framing Start stored, SURVEY only', () => {
+    expect(queuePayloadOf({ ...base, targetProfile: { businessImpact: { chosen } } }, Buffer.from('x')).impactFraming).toBe('justification');
+    expect(queuePayloadOf({ ...base, mode: 'baseline', targetProfile: { businessImpact: { chosen } } }, Buffer.from('x'))).not.toHaveProperty('impactFraming');
+    expect(queuePayloadOf({ ...base, targetProfile: null }, Buffer.from('x'))).not.toHaveProperty('impactFraming');
   });
 });

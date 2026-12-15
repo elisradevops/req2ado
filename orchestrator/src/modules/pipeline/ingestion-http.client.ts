@@ -1,3 +1,4 @@
+import { KB_ORG_SCOPE_HEADER } from '../kb/kb-scope';
 import { Injectable } from '@nestjs/common';
 import type { StructureStatus } from './structure-engine';
 import { Agent } from 'undici';
@@ -275,6 +276,8 @@ export class IngestionHttpClient {
   private readonly levelAgent: Agent;
   private readonly idleTimeoutMs: number;
   private readonly maxDurationMs: number;
+  // The caller's organisation knowledge base (kb-scope.ts), sent beside the user on every call that reads a knowledge base or a rubric.
+  private orgScopeFor?: (userId: string) => Promise<string | null>;
 
   constructor(
     private readonly baseUrl: string,
@@ -286,6 +289,33 @@ export class IngestionHttpClient {
     this.maxDurationMs = limits.maxDurationMs ?? DEFAULT_LEVEL_MAX_DURATION_MS;
     // An ingestion that does not stream answers only at the end, after headers: headersTimeout still bounds that old behaviour.
     this.levelAgent = new Agent({ headersTimeout: requestTimeoutMs, bodyTimeout: this.idleTimeoutMs });
+  }
+
+  /** Reads each user's organisation knowledge base beside their own from now on (kb-scope.ts orgScopeResolver). */
+  useOrgScope(resolver: (userId: string) => Promise<string | null>): this {
+    this.orgScopeFor = resolver;
+    return this;
+  }
+
+  /** The user's organisation knowledge base scope (kb-scope.ts), or null: unset, unknown or unreadable. */
+  async orgScopeOf(userId: string): Promise<string | null> {
+    if (!this.orgScopeFor) return null;
+    try {
+      return await this.orgScopeFor(userId);
+    } catch {
+      return null;
+    }
+  }
+
+  /** The organisation-scope header for this user, or none: unset, unknown, or unreadable all mean only the user's own is read. */
+  private async orgScopeHeader(userId?: string | null): Promise<Record<string, string>> {
+    if (!userId || !this.orgScopeFor) return {};
+    try {
+      const scope = await this.orgScopeFor(userId);
+      return scope ? { [KB_ORG_SCOPE_HEADER]: scope } : {};
+    } catch {
+      return {};
+    }
   }
 
   // skipVision: /jobs/preview's caller (jobs.controller.ts) only needs
@@ -413,9 +443,12 @@ export class IngestionHttpClient {
     scored?: { rubricVersion?: string | null; degraded?: boolean },
     // Stops the call when its caller gives up (the wizard's baseline preview): the request is cancelled instead of left running.
     signal?: AbortSignal,
+    // SURVEY: the framing of the field the business impact goes to (target-profile.ts); omitted, ingestion drafts none.
+    impactFraming?: string,
   ): Promise<WorkItemTree> {
     const params = new URLSearchParams({ mode });
     if (model) params.set('model', model);
+    if (impactFraming) params.set('impact_framing', impactFraming);
     if (jobId) params.set('job_id', jobId);
     if (linkTypeCatalog) {
       // ingestion (Python) expects snake_case keys (reference_name/name/
@@ -436,7 +469,12 @@ export class IngestionHttpClient {
     try {
       const response = await fetch(`${this.baseUrl}/level?${params.toString()}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: `${NDJSON}, application/json`, ...identityHeaders(userId, primerContext) },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: `${NDJSON}, application/json`,
+          ...identityHeaders(userId, primerContext),
+          ...(await this.orgScopeHeader(userId)),
+        },
         body: JSON.stringify(doc),
         dispatcher: this.levelAgent,
         signal: signal ? AbortSignal.any([signal, limit]) : limit,
@@ -538,7 +576,7 @@ export class IngestionHttpClient {
       method: 'POST',
       // A model call behind it: the long-running dispatcher, so fetch's default 300 s header cut does not end it first.
       dispatcher: this.longRunningAgent,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await this.orgScopeHeader(userId)) },
       body: JSON.stringify({
         description,
         category_checklist: categoryChecklist ?? null,
@@ -571,7 +609,7 @@ export class IngestionHttpClient {
 
   async getRubric(userId: string): Promise<Rubric> {
     // The user is identified by a header, not in the URL: ingestion's access log records URLs.
-    const response = await fetch(`${this.baseUrl}/kb/rubric`, { headers: identityHeaders(userId) });
+    const response = await fetch(`${this.baseUrl}/kb/rubric`, { headers: { ...identityHeaders(userId), ...(await this.orgScopeHeader(userId)) } });
     if (!response.ok) throw await _ingestionError(response, `Ingestion /kb/rubric request failed: `);
     return (await response.json()) as Rubric;
   }
@@ -581,7 +619,7 @@ export class IngestionHttpClient {
   async putRubric(userId: string, input: { pinned: { name: string; passCondition: string }[]; removed: string[] }): Promise<Rubric> {
     const response = await fetch(`${this.baseUrl}/kb/rubric`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await this.orgScopeHeader(userId)) },
       body: JSON.stringify({ user_id: userId, pinned: input.pinned, removed: input.removed }),
     });
     if (!response.ok) throw await _ingestionError(response, `Ingestion /kb/rubric update failed: `);
@@ -602,7 +640,7 @@ export class IngestionHttpClient {
       method: 'POST',
       // A model call behind it: the long-running dispatcher, so fetch's default 300 s header cut does not end it first.
       dispatcher: this.longRunningAgent,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await this.orgScopeHeader(input.userId)) },
       body: JSON.stringify({
         title: input.title,
         description: input.description,
@@ -664,7 +702,7 @@ export class IngestionHttpClient {
   // scored with (null without one). null when it cannot be read: the caller then caches nothing rather than guess.
   async cacheScope(userId: string): Promise<{ ingestion: string; profile: string | null } | null> {
     try {
-      const response = await fetch(`${this.baseUrl}/cache-scope`, { headers: identityHeaders(userId) });
+      const response = await fetch(`${this.baseUrl}/cache-scope`, { headers: { ...identityHeaders(userId), ...(await this.orgScopeHeader(userId)) } });
       if (!response.ok) return null;
       const body = (await response.json()) as { ingestion?: unknown; profile?: unknown };
       if (typeof body?.ingestion !== 'string') return null;
@@ -781,7 +819,7 @@ export class IngestionHttpClient {
       method: 'POST',
       // A model call behind it: the long-running dispatcher, so fetch's default 300 s header cut does not end it first.
       dispatcher: this.longRunningAgent,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await this.orgScopeHeader(userId)) },
       body: JSON.stringify({
         original_title: original.title,
         original_description: original.description,
@@ -1135,11 +1173,13 @@ export class IngestionHttpClient {
   async buildKbProfile(
     userId: string,
     model: string,
+    // The organisation's knowledge base (kb-scope.ts) to build instead of the user's own; `userId` is then the administrator whose model builds it.
+    kbScope?: string,
   ): Promise<{ version: string; builtWith: string; docsInKb: number; docsContributing: number } | null> {
     const response = await fetch(`${this.baseUrl}/kb/profile`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: userId, model }),
+      body: JSON.stringify({ user_id: userId, model, ...(kbScope ? { kb_scope: kbScope } : {}) }),
       dispatcher: this.longRunningAgent,
     });
     if (response.status === 404) return null;
@@ -1168,6 +1208,8 @@ export class IngestionHttpClient {
     docType: string | null,
     graphToken?: string | null,
     retrievalMode?: string | null,
+    // The organisation's knowledge base (kb-scope.ts) to store into instead of the user's own; `userId` is then the administrator acting.
+    kbScope?: string,
   ): Promise<{
     documentName: string;
     driveitemId: string;
@@ -1190,6 +1232,7 @@ export class IngestionHttpClient {
         user_id: userId,
         doc_type: docType,
         graph_token: graphToken ?? null,
+        ...(kbScope ? { kb_scope: kbScope } : {}),
         retrieval_mode: retrievalMode ?? null,
       }),
       dispatcher: this.longRunningAgent,
@@ -1225,11 +1268,13 @@ export class IngestionHttpClient {
     docType: string | null,
     recursive = false,
     graphToken?: string | null,
+    // The organisation's knowledge base (kb-scope.ts) to store into instead of the user's own; `userId` is then the administrator acting.
+    kbScope?: string,
   ): Promise<{ files: FolderIngestFile[] }> {
     const response = await fetch(`${this.baseUrl}/kb/ingest-folder-url`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, user_id: userId, doc_type: docType, recursive, graph_token: graphToken ?? null }),
+      body: JSON.stringify({ url, user_id: userId, doc_type: docType, recursive, graph_token: graphToken ?? null, ...(kbScope ? { kb_scope: kbScope } : {}) }),
       dispatcher: this.longRunningAgent,
     });
     if (!response.ok) {
@@ -1276,6 +1321,8 @@ export class IngestionHttpClient {
     docType: string | null,
     graphToken?: string | null,
     retrievalMode?: string | null,
+    // The organisation's knowledge base (kb-scope.ts) to store into instead of the user's own; `userId` is then the administrator acting.
+    kbScope?: string,
   ): Promise<{
     documentName: string;
     driveitemId: string;
@@ -1298,6 +1345,7 @@ export class IngestionHttpClient {
         user_id: userId,
         doc_type: docType,
         graph_token: graphToken ?? null,
+        ...(kbScope ? { kb_scope: kbScope } : {}),
         retrieval_mode: retrievalMode ?? null,
       }),
       dispatcher: this.longRunningAgent,
@@ -1375,6 +1423,8 @@ export class IngestionHttpClient {
     graphToken?: string | null,
     retrievalMode?: 'retrieve' | 'always_include' | null,
     signal?: AbortSignal,
+    // The organisation's knowledge base (kb-scope.ts) to store into instead of the user's own; `userId` is then the administrator acting.
+    kbScope?: string,
   ): Promise<{
     documentName: string;
     driveitemId: string;
@@ -1395,6 +1445,7 @@ export class IngestionHttpClient {
         user_id: userId,
         doc_type: docType,
         graph_token: graphToken ?? null,
+        ...(kbScope ? { kb_scope: kbScope } : {}),
         retrieval_mode: retrievalMode ?? null,
       }),
       dispatcher: this.longRunningAgent,

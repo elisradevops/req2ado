@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { McpClient, type AdoRequestCredential } from './mcp.client';
 import { DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES } from '../../config/requirement-type-fields';
 import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
+import { loadTargetProfile, type TargetProfile } from './target-profile';
 
 export interface WorkItemTypeCatalogEntry {
   color: string;
@@ -135,6 +136,12 @@ export class WorkItemTypeCatalogService {
     } catch {
       return null;
     }
+  }
+
+  // What the target project offers (target-profile.ts), taken when New job picks the project and again at Start: the same short cache as
+  // every other lookup here, so a Start right after the wizard asked does not ask ADO again. Not fail-open: the caller decides.
+  async resolveTargetProfile(project: string, credential?: AdoRequestCredential): Promise<TargetProfile> {
+    return this.cachedLookup('target-profile', project, credential, () => loadTargetProfile(this.mcpClient, project, credential));
   }
 
   async resolveRequirementClassificationField(

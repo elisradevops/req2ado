@@ -88,6 +88,19 @@ export MCP_BEARER="dev-local-only"
 export LLM_PROXY_BEARER="dev-only-llm-proxy-bearer"
 export LLM_TOKEN_ENCRYPTION_KEY="dev-only-llm-token-enc-key"
 
+# The stack runs built code (dist), so it is built from this checkout first: a stale dist once gave a result that did not match the tree
+# (finding 2026-12-14). A run against a dist of its own (ACCEPT_ORCH_DIST / ACCEPT_FRONTEND_DIST) keeps it; ACCEPT_SKIP_BUILD=1 skips the build.
+if [ "${ACCEPT_SKIP_BUILD:-0}" != "1" ]; then
+  echo "[closure] building mcp-ado-server, orchestrator and frontend from this checkout"
+  (cd "$ROOT_DIR/mcp-ado-server" && npm run build >"$LOG_DIR/build-mcp.log" 2>&1) || { echo "[closure] mcp-ado-server build failed: $LOG_DIR/build-mcp.log" >&2; exit 2; }
+  if [ -z "${ACCEPT_ORCH_DIST:-}" ]; then
+    (cd "$ROOT_DIR/orchestrator" && npm run build >"$LOG_DIR/build-orch.log" 2>&1) || { echo "[closure] orchestrator build failed: $LOG_DIR/build-orch.log" >&2; exit 2; }
+  fi
+  if [ -z "${ACCEPT_FRONTEND_DIST:-}" ]; then
+    (cd "$ROOT_DIR/frontend" && npm run build >"$LOG_DIR/build-frontend.log" 2>&1) || { echo "[closure] frontend build failed: $LOG_DIR/build-frontend.log" >&2; exit 2; }
+  fi
+fi
+
 (cd "$ROOT_DIR/orchestrator" && npx prisma migrate deploy >"$LOG_DIR/prisma-migrate.log" 2>&1)
 
 (cd "$ROOT_DIR/mcp-ado-server" && export PORT="$MCP_TARGET_PORT" ADO_BACKEND=mock MCP_BEARER="dev-local-only" MOCK_DB_PATH="$MOCK_DB_DIR/mock_ado.sqlite" && exec node dist/index.js) >"$LOG_DIR/mcp.log" 2>&1 &

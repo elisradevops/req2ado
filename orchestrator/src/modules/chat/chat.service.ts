@@ -1,3 +1,4 @@
+import { KB_ORG_SCOPE_HEADER } from '../kb/kb-scope';
 import { ConflictException, Injectable, Logger, NotFoundException, type OnModuleDestroy } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
 import type Redis from 'ioredis';
@@ -31,6 +32,8 @@ export class ChatService implements OnModuleDestroy {
     private readonly prisma: PrismaClient,
     private readonly ingestionBaseUrl: string,
     private readonly redis: Redis,
+    // The user's organisation knowledge base (kb-scope.ts), read beside their own in the turn; absent: only their own.
+    private readonly orgScopeFor?: (userId: string) => Promise<string | null>,
   ) {}
 
   // CHAT_REDIS_CLIENT (chat.module.ts) is a raw ioredis instance with no
@@ -98,8 +101,9 @@ export class ChatService implements OnModuleDestroy {
     // streams over the WS relay this same call kicks off server-side in
     // ingestion. Never await the full turn here — it can take tens of
     // seconds and the REST response's only job is "the turn started".
+    const orgScope = this.orgScopeFor && job.userId ? await this.orgScopeFor(job.userId).catch(() => null) : null;
     void axios
-      .post(`${this.ingestionBaseUrl}/chat/${jobId}/${localId}/turn`, payload)
+      .post(`${this.ingestionBaseUrl}/chat/${jobId}/${localId}/turn`, payload, ...(orgScope ? [{ headers: { [KB_ORG_SCOPE_HEADER]: orgScope } }] : []))
       .catch((err) => this.logger.error(`ingestion chat turn call failed: ${err}`));
   }
 

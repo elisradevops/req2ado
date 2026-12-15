@@ -296,7 +296,8 @@ export interface IntegrityWarning {
     | 'prestudy_applied'
     | 'prestudy_rejected'
     | 'kb_context_blocked'
-    | 'columns_not_imported';
+    | 'columns_not_imported'
+    | 'kb_conflicts_with_organisation';
   /**
    * auto_fixed: deterministic code already resolved it, no action needed. needs_review: an AI/heuristic judgment call a human should verify. pipeline_issue: something broke or was incomplete for this run.
    */
@@ -322,6 +323,10 @@ export interface KbCitation {
    * How the file reached the prompt. 'retrieved' (default when absent): similarity-gated, so `similarity` is a real retrieval score. 'always': an always-include (Full Context) file injected in full, never scored against the query, so `similarity` is a fixed placeholder and must not be shown as a score.
    */
   inclusion?: 'retrieved' | 'always';
+  /**
+   * Which knowledge base the file is in, when the organisation's is read beside the user's own. Null or absent: only the user's own was read.
+   */
+  scope?: ('personal' | 'organisation') | null;
 }
 export interface KbCoverage {
   /**

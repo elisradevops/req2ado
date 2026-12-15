@@ -81,6 +81,19 @@ export interface AdoFieldDescriptor {
   // empty list are the same fact for every caller (never null).
   allowedValues: string[];
   alwaysRequired: boolean;
+  // The field's display name on this type ("Justification"), when the server returns one.
+  name?: string;
+  // True when the type gives the field a default value (an always-required field with a default needs nothing from the writer).
+  hasDefault?: boolean;
+}
+
+// A field's collection-wide definition (GET _apis/wit/fields): its data type, which the per-type field list does not carry.
+export interface AdoFieldType {
+  referenceName: string;
+  name: string;
+  // ADO's FieldType: string, plainText, html, integer, double, dateTime, boolean, identity, treePath, history, guid, picklistString, ...
+  type: string;
+  readOnly: boolean;
 }
 
 export interface AdoBackend {
@@ -144,6 +157,8 @@ export interface AdoBackend {
    * override, same convention as discoverFields above.
    */
   discoverFieldsDetailed(workItemType: string, project?: string): Promise<AdoFieldDescriptor[]>;
+  /** Every field defined in the project's collection with its data type (one call), for the target profile. */
+  discoverFieldTypes(project?: string): Promise<AdoFieldType[]>;
   /** Updates (merges) fields on an existing work item without changing its type or parent link. */
   setFields(id: number, fields: Record<string, string>): Promise<void>;
   /**

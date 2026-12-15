@@ -163,6 +163,10 @@ export interface DryRunDiffEntry {
   // written to ADO only while `proposalAccepted` is true, and only a criteria proposal can be accepted. See ProposalCard.
   proposal?: { kind: 'criteria' | 'needs-input'; html: string } | null;
   proposalAccepted?: boolean;
+  // The business impact the run drafted for a Requirement (plain text), held apart like the proposal: written to the field the job chose
+  // (Justification or Impact Assessment) only while `impactAccepted`. `edited` once the reviewer changed it. See ImpactCard.
+  impact?: { text: string; edited?: boolean } | null;
+  impactAccepted?: boolean;
   // Rewrites the reviewer parked as "To be discussed": written to the ADO Discussion on Confirm; title/description stay as extracted.
   discussion?: DiscussionEntry[];
   suggestion?: DiffSuggestion | null;
@@ -416,6 +420,12 @@ function useStatusColumnWidth(entries: DryRunDiffEntry[]): number {
     // Nothing drawn in any row: the column takes no width and its header goes with it, so titles get the room.
     return widest > 0 ? Math.ceil(widest) + 18 + 8 : 0;
   }, [entries]);
+}
+
+// The business-impact chip's text, or null when the row has no drafted impact (only a new Requirement is written, so only it shows one).
+function impactChipLabel(entry: DryRunDiffEntry): string | null {
+  if (entry.action !== 'create' || !entry.impact) return null;
+  return entry.impactAccepted ? 'impact accepted' : 'impact to review';
 }
 
 // The criteria chip's text, or null when the row has no criteria proposal (a "needs input" note is not one).
@@ -1332,6 +1342,21 @@ function DiffTreeRow({
       </Chip>
     </Tooltip>
   ) : null;
+  const impactEl = impactChipLabel(entry) ? (
+    <Tooltip
+      content={entry.impactAccepted ? 'Business impact accepted: written to Azure DevOps with this item.' : 'A drafted business impact is waiting for review: not written to Azure DevOps unless accepted.'}
+    >
+      <Chip
+        tabIndex={chipTab}
+        bg={entry.impactAccepted ? 'var(--color-accent-soft)' : 'var(--color-surface-alt)'}
+        color={entry.impactAccepted ? 'var(--color-accent)' : 'var(--color-ink-2)'}
+        className="flex-none border border-hairline focus-visible:outline-offset-[-2px]"
+        data-testid="row-impact"
+      >
+        {impactChipLabel(entry)}
+      </Chip>
+    </Tooltip>
+  ) : null;
   const criteriaEl = (
     <>
     {criteriaChipLabel(entry) && (
@@ -1571,6 +1596,7 @@ function DiffTreeRow({
                 {sameTierPhoneEl}
                 {criteriaEl}
                 {reasonEl}
+                {impactEl}
                 {customerIdEl}
                 {parentContextEl('min-w-16 flex-1 basis-0')}
                 {excludedEl}
@@ -1611,6 +1637,7 @@ function DiffTreeRow({
             {parentContextEl('max-w-[14rem] flex-none')}
             {excludedEl}
             {!criteriaInStatusColumn(entry) && criteriaEl}
+            {impactEl}
             {lockEl}
             {marksEl}
           </span>

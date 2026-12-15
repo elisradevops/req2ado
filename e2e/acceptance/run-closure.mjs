@@ -1368,9 +1368,17 @@ async function jobRow(jobId) {
 
 async function stateOf(page) {
   return page.evaluate(() => ({
-    heading: (document.querySelector('[data-testid="job-state-heading"]')?.textContent || '').trim(),
-    lines: Array.from(document.querySelectorAll('[data-testid="job-state"] [role="status"]')).map((e) => (e.textContent || '').trim()),
+    // Since the processing-screen update (2026-12-14) a running job shows its phase panel (the reading's part line, or the progress banner's
+    // stage line) and the state card only once the job has failed or stopped.
+    heading: (
+      document.querySelector('[data-testid="job-state-heading"]')?.textContent ||
+      document.querySelector('[data-testid="structure-reading-line"]')?.textContent ||
+      (document.querySelector('[data-testid="stage-line"]') ? `Running: ${document.querySelector('[data-testid="stage-line"]').textContent}` : '')
+    ).trim(),
+    lines: Array.from(document.querySelectorAll('[data-testid="job-state"] [role="status"], [data-testid="structure-reading"] [role="status"] p')).map((e) => (e.textContent || '').trim()),
     phases: Array.from(document.querySelectorAll('[data-testid^="job-phase-"]')).map((e) => `${e.getAttribute('data-testid').slice(10)}=${e.getAttribute('data-done')}`),
+    // The rail's steps by name (the tabs of "Run phases"), to check the list never changes shape during a run (finding 2026-12-14).
+    steps: Array.from(document.querySelectorAll('[role="tablist"][aria-label="Run phases"] [role="tab"]')).map((e) => (e.innerText || '').trim().split('\n')[0].trim()),
     queued: /Queued\. It starts when a slot is free\./.test(document.body.innerText),
     overflow: document.documentElement.scrollWidth - window.innerWidth,
   }));
@@ -1387,6 +1395,8 @@ async function scenarioJobLifecycle(browser, report) {
   await signInAndConfigureModel(page);
   // Part 3 is the third structure call; its re-ask is the fourth (parts are read one after another). Both are unusable.
   await postJson(`${STUB_URL}/__control/unusable-structure-calls`, { from: 3, count: 2 });
+  // An instant stub reads every part inside one poll: slowed, the reading's part line is on screen long enough to be seen and reloaded.
+  await postJson(`${STUB_URL}/__control/set-delay`, { msPerKchar: Number(process.env.LIFECYCLE_MS_PER_KCHAR || 150) });
   await openStep2(page, file, SYS_PROJECT, SYS_AREA);
   const t0 = Date.now();
   const jobId = await startJob(page);
@@ -1400,19 +1410,15 @@ async function scenarioJobLifecycle(browser, report) {
   let failedState = null;
   while (Date.now() < deadline) {
     const snap = await stateOf(page);
-    const key = JSON.stringify([snap.heading, snap.lines, snap.phases, snap.queued]);
+    const key = JSON.stringify([snap.heading, snap.lines, snap.phases, snap.steps, snap.queued]);
     if (key !== last) { out.timeline.push({ at: ((Date.now() - t0) / 1000).toFixed(1), ...snap }); last = key; }
     if (!shots && /Finding sections and requirements: part \d+ of \d+/.test(snap.heading)) {
       shots = true;
       out.midRun = {};
-      for (const width of [1440, 768, 375]) {
-        await page.setViewportSize({ width, height: width === 375 ? 812 : 1000 });
-        await page.waitForTimeout(250);
-        out.midRun[width] = await stateOf(page);
-        await page.screenshot({ path: path.join(SCREENSHOT_DIR, `lifecycle-reading-${width}.png`), fullPage: width !== 1440 });
-      }
-      await page.setViewportSize({ width: 1440, height: 1000 });
-      check('mid-run: no horizontal overflow at 768 and 375', out.midRun[768].overflow <= 1 && out.midRun[375].overflow <= 1, { 768: out.midRun[768].overflow, 375: out.midRun[375].overflow });
+      // Desktop only (owner, 2026-12-14).
+      out.midRun[1440] = await stateOf(page);
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'lifecycle-reading-1440.png') });
+      check('mid-run: one reading panel, no horizontal overflow at 1440', out.midRun[1440].overflow <= 1 && !out.midRun[1440].heading.startsWith('Running:'), out.midRun[1440]);
     }
     if (!reloaded && /Finding sections and requirements: part [2-9]/.test(snap.heading)) {
       // The job runs in the background: a reload (or leaving and coming back) shows the same job in the same state.
@@ -1420,11 +1426,15 @@ async function scenarioJobLifecycle(browser, report) {
       await page.reload({ waitUntil: 'networkidle' });
       await page.waitForTimeout(1500);
       out.afterReload = await stateOf(page);
-      check('after a reload the page shows the job still reading (or past it)', /Finding sections|Building|Analysis stopped/.test(out.afterReload.heading) || out.afterReload.queued, out.afterReload);
+      check('after a reload the page shows the job still reading (or past it)', /Finding sections|^Running:|Analysis stopped/.test(out.afterReload.heading) || out.afterReload.queued, out.afterReload);
     }
     if (/^Analysis stopped/.test(snap.heading)) { failedState = snap; break; }
     await page.waitForTimeout(500);
   }
+  // The steps are the same from the first frame to the stop: never "Parse" first and "File read" + "Sections" later.
+  const stepLists = [...new Set(out.timeline.map((t) => (t.steps || []).join(' > ')).filter(Boolean))];
+  out.stepLists = stepLists;
+  check('the rail shows one list of steps for the whole run, with the reading as its own step', stepLists.length === 1 && /Sections/.test(stepLists[0] || ''), stepLists);
   check('the forced part failure stops the job, naming part 3', /could not read part 3 of the file/.test(failedState?.heading || ''), failedState?.heading);
   const failedRow = await jobRow(jobId);
   out.failedRow = failedRow;
@@ -1434,14 +1444,11 @@ async function scenarioJobLifecycle(browser, report) {
   const readingTotal = (out.timeline.map((t) => t.heading.match(/part \d+ of (\d+)/)).filter(Boolean).at(-1) || [])[1];
   out.parts = Number(readingTotal || 0);
   check('the reading was in about six parts', out.parts >= 5 && out.parts <= 8, out.parts);
-  for (const width of [1440, 768, 375]) {
-    await page.setViewportSize({ width, height: width === 375 ? 812 : 1000 });
-    await page.waitForTimeout(250);
+  {
     const ov = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    check(`failed state: no horizontal overflow at ${width}`, ov <= 1, ov);
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, `lifecycle-failed-${width}.png`), fullPage: width !== 1440 });
+    check('failed state: no horizontal overflow at 1440', ov <= 1, ov);
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'lifecycle-failed-1440.png') });
   }
-  await page.setViewportSize({ width: 1440, height: 1000 });
   // Retry: the same job, attempt 2, from the kept file. The marker's two unusable answers are used up, so it reads cleanly now.
   await page.getByRole('button', { name: 'Retry reading' }).click();
   const retryDeadline = Date.now() + Number(process.env.LIFECYCLE_DEADLINE_MS || 240000);
@@ -1456,19 +1463,20 @@ async function scenarioJobLifecycle(browser, report) {
       reloadedInRetry = true;
       const tReload = Date.now();
       await page.reload({ waitUntil: 'domcontentloaded' });
-      await page.locator('[data-testid="job-state-heading"], [data-testid="tree-tab"], [role="tablist"]').first().waitFor({ timeout: 10000 }).catch(() => {});
+      await page.locator('[data-testid="job-state-heading"], [data-testid="structure-reading-line"], [data-testid="stage-line"], [data-testid="tree-tab"], [role="tablist"]').first().waitFor({ timeout: 10000 }).catch(() => {});
       const firstFrame = await stateOf(page);
       // The first frame is built from the job row alone; the event stream then replays the current stage and the reading's progress.
-      await page.waitForFunction(() => /Finding sections and requirements: part \d+ of \d+|Building the tree|Checking for duplicates/.test(document.querySelector('[data-testid="job-state-heading"]')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+      await page.waitForFunction(() => /Finding sections and requirements: part \d+ of \d+/.test(document.querySelector('[data-testid="structure-reading-line"]')?.textContent || '') || Boolean(document.querySelector('[data-testid="stage-line"]')), null, { timeout: 5000 }).catch(() => {});
       out.reloadDuringReading = { ...(await stateOf(page)), firstFrame, secondsToState: (Date.now() - tReload) / 1000 };
       if (!out.reloadDuringReading.heading) await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'lifecycle-reload-empty.png'), fullPage: true });
       check('the first frame after a reload already says the file is being read (from the job row)', /^Finding sections and requirements/.test(firstFrame.heading), firstFrame);
-      check('a reload during the reading shows the job still reading, with its progress', /Finding sections and requirements: part \d+ of \d+|Building the tree|Checking for duplicates/.test(out.reloadDuringReading.heading), out.reloadDuringReading);
+      check('a reload during the reading shows the job still reading, with its progress', /Finding sections and requirements: part \d+ of \d+|^Running:/.test(out.reloadDuringReading.heading), out.reloadDuringReading);
     }
     const key = JSON.stringify([snap.heading, snap.lines, snap.phases, snap.queued]);
     if (key !== last) { out.timeline.push({ at: ((Date.now() - t0) / 1000).toFixed(1), ...snap }); last = key; }
     await page.waitForTimeout(700);
   }
+  await postJson(`${STUB_URL}/__control/set-delay`, { msPerKchar: null });
   out.retryRow = done;
   check('Retry reaches review on the same job as attempt 2', done?.status === 'diff_ready' && done.attempt === 2 && done.items > 0, done);
   const audit = psql(`SELECT message FROM "AuditEntry" WHERE "jobId" = '${jobId}' ORDER BY "createdAt";`).trim().split('\n');
@@ -1487,9 +1495,7 @@ async function scenarioJobLifecycle(browser, report) {
   await page.waitForTimeout(1500);
   // Plan S8: the review header says where the items land and what is proposed, at every supported width.
   out.review = {};
-  for (const width of [1440, 768, 375]) {
-    await page.setViewportSize({ width, height: width === 375 ? 812 : 1000 });
-    await page.waitForTimeout(300);
+  for (const width of [1440]) {
     out.review[width] = await page.evaluate(() => ({
       counts: (document.querySelector('[data-testid="review-counts"]')?.textContent || '').trim(),
       destination: (document.querySelector('[data-testid="destination-bar"], [data-testid="destination-parent"]')?.textContent || '').trim(),
@@ -1499,7 +1505,6 @@ async function scenarioJobLifecycle(browser, report) {
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, `lifecycle-review-${width}.png`), fullPage: false });
     check(`review header: no horizontal overflow at ${width}`, out.review[width].overflow <= 1, out.review[width].overflow);
   }
-  await page.setViewportSize({ width: 1440, height: 1000 });
   check('review header counts what is proposed', out.review[1440].counts === 'Proposed: 12 Epics · 12 Features · 240 Requirements' || /^Proposed: \d+ Epics? · \d+ Features? · 240 Requirements/.test(out.review[1440].counts), out.review[1440].counts);
   // Plan S6 in the browser: a new parent in review changes the destination version and keeps the review (no reading again).
   if (out.review[1440].changeDestination) {

@@ -238,9 +238,16 @@ def section_of(doc: CanonicalDoc, heading_block_id: str) -> tuple[list[Block], s
 
 
 def without_front_matter(doc: CanonicalDoc, front: FrontMatter) -> CanonicalDoc:
-    """`doc` with the front-matter blocks and tables removed (figures stay: a figure is attributed by its own block)."""
+    """`doc` with the front-matter blocks and tables removed, and each figure whose own block is removed (a cover logo) with it.
+
+    A figure is paired with its block by position (tree_builder.figure_id_by_block_id), so a figure must leave together with its block,
+    as the residual document does (llm_leveling): a cover figure kept without its block would pair every later figure with the one
+    before it, attaching each to the wrong item."""
+    from app.leveling.tree_builder import figure_id_by_block_id
+
     if not front:
         return doc
+    left_out_figures = {figure_id for block_id, figure_id in figure_id_by_block_id(doc).items() if block_id in front.block_ids}
     return doc.model_copy(
         update={
             "blocks": [
@@ -253,6 +260,7 @@ def without_front_matter(doc: CanonicalDoc, front: FrontMatter) -> CanonicalDoc:
                 if b.id not in front.block_ids
             ],
             "tables": [t for t in doc.tables if t.id not in front.table_ids],
+            "figures": [f for f in doc.figures if f.id not in left_out_figures],
         }
     )
 

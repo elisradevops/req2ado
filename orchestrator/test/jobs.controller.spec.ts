@@ -2023,6 +2023,15 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     expect(jobsService.submit).not.toHaveBeenCalled();
   });
 
+  it('stores the engine it decided on the job, so the page draws the right steps while the job waits (finding 2026-12-14)', async () => {
+    for (const [engine, reads] of [['sse', true], ['legacy', false]] as const) {
+      const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine, storageAuthorized: true, scope: [] }) };
+      const { controller, jobsService } = build(ingestion);
+      await submitWith(controller);
+      expect(jobsService.submit.mock.calls[0][0]).toMatchObject({ readsStructure: reads });
+    }
+  });
+
   it('builds a job without a reading only on the explicit legacy rollback, exactly as before', async () => {
     const ingestion = { ...ingestionMocks(), structureStatus: jest.fn().mockResolvedValue({ engine: 'legacy', storageAuthorized: true, scope: [] }) };
     const { controller, jobsService } = build(ingestion);
@@ -2165,5 +2174,54 @@ describe('JobsController.getUploadConfig (plan S7, D5)', () => {
   it('serves the one configured upload limit', () => {
     const controller = new JobsController({} as any, {} as any, {} as any, {} as any, {} as any, {} as any, 25 * 1024 * 1024);
     expect(controller.getUploadConfig()).toEqual({ maxUploadBytes: 25 * 1024 * 1024 });
+  });
+});
+
+describe('JobsController.submit: the target profile and the business-impact field (owner decisions 2026-12-15)', () => {
+  const TEST_USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const file = { buffer: Buffer.from('x'), originalname: 'req.docx', size: 4 } as Express.Multer.File;
+  const JUSTIFICATION = { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', framing: 'justification' };
+  const IMPACT = { referenceName: 'Microsoft.VSTS.CMMI.ImpactAssessmentHtml', name: 'Impact Assessment', framing: 'impact_assessment' };
+  const profile = (options: object[]) => ({ version: 1, project: 'Project', types: {}, fields: {}, businessImpact: { options, chosen: null }, requiredGaps: [] });
+  const factory = { isModelHidden: () => false, getClientFor: jest.fn().mockResolvedValue({ chatModel: 'm' }) };
+  const build = (resolveTargetProfile: jest.Mock) => {
+    const jobsService = { submit: jest.fn().mockResolvedValue({ jobId: 'job-1' }) };
+    const controller = new JobsController(
+      jobsService as any, legacyEngineIngestion() as any, factory as any, { resolve: jest.fn().mockResolvedValue({ orgUrl: 'u', pat: 'p' }) } as any,
+      { resolveTargetProfile } as any, {} as any, 500 * 1024 * 1024,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, {} as any,
+    );
+    return { controller, jobsService };
+  };
+  const submit = (controller: JobsController, mode: string, field?: string) =>
+    controller.submit(file, TEST_USER, 'Project\\A', 'Project', mode, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, field);
+
+  it('stores the profile with the only field the project offers, unasked', async () => {
+    const { controller, jobsService } = build(jest.fn().mockResolvedValue(profile([JUSTIFICATION])));
+    await submit(controller, 'survey');
+    expect(jobsService.submit.mock.calls[0][0].targetProfile.businessImpact.chosen).toEqual(JUSTIFICATION);
+  });
+
+  it('refuses a Start that does not say which of two fields to use, and takes the one named', async () => {
+    const both = jest.fn().mockResolvedValue(profile([JUSTIFICATION, IMPACT]));
+    const { controller, jobsService } = build(both);
+    await expect(submit(controller, 'survey')).rejects.toThrow(BadRequestException);
+    expect(jobsService.submit).not.toHaveBeenCalled();
+    await submit(controller, 'survey', IMPACT.referenceName);
+    expect(jobsService.submit.mock.calls[0][0].targetProfile.businessImpact.chosen).toEqual(IMPACT);
+  });
+
+  it('starts the job without a profile (so without drafts) when the project cannot be read', async () => {
+    const { controller, jobsService } = build(jest.fn().mockRejectedValue(new Error('ADO down')));
+    await submit(controller, 'survey');
+    expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('targetProfile');
+  });
+
+  it('takes no profile for a Standard (BASELINE) job', async () => {
+    const resolve = jest.fn();
+    const { controller, jobsService } = build(resolve);
+    await submit(controller, 'baseline');
+    expect(resolve).not.toHaveBeenCalled();
+    expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('targetProfile');
   });
 });

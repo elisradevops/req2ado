@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Link2, RefreshCw, Upload, Check, X, Plus } from 'lucide-react';
 import { MoveToPicker, type MoveToPickerCandidate } from './MoveToPicker';
-import { getServerMessage } from '../lib/errorDetails';
+import { plainErrorMessage } from '../lib/errorDetails';
 import { TagChips } from './TagChips';
 import { resolveWinningTag } from '../utils/requirementClassification';
 import { REQUIREMENT_TAG_LABELS } from '../utils/labels';
@@ -18,6 +18,7 @@ import type { TraceLinkFailure } from '../store/jobsStore';
 import { TextField, TextArea } from '../ui/TextField';
 import { Button } from '../ui/Button';
 import { ProposalCard } from './ProposalCard';
+import { ImpactCard } from './ImpactCard';
 import { Chip } from '../ui/Chip';
 import { IssuesList } from './IssuesList';
 import { itemIssues, type StructureFinding } from '../utils/itemIssues';
@@ -124,6 +125,8 @@ export function NodeDetailPanel({
   onSave,
   onRescore,
   onSetProposalAccepted,
+  onSetImpact,
+  impactFieldName = null,
   onRemoveDiscussion,
   onAttachFigure,
   onMoveFigure,
@@ -232,6 +235,10 @@ export function NodeDetailPanel({
   // failure, it just reflects whatever the server actually persisted.
   // P9d review gate: accepts or withdraws the generated acceptance-criteria proposal. Owned by the caller (JobDetail.tsx), which persists it.
   onSetProposalAccepted?: (localId: string, accepted: boolean) => Promise<void> | void;
+  // The business impact: an edit of the drafted text, or accept/withdraw (JobDetail.tsx persists it). Absent = read-only.
+  onSetImpact?: (localId: string, change: { text?: string; accepted?: boolean }) => Promise<void> | void;
+  // The Azure DevOps field the job writes the business impact to; null/absent when the job drafts none.
+  impactFieldName?: string | null;
   // Removes one "To be discussed" item; owned by the caller (JobDetail.tsx), which persists it. Absent = the list is read-only.
   onRemoveDiscussion?: (localId: string, entryId: string) => Promise<void> | void;
   onRescore?: (localId: string) => Promise<void>;
@@ -574,7 +581,7 @@ export function NodeDetailPanel({
         return next;
       });
     } catch (err) {
-      const reason = getServerMessage(err) ?? (err instanceof Error && err.message ? err.message : null);
+      const reason = (plainErrorMessage(err, '') || null);
       setTableMoveError((prev) => ({ ...prev, [tableId]: reason ? `Could not move the table: ${reason}` : 'Could not move the table. Please try again.' }));
     }
   }
@@ -596,7 +603,7 @@ export function NodeDetailPanel({
         return next;
       });
     } catch (err) {
-      const reason = getServerMessage(err) ?? (err instanceof Error && err.message ? err.message : null);
+      const reason = (plainErrorMessage(err, '') || null);
       const isMove = targetLocalId != null && targetLocalId !== entry?.localId;
       const prefix = isMove ? 'Could not move the figure' : 'Could not change the figure';
       const message = reason ? `${prefix}: ${reason}` : `${prefix}. Please try again.`;
@@ -1053,6 +1060,24 @@ export function NodeDetailPanel({
                   : 'This job is no longer in review, so the choice cannot be changed.'
           }
           onSetAccepted={onSetProposalAccepted}
+        />
+        <ImpactCard
+          key={`impact-${entry.localId}`}
+          entry={entry}
+          fieldName={impactFieldName}
+          canEdit={canEdit && !!onSetImpact}
+          lockedNote={
+            editability.editable
+              ? undefined
+              : editability.reason === 'written'
+                ? WRITTEN_NOTE
+                : editability.reason === 'matched'
+                  ? 'This item already exists in Azure DevOps, so nothing is written for it.'
+                  : editability.reason === 'excluded'
+                    ? 'This item is excluded, so nothing is written for it.'
+                    : 'This job is no longer in review, so the choice cannot be changed.'
+          }
+          onChange={onSetImpact}
         />
     </>
   );

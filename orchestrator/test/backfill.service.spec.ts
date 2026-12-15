@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { BackfillService, stripHtmlTags } from '../src/modules/writeback/backfill.service';
 import { IngestionHttpError } from '../src/modules/pipeline/ingestion-http.client';
+import { AI_LABEL_HTML } from '../src/modules/pipeline/description-html';
 
 function sourceHashFor(text: string): string {
   return createHash('sha256').update(text).digest('hex');
@@ -59,6 +60,25 @@ describe('BackfillService.backfillAreaPath', () => {
       { itemId: '100', text: 'D1', title: 'T1', areaPath: 'Project\\Area1', typeCategory: expect.any(String) },
       { itemId: '101', text: 'D2', title: 'T2', areaPath: 'Project\\Area1', typeCategory: expect.any(String) },
     ]);
+  });
+
+  it('seeds an item req2ado wrote by its own text, without the AI label every written item ends with', async () => {
+    const upsertDedupEntriesBatch = jest.fn().mockResolvedValue(undefined);
+    const record = jest.fn().mockResolvedValue(undefined);
+    const service = new BackfillService(
+      {
+        queryIds: jest.fn().mockResolvedValue([100]),
+        getWorkItemsBatch: jest.fn().mockResolvedValue([
+          { id: 100, type: 'Requirement', fields: { 'System.Title': 'T1', 'System.Description': `<p>D1</p>${AI_LABEL_HTML}` }, parentId: null },
+        ]),
+        discoverWorkItemTypeCategories: jest.fn().mockResolvedValue(CMMI_CATEGORIES),
+      } as any,
+      { upsertDedupEntriesBatch } as any,
+      { lookup: jest.fn().mockResolvedValue(null), record } as any,
+    );
+    await service.backfillAreaPath('Project\\Area1');
+    expect(upsertDedupEntriesBatch).toHaveBeenCalledWith([expect.objectContaining({ itemId: '100', text: 'D1' })]);
+    expect(record).toHaveBeenCalledWith(sourceHashFor('<p>D1</p>'), 'Project\\Area1', 100);
   });
 
   it('sends the submitting user to the dedup upsert, so ingestion can embed with that user\'s own connection', async () => {

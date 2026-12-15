@@ -81,6 +81,25 @@ export function getServerMessage(err: unknown): string | null {
   return firstString(data?.message, data?.detail, data?.reason) ?? null;
 }
 
+/** What to tell the reader when a request failed, in plain words (finding 2026-12-14): a refusal keeps the server's own message (they are
+ * written for people); a failure without an answer, a timeout or a server fault says what happened and what to do; the HTTP library's own
+ * text ("Request failed with status code 502", "Network Error") is never shown. An error the page threw itself keeps its message. */
+export function plainErrorMessage(err: unknown, fallback: string): string {
+  if (axios.isAxiosError(err)) {
+    if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT') return 'req2ado took too long to answer. Try again.';
+    if (!err.response) return 'Could not reach req2ado. Check your connection and try again.';
+    const server = getServerMessage(err);
+    if (err.response.status >= 500) {
+      // A server fault may carry an internal error's text (an exception passed through); it is not shown.
+      return server && !/request failed:|Error:|Traceback|KeyError/i.test(server)
+        ? server
+        : 'req2ado had an unexpected problem. Try again; if it happens again, tell your administrator.';
+    }
+    return server ?? fallback;
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
 function isErrorDetails(value: unknown): value is ErrorDetails {
   return (
     typeof value === 'object' &&

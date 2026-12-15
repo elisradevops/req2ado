@@ -17,6 +17,7 @@ export type StageName =
   | 'link'
   | 'trace'
   | 'criteria'
+  | 'impact'
   | 'dedup'
   | 'write_ado';
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { httpClient } from './httpClient';
 import {
   browseSharedFolder,
@@ -17,6 +17,7 @@ import {
   retryFailedKbIngestBatch,
   switchKbSource,
 } from './kb';
+import * as kbApiScope from './kb';
 
 vi.mock('./httpClient');
 
@@ -212,5 +213,38 @@ describe('browseSharedFolder', () => {
     expect(get).not.toHaveBeenCalled();
     expect(JSON.stringify(post.mock.calls[0])).not.toContain('Microsoft.IdentityModel');
     expect(result).toEqual([{ id: 'f1' }]);
+  });
+});
+
+describe('the knowledge base a request goes to', () => {
+  afterEach(() => kbApiScope.setKbScope('own'));
+
+  it("sends exactly what it always did for the user's own, and the organisation's scope on every knowledge-base call for the organisation's", async () => {
+    const get = vi.mocked(httpClient.get).mockResolvedValue({ data: [] });
+    const post = vi.mocked(httpClient.post).mockResolvedValue({ data: {} });
+    const del = vi.mocked(httpClient.delete).mockResolvedValue({ data: {} });
+
+    await kbApiScope.listIngestedDocuments();
+    await kbApiScope.cancelKbIngestBatch('b1');
+    expect(get).toHaveBeenLastCalledWith('/kb/documents', { params: {} });
+    expect(post).toHaveBeenLastCalledWith('/kb/ingest-batches/b1/cancel');
+
+    kbApiScope.setKbScope('organisation');
+    await kbApiScope.listIngestedDocuments();
+    await kbApiScope.deleteIngestedDocument('d1');
+    await kbApiScope.cancelKbIngestBatch('b1');
+    await kbApiScope.browseSharedFolder('https://contoso.sharepoint.com/x', 'u');
+    expect(get).toHaveBeenLastCalledWith('/kb/documents', { params: { scope: 'organisation' } });
+    expect(del).toHaveBeenLastCalledWith('/kb/documents/d1', { params: { scope: 'organisation' } });
+    expect(post).toHaveBeenCalledWith('/kb/ingest-batches/b1/cancel', undefined, { params: { scope: 'organisation' } });
+    // The sharing link and the scope travel in the body: this route takes nothing from the query string.
+    expect(post).toHaveBeenLastCalledWith('/kb/browse-folder', { url: 'https://contoso.sharepoint.com/x', scope: 'organisation' });
+  });
+
+  it("never sends the organisation's scope with the user's own library switch", async () => {
+    const post = vi.mocked(httpClient.post).mockResolvedValue({ data: { removed: 0, failed: [] } });
+    kbApiScope.setKbScope('organisation');
+    await kbApiScope.switchKbSource('drive-1');
+    expect(post).toHaveBeenLastCalledWith('/kb/source/switch', { driveId: 'drive-1' });
   });
 });

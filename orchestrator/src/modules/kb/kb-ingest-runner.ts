@@ -1,3 +1,4 @@
+import type { KbOwner } from './kb-scope';
 import { Injectable, Logger } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
 import { IngestionHttpError } from '../pipeline/ingestion-http.client';
@@ -66,7 +67,13 @@ export function classifyIngestError(error: unknown): ClassifiedError {
   return { kind: 'transient', reason: shorten(error instanceof Error ? error.message : String(error)) };
 }
 
-type BatchRow = { id: string; userId: string; status: string; docType: string | null; cancelRequestedAt: Date | null; profileScheduledAt: Date | null; createdAt: Date };
+// scopeKey: the knowledge base the batch adds to (kb-scope.ts); userId: who started it, whose token and model do the work.
+type BatchRow = { id: string; userId: string; scopeKey?: string; status: string; docType: string | null; cancelRequestedAt: Date | null; profileScheduledAt: Date | null; createdAt: Date };
+/** Whether the batch adds to a knowledge base other than its starter's own (the organisation's). */
+function otherScope(batch: BatchRow): boolean {
+  return !!batch.scopeKey && batch.scopeKey !== batch.userId;
+}
+
 type ItemRow = {
   id: string;
   batchId: string;
@@ -92,7 +99,7 @@ export class KbIngestRunner {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly kb: Pick<KbService, 'ingestDriveItem'>,
-    private readonly profileScheduler: { schedule(userId: string): Promise<unknown> } | undefined,
+    private readonly profileScheduler: { schedule(owner: string | KbOwner): Promise<unknown> } | undefined,
     private readonly options: KbIngestRunnerOptions,
   ) {
     this.now = options.now ?? (() => new Date());
@@ -219,6 +226,7 @@ export class KbIngestRunner {
     try {
       const result = await this.kb.ingestDriveItem({
         userId: batch.userId,
+        ...(otherScope(batch) ? { scopeKey: batch.scopeKey } : {}),
         driveId: item.driveId,
         itemId: item.itemId,
         relativePath: item.relativePath,
@@ -324,7 +332,7 @@ export class KbIngestRunner {
     // the next one for the LLM. A failure to ask is not the batch's failure (the next job builds the profile if it must).
     if (batch.profileScheduledAt === null && items.some((i) => i.state === 'added')) {
       try {
-        await this.profileScheduler?.schedule(batch.userId);
+        await this.profileScheduler?.schedule(otherScope(batch) ? { scopeKey: batch.scopeKey!, actorId: batch.userId } : batch.userId);
         await this.prisma.kbIngestBatch.update({ where: { id: batchId }, data: { profileScheduledAt: this.now(), version: { increment: 1 } } });
       } catch (error) {
         logger.warn(`Could not request the knowledge-base profile build for batch ${batchId}: ${error instanceof Error ? error.message : String(error)}`);

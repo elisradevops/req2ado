@@ -1,8 +1,10 @@
-import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpException, NotFoundException, Param, Post, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpException, NotFoundException, Optional, Param, Post, Put, Query } from '@nestjs/common';
 import { BrowseFolderEntry, FolderIngestUrlResult, IngestedDocumentSummary, IngestUrlResult, KbProfileView, KbReconcileResult, KbService } from './kb.service';
 import { IngestionHttpError, Rubric, SharePointStatus } from '../pipeline/ingestion-http.client';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
+import { KbScopeService, type KbAccess, type KbScopesView } from './kb-scope.service';
+import type { KbOwner } from './kb-scope';
 
 const ALLOWED_HOSTS = ['sharepoint.com', 'onedrive.com', 'sharepoint.us', 'onedrive.live.com', '1drv.ms'];
 
@@ -30,7 +32,30 @@ function mapIngestionErrorStatus(status: number): number {
 
 @Controller('kb')
 export class KbController {
-  constructor(private readonly kbService: KbService) {}
+  constructor(
+    private readonly kbService: KbService,
+    // The organisation knowledge base (`?scope=organisation`, kb-scope.ts); without it every request is about the user's own.
+    @Optional() private readonly scopes?: KbScopeService,
+  ) {}
+
+  /** The knowledge base a request is about: the user's own (their id, as always) or, for `scope=organisation`, their organisation's. */
+  private async owner(user: SessionUser, scope: string | undefined, access: KbAccess): Promise<string | KbOwner> {
+    if (this.scopes) return this.scopes.owner(user, scope, access);
+    if (scope && scope !== 'own') throw new NotFoundException({ code: 'org_kb_disabled', message: 'The organisation knowledge base is switched off.' });
+    return user.userId;
+  }
+
+  // On the user's own tab, the organisation's scope, so the folder browser marks the files it holds; none on the organisation's own tab.
+  private async organisationBeside(user: SessionUser, owner: string | KbOwner): Promise<string[]> {
+    const scope = typeof owner === 'string' && this.scopes ? await this.scopes.organisationOf(user) : null;
+    return scope ? [scope] : [];
+  }
+
+  // Whether the page offers the organisation's knowledge base, and whether this user may change it.
+  @Get('scopes')
+  async scopesView(@CurrentUser() user: SessionUser): Promise<KbScopesView> {
+    return this.scopes ? this.scopes.view(user) : { organisationEnabled: false, isAdmin: false };
+  }
 
   // The signed-in user's own connection: each user connects SharePoint with their own token (owner finding, 2026-11-26).
   @Get('sharepoint/status')
@@ -57,6 +82,7 @@ export class KbController {
     // "retrieve" (default, omitted also means this) or "always_include" --
     // see KbVectorStore.upsert_chunk's own docstring (ingestion side).
     @Body('retrievalMode') retrievalMode?: string,
+    @Query('scope') scope?: string,
   ): Promise<IngestUrlResult> {
     if (!url) {
       throw new BadRequestException('url is required');
@@ -65,7 +91,7 @@ export class KbController {
       throw new BadRequestException('url must be a SharePoint/OneDrive URL');
     }
     try {
-      return await this.kbService.ingestUrl(url, user.userId, docType ?? null, retrievalMode ?? null);
+      return await this.kbService.ingestUrl(url, await this.owner(user, scope, 'write'), docType ?? null, retrievalMode ?? null);
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));
@@ -80,6 +106,7 @@ export class KbController {
     @Body('url') url: string | undefined,
     @Body('docType') docType: string | undefined,
     @Body('recursive') recursive?: boolean,
+    @Query('scope') scope?: string,
   ): Promise<FolderIngestUrlResult> {
     if (!url) {
       throw new BadRequestException('url is required');
@@ -88,7 +115,7 @@ export class KbController {
       throw new BadRequestException('url must be a SharePoint/OneDrive URL');
     }
     try {
-      return await this.kbService.ingestFolderUrl(url, user.userId, docType ?? null, recursive ?? false);
+      return await this.kbService.ingestFolderUrl(url, await this.owner(user, scope, 'write'), docType ?? null, recursive ?? false);
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));
@@ -103,8 +130,9 @@ export class KbController {
   // `user.userId` is now always the session's own identity; there's no
   // request shape left that can ask for someone else's list.
   @Get('documents')
-  async listDocuments(@CurrentUser() user: SessionUser): Promise<IngestedDocumentSummary[]> {
-    return this.kbService.listDocuments(user.userId);
+  async listDocuments(@CurrentUser() user: SessionUser, @Query('scope') scope?: string): Promise<IngestedDocumentSummary[]> {
+    const owner = await this.owner(user, scope, 'read');
+    return this.kbService.listDocuments(typeof owner === 'string' ? owner : owner.scopeKey);
   }
 
   // The rubric the session user's jobs are graded against: the categories derived from their knowledge base (or the built-in ones), each with
@@ -112,13 +140,13 @@ export class KbController {
   // The grading rubric's state for the ingestion report: ready / building / queued, and what each document contributed. Scoped to
   // the session: no request shape can ask for someone else's.
   @Get('profile')
-  async profile(@CurrentUser() user: SessionUser): Promise<KbProfileView> {
-    return this.kbService.getProfile(user.userId);
+  async profile(@CurrentUser() user: SessionUser, @Query('scope') scope?: string): Promise<KbProfileView> {
+    return this.kbService.getProfile(await this.owner(user, scope, 'read'));
   }
 
   @Get('rubric')
-  async getRubric(@CurrentUser() user: SessionUser): Promise<Rubric> {
-    return this.kbService.getRubric(user.userId);
+  async getRubric(@CurrentUser() user: SessionUser, @Query('scope') scope?: string): Promise<Rubric> {
+    return this.kbService.getRubric(await this.owner(user, scope, 'read'));
   }
 
   // Pins (a category fixed, or one of the user's own) and removals; empty lists return to the derived rubric.
@@ -126,6 +154,7 @@ export class KbController {
   async putRubric(
     @CurrentUser() user: SessionUser,
     @Body() body: { pinned?: { name?: unknown; passCondition?: unknown }[]; removed?: unknown },
+    @Query('scope') scope?: string,
   ): Promise<Rubric> {
     const pinned = body?.pinned ?? [];
     const removed = body?.removed ?? [];
@@ -138,7 +167,7 @@ export class KbController {
       throw new BadRequestException('pinned must be a list of {name, passCondition} and removed a list of names');
     }
     try {
-      return await this.kbService.putRubric(user.userId, {
+      return await this.kbService.putRubric(await this.owner(user, scope, 'write'), {
         pinned: pinned.map((p) => ({ name: p.name as string, passCondition: p.passCondition as string })),
         removed: removed as string[],
       });
@@ -150,8 +179,8 @@ export class KbController {
   }
 
   @Delete('documents/:id')
-  async deleteDocument(@Param('id') id: string, @CurrentUser() user: SessionUser): Promise<{ ok: true }> {
-    const deleted = await this.kbService.deleteDocument(id, user.userId);
+  async deleteDocument(@Param('id') id: string, @CurrentUser() user: SessionUser, @Query('scope') scope?: string): Promise<{ ok: true }> {
+    const deleted = await this.kbService.deleteDocument(id, await this.owner(user, scope, 'write'));
     if (!deleted) {
       throw new NotFoundException(`Document ${id} not found`);
     }
@@ -164,12 +193,13 @@ export class KbController {
     @Param('id') id: string,
     @CurrentUser() user: SessionUser,
     @Body() body: { retrievalMode?: unknown },
+    @Query('scope') scope?: string,
   ): Promise<{ ok: true }> {
     const mode = body?.retrievalMode;
     if (mode !== 'retrieve' && mode !== 'always_include') {
       throw new BadRequestException("retrievalMode must be 'retrieve' or 'always_include'");
     }
-    const updated = await this.kbService.setRetrievalMode(id, user.userId, mode);
+    const updated = await this.kbService.setRetrievalMode(id, await this.owner(user, scope, 'write'), mode);
     if (!updated) {
       throw new NotFoundException(`Document ${id} not found`);
     }
@@ -181,7 +211,9 @@ export class KbController {
   async switchSource(
     @CurrentUser() user: SessionUser,
     @Body('driveId') driveId: string | undefined,
+    @Query('scope') scope?: string,
   ): Promise<{ removed: number; failed: { id: string; name: string }[] }> {
+    this.scopes?.ownOnly(scope);
     if (!driveId) {
       throw new BadRequestException('driveId is required');
     }
@@ -190,7 +222,8 @@ export class KbController {
 
   // Lists, or with dryRun=false removes, KB content the KB page has no record of (see KbService.reconcileOrphans). Lists by default.
   @Post('orphans/reconcile')
-  async reconcileOrphans(@CurrentUser() user: SessionUser, @Query('dryRun') dryRun?: string): Promise<KbReconcileResult> {
+  async reconcileOrphans(@CurrentUser() user: SessionUser, @Query('dryRun') dryRun?: string, @Query('scope') scope?: string): Promise<KbReconcileResult> {
+    this.scopes?.ownOnly(scope);
     return this.kbService.reconcileOrphans(user.userId, dryRun !== 'false');
   }
 
@@ -204,6 +237,7 @@ export class KbController {
     @Body('docType') docType: string | undefined,
     @Body('retrievalMode') retrievalMode?: string,
     @Body('driveId') driveId?: string,
+    @Query('scope') scope?: string,
   ): Promise<IngestUrlResult> {
     if (!name || !itemId || !downloadUrl) {
       throw new BadRequestException('name, itemId, and downloadUrl are required');
@@ -213,7 +247,7 @@ export class KbController {
     }
     try {
       return await this.kbService.ingestItem(
-        name, itemId, downloadUrl, relativePath ?? name, user.userId, docType ?? null, retrievalMode ?? null, driveId,
+        name, itemId, downloadUrl, relativePath ?? name, await this.owner(user, scope, 'write'), docType ?? null, retrievalMode ?? null, driveId,
       );
     } catch (err) {
       if (err instanceof IngestionHttpError) {
@@ -231,6 +265,8 @@ export class KbController {
     @CurrentUser() user: SessionUser,
     @Body('url') url: string | undefined,
     @Body('path') path: string | undefined,
+    // In the body like the link itself: this route takes nothing from the query string.
+    @Body('scope') scope?: string,
   ): Promise<BrowseFolderEntry[]> {
     if (!url) {
       throw new BadRequestException('url is required');
@@ -239,7 +275,8 @@ export class KbController {
       throw new BadRequestException('url must be a SharePoint/OneDrive URL');
     }
     try {
-      return await this.kbService.browseFolder(url, user.userId, path ?? '');
+      const owner = await this.owner(user, scope, 'write');
+      return await this.kbService.browseFolder(url, owner, path ?? '', ...(await this.organisationBeside(user, owner)));
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));
@@ -254,12 +291,14 @@ export class KbController {
     @Query('driveId') driveId: string | undefined,
     @Query('itemId') itemId: string | undefined,
     @Query('path') path: string | undefined,
+    @Query('scope') scope?: string,
   ): Promise<BrowseFolderEntry[]> {
     if (!driveId || !itemId) {
       throw new BadRequestException('driveId and itemId are required');
     }
     try {
-      return await this.kbService.browseChildren(driveId, itemId, user.userId, path ?? '');
+      const owner = await this.owner(user, scope, 'write');
+      return await this.kbService.browseChildren(driveId, itemId, owner, path ?? '', ...(await this.organisationBeside(user, owner)));
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));

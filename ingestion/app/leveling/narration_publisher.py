@@ -108,6 +108,8 @@ Phase = Literal[
     # finding 2026-11-24). await_study: it is waiting for the document reading (the Study) to finish before it can start.
     "await_study",
     "propose_criteria",
+    # The business-impact drafts for the Justification / Impact Assessment field (app.leveling.business_impact).
+    "draft_impact",
     # Parse's sub-step: the model reading how the file states its structure (the pre-study), run inside a job only when no reading of
     # the file is stored yet. Named so the wait is not a silent "Parse".
     "learn_layout",
@@ -379,12 +381,13 @@ _PHASE_MESSAGES: dict[Phase, str] = {
     "await_study": "Waiting for the document reading to finish -- the acceptance criteria use it",
     "learn_layout": "Reading the file's layout -- stored for the next run of this file",
     "propose_criteria": "Writing acceptance criteria",
+    "draft_impact": "Drafting the business impact of each requirement",
     "job_failed": "Job failed",
 }
 
 
 _WHOLE_DOCUMENT_PASSES = frozenset(
-    {"regroup_roots", "infer_trace_links", "detect_conflicts", "await_study", "propose_criteria", "learn_layout"}
+    {"regroup_roots", "infer_trace_links", "detect_conflicts", "await_study", "propose_criteria", "draft_impact", "learn_layout"}
 )
 
 

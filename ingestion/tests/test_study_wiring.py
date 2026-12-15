@@ -189,7 +189,9 @@ def test_positional_arguments_still_work_on_the_public_wrapper() -> None:
         "study_limiter",
         "rulebook",
         "hierarchy_client",
-    ]  # no existing position moved; the pre-study's rulebook, then the hierarchy check's client, are appended
+        "business_impact_client",
+        "business_impact_framing",
+    ]  # no existing position moved; the pre-study's rulebook, the hierarchy check's client, then the business-impact pair, are appended
 
     tree = build_survey_tree(*positional)
 

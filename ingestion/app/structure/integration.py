@@ -246,6 +246,8 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
         for role, ref in refs:
             source = ref.get("source") or ""
             table_id = _table_of(source)
+            if table_id is not None and table_id not in tables:
+                continue  # read from the whole file, but left out of the job's document as front matter (a revision history)
             if table_id is not None:
                 row = _row_of(source)
                 row_owner.setdefault((table_id, row), []).append((local_id, role))

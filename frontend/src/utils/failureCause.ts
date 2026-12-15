@@ -20,8 +20,19 @@ const SUMMARY = {
   timeout: 'A step took too long to answer.',
   refused: 'A request was refused: a sign-in or permission problem.',
   unreadable_response: 'A response could not be read.',
+  internal_error: 'The run stopped because of an unexpected error in req2ado, not in your file. Retry; if it fails again, report this job to your administrator.',
+  // The structure reading's own stops (orchestrator failure-reason.ts): the stored message already says which part and why, in plain words.
+  structure_read_failed: 'The model could not read the file’s sections and requirements. Retry reading, or choose another model.',
+  structure_part_too_slow: 'A part of the file took the model too long to read. Retry reading, or choose a faster model.',
+  structure_overlap_unresolved: 'The model placed the same text in two places, even when asked again. Retry reading, or choose another model.',
+  start_failed: 'The job could not start. Retry, or upload the file again.',
+  destination_changed: 'Where the items land changed while the duplicate check ran. Retry runs the analysis for the new destination.',
   unknown: 'The run stopped with an error.',
 } as const;
+
+// Classes whose raw text is an internal exception (KeyError 't1'): it means nothing to the reader, so only the summary is shown. The text is kept
+// in the job record, its audit trail and the server log for whoever investigates.
+const SUMMARY_ONLY = new Set(['internal_error']);
 
 const CAUSES: Array<{ test: RegExp; summary: string }> = [
   { test: /LLM_BUDGET_EXCEEDED/, summary: SUMMARY.budget_exhausted },
@@ -45,5 +56,5 @@ export function describeStoredFailure(job: {
 }): { summary: string; detail: string } | null {
   if (!job.failureClass && !job.failureMessage) return null;
   const summary = (job.failureClass && (SUMMARY as Record<string, string>)[job.failureClass]) || SUMMARY.unknown;
-  return { summary, detail: (job.failureMessage ?? '').trim() };
+  return { summary, detail: job.failureClass && SUMMARY_ONLY.has(job.failureClass) ? '' : (job.failureMessage ?? '').trim() };
 }

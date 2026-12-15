@@ -10,6 +10,9 @@ import { KbIngestRunnerTimer } from './kb-ingest-runner-timer';
 import { KbIngestRetentionService } from './kb-ingest-retention.service';
 import { IngestionHttpClient } from '../pipeline/ingestion-http.client';
 import { AuthModule } from '../auth/auth.module';
+import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
+import { orgKbEnabled, orgScopeResolver } from './kb-scope';
+import { KbScopeService } from './kb-scope.service';
 import { CredentialVaultService } from '../auth/credential-vault.service';
 import { LlmConfigResolver } from '../auth/llm-config.resolver';
 import { Queue } from 'bullmq';
@@ -21,11 +24,15 @@ import { KB_PROFILE_QUEUE, KbProfileScheduler } from './kb-profile.scheduler';
   controllers: [KbController, KbIngestBatchController],
   providers: [
     { provide: PrismaClient, useValue: new PrismaClient() },
+    // Which knowledge base a request is about: the user's own or their organisation's (kb-scope.ts).
+    KbScopeService,
     {
       provide: IngestionHttpClient,
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) =>
-        new IngestionHttpClient(config.get<string>('INGESTION_BASE_URL')!, config.get<number>('INGESTION_REQUEST_TIMEOUT_MS')!),
+      inject: [ConfigService, AdoCredentialResolver],
+      useFactory: (config: ConfigService, credentials: AdoCredentialResolver) =>
+        new IngestionHttpClient(config.get<string>('INGESTION_BASE_URL')!, config.get<number>('INGESTION_REQUEST_TIMEOUT_MS')!).useOrgScope(
+          orgScopeResolver(orgKbEnabled(config.get('ORG_KB_ENABLED')), credentials),
+        ),
     },
     {
       // Builds the user's KB profile in the background after their knowledge base changes (managed BullMQ queue + worker).

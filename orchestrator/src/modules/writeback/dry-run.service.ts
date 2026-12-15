@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { idempotencyMapKey, type IdempotencyService } from './idempotency.service';
 import { mapWithConcurrency } from '../pipeline/map-with-concurrency';
 import { stripHtmlTags } from './backfill.service';
-import { toAdoDescriptionHtml, type DiffProposal } from '../pipeline/description-html';
+import { toAdoDescriptionHtml, withoutAiLabel, type DiffImpact, type DiffProposal } from '../pipeline/description-html';
 
 export interface DryRunSourceRef {
   documentPath: string;
@@ -405,6 +405,10 @@ export interface DryRunDiffEntry {
   // composeAdoDescriptionHtml). Set by the worker after the diff, so diffOneNode's return branches do not carry it. Absent = no proposal.
   proposal?: DiffProposal | null;
   proposalAccepted?: boolean;
+  // The business impact ingestion drafted for this Requirement, held apart like the proposal (description-html.ts splitProposal), and
+  // whether the reviewer accepted it: confirm() writes it to the field Start chose (Job.targetProfile) only then. Absent/null = none.
+  impact?: DiffImpact | null;
+  impactAccepted?: boolean;
   // Reviewer-parked rewrites (JobsService.addDiscussionEntry); written to ADO Discussion by confirm(), baseline text untouched.
   discussion?: DiscussionEntry[];
   // The assistant's newest suggestion for this item and what the reviewer did with it; and what an accepted one replaced (for Undo).
@@ -549,7 +553,7 @@ export async function verifyExistingAdoIdsStillExist(
     if (!options.compareText || typeof adoDescription !== 'string') {
       return checked;
     }
-    const writtenText = stripHtmlTags(adoDescription);
+    const writtenText = stripHtmlTags(withoutAiLabel(adoDescription)); // the label req2ado adds is not the item's text
     const currentText = normaliseText(stripHtmlTags(toAdoDescriptionHtml(entry.description)));
     // A prefix, not equal and not merely contained: an accepted acceptance-criteria section is written AFTER the description, so what was
     // written starts with the current text. Words cut from it, or text before it, mean the item says something else now.

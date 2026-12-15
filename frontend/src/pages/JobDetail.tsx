@@ -1,5 +1,6 @@
 import { plural } from '../utils/plural';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { foldRepeatedEntries } from '../utils/foldRepeatedEntries';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import axios from 'axios';
 import {
@@ -20,6 +21,7 @@ import {
   setDuplicateSkipApproval,
   approveDuplicateSkips,
   setProposalAccepted,
+  setImpact,
   setDiffEntriesReviewed,
   setWarningsAcknowledged,
   resolveAsset,
@@ -246,6 +248,26 @@ export function JobDetail(): React.ReactElement {
   const [destinationOpen, setDestinationOpen] = useState(false);
   const [destinationVersion, setDestinationVersion] = useState(0);
   const [storedFailure, setStoredFailure] = useState<{ failureClass?: string | null; failureMessage?: string | null; failedStage?: string | null } | null>(null);
+  // The run's own record of whether it reads the structure (null until it starts, and for older jobs): the steps are drawn from it, never guessed.
+  const [storedReads, setStoredReads] = useState<boolean | null>(null);
+  // The worker records its own decision when a run starts (pipeline.worker.ts; it differs from submit's only when the engine changed in the
+  // meantime). A page that saw the job waiting reads it once when the run starts; a page opened on a running job already has it.
+  const statusSeenRef = useRef<string | null>(null);
+  useEffect(() => {
+    const before = statusSeenRef.current;
+    statusSeenRef.current = status;
+    if (!id || status !== 'running' || before === null || before === 'running') return;
+    let stale = false;
+    getJob(id).then(
+      (job) => {
+        if (!stale && (job.attempt ?? 1) === (attemptRef.current ?? job.attempt ?? 1)) setStoredReads(job.readsStructure ?? null);
+      },
+      () => undefined, // the stored value or the inference stays; nothing else depends on this read
+    );
+    return () => {
+      stale = true;
+    };
+  }, [id, status]);
   // DESIGN.md §11.3.5: null = follow the live phase; a key = the user is reading that phase and nothing moves the view.
   const [pickedPhase, setPickedPhase] = useState<LifecycleKey | null>(null);
   const [excludedTableIds, setExcludedTableIds] = useState<string[]>([]);
@@ -430,6 +452,8 @@ export function JobDetail(): React.ReactElement {
   const [iterationPath, setIterationPath] = useState<string | null>(null);
   const [workItemState, setWorkItemState] = useState<string | null>(null);
   const [dedupScope, setDedupScope] = useState<'area_path' | 'project' | undefined>(undefined);
+  // The Azure DevOps field the business impact is written to (Justification or Impact Assessment); null when the job drafts none.
+  const [impactFieldName, setImpactFieldName] = useState<string | null>(null);
   const [sourceFilename, setSourceFilename] = useState<string | null>(null);
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
   const [writeSummaryState, setWriteSummaryState] = useState<WriteSummaryState>({ status: 'loading' });
@@ -535,6 +559,7 @@ export function JobDetail(): React.ReactElement {
         setWrittenLocalIds(job.writtenLocalIds ?? []);
         setWrittenItems(job.writtenItems ?? []);
         setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+        setStoredReads(job.readsStructure ?? null);
         attemptRef.current = job.attempt;
         setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
         setDestinationVersion(job.destinationVersion ?? 0);
@@ -594,6 +619,7 @@ export function JobDetail(): React.ReactElement {
         setIterationPath(job.iterationPath ?? null);
         setWorkItemState(job.state ?? null);
         setDedupScope(job.dedupScope);
+        setImpactFieldName(job.businessImpactField?.name ?? null);
         setSourceFilename(job.originalFilename);
         if (job.originalFilename) usePageLabelStore.getState().setJobLabel(job.id, job.originalFilename);
         setTypeCatalog(job.workItemTypeCatalog ?? null);
@@ -776,6 +802,7 @@ export function JobDetail(): React.ReactElement {
               // captions become available.
               setWrittenItems(job.writtenItems ?? []);
               setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+              setStoredReads(job.readsStructure ?? null);
               attemptRef.current = job.attempt;
               setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
               setTableDescriptions(job.tableDescriptions ?? []);
@@ -1283,6 +1310,7 @@ export function JobDetail(): React.ReactElement {
     attemptRef.current = job.attempt ?? result.attempt;
     setJobRun({ attempt: job.attempt ?? result.attempt, queued: job.queued ?? false, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
     setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+    setStoredReads(job.readsStructure ?? null);
     setStatus(job.status);
     showToast(model ? `Retrying with ${model}.` : 'Retrying the analysis.', 'success');
   }
@@ -2294,6 +2322,27 @@ export function JobDetail(): React.ReactElement {
     }
   }
 
+  // The reviewer's edit of an entry's business impact, or its accept/withdraw. Serialized with the other diff changes, like the proposal.
+  async function handleSetImpact(localId: string, change: { text?: string; accepted?: boolean }): Promise<void> {
+    if (!id) return;
+    if (isDiffMutatingRef.current) {
+      showToast('Try again — another change is still saving.', 'error');
+      return;
+    }
+    isDiffMutatingRef.current = true;
+    setIsDiffMutating(true);
+    try {
+      const result = await setImpact(id, localId, change);
+      setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
+    } catch (err) {
+      showErrorToast('Failed to update the business impact — please try again.', err);
+      throw err;
+    } finally {
+      isDiffMutatingRef.current = false;
+      setIsDiffMutating(false);
+    }
+  }
+
   // "To be discussed": park a chat proposal in the item's ADO Discussion; the item's own text is untouched. Serialized with the other diff
   // mutations; re-throws on failure so the chat keeps the proposal card.
   async function handleAddDiscussion(localId: string, entry: { proposedTitle?: string; proposedDescription?: string }): Promise<void> {
@@ -3172,8 +3221,11 @@ export function JobDetail(): React.ReactElement {
   const reviewLayout = !isLive && !!mode && !!status;
   const railOrientation = phaseRailOrientation(status);
   // Plan S4 / 2026-12-14: a job that reads its file's structure shows that reading as its own step (File read, then Sections).
+  // The run's stored decision when there is one (finding 2026-12-14: inferring it from the reading's progress drew the legacy steps until the
+  // reading began, then switched); a job from before it was stored keeps the inference.
   const readsStructure =
-    jobRun.phasesDone.includes('structure') || jobRun.phaseRunning === 'structure' || stage === 'structure' || storedFailure?.failedStage === 'structure' || narrations.some((n) => n.phase === 'structure');
+    storedReads ??
+    (jobRun.phasesDone.includes('structure') || jobRun.phaseRunning === 'structure' || stage === 'structure' || storedFailure?.failedStage === 'structure' || narrations.some((n) => n.phase === 'structure'));
   const phaseModel =
     liveLayout || reviewLayout
       ? lifecyclePhases(mode as 'baseline' | 'survey', status as string, effectiveStage, latestPhaseForSteps, {
@@ -3768,6 +3820,8 @@ export function JobDetail(): React.ReactElement {
                 onApplySuggestion={handleApplySuggestion}
                 onRevertSuggestion={handleRevertSuggestion}
                 onSetProposalAccepted={handleSetProposalAccepted}
+                onSetImpact={handleSetImpact}
+                impactFieldName={impactFieldName}
                 onOverrideDuplicate={handleOverrideDuplicate}
                 onUndoDuplicateOverride={handleUndoDuplicateOverride}
                 onSetSkipApproval={status === 'diff_ready' ? handleSetSkipApproval : undefined}
@@ -4429,13 +4483,15 @@ export function JobDetail(): React.ReactElement {
 }
 
 function AuditEntryList({ entries, className }: { entries: AuditEntry[]; className?: string }): React.ReactElement | null {
+  const folded = useMemo(() => foldRepeatedEntries(entries), [entries]);
   if (entries.length === 0) return null;
   return (
     <div className={className ?? 'flex flex-col gap-1'}>
-      {entries.map((entry) => (
+      {folded.map(({ entry, repeat }) => (
         <p key={entry.id} className="flex gap-2.5 text-xs">
           <span className="flex-none text-ink-3">{formatDateTime(entry.createdAt)}</span>
           <span className="font-mono text-ink-2">{entry.message}</span>
+          {repeat > 1 && <span className="flex-none font-mono tabular-nums text-ink-3">×{repeat.toLocaleString()}</span>}
         </p>
       ))}
     </div>

@@ -41,6 +41,8 @@ class KbCitation(BaseModel):
     # never scored against the query -- `similarity` is then a fixed
     # placeholder, not a retrieval score.
     inclusion: Literal["retrieved", "always"] = "retrieved"
+    # Which knowledge base it came from when the organisation's is read beside the user's (app.kb.scopes); None when only the user's was.
+    scope: Literal["personal", "organisation"] | None = None
 
 
 class KbCoverage(BaseModel):
@@ -495,6 +497,8 @@ class WarningKind(StrEnum):
     # rather than one kind per pass, since the failure mode and reviewer
     # action are identical across all three.
     ENHANCEMENT_CALL_FAILED = "enhancement_call_failed"
+    # The organisation's knowledge base overrode entries of the user's own (app.kb.scopes); `detail.conflicts` lists each with both values.
+    KB_CONFLICTS_WITH_ORGANISATION = "kb_conflicts_with_organisation"
     ENHANCEMENT_RESPONSE_INCOMPLETE = "enhancement_response_incomplete"
     # The job's document study did not read every part of the file (or could not start): acceptance-criteria proposals had less context. `detail["pass"]`
     # is "document_study"; the message names which parts were not read. Not an enhancement pass, so it has its own kind and its own plain-language copy.
@@ -708,6 +712,7 @@ WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.CHANGED_SINCE_WRITTEN: WarningSeverity.NEEDS_REVIEW,
     WarningKind.KB_CONTEXT_BLOCKED: WarningSeverity.PIPELINE_ISSUE,
     WarningKind.COLUMNS_NOT_IMPORTED: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.KB_CONFLICTS_WITH_ORGANISATION: WarningSeverity.NEEDS_REVIEW,
 }
 
 

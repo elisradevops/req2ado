@@ -391,6 +391,8 @@ export async function getEstimate(params: {
 export interface SubmitJobParams {
   file: File;
   areaPath: string;
+  // SURVEY: the field the business impact goes to, when the project's Requirement type offers more than one (orchestrator target-profile.ts).
+  businessImpactField?: string;
   // The ADO project this job writes into -- optional at this layer (a
   // non-ADO-session mock context has no project to send), but the backend
   // validates it against areaPath's own project segment when both are
@@ -580,6 +582,7 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.intakeKey) form.append('intakeKey', params.intakeKey);
   if (params.readingSessionId) form.append('readingSessionId', params.readingSessionId);
   if (params.parentWorkItemId != null) form.append('parentWorkItemId', String(params.parentWorkItemId));
+  if (params.businessImpactField) form.append('businessImpactField', params.businessImpactField);
   const response = await httpClient.post('/jobs', form);
   return response.data;
 }
@@ -756,6 +759,13 @@ export async function setDiffEntryExcluded(jobId: string, localId: string, exclu
 // The review gate for a generated acceptance-criteria proposal: it is written to ADO only while accepted. See JobsService.setProposalAccepted.
 export async function setProposalAccepted(jobId: string, localId: string, accepted: boolean): Promise<{ dryRunDiff: unknown }> {
   const response = await httpClient.patch(`/jobs/${jobId}/diff/${localId}/proposal`, { accepted });
+  return response.data;
+}
+
+// The reviewer's decision on an entry's business impact: an edit of the drafted text (empty removes it), and whether it is written to the
+// field Start chose. See JobsService.setImpact.
+export async function setImpact(jobId: string, localId: string, change: { text?: string; accepted?: boolean }): Promise<{ dryRunDiff: unknown }> {
+  const response = await httpClient.patch(`/jobs/${jobId}/diff/${localId}/impact`, change);
   return response.data;
 }
 

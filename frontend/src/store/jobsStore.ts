@@ -43,8 +43,12 @@ export interface JobDetail {
   failedStage?: string | null;
   failureClass?: string | null;
   failureMessage?: string | null;
+  // Whether this run reads the file's structure, as the worker decided when it started (Job.readsStructure); null before then and for older jobs.
+  readsStructure?: boolean | null;
   // How wide the duplicate check looked; absent on an older server.
   dedupScope?: 'area_path' | 'project';
+  // The field Start chose for the business impact (Justification or Impact Assessment); null when the job drafts none, absent on an older server.
+  businessImpactField?: { referenceName: string; name: string } | null;
   status: string;
   mode: string;
   dryRunDiff: unknown;

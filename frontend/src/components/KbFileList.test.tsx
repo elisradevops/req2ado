@@ -333,3 +333,23 @@ describe('KbFileList remove control (DESIGN.md §2)', () => {
   });
 });
 
+
+describe('KbFileList beside the organisation knowledge base', () => {
+  it("shows a file the organisation's holds as the organisation's, with no way to add it or select it", () => {
+    renderList([file('std', { inOrganisation: true }), file('mine')]);
+
+    const row = screen.getByRole('row', { name: /std\.pdf/i });
+    expect(within(row).getByText("In organisation's knowledge base")).toBeInTheDocument();
+    expect(within(row).queryByRole('button', { name: /add std\.pdf/i })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /select std\.pdf/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /select new \(1\)/i })).toBeInTheDocument();
+  });
+
+  it("still lets the user remove their own copy of a file the organisation's holds too", () => {
+    renderList([file('std', { inOrganisation: true, alreadyIngested: true, ingestedDocumentId: 'd1' })]);
+
+    const row = screen.getByRole('row', { name: /std\.pdf/i });
+    expect(within(row).getByRole('button', { name: /remove std\.pdf/i })).toBeInTheDocument();
+    expect(within(row).queryByText("In organisation's knowledge base")).toBeNull();
+  });
+});

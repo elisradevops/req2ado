@@ -234,6 +234,14 @@ model Job {
   failedStage      String?
   failureClass     String?
   failureMessage   String?
+  // Whether this run reads the file's structure (the Semantic Structure Engine) -- decided by the worker when the run starts (pipeline.worker.ts,
+  // sseJob) and written with status 'running', so the job page draws the right steps from its first frame. Null for a job that has not run yet
+  // and for a job from before this existed (the page then infers it from the reading's progress).
+  readsStructure   Boolean?
+  // What the target project offered at Start (target-profile.ts): the real types, their fields with data types, where the business impact may
+  // go and the reviewer's choice of that field (businessImpact.chosen). Null for a job without an ADO project or session, and for a job from
+  // before this existed: such a job drafts no business impact.
+  targetProfile    Json?
   tableCount       Int?
   cellCount        Int?
   // The EFFECTIVE model this job ran under (job.model ?? the orchestrator's
@@ -570,7 +578,10 @@ model AppSettings {
 // is tracked as two independent rows (each user's own KB copy).
 model IngestedDocument {
   id            String   @id @default(uuid())
+  // Who added the file. For a user's own knowledge base also its scope; for the organisation's, the administrator who added it.
   userId        String
+  // Whose knowledge base it is in: the user's id (their own) or "org:<hash>" of the ADO organisation (modules/kb/kb-scope.ts).
+  scopeKey      String
   driveItemId   String
   name          String
   sizeBytes     Int
@@ -592,7 +603,7 @@ model IngestedDocument {
   driveId       String?
   ingestedAt    DateTime @default(now())
 
-  @@unique([userId, driveItemId])
+  @@unique([scopeKey, driveItemId])
 }
 
 // A batch of knowledge-base files ingested one after another by KbIngestRunner, in the orchestrator, so the work survives
@@ -600,7 +611,10 @@ model IngestedDocument {
 // restart); counts are computed from the items on read, so they cannot drift from them.
 model KbIngestBatch {
   id                 String              @id @default(uuid())
+  // Who started it: their SharePoint token and model connection do the work.
   userId             String
+  // The knowledge base it adds to (IngestedDocument.scopeKey): the user's own or the organisation's.
+  scopeKey           String
   // The SharePoint/OneDrive drive and folder the files were chosen from, and the folder's path (display only).
   driveId            String
   folderItemId       String?
@@ -621,6 +635,7 @@ model KbIngestBatch {
   items              KbIngestBatchItem[]
 
   @@index([userId, createdAt])
+  @@index([scopeKey, createdAt])
   @@index([status])
 }
 

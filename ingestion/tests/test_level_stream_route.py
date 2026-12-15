@@ -148,3 +148,18 @@ def test_a_budget_refusal_that_escapes_the_stages_is_the_same_402(monkeypatch) -
     streamed = lines_of(post(NDJSON))
     assert plain.status_code == 402 and "LLM_BUDGET_EXCEEDED" in plain.json()["detail"]
     assert streamed[-1]["status"] == 402 and "LLM_BUDGET_EXCEEDED" in streamed[-1]["detail"]
+
+
+def test_the_business_impact_framing_reaches_the_tree_build_only_when_the_caller_sends_one(monkeypatch) -> None:
+    seen: list[dict] = []
+
+    def fake(doc, client_, user_id, catalog, job_id, model, primer_context, rubric_report, **kwargs):
+        seen.append(kwargs)
+        return tree()
+
+    patch_run(monkeypatch, tree)
+    monkeypatch.setattr("app.main._build_survey_tree_with_scoring", fake)
+    headers = {"Content-Type": "application/json", "X-Req2Ado-User-Id": "u1"}
+    client.post("/level?mode=survey&model=m&job_id=j1&impact_framing=justification", content=doc_json(), headers=headers)
+    client.post("/level?mode=survey&model=m&job_id=j1", content=doc_json(), headers=headers)
+    assert seen == [{"impact_framing": "justification"}, {}]

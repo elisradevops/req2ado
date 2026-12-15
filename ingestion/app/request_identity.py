@@ -15,11 +15,19 @@ import re
 
 USER_ID_HEADER = "X-Req2Ado-User-Id"
 PRIMER_HEADER = "X-Req2Ado-Primer-Context"
+# The organisation knowledge base of the caller's ADO organisation (app.kb.scopes): `org:<hash>`, made by the orchestrator.
+KB_ORG_SCOPE_HEADER = "X-Req2Ado-Kb-Org-Scope"
 
 
 def resolve_user_id(header_value: str | None) -> str | None:
     """The user of the call, from its header; an empty header counts as absent."""
     return header_value or None
+
+
+def resolve_org_scope(header_value: str | None) -> str | None:
+    """The organisation scope of the call, from its header; anything that is not an organisation scope counts as absent, so a header can
+    never point scoring at another user's own knowledge base."""
+    return header_value if header_value and header_value.startswith("org:") else None
 
 
 def user_scope(user_id: str | None) -> str:
