@@ -479,7 +479,18 @@ describe('trace linking and acceptance criteria count their own items (no platea
   it('does not reach the end before acceptance criteria are done', () => {
     const seen = seenOf(units('score', 10, 10, { complete: true }), units('link', 2, 2, { complete: true }), units('trace', 10, 10, { complete: true }), units('criteria', 3, 10));
     expect(computeOverall(seen).value).toBeLessThan(0.97);
-    expect(computeOverall(seenOf(...seen.values(), units('criteria', 10, 10, { complete: true }))).value).toBeGreaterThan(0.97); // only the dedup check is left
+    // With the business-impact step skipped (no field for it), only the dedup check is left.
+    expect(
+      computeOverall(seenOf(...seen.values(), units('criteria', 10, 10, { complete: true }), units('impact', 0, 0, { complete: true }))).value,
+    ).toBeGreaterThan(0.97);
+  });
+
+  it('does not reach the end before the business-impact drafts are done', () => {
+    const before = seenOf(units('score', 10, 10, { complete: true }), units('link', 2, 2, { complete: true }), units('trace', 10, 10, { complete: true }), units('criteria', 10, 10, { complete: true }));
+    const during = computeOverall(seenOf(...before.values(), units('impact', 4, 16))).value;
+    expect(during).toBeLessThan(0.97);
+    expect(during).toBeGreaterThanOrEqual(computeOverall(before).value);
+    expect(computeOverall(seenOf(...before.values(), units('impact', 16, 16, { complete: true }))).value).toBeGreaterThan(0.97);
   });
 
   it('does not fill the bar before trace links report: the stage counts from the start, so reporting never has to pull the bar back', () => {
@@ -491,7 +502,7 @@ describe('trace linking and acceptance criteria count their own items (no platea
   });
 
   it('drops a stage planned at zero items (no criteria to propose) instead of leaving the bar short', () => {
-    const seen = seenOf(units('score', 10, 10, { complete: true }), units('link', 2, 2, { complete: true }), units('trace', 10, 10, { complete: true }), units('criteria', 0, 0, { complete: true }));
+    const seen = seenOf(units('score', 10, 10, { complete: true }), units('link', 2, 2, { complete: true }), units('trace', 10, 10, { complete: true }), units('criteria', 0, 0, { complete: true }), units('impact', 0, 0, { complete: true }));
     expect(computeOverall(seen).value).toBeGreaterThan(0.97);
   });
 

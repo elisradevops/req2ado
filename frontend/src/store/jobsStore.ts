@@ -47,6 +47,8 @@ export interface JobDetail {
   readsStructure?: boolean | null;
   // How wide the duplicate check looked; absent on an older server.
   dedupScope?: 'area_path' | 'project';
+  // The field Start chose for the business impact (Justification or Impact Assessment); null when the job drafts none, absent on an older server.
+  businessImpactField?: { referenceName: string; name: string } | null;
   status: string;
   mode: string;
   dryRunDiff: unknown;

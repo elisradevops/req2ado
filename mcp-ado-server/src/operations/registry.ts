@@ -117,6 +117,14 @@ export const adoOperations: AdoOperation[] = [
       callBackend(() => backend.discoverFieldsDetailed(workItemType, project)),
   },
   {
+    name: 'ado_discover_field_types',
+    title: 'Discover the data type of every ADO field',
+    description:
+      'Returns every field defined in the collection with its data type (string, plainText, html, picklistString, identity, ...) and readOnly flag -- the per-type field list (ado_discover_fields_detailed) carries no data type. Used to tell whether a field can take rich text before anything is written to it. `project`, when supplied, overrides the server-configured default project.',
+    inputSchema: { project: z.string().optional() },
+    handler: (backend, { project }: { project?: string }) => callBackend(() => backend.discoverFieldTypes(project)),
+  },
+  {
     name: 'ado_read_area_paths',
     title: 'Read ADO area paths',
     description: 'Returns the nested area-path tree for the configured project, used to populate a real area-path picker instead of free text.',

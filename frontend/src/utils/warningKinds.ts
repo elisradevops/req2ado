@@ -431,6 +431,15 @@ export const KIND_META: Record<string, KindMeta> = {
     chip: 'ID not written',
     unit: ['requirement', 'requirements'],
   },
+  business_impact_field_missing: {
+    title: 'Business impact not written',
+    group: 'review',
+    short: 'The field chosen for the business impact is no longer on the Requirement type.',
+    means: 'The accepted business impact was not written to Azure DevOps. The text is still in this review.',
+    todo: 'Add the field back to the Requirement type in Azure DevOps, or copy the text in by hand.',
+    chip: 'Impact not written',
+    unit: ['requirement', 'requirements'],
+  },
   other: {
     title: 'Other analysis notices',
     group: 'review',

@@ -246,6 +246,11 @@ class Settings(BaseSettings):
     survey_criteria_concurrency: int = Field(default=3, ge=1, le=4)
     survey_criteria_stage_budget_seconds: float = Field(default=3600, ge=1)
     survey_criteria_lease_max_wait_seconds: int = Field(default=120, ge=1)
+    # The business-impact drafts (app.leveling.business_impact): run only when the job names the Azure DevOps field they go to; this switch
+    # turns the step off everywhere (SURVEY_BUSINESS_IMPACT_ENABLED=false). Concurrency and lease wait are the criteria step's; it has its own
+    # time budget.
+    survey_business_impact_enabled: bool = True
+    survey_business_impact_stage_budget_seconds: float = Field(default=1800, ge=1)
     # Requirement scoring from the user's KB profile (one fixed category list built from every KB document) instead of the
     # single best-matching document's checklist. "False" restores the earlier behaviour (KB_PROFILE_SCORING=false).
     kb_profile_scoring: bool = True

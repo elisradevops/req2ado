@@ -49,10 +49,12 @@ const BASE_WEIGHTS: Record<ProgressPath, StageWeight[]> = {
     { stage: 'summarize', weight: 0.15, skippable: true },
     { stage: 'skeleton', weight: 0.03, optional: true },
     { stage: 'write', weight: 0.03, optional: true },
-    { stage: 'score', weight: 0.3 },
+    { stage: 'score', weight: 0.25 },
     { stage: 'link', weight: 0.02 },
     { stage: 'trace', weight: 0.12, skippable: true },
     { stage: 'criteria', weight: 0.1, skippable: true },
+    // The business-impact drafts (ingestion business_impact.py): planned at zero, and so skipped, when the job has no field for them.
+    { stage: 'impact', weight: 0.05, skippable: true },
     { stage: 'dedup', weight: 0.02 },
   ],
   llm: [
@@ -60,10 +62,12 @@ const BASE_WEIGHTS: Record<ProgressPath, StageWeight[]> = {
     { stage: 'skeleton', weight: 0.16 },
     { stage: 'map', weight: 0.02 },
     { stage: 'write', weight: 0.16 },
-    { stage: 'score', weight: 0.37 },
+    { stage: 'score', weight: 0.32 },
     { stage: 'link', weight: 0.02 },
     { stage: 'trace', weight: 0.13, skippable: true },
     { stage: 'criteria', weight: 0.1, skippable: true },
+    // The business-impact drafts (ingestion business_impact.py): planned at zero, and so skipped, when the job has no field for them.
+    { stage: 'impact', weight: 0.05, skippable: true },
     { stage: 'dedup', weight: 0.02 },
   ],
   scan: [
@@ -71,10 +75,12 @@ const BASE_WEIGHTS: Record<ProgressPath, StageWeight[]> = {
     { stage: 'skeleton', weight: 0.16 },
     { stage: 'map', weight: 0.02 },
     { stage: 'write', weight: 0.14 },
-    { stage: 'score', weight: 0.29 },
+    { stage: 'score', weight: 0.24 },
     { stage: 'link', weight: 0.02 },
     { stage: 'trace', weight: 0.13, skippable: true },
     { stage: 'criteria', weight: 0.1, skippable: true },
+    // The business-impact drafts (ingestion business_impact.py): planned at zero, and so skipped, when the job has no field for them.
+    { stage: 'impact', weight: 0.05, skippable: true },
     { stage: 'dedup', weight: 0.02 },
   ],
 };

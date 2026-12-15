@@ -61,6 +61,10 @@ export const STAGE_COPY: Record<StageName, StageCopy> = {
     headline: 'Proposing acceptance criteria',
     why: 'Requirements whose text states nothing checkable get criteria drawn from the document, or a note on what is missing.',
   },
+  impact: {
+    headline: 'Drafting the business impact',
+    why: 'Each requirement gets a short reason it matters, drawn only from the document, for you to review before it is written.',
+  },
   dedup: {
     headline: 'Checking for duplicates',
     why: 'Each proposed item is compared with work items already in Azure DevOps so nothing is created twice.',

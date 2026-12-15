@@ -1723,6 +1723,43 @@ describe('runPipelineJob', () => {
     expect(stored[1].proposal).toBeNull();
   });
 
+  it('holds a drafted business impact apart (owner decision 2026-12-15): the diff sees the clean text, the entry carries the impact unaccepted, and the framing reaches /level', async () => {
+    const impact = '<div data-r2a="impact"><p>Lets the operator act &amp; recover.</p></div>';
+    fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+    fakeIngestionClient.level.mockResolvedValue({
+      nodes: [
+        { local_id: 'n0', parent_local_id: null, type: 'Requirement', title: 'T0', description: `Desc 0\n${impact}`, fidelity_hash: null, identity_hash: 'idA', customer_id: null },
+        { local_id: 'n1', parent_local_id: null, type: 'Requirement', title: 'T1', description: 'Desc 1', fidelity_hash: null, identity_hash: 'idB', customer_id: null },
+      ],
+    });
+    fakeDryRunService.diff.mockImplementation(async (inputs: any[]) =>
+      inputs.map((n) => ({ localId: n.localId, parentLocalId: null, type: n.type, title: n.title, description: n.description, action: 'create', existingAdoId: null, similarity: null, sourceHash: n.sourceHash, customerId: null, seCoverageRef: null, tags: [] })),
+    );
+
+    await runPipelineJob(
+      { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'survey', fileBuffer: Buffer.from(''), filename: 'x.txt', impactFraming: 'justification' },
+      {
+        ingestionClient: fakeIngestionClient as any,
+        dryRunService: fakeDryRunService as any,
+        idempotencyService: fakeIdempotencyService as any,
+        prisma: fakePrisma as any,
+        jobEventsPublisher: fakeJobEventsPublisher as any,
+        mcpClient: fakeMcpClient as any,
+        backfillService: fakeBackfillService as any,
+        adoCredentialResolver: fakeAdoCredentialResolver as any,
+        defaultLlmModel: 'gemma4:12b',
+      },
+    );
+
+    expect(fakeIngestionClient.level.mock.calls[0][9]).toBe('justification');
+    const inputs = fakeDryRunService.diff.mock.calls[0][0];
+    expect(inputs.map((n: any) => n.description)).toEqual(['Desc 0', 'Desc 1']);
+    const stored = fakePrisma.job.update.mock.calls.find((c: any[]) => c[0].data.status === 'diff_ready')[0].data.dryRunDiff;
+    expect(stored[0].impact).toEqual({ text: 'Lets the operator act & recover.' });
+    expect(stored[0].impactAccepted).toBeUndefined();
+    expect(stored[1]).not.toHaveProperty('impact');
+  });
+
   it("forwards job.userId to ingestionClient.checkDuplicate as the 5th argument, so the dedup tie-break LLM judge resolves the submitting user's own Open WebUI connection", async () => {
     fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
     fakeIngestionClient.level.mockResolvedValue({

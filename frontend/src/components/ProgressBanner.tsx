@@ -75,6 +75,7 @@ export const PHASE_SUBLABEL: Record<NarrationEvent['phase'], string> = {
   await_study: 'Waiting for the document reading',
   learn_layout: "Reading the file's layout",
   propose_criteria: 'Writing acceptance criteria',
+  draft_impact: 'Drafting the business impact',
   // Docx-only, fires during parse like describe_figure/parse_done above --
   // never actually looked up for the same reason (no per-section row),
   // present only so this Record stays exhaustive.
@@ -147,6 +148,7 @@ const PHASE_START_WEIGHT: Record<NarrationEvent['phase'], number> = {
   infer_trace_links: 1,
   await_study: 1,
   propose_criteria: 1,
+  draft_impact: 1,
   learn_layout: 0,
   // Parse-stage phase, same as describe_figure/parse_done above -- section
   // scoring hasn't started yet, so no partial credit to give.
@@ -219,6 +221,8 @@ function describeModelCallTarget(latest: NarrationEvent): string {
       return 'waiting for the document reading to finish (the acceptance criteria use it)';
     case 'propose_criteria':
       return 'writing acceptance criteria';
+    case 'draft_impact':
+      return 'drafting the business impact of each requirement';
     default:
       return PHASE_SUBLABEL[latest.phase].toLowerCase();
   }
@@ -309,7 +313,8 @@ export function ProgressBanner({
     latest?.phase === 'map_scope' ||
     latest?.phase === 'infer_trace_links' ||
     latest?.phase === 'await_study' ||
-    latest?.phase === 'propose_criteria';
+    latest?.phase === 'propose_criteria' ||
+    latest?.phase === 'draft_impact';
   // Distinct from isTailPhase -- this phase runs at the very START of
   // analysis (before branchCount is even known), so "Finishing up…" would
   // be actively misleading here. Only shares isTailPhase's OTHER effect:

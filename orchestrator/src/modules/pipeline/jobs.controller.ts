@@ -66,6 +66,7 @@ import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import type { WarningRecord } from '../writeback/dry-run.service';
 import { Public } from '../auth/public.decorator';
 import { VALID_REQUIREMENT_TAGS } from '../../config/requirement-type-fields';
+import { BusinessImpactChoiceError, chooseBusinessImpactField, type TargetProfile } from './target-profile';
 
 // A DELIBERATE SUBSET of ingestion/app/dispatch.py's own _SUPPORTED_EXTENSIONS
 // (which also accepts .gif/.bmp/.webp -- used by the KB ingest path, where a
@@ -362,6 +363,8 @@ export class JobsController {
     @Body('parentWorkItemId') parentWorkItemIdRaw?: string,
     // Durable Start (plan S1): made by the setup screen when the file was chosen. The same key again returns the same job.
     @Body('intakeKey') intakeKey?: string,
+    // SURVEY: the field the business impact goes to (target-profile.ts), when the project's Requirement type offers more than one.
+    @Body('businessImpactField') businessImpactField?: string,
   ): Promise<{ jobId: string }> {
     if (intakeKey !== undefined && !/^[A-Za-z0-9-]{8,64}$/.test(intakeKey)) {
       throw new BadRequestException('intakeKey must be 8 to 64 letters, digits or hyphens');
@@ -449,6 +452,7 @@ export class JobsController {
           : { code: 'structure_engine_disabled', message: 'The legacy engine is selected (emergency rollback): the reading cannot be used.' },
       );
     }
+    const targetProfile = await this.targetProfileFor(mode, adoProject ?? areaPath.split('\\')[0], user.userId, businessImpactField);
     const sourceHash = createHash('sha256').update(file.buffer).digest('hex');
     // Parsed defensively: a malformed overview is no overview, and never fails job creation.
     const documentOverview = parseDocumentOverview(documentOverviewRaw);
@@ -496,6 +500,7 @@ export class JobsController {
       ...(storedRulebook ? { fileRulebook: storedRulebook.rulebook, fileRulebookHash: storedRulebook.hash } : {}),
       ...(intakeKey ? { intakeKey } : {}),
       readsStructure: engine.engine === 'sse',
+      ...(targetProfile ? { targetProfile } : {}),
       });
     } catch (err) {
       if (readingSessionId) await this.ingestionClient.releaseReading(readingSessionId, user.userId, jobId!).catch(() => undefined);
@@ -508,6 +513,34 @@ export class JobsController {
       );
     }
     return submitted;
+  }
+
+  // What the target project offers, with the reviewer's business-impact field, taken before any work on the document (owner decision
+  // 2026-12-15). SURVEY only (BASELINE drafts nothing). A choice that does not fit the project is refused. When the project cannot be read
+  // (no ADO session, ADO down) the job still starts, without a profile: it then drafts no business impact, and Write resolves its other
+  // fields as before.
+  private async targetProfileFor(
+    mode: string | undefined,
+    project: string,
+    userId: string,
+    businessImpactField: string | undefined,
+  ): Promise<TargetProfile | null> {
+    if (mode !== 'survey' || !project || !this.mcpClient) return null;
+    let profile: TargetProfile;
+    try {
+      const credential = await this.adoCredentialResolver.resolve(userId);
+      profile = await this.workItemTypeCatalogService.resolveTargetProfile(project, credential);
+    } catch (err) {
+      this.logger.warn(`target profile not read for project; the job drafts no business impact: ${(err as Error).name}`);
+      return null;
+    }
+    try {
+      const chosen = chooseBusinessImpactField(profile, businessImpactField);
+      return { ...profile, businessImpact: { ...profile.businessImpact, chosen } };
+    } catch (err) {
+      if (err instanceof BusinessImpactChoiceError) throw new BadRequestException({ code: 'business_impact_field', message: err.message });
+      throw err;
+    }
   }
 
   // Fail closed: when ingestion cannot say which engine applies, no job is created (it could not be built either way).
@@ -1407,6 +1440,26 @@ export class JobsController {
     }
     const { writtenLocalIds } = await this.ownedJob(id, user);
     const dryRunDiff = await this.jobsService.setProposalAccepted(id, localId, accepted);
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
+  }
+
+  // The business impact of an entry: the reviewer's edit of the drafted text, and whether it is written (to the field Start chose).
+  @Patch(':id/diff/:localId/impact')
+  async setImpact(
+    @Param('id') id: string,
+    @Param('localId') localId: string,
+    @CurrentUser() user: SessionUser,
+    @Body('text') text: unknown,
+    @Body('accepted') accepted: unknown,
+  ): Promise<{ dryRunDiff: unknown }> {
+    if (text !== undefined && typeof text !== 'string') throw new BadRequestException('text must be a string');
+    if (accepted !== undefined && typeof accepted !== 'boolean') throw new BadRequestException('accepted must be a boolean');
+    if (text === undefined && accepted === undefined) throw new BadRequestException('give text, accepted, or both');
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const dryRunDiff = await this.jobsService.setImpact(id, localId, {
+      ...(text !== undefined ? { text: text as string } : {}),
+      ...(accepted !== undefined ? { accepted: accepted as boolean } : {}),
+    });
     return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
   }
 

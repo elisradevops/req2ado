@@ -143,6 +143,16 @@ describe('MockAdoBackend.discoverFieldsDetailed', () => {
   });
 });
 
+describe('MockAdoBackend.discoverFieldTypes', () => {
+  it('gives a data type for every field the mock exposes', async () => {
+    const backend = new MockAdoBackend(':memory:');
+    const types = await backend.discoverFieldTypes();
+    const fields = await backend.discoverFields('Requirement');
+    expect(types.map((t) => t.referenceName).sort()).toEqual([...fields].sort());
+    expect(types.find((t) => t.referenceName === 'System.Description')?.type).toBe('html');
+  });
+});
+
 describe('MockAdoBackend.discoverProjects', () => {
   it('returns a fixed list of projects, including "Project" to align with the readAreaPaths mock root', async () => {
     const backend = new MockAdoBackend(':memory:');

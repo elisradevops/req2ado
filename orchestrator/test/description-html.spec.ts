@@ -1,4 +1,4 @@
-import { AI_LABEL_HTML, AI_LABEL_TEXT, canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, normalizeAdoStoredHtml, splitProposal, toAdoDescriptionHtml, withoutAiLabel } from '../src/modules/pipeline/description-html';
+import { AI_LABEL_HTML, AI_LABEL_TEXT, canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeImpactHtml, normalizeAdoStoredHtml, splitProposal, toAdoDescriptionHtml, withoutAiLabel } from '../src/modules/pipeline/description-html';
 
 // Every written description ends with the AI label (owner decision 2026-12-14).
 const written = (text: string): string => `${toAdoDescriptionHtml(text)}${AI_LABEL_HTML}`;
@@ -253,7 +253,7 @@ describe('splitProposal', () => {
   const needsInput = '<div data-r2a="needs-input"><p><b>Needs author input</b></p><p>Acceptance criteria were not proposed.</p></div>';
 
   it('returns the text untouched and no proposal when there is no generated section', () => {
-    expect(splitProposal('The backplane shall support 7 slots.')).toEqual({ description: 'The backplane shall support 7 slots.', proposal: null });
+    expect(splitProposal('The backplane shall support 7 slots.')).toEqual({ description: 'The backplane shall support 7 slots.', proposal: null, impact: null });
   });
 
   it('separates a criteria section from the author text', () => {
@@ -278,19 +278,48 @@ describe('splitProposal', () => {
   it('parses the exact section shape ingestion emits', () => {
     const emitted =
       '<div data-r2a="criteria"><p><b>Proposed acceptance criteria</b></p><ul><li>Given 7 slots, then all 7 are detected</li></ul><p><i>Assumptions</i></p><ul><li>Power is on</li></ul></div>';
-    expect(splitProposal(`<p>The unit shall boot.</p>\n${emitted}`)).toEqual({ description: '<p>The unit shall boot.</p>', proposal: { kind: 'criteria', html: emitted } });
+    expect(splitProposal(`<p>The unit shall boot.</p>\n${emitted}`)).toEqual({ description: '<p>The unit shall boot.</p>', proposal: { kind: 'criteria', html: emitted }, impact: null });
     const note =
       '<div data-r2a="needs-input"><p><b>Needs author input</b></p><p>Unresolved value(s) in this requirement: TBD. Acceptance criteria were not proposed.</p></div>';
-    expect(splitProposal(`Text TBD\n${note}`)).toEqual({ description: 'Text TBD', proposal: { kind: 'needs-input', html: note } });
+    expect(splitProposal(`Text TBD\n${note}`)).toEqual({ description: 'Text TBD', proposal: { kind: 'needs-input', html: note }, impact: null });
   });
 
   it('handles a description that is only the section', () => {
-    expect(splitProposal(criteria)).toEqual({ description: '', proposal: { kind: 'criteria', html: criteria } });
+    expect(splitProposal(criteria)).toEqual({ description: '', proposal: { kind: 'criteria', html: criteria }, impact: null });
   });
 
   it('leaves an author table untouched', () => {
     const table = '<table><tr><td>A</td></tr></table>';
     expect(splitProposal(`${table}\n${criteria}`).description).toBe(table);
+  });
+});
+
+describe('splitProposal: the business impact', () => {
+  // Pinned to the exact shape ingestion emits (ingestion/app/leveling/business_impact.py section_html, html.escape): change both together.
+  const emitted = '<div data-r2a="impact"><p>Lets the operator isolate a failed channel &amp; keep the bus &lt;up&gt; &quot;safe&quot; &#x27;now&#x27;.</p></div>';
+
+  it('lifts the drafted impact off the description as plain text', () => {
+    const result = splitProposal(`The unit shall report faults.\n${emitted}`);
+    expect(result.description).toBe('The unit shall report faults.');
+    expect(result.impact).toBe('Lets the operator isolate a failed channel & keep the bus <up> "safe" \'now\'.');
+    expect(result.proposal).toBeNull();
+  });
+
+  it('lifts it beside a criteria proposal, whichever comes first', () => {
+    const criteria = '<div data-r2a="criteria"><p><b>Proposed acceptance criteria</b></p><ul><li>Given X</li></ul></div>';
+    for (const description of [`Text.\n${criteria}\n${emitted}`, `Text.\n${emitted}\n${criteria}`]) {
+      const result = splitProposal(description);
+      expect(result.description).toBe('Text.');
+      expect(result.proposal?.kind).toBe('criteria');
+      expect(result.impact).toMatch(/^Lets the operator/);
+    }
+  });
+});
+
+describe('composeImpactHtml', () => {
+  it('escapes the reviewer\'s text and keeps its line breaks, with no AI label', () => {
+    expect(composeImpactHtml('  Keeps <b>the</b> bus up.\nAnd safe.  ')).toBe('<p>Keeps &lt;b&gt;the&lt;/b&gt; bus up.<br>And safe.</p>');
+    expect(composeImpactHtml('x')).not.toContain(AI_LABEL_TEXT);
   });
 });
 

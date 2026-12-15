@@ -120,6 +120,8 @@ export function NodeDetailDialog({
   onApplySuggestion,
   onRevertSuggestion,
   onSetProposalAccepted,
+  onSetImpact,
+  impactFieldName,
   onOverrideDuplicate,
   onUndoDuplicateOverride,
   onSetSkipApproval,
@@ -205,6 +207,9 @@ export function NodeDetailDialog({
   onApplySuggestion?: (localId: string, patch: { title: string; description: string }, suggestionId?: string) => Promise<void>;
   onRevertSuggestion?: (localId: string) => Promise<void>;
   onSetProposalAccepted?: (localId: string, accepted: boolean) => Promise<void> | void;
+  // The business impact (see NodeDetailPanel): edit / accept handler, and the field it is written to.
+  onSetImpact?: (localId: string, change: { text?: string; accepted?: boolean }) => Promise<void> | void;
+  impactFieldName?: string | null;
   // "Create as new item" on a skipped near-duplicate, and its undo. Absent = the card only shows what the item matched.
   onOverrideDuplicate?: (localId: string, options: DuplicateOverrideOptions) => Promise<void>;
   onUndoDuplicateOverride?: (localId: string) => Promise<void>;
@@ -697,6 +702,8 @@ export function NodeDetailDialog({
       onSave={onSave}
       onRescore={onRescore}
       onSetProposalAccepted={onSetProposalAccepted}
+      onSetImpact={onSetImpact}
+      impactFieldName={impactFieldName}
       onRemoveDiscussion={onRemoveDiscussion}
       onAddDiscussion={onAddDiscussion}
       onAttachFigure={onAttachFigure}

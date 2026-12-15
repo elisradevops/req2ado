@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getWorkItemTypes, lookupParentWorkItems, type ExternalParentCandidate } from '../api/ado';
+import { getTargetProfile, getWorkItemTypes, lookupParentWorkItems, type ExternalParentCandidate } from '../api/ado';
+import { BusinessImpactFieldChoice, type TargetProfileState } from '../components/BusinessImpactFieldChoice';
 import { Link, useNavigate } from 'react-router-dom';
 import { LayoutGrid, AlignLeft, Image, Layers, Table2, TriangleAlert, ArrowRight, Activity, Info } from 'lucide-react';
 import { ParentWorkItemPicker, type ParentPlacementMode } from '../components/ParentWorkItemPicker';
@@ -872,6 +873,30 @@ export function NewJobWizard(): React.ReactElement {
   // the pickers below need no credential object threaded through at all,
   // only this boolean to decide picker-vs-free-text mode.
   const hasAdoSession = !!orgUrl;
+  // What the picked project offers, read before anything runs (owner decision 2026-12-15): where the business impact goes, and the required
+  // fields the app does not fill. Read again when the project changes; a stale answer is dropped; the choice is cleared with the project.
+  const [targetProfile, setTargetProfile] = useState<TargetProfileState>({ status: 'idle' });
+  const [businessImpactField, setBusinessImpactField] = useState('');
+  useEffect(() => {
+    setBusinessImpactField('');
+    if (!hasAdoSession || !project) {
+      setTargetProfile({ status: 'idle' });
+      return;
+    }
+    const controller = new AbortController();
+    setTargetProfile({ status: 'loading' });
+    getTargetProfile(project, controller.signal)
+      .then((profile) => {
+        if (!controller.signal.aborted) setTargetProfile({ status: 'ready', profile });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTargetProfile({ status: 'failed' });
+      });
+    return () => controller.abort();
+  }, [project, hasAdoSession]);
+  const impactOptions = targetProfile.status === 'ready' ? (targetProfile.profile?.businessImpact.options ?? []) : [];
+  // Two fields: the reviewer picks one before Start (the server refuses a Start that does not say).
+  const impactChoiceMissing = mode === 'survey' && impactOptions.length > 1 && !businessImpactField;
 
   useEffect(() => {
     // Both modes read the file with a model, so both offer the choice (one model for the reading and the job).
@@ -1319,6 +1344,7 @@ export function NewJobWizard(): React.ReactElement {
         areaPath,
         adoProject: project || undefined,
         ...(parentWorkItemId !== undefined ? { parentWorkItemId } : {}),
+        ...(mode === 'survey' && impactOptions.length > 1 && businessImpactField ? { businessImpactField } : {}),
         mode,
         state: state || undefined,
         iterationPath: iterationPath || undefined,
@@ -1672,11 +1698,16 @@ export function NewJobWizard(): React.ReactElement {
               </Button>
             </p>
           )}
+          {impactChoiceMissing && (
+            <p className="text-xs text-ink-2" data-testid="start-needs-impact-field">
+              Choose where the business impact goes (Justification or Impact Assessment) under Where do the items land.
+            </p>
+          )}
           <SafetyLine variant="wizard" />
           </div>
           <Button
             onClick={requestStart}
-            disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || parentUnconfirmed || noModel || studyFailed || !engineSettled}
+            disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || parentUnconfirmed || noModel || studyFailed || !engineSettled || impactChoiceMissing}
             className="ml-auto"
           >
             {isSubmitting ? <Spinner /> : <Activity className="h-3.5 w-3.5" />}
@@ -1816,6 +1847,12 @@ export function NewJobWizard(): React.ReactElement {
                 {parentNotice}
               </p>
             )}
+            <BusinessImpactFieldChoice
+              state={targetProfile}
+              showImpact={mode === 'survey'}
+              value={businessImpactField}
+              onChange={setBusinessImpactField}
+            />
           </section>
           {/* Folded, but never unknown: the summary line states what each folded choice currently is. */}
           <details className="rounded-md border border-hairline bg-surface">

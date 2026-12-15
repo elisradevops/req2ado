@@ -413,9 +413,12 @@ export class IngestionHttpClient {
     scored?: { rubricVersion?: string | null; degraded?: boolean },
     // Stops the call when its caller gives up (the wizard's baseline preview): the request is cancelled instead of left running.
     signal?: AbortSignal,
+    // SURVEY: the framing of the field the business impact goes to (target-profile.ts); omitted, ingestion drafts none.
+    impactFraming?: string,
   ): Promise<WorkItemTree> {
     const params = new URLSearchParams({ mode });
     if (model) params.set('model', model);
+    if (impactFraming) params.set('impact_framing', impactFraming);
     if (jobId) params.set('job_id', jobId);
     if (linkTypeCatalog) {
       // ingestion (Python) expects snake_case keys (reference_name/name/

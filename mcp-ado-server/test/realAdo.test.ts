@@ -706,6 +706,62 @@ describe('RealAdoBackend.discoverFields', () => {
   });
 });
 
+describe('RealAdoBackend.discoverFieldTypes', () => {
+  it('reads the collection field list and keeps each field\'s data type and readOnly flag', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    const getSpy = vi
+      .spyOn(httpClient, 'get')
+      .mockResolvedValueOnce({ status: 200, data: {} }) // api-version probe
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          count: 2,
+          value: [
+            { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', type: 'html', readOnly: false },
+            { referenceName: 'System.Id', name: 'ID', type: 'integer', readOnly: true },
+          ],
+        },
+      });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const result = await backend.discoverFieldTypes('OtherProject');
+
+    expect(getSpy.mock.calls[1][0]).toContain('/OtherProject/_apis/wit/fields');
+    expect(result).toEqual([
+      { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', type: 'html', readOnly: false },
+      { referenceName: 'System.Id', name: 'ID', type: 'integer', readOnly: true },
+    ]);
+  });
+});
+
+describe('RealAdoBackend.discoverFieldsDetailed: name and default', () => {
+  it('keeps the display name, and marks a field that has a default value', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get')
+      .mockResolvedValueOnce({ status: 200, data: {} })
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          value: [
+            { referenceName: 'Microsoft.VSTS.CMMI.Committed', name: 'Committed', alwaysRequired: true, defaultValue: 'No' },
+            { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', defaultValue: null },
+          ],
+        },
+      });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const result = await backend.discoverFieldsDetailed('Requirement');
+
+    expect(result[0]).toMatchObject({ name: 'Committed', alwaysRequired: true, hasDefault: true });
+    expect(result[1]).toMatchObject({ name: 'Justification' });
+    expect(result[1].hasDefault).toBeUndefined();
+  });
+});
+
 describe('RealAdoBackend.discoverFieldsDetailed', () => {
   it('requests the allowedValues expand and parses each field\'s picklist metadata', async () => {
     const backend = new RealAdoBackend(testConfig, credential);

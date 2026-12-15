@@ -41,6 +41,9 @@ export interface ResultKeyParts {
   rulebookHash?: string | null;
   /** The job ran the Study phase (STUDY_PHASE): its captions and criteria had other context. Absent or false: today's path, same key as before. */
   studyPhase?: boolean;
+  /** The framing of the business-impact field the job drafted for (target-profile.ts): a tree drafted for another field, or for none, does not
+   *  apply. Absent: no drafts, same key as before. */
+  impactFraming?: string | null;
 }
 
 const TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -65,7 +68,7 @@ export class JobResultCache {
 
   keyFor(parts: ResultKeyParts): string {
     const digest = createHash('sha256')
-      .update(JSON.stringify([this.codeVersion, parts.fileHash, parts.userId, parts.model, parts.mode, parts.kbVersion, parts.ingestionVersion, parts.profileVersion, ...(parts.rulebookHash ? [parts.rulebookHash] : []), ...(parts.studyPhase ? ['study-phase'] : [])]))
+      .update(JSON.stringify([this.codeVersion, parts.fileHash, parts.userId, parts.model, parts.mode, parts.kbVersion, parts.ingestionVersion, parts.profileVersion, ...(parts.rulebookHash ? [parts.rulebookHash] : []), ...(parts.studyPhase ? ['study-phase'] : []), ...(parts.impactFraming ? [`impact:${parts.impactFraming}`] : [])]))
       .digest('hex');
     return `job-result:${digest}`;
   }

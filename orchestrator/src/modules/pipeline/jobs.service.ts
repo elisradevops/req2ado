@@ -45,11 +45,12 @@ import {
 import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
 import { resolveExternalParentById } from './external-parent';
 import { DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES } from '../../config/se-coverage-ref-fields';
-import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, normalizeAdoStoredHtml } from './description-html';
+import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeImpactHtml, normalizeAdoStoredHtml, type DiffImpact } from './description-html';
 import type { JobEventsPublisher, JobStage } from './job-events.publisher';
 import { canNest, canBeRoot } from './canNest';
 import { attachFigures, buildFigureAttachmentFilename, sanitizeFigureError } from './figure-attach';
 import { setReviewerOutcomes } from './dedup-decision-log';
+import { storedBusinessImpactField, type TargetProfile } from './target-profile';
 
 export { buildFigureAttachmentFilename };
 
@@ -62,6 +63,8 @@ export { buildFigureAttachmentFilename };
 const DIFF_WRITE_MAX_ATTEMPTS = 3;
 // "To be discussed" entries one diff entry may carry (each becomes part of the work item's ADO Discussion comment).
 const MAX_DISCUSSION_ENTRIES_PER_NODE = 20;
+// A business impact is a sentence or two; the cap only stops a pasted document from landing in the field.
+const MAX_IMPACT_CHARS = 4000;
 
 export interface SubmitJobInput {
   areaPath: string;
@@ -119,13 +122,15 @@ export interface SubmitJobInput {
   intakeKey?: string | null;
   // Whether the job reads its file's structure, as submit decided (structure-engine.ts); the worker records its own decision at start.
   readsStructure?: boolean;
+  // What the target project offered at Start, with the reviewer's business-impact field (target-profile.ts). Absent: none was taken.
+  targetProfile?: TargetProfile | null;
 }
 
 // What the worker needs to run a job: rebuilt from the Job row and its stored file, so a job saved but never queued (or retried) can be
 // queued again with exactly what Start gave it. The structure reading is the one exception: it is never stored (D1), so a re-queued SSE
 // job reads the structure itself (plan S3).
 export function queuePayloadOf(
-  job: Pick<Job, 'id' | 'areaPath' | 'adoProject' | 'parentWorkItemId' | 'userId' | 'dedupScope' | 'mode' | 'originalFilename' | 'requestedModel' | 'documentOverview' | 'fileRulebook' | 'fileRulebookHash' | 'attempt'>,
+  job: Pick<Job, 'id' | 'areaPath' | 'adoProject' | 'parentWorkItemId' | 'userId' | 'dedupScope' | 'mode' | 'originalFilename' | 'requestedModel' | 'documentOverview' | 'fileRulebook' | 'fileRulebookHash' | 'attempt'> & { targetProfile?: Job['targetProfile'] },
   file: Buffer,
   structureReading?: Record<string, unknown> | null,
 ): Record<string, unknown> {
@@ -145,7 +150,15 @@ export function queuePayloadOf(
     ...(job.mode === 'survey' && overview?.structureHint ? { structureHint: overview.structureHint } : {}),
     ...(job.fileRulebook ? { fileRulebook: job.fileRulebook, fileRulebookHash: job.fileRulebookHash ?? null } : {}),
     ...(structureReading ? { structureReading } : {}),
+    // The framing of the field Start chose for the business impact (target-profile.ts): SURVEY only; absent, the job drafts none.
+    ...(job.mode === 'survey' && storedBusinessImpactField(job.targetProfile) ? { impactFraming: storedBusinessImpactField(job.targetProfile)!.framing } : {}),
   };
+}
+
+/** The business-impact field a job's stored profile names, as the job read shows it; null when the job drafts none. */
+function impactFieldOf(targetProfile: unknown): { referenceName: string; name: string } | null {
+  const chosen = storedBusinessImpactField(targetProfile);
+  return chosen ? { referenceName: chosen.referenceName, name: chosen.name } : null;
 }
 
 export interface JobSummary {
@@ -283,6 +296,8 @@ export interface JobDetail {
   // Whether this run reads the file's structure (Job.readsStructure); null before the run starts and for older jobs.
   readsStructure: boolean | null;
   documentOverview: DocumentOverview | null;
+  // The field Start chose for the business impact (Job.targetProfile): the review card names it. Null when the job drafts none.
+  businessImpactField: { referenceName: string; name: string } | null;
 }
 
 type DedupUpsertItem = { itemId: string; text: string; title: string; areaPath: string; typeCategory?: string; customerId?: string | null; parentPath?: string[] };
@@ -522,6 +537,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           intakeKey: input.intakeKey ?? null,
           // The engine submit decided (jobs.controller.ts), so the page draws the right steps while the job waits; the worker confirms it at start.
           readsStructure: input.readsStructure ?? null,
+          targetProfile: input.targetProfile ? (input.targetProfile as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
           requestedModel: input.model ?? null,
           // One write with the job (a nested create is one transaction): no job exists without its file.
           sourceFile: { create: { bytes: input.fileBuffer } },
@@ -705,6 +721,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // A resubmit builds from the rulebook the original run used, never from a fresh study: same file, same structure.
       fileRulebook: job.fileRulebook as Record<string, unknown> | null,
       fileRulebookHash: job.fileRulebookHash,
+      // The same target and the same business-impact field as the run being repeated.
+      targetProfile: (job.targetProfile as unknown as TargetProfile | null) ?? null,
     });
   }
 
@@ -1071,6 +1089,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       failureMessage: job.failureMessage ?? null,
       readsStructure: job.readsStructure ?? null,
       documentOverview: job.documentOverview as DocumentOverview | null,
+      businessImpactField: impactFieldOf(job.targetProfile),
     };
   }
 
@@ -1542,6 +1561,34 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       if (entry.proposal.kind !== 'criteria') throw new BadRequestException('only a criteria proposal can be accepted');
       if (entry.action !== 'create') throw new BadRequestException('only a create entry is written, so only it can accept a proposal');
       diff[index] = { ...entry, proposalAccepted: accepted };
+      return diff;
+    });
+  }
+
+  /**
+   * The reviewer's decision on an entry's business impact: `text` replaces the drafted text (marking it edited; an empty text removes the
+   * draft and withdraws it), `accepted` decides whether confirm() writes it. Create entries only -- only they are written -- and only an
+   * entry that has an impact.
+   */
+  async setImpact(id: string, localId: string, change: { text?: string; accepted?: boolean }): Promise<DryRunDiffEntry[]> {
+    await this.assertNotWritten(id, localId);
+    return this.mutateDiffVersioned(id, (diff) => {
+      const index = diff.findIndex((entry) => entry.localId === localId);
+      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
+      const entry = diff[index];
+      if (!entry.impact) throw new BadRequestException('this entry has no business impact');
+      if (entry.action !== 'create') throw new BadRequestException('only a create entry is written, so only it can carry a business impact');
+      let next: DryRunDiffEntry = { ...entry };
+      if (change.text !== undefined) {
+        const text = change.text.trim();
+        if (text.length > MAX_IMPACT_CHARS) throw new BadRequestException(`the business impact can be at most ${MAX_IMPACT_CHARS} characters`);
+        next =
+          text === ''
+            ? { ...next, impact: null, impactAccepted: false }
+            : { ...next, impact: { text, ...(text !== entry.impact.text || entry.impact.edited ? { edited: true } : {}) } };
+      }
+      if (change.accepted !== undefined && next.impact) next = { ...next, impactAccepted: change.accepted };
+      diff[index] = next;
       return diff;
     });
   }
@@ -3630,6 +3677,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // Set when the reviewer chose "Create as new item" for an entry that matched an existing one: it is a plain create apart from that item.
       duplicateOf?: { existingAdoId: number; similarity: number | null; source?: 'changed_since_written' };
       writtenContentHash?: string | null;
+      // The business impact and the reviewer's decision on it (DryRunDiffEntry.impact): written to the field Start chose when accepted.
+      impact?: DiffImpact | null;
+      impactAccepted?: boolean;
     }[];
 
     // Excluding an entry excludes its whole subtree too, even if a descendant itself isn't marked excluded. One walker (diff-summary.ts), shared
@@ -3694,6 +3744,11 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // same way unmappableClassificationLocalIds is, into one combined
     // warning below rather than silence.
     const customerIdFieldMissingLocalIds: string[] = [];
+    // The business-impact field Start chose for this job (Job.targetProfile, target-profile.ts), checked once against the Requirement type's
+    // fields as they are now (`undefined` until checked, null when it is gone). Accepted impacts that could not be written, for one warning.
+    const impactChoice = storedBusinessImpactField(job.targetProfile);
+    let impactField: string | null | undefined;
+    const impactNotWrittenLocalIds: string[] = [];
     // Backs fieldsFor()'s per-confirm()-call memo of ado_discover_fields_detailed
     // -- shared by resolveCustomerIdField/resolveSourceRefField above (and
     // the classification field resolver) so each work-item type triggers at
@@ -3818,6 +3873,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         if (entry.type === 'Requirement' && entry.discipline && !disciplineFieldByType.has(entry.type)) {
           disciplineFieldByType.set(entry.type, await this.resolveDisciplineField(fieldsByType, realType(entry.type), project, credential));
         }
+        if (entry.type === 'Requirement' && entry.impactAccepted && entry.impact && impactChoice && impactField === undefined) {
+          const available = await this.fieldsFor(fieldsByType, realType(entry.type), project, credential);
+          impactField = available.some((f) => f.referenceName === impactChoice.referenceName) ? impactChoice.referenceName : null;
+        }
       }
 
       // The state each created item starts in, per type, from THIS project's own workflow for that type. An empty job state means "Default": no
@@ -3939,6 +3998,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         // the Requirement is queued for the one combined warning below.
         // A Requirement Type the file itself states wins over the model's classification (owner decision, 2026-11-25); a stated value the
         // picklist does not have is not written and is warned about the same way.
+        // The accepted business impact, to the field Start chose (owner decision 2026-12-15) -- never into the description. A field the
+        // project no longer has on the type is not written to; the reviewer is told once below.
+        if (entry.type === 'Requirement' && entry.impactAccepted && entry.impact?.text) {
+          if (impactField) fields[impactField] = composeImpactHtml(entry.impact.text);
+          else impactNotWrittenLocalIds.push(entry.localId);
+        }
         if (entry.type === 'Requirement' && (entry.requirementType || (entry.tags?.length ?? 0) > 0)) {
           const requirementTypeField = requirementTypeFieldByType.get(entry.type);
           if (requirementTypeField != null) {
@@ -4503,6 +4568,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           nodeIds: Array.from(new Set(customerIdFieldMissingLocalIds)),
           detail: {},
           raw: `${customerIdFieldMissingLocalIds.length} Requirement(s) had a Customer ID value that could not be written -- this project exposes no matching Customer ID field for the Requirement type. The value is preserved in req2ado's own review UI; configure CUSTOMER_ID_FIELD_CANDIDATES or add a matching field in Azure DevOps if this should be written there.`,
+        } satisfies WarningRecord,
+      ];
+    }
+    if (impactNotWrittenLocalIds.length > 0) {
+      updatedWarnings = [
+        ...updatedWarnings,
+        {
+          kind: 'business_impact_field_missing',
+          severity: 'needs_review',
+          nodeIds: Array.from(new Set(impactNotWrittenLocalIds)),
+          detail: impactChoice ? { field: impactChoice.referenceName } : {},
+          raw: `${impactNotWrittenLocalIds.length} Requirement(s) had an accepted business impact that could not be written -- ${impactChoice ? `the ${impactChoice.name} field is no longer on this project's Requirement type` : 'this job has no field for it'}. The text is kept in req2ado's review.`,
         } satisfies WarningRecord,
       ];
     }

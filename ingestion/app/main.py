@@ -1281,6 +1281,7 @@ def _build_survey_tree_with_scoring(
     model: str | None = None,
     primer_context: str | None = None,
     rubric_report: dict | None = None,
+    impact_framing: str | None = None,
 ) -> WorkItemTree:
     """Wraps build_survey_tree so BOTH the (possibly network-calling)
     CriteriaRetriever construction above AND the tree-building itself run
@@ -1419,6 +1420,9 @@ def _build_survey_tree_with_scoring(
             document_study_client=client,
             study_store=_study_store,
             study_limiter=_study_limiter,
+            # Same client: the business-impact drafts, only when the job names the field they go to (app.leveling.business_impact).
+            business_impact_client=client,
+            business_impact_framing=impact_framing,
         )
 
 
@@ -2401,6 +2405,7 @@ async def _survey_level(
     job_id: str | None,
     primer_context: str | None,
     rubric_report: dict,
+    impact_framing: str | None = None,
 ) -> WorkItemTree:
     """The SURVEY run of /level: the clients for the job's model, then the build in the threadpool. The caller owns the cancellation scope.
     `rubric_report` is filled with the rubric the job was scored with."""
@@ -2454,6 +2459,8 @@ async def _survey_level(
         model,
         primer_context,
         rubric_report,
+        # Only when the target has a business-impact field: every other run keeps the call it always made.
+        **({"impact_framing": impact_framing} if impact_framing else {}),
     )
     tree = await run_in_threadpool(_with_requirement_titles, tree, _rulebook_of(doc), client, user_id)
     # With AI review offers wording changes for the items the document's grammar built; they are never applied (app.leveling.suggestions).
@@ -2769,6 +2776,9 @@ async def level(
     link_type_catalog: str | None = None,
     model: str | None = None,
     job_id: str | None = None,
+    # Which Azure DevOps field the business-impact drafts go to, as the orchestrator's target profile resolved it ("justification" /
+    # "impact_assessment"); omitted when the project has neither, and then nothing is drafted (SURVEY only).
+    impact_framing: str | None = None,
     # Identity and the document overview travel in headers (see app.request_identity), never in the URL.
     x_user_id: str | None = Header(default=None, alias=USER_ID_HEADER),
     x_primer_context: str | None = Header(default=None, alias=PRIMER_HEADER),
@@ -2809,6 +2819,7 @@ async def level(
                         job_id,
                         primer_context,
                         rubric_report,
+                        impact_framing,
                     )
                 _raise_if_budget_stopped(token)
                 tree.warnings.extend(stale_rulebook)
@@ -2829,7 +2840,7 @@ async def level(
                 rubric_report: dict = {}
                 try:
                     tree = await _survey_level(
-                        doc, model, user_id, link_type_catalog, job_id, primer_context, rubric_report
+                        doc, model, user_id, link_type_catalog, job_id, primer_context, rubric_report, impact_framing
                     )
                 except job_cancel.LlmBudgetExceeded as exc:
                     raise HTTPException(

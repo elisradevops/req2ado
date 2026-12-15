@@ -200,6 +200,9 @@ CANARY_CALLS = {
     "propose_acceptance_criteria": lambda c: c.propose_acceptance_criteria(
         {"a": {"text": "t"}}, background=f"Primer. {INJECTION}"
     ),
+    "draft_business_impact": lambda c: c.draft_business_impact(
+        {"a": {"text": "t"}}, "Justification -- why it is needed.", background=f"Primer. {INJECTION}"
+    ),
     "author_content": lambda c: c.author_content(
         f"Section. {INJECTION}", {"n0": NODE}, kb_context=f"KB. {INJECTION}"
     ),

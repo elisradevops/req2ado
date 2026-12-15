@@ -39,10 +39,17 @@ describe('JobResultCache', () => {
     ['another ingestion build (an ingestion-only release must not serve the old tree)', { ingestionVersion: '0.3.16' }],
     ['a rebuilt KB profile (results scored with the old categories)', { profileVersion: 'p2' }],
     ['no KB profile', { profileVersion: null }],
+    ['business impact drafted (a tree without drafts must not stand in)', { impactFraming: 'justification' }],
   ])('misses for %s', async (_label, change) => {
     const cache = new JobResultCache(memoryStore(), 'code-1');
     await cache.save(cache.keyFor(parts), result);
     expect(await cache.lookup(cache.keyFor({ ...parts, ...change }))).toBeUndefined();
+  });
+
+  it('misses between the two business-impact fields, and keeps the old key for a job that drafts none', async () => {
+    const cache = new JobResultCache(memoryStore(), 'code-1');
+    expect(cache.keyFor({ ...parts, impactFraming: 'justification' })).not.toBe(cache.keyFor({ ...parts, impactFraming: 'impact_assessment' }));
+    expect(cache.keyFor({ ...parts, impactFraming: null })).toBe(cache.keyFor(parts));
   });
 
   it('misses after a new release: the code version is part of the key', async () => {

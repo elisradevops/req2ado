@@ -310,6 +310,18 @@ describe('IngestionHttpClient', () => {
     expect(new URL(url).searchParams.get('job_id')).toBe('job-123');
   });
 
+  it('forwards the business-impact framing only when the job has a field for it', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ nodes: [] }) });
+    const client = new IngestionHttpClient('http://ingestion.internal');
+    await client.level(MINIMAL_DOC, 'survey', undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'justification');
+    await client.level(MINIMAL_DOC, 'survey');
+
+    const [withField] = (global.fetch as jest.Mock).mock.calls[0];
+    const [without] = (global.fetch as jest.Mock).mock.calls[1];
+    expect(new URL(withField).searchParams.get('impact_framing')).toBe('justification');
+    expect(new URL(without).searchParams.has('impact_framing')).toBe(false);
+  });
+
   it('omits job_id when not provided', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ nodes: [] }) });
     const client = new IngestionHttpClient('http://ingestion.internal');

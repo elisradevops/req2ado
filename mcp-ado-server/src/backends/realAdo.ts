@@ -7,6 +7,7 @@ import { buildBasicAuthHeader, type AdoCredential } from '../auth/patAuth.js';
 import type {
   AdoBackend,
   AdoFieldDescriptor,
+  AdoFieldType,
   AdoProject,
   AreaPathNode,
   CreateWorkItemInput,
@@ -445,12 +446,31 @@ export class RealAdoBackend implements AdoBackend {
       this.httpClient.get(url, { headers: { Authorization: this.authHeader() } }),
     );
     return response.data.value.map(
-      (field: { referenceName: string; allowedValues?: string[]; alwaysRequired?: boolean }) => ({
+      (field: { referenceName: string; name?: string; allowedValues?: string[]; alwaysRequired?: boolean; defaultValue?: unknown }) => ({
         referenceName: field.referenceName,
         allowedValues: field.allowedValues ?? [],
         alwaysRequired: field.alwaysRequired ?? false,
+        ...(typeof field.name === 'string' ? { name: field.name } : {}),
+        ...(field.defaultValue !== undefined && field.defaultValue !== null && field.defaultValue !== '' ? { hasDefault: true } : {}),
       }),
     );
+  }
+
+  // GET {project}/_apis/wit/fields (REST 7.0 "Fields - List"): every field of the collection with its FieldType and readOnly -- the only
+  // place the data type comes from (the per-type list above has none). One call for the whole project.
+  async discoverFieldTypes(project?: string): Promise<AdoFieldType[]> {
+    const proj = this.resolveProject(project);
+    const version = await this.getApiVersion();
+    const url = `${this.credential.orgUrl.replace(/\/$/, '')}/${proj}/_apis/wit/fields${versionQueryParam(version)}`;
+    const response = await retryWithBackoff(() =>
+      this.httpClient.get(url, { headers: { Authorization: this.authHeader() } }),
+    );
+    return (response.data.value as { referenceName: string; name?: string; type?: string; readOnly?: boolean }[]).map((field) => ({
+      referenceName: field.referenceName,
+      name: field.name ?? field.referenceName,
+      type: field.type ?? 'string',
+      readOnly: field.readOnly ?? false,
+    }));
   }
 
   async readAreaPaths(depth: number, project?: string): Promise<AreaPathNode> {

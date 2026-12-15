@@ -21,6 +21,7 @@ import {
   setDuplicateSkipApproval,
   approveDuplicateSkips,
   setProposalAccepted,
+  setImpact,
   setDiffEntriesReviewed,
   setWarningsAcknowledged,
   resolveAsset,
@@ -451,6 +452,8 @@ export function JobDetail(): React.ReactElement {
   const [iterationPath, setIterationPath] = useState<string | null>(null);
   const [workItemState, setWorkItemState] = useState<string | null>(null);
   const [dedupScope, setDedupScope] = useState<'area_path' | 'project' | undefined>(undefined);
+  // The Azure DevOps field the business impact is written to (Justification or Impact Assessment); null when the job drafts none.
+  const [impactFieldName, setImpactFieldName] = useState<string | null>(null);
   const [sourceFilename, setSourceFilename] = useState<string | null>(null);
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
   const [writeSummaryState, setWriteSummaryState] = useState<WriteSummaryState>({ status: 'loading' });
@@ -616,6 +619,7 @@ export function JobDetail(): React.ReactElement {
         setIterationPath(job.iterationPath ?? null);
         setWorkItemState(job.state ?? null);
         setDedupScope(job.dedupScope);
+        setImpactFieldName(job.businessImpactField?.name ?? null);
         setSourceFilename(job.originalFilename);
         if (job.originalFilename) usePageLabelStore.getState().setJobLabel(job.id, job.originalFilename);
         setTypeCatalog(job.workItemTypeCatalog ?? null);
@@ -2318,6 +2322,27 @@ export function JobDetail(): React.ReactElement {
     }
   }
 
+  // The reviewer's edit of an entry's business impact, or its accept/withdraw. Serialized with the other diff changes, like the proposal.
+  async function handleSetImpact(localId: string, change: { text?: string; accepted?: boolean }): Promise<void> {
+    if (!id) return;
+    if (isDiffMutatingRef.current) {
+      showToast('Try again — another change is still saving.', 'error');
+      return;
+    }
+    isDiffMutatingRef.current = true;
+    setIsDiffMutating(true);
+    try {
+      const result = await setImpact(id, localId, change);
+      setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
+    } catch (err) {
+      showErrorToast('Failed to update the business impact — please try again.', err);
+      throw err;
+    } finally {
+      isDiffMutatingRef.current = false;
+      setIsDiffMutating(false);
+    }
+  }
+
   // "To be discussed": park a chat proposal in the item's ADO Discussion; the item's own text is untouched. Serialized with the other diff
   // mutations; re-throws on failure so the chat keeps the proposal card.
   async function handleAddDiscussion(localId: string, entry: { proposedTitle?: string; proposedDescription?: string }): Promise<void> {
@@ -3795,6 +3820,8 @@ export function JobDetail(): React.ReactElement {
                 onApplySuggestion={handleApplySuggestion}
                 onRevertSuggestion={handleRevertSuggestion}
                 onSetProposalAccepted={handleSetProposalAccepted}
+                onSetImpact={handleSetImpact}
+                impactFieldName={impactFieldName}
                 onOverrideDuplicate={handleOverrideDuplicate}
                 onUndoDuplicateOverride={handleUndoDuplicateOverride}
                 onSetSkipApproval={status === 'diff_ready' ? handleSetSkipApproval : undefined}

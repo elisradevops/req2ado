@@ -77,15 +77,53 @@ export interface DiffProposal {
 // a contract with ingestion/app/leveling/acceptance_criteria.py (both sides have a test that pins it).
 const PROPOSAL_SECTION_PATTERN = /\n?<div data-r2a="(criteria|needs-input)">[\s\S]*?<\/div>/g;
 
-/** Splits every generated section off a description; the first one is the proposal. Without one, the text is returned as given. */
-export function splitProposal(description: string): { description: string; proposal: DiffProposal | null } {
-  if (typeof description !== 'string') return { description, proposal: null }; // a malformed node: nothing to split, nothing to hide
+// The business impact ingestion drafted (ingestion/app/leveling/business_impact.py section_html): one flat <div data-r2a="impact"><p>escaped
+// text</p></div> after a newline. Pinned on both sides like the proposal sections.
+const IMPACT_SECTION_PATTERN = /\n?<div data-r2a="impact"><p>([\s\S]*?)<\/p><\/div>/g;
+
+function unescapeHtml(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/**
+ * Splits every generated section off a description: the first proposal section is the proposal, and the first business-impact section is
+ * the impact, as plain text. Without them, the text is returned as given.
+ */
+export function splitProposal(description: string): { description: string; proposal: DiffProposal | null; impact: string | null } {
+  if (typeof description !== 'string') return { description, proposal: null, impact: null }; // a malformed node: nothing to split, nothing to hide
   let proposal: DiffProposal | null = null;
-  const text = description.replace(PROPOSAL_SECTION_PATTERN, (section: string, kind: string) => {
-    proposal ??= { kind: kind as DiffProposal['kind'], html: section.replace(/^\n/, '') };
-    return '';
-  });
-  return { description: text, proposal };
+  let impact: string | null = null;
+  const text = description
+    .replace(PROPOSAL_SECTION_PATTERN, (section: string, kind: string) => {
+      proposal ??= { kind: kind as DiffProposal['kind'], html: section.replace(/^\n/, '') };
+      return '';
+    })
+    .replace(IMPACT_SECTION_PATTERN, (_section: string, body: string) => {
+      impact ??= unescapeHtml(body).trim() || null;
+      return '';
+    });
+  return { description: text, proposal, impact };
+}
+
+/**
+ * A business impact held apart from the description, reviewed in the item panel, and written to the field Start chose (target-profile.ts)
+ * only when accepted. `edited` once the reviewer changed the drafted text: it is still AI-drafted in origin.
+ */
+// A type, not an interface: it is stored inside the diff's JSON column, which needs an index-signature-compatible shape.
+export type DiffImpact = {
+  text: string;
+  edited?: boolean;
+};
+
+/** The value written to the business-impact field (HTML): the reviewer's text, escaped, its line breaks kept. No AI label: the description carries it. */
+export function composeImpactHtml(text: string): string {
+  return `<p>${escapeHtml(text.trim()).replace(/\r?\n/g, '<br>')}</p>`;
 }
 
 /**

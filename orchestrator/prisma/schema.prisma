@@ -238,6 +238,10 @@ model Job {
   // sseJob) and written with status 'running', so the job page draws the right steps from its first frame. Null for a job that has not run yet
   // and for a job from before this existed (the page then infers it from the reading's progress).
   readsStructure   Boolean?
+  // What the target project offered at Start (target-profile.ts): the real types, their fields with data types, where the business impact may
+  // go and the reviewer's choice of that field (businessImpact.chosen). Null for a job without an ADO project or session, and for a job from
+  // before this existed: such a job drafts no business impact.
+  targetProfile    Json?
   tableCount       Int?
   cellCount        Int?
   // The EFFECTIVE model this job ran under (job.model ?? the orchestrator's

@@ -639,6 +639,34 @@ def acceptance_criteria_schema() -> dict:
     }
 
 
+def business_impact_schema() -> dict:
+    """draft_business_impact: one entry per requirement with its short business impact (empty when the input gives no reason) and the input's
+    own words it rests on."""
+    return {
+        "name": "business_impact",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "impact": {"type": "string"},
+                            "basis": {"type": "string"},
+                        },
+                        "required": ["id", "impact", "basis"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+    }
+
+
 CONFORMANCE_VERDICTS = ("conforms", "violates", "not_applicable")
 
 

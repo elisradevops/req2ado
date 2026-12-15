@@ -132,6 +132,8 @@ export interface PipelineJobInput {
   // builds from exactly this: it rides on the document to /level, and its hash is part of the result-cache key.
   fileRulebook?: Record<string, unknown> | null;
   fileRulebookHash?: string | null;
+  // SURVEY: the framing of the field the business impact goes to, as Start stored it on the job (target-profile.ts). Absent: no drafts.
+  impactFraming?: 'justification' | 'impact_assessment' | null;
   // SSE: the reading the wizard preview approved, claimed at submit. /level builds from exactly it (CanonicalDoc.structure_reading)
   // and never reads the file's structure again. Absent: the legacy builders.
   structureReading?: Record<string, unknown> | null;
@@ -867,6 +869,8 @@ export async function runPipelineJob(
     // this scope (a profile built by this very job; or a pin the user saved while it ran: that result must not be served for the new rubric).
     let cacheScope: { ingestion: string; profile: string | null } | null = null;
     let cacheKbVersion: string | null = null;
+    // The field the business impact goes to, as Start stored it (target-profile.ts): SURVEY only; none, and ingestion drafts nothing.
+    const impactFraming = job.mode === 'survey' ? job.impactFraming ?? undefined : undefined;
     const keyFor = (profileVersion: string | null): string | null =>
       deps.resultCache && cacheScope && cacheKbVersion !== null && job.userId
         ? deps.resultCache.keyFor({
@@ -879,6 +883,7 @@ export async function runPipelineJob(
             profileVersion,
             rulebookHash: fileRulebookHash,
             studyPhase,
+            impactFraming,
           })
         : null;
     // A job built from a claimed reading never reads or stores the result cache: a cached tree of another engine or reading must not stand in.
@@ -1180,6 +1185,8 @@ export async function runPipelineJob(
         levelResult = await withCancelWatch(deps.prisma, job.id, deps.cancelPollMs ?? CANCEL_POLL_MS, (levelSignal) =>
           deps.ingestionClient.level(
             levelDoc, job.mode, job.userId ?? undefined, linkTypeCatalog, model, job.id, primerContext, deps.resultCache ? scored : undefined, levelSignal,
+            // Only a job with a business-impact field sends one: every other call keeps its shape.
+            ...(impactFraming ? [impactFraming] : []),
           ),
         );
         // eslint-disable-next-line no-console -- worker process logging
@@ -1513,13 +1520,18 @@ export async function runPipelineJob(
     // Generated sections (proposed acceptance criteria, "Needs author input") were held out of the description above, so the dedup check and
     // the reviewer's text never contain them; they travel on the entry and reach ADO only when the reviewer accepts them (confirm()).
     const proposalByLocalId = new Map<string, DiffProposal>();
+    // The business impact ingestion drafted (Requirements only), held apart the same way: written to the field Start chose only when accepted.
+    const impactByLocalId = new Map<string, string>();
     for (const node of tree.nodes) {
-      const { proposal } = splitProposal(node.description);
+      const { proposal, impact } = splitProposal(node.description);
       if (proposal) proposalByLocalId.set(node.local_id, proposal);
+      if (impact && node.type === 'Requirement') impactByLocalId.set(node.local_id, impact);
     }
     // Every entry gets the key (null when there is no proposal): a diff without it predates this and still has the section in its description.
-    for (const entry of diff as { localId: string; proposal?: DiffProposal | null }[]) {
+    for (const entry of diff as { localId: string; proposal?: DiffProposal | null; impact?: { text: string } | null }[]) {
       entry.proposal = proposalByLocalId.get(entry.localId) ?? null;
+      const impact = impactByLocalId.get(entry.localId);
+      if (impact) entry.impact = { text: impact }; // only where there is a draft: an absent key means none
     }
 
     if (dedupDurations.length > 0) {

@@ -146,6 +146,19 @@ describe('DiffTree', () => {
     expect(screen.queryAllByText(/criteria/i)).toHaveLength(2);
   });
 
+  it('marks a new row whose drafted business impact is waiting for review, or accepted (owner decision 2026-12-15)', () => {
+    const impact = { text: 'Lets the operator act.' };
+    const entries: DryRunDiffEntry[] = [
+      { localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Pending one', description: '', action: 'create', customerId: null, tags: [], impact },
+      { localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Accepted one', description: '', action: 'create', customerId: null, tags: [], impact, impactAccepted: true },
+      { localId: 'c', parentLocalId: null, type: 'Requirement', title: 'Matched one', description: '', action: 'reuse', existingAdoId: 7, customerId: null, tags: [], impact },
+      { localId: 'd', parentLocalId: null, type: 'Requirement', title: 'Plain one', description: '', action: 'create', customerId: null, tags: [] },
+    ];
+    render(<DiffTree entries={entries} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
+    expect(screen.getAllByText('impact to review')).toHaveLength(1);
+    expect(screen.getAllByText('impact accepted')).toHaveLength(1);
+  });
+
   it('renders customerId as a separate badge next to the title, distinct from the row index', () => {
     const withCustomerId: DryRunDiffEntry[] = [
       { localId: 'e1', parentLocalId: null, type: 'Epic', title: 'Root Epic', description: '', action: 'create', customerId: null, tags: [] },

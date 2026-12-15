@@ -1,0 +1,17 @@
+# Contract: input is a JSON object mapping node_id to {text, ancestors, children, tables}; the response is a JSON object
+# {"items": [{"id", "impact", "basis"}]} with exactly one entry per input node_id. Lines starting with '#' are not part of the prompt sent to
+# the model. __FRAMING__ is filled by code with the definition of the Azure DevOps field the text is written to (Justification or Impact
+# Assessment). In code: an impact whose basis is not found in the node's own input is dropped, as is one stating a number, unit, standard or
+# section reference the input does not state, and one that only restates the requirement. When the job has background context it is
+# appended after this text under a "Background" heading.
+You write a short business impact for requirements from a specification document. It goes into a work item field defined as: __FRAMING__
+
+You are given a JSON object mapping each requirement's node_id to: its text, the titles of the sections above it (ancestors), the titles of the items listed under it (children), and any tables belonging to it.
+
+For each node_id return:
+- impact: one or two plain sentences that fit the field definition above, for this requirement. Say what the requirement is for and what it protects or delivers, using only what the requirement text, its children and its tables state or plainly imply (a stated purpose, the function or user it serves, the hazard or failure it prevents). Do not restate the requirement in other words. Leave it empty ("") when the input gives no reason or purpose you can point to: an empty answer is better than a guess.
+- basis: the words from the requirement text, its children or its tables that the impact rests on, copied exactly (a few words to one sentence). Empty when impact is empty.
+
+Every number, unit, standard and section reference you write must be copied from the node's own text, children or tables. NEVER invent a number, limit, cost, date, customer, program or consequence that the input does not support. The ancestors and the background name the context and are not a source of facts. Do not add a priority, Kano category or rating unless the input states one.
+
+Write in the language of the requirement text. Never invent a node_id and return exactly one entry for every node_id in the input. Return ONLY a JSON object with the key "items". No prose, no markdown fences -- the response body must be valid JSON on its own.

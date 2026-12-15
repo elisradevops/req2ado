@@ -1,7 +1,7 @@
 import { BadGatewayException, BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Queue } from 'bullmq';
-import { JobsService, buildFigureAttachmentFilename, decorateDiffForRead } from '../src/modules/pipeline/jobs.service';
+import { JobsService, buildFigureAttachmentFilename, decorateDiffForRead, queuePayloadOf } from '../src/modules/pipeline/jobs.service';
 import { isFlaggedDiffEntry } from '../src/modules/pipeline/diff-summary';
 import { AI_LABEL_HTML, toAdoDescriptionHtml } from '../src/modules/pipeline/description-html';
 
@@ -9024,5 +9024,117 @@ describe('JobsService.getById phases (plan S4)', () => {
     (service as any).prisma = { jobPhase: { findMany } };
     await expect((service as any).phasesOf('job-1', 2)).resolves.toEqual({ phasesDone: ['parse'], phaseRunning: 'structure' });
     expect(findMany.mock.calls[0][0].where).toEqual({ jobId: 'job-1', attempt: 2 });
+  });
+});
+
+describe('JobsService business impact (owner decisions 2026-12-15)', () => {
+  const JUSTIFICATION = 'Microsoft.VSTS.CMMI.Justification';
+  const chosen = { referenceName: JUSTIFICATION, name: 'Justification', framing: 'justification' };
+  const create = (localId: string, extra: object = {}) => ({
+    localId, parentLocalId: null, type: 'Requirement', title: localId, description: 'd', action: 'create',
+    existingAdoId: null, sourceHash: `h-${localId}`, customerId: null, ...extra,
+  });
+  const drafted = (localId: string, extra: object = {}) => create(localId, { impact: { text: 'Lets the operator isolate the channel.' }, ...extra });
+
+  const patchService = (diff: object[]) => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const prisma = {
+      job: { updateMany, findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 3, dryRunDiff: diff }) },
+      createdItemMapping: { findUnique: jest.fn().mockResolvedValue(null) },
+    };
+    return { service: new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused'), updateMany };
+  };
+
+  it('accepts and withdraws a drafted impact', async () => {
+    const { service } = patchService([drafted('n0')]);
+    const accepted = await service.setImpact('job-1', 'n0', { accepted: true });
+    expect(accepted[0]).toMatchObject({ impactAccepted: true, impact: { text: 'Lets the operator isolate the channel.' } });
+    expect(accepted[0].impact?.edited).toBeUndefined();
+  });
+
+  it('marks an edit as edited, keeps it AI-drafted in origin, and an empty text removes the draft', async () => {
+    const { service } = patchService([drafted('n0', { impactAccepted: true })]);
+    const edited = await service.setImpact('job-1', 'n0', { text: '  Keeps the bus up.  ' });
+    expect(edited[0]).toMatchObject({ impact: { text: 'Keeps the bus up.', edited: true }, impactAccepted: true });
+    const removed = await patchService([drafted('n0', { impactAccepted: true })]).service.setImpact('job-1', 'n0', { text: '' });
+    expect(removed[0]).toMatchObject({ impact: null, impactAccepted: false });
+  });
+
+  it('refuses an entry without an impact, a reuse entry, and an over-long text', async () => {
+    await expect(patchService([create('n0')]).service.setImpact('job-1', 'n0', { accepted: true })).rejects.toThrow(BadRequestException);
+    await expect(patchService([drafted('n0', { action: 'reuse' })]).service.setImpact('job-1', 'n0', { accepted: true })).rejects.toThrow(BadRequestException);
+    await expect(patchService([drafted('n0')]).service.setImpact('job-1', 'n0', { text: 'x'.repeat(4001) })).rejects.toThrow(/at most 4000/);
+  });
+
+  const confirmService = (entries: object[], targetProfile: unknown, requirementFields: string[]) => {
+    const createWorkItem = jest.fn().mockImplementation(async () => ({ id: 400 + createWorkItem.mock.calls.length }));
+    const update = jest.fn().mockResolvedValue(undefined);
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project', targetProfile, dryRunDiff: entries,
+        }),
+        update,
+      },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+    };
+    const discoverFieldsDetailed = jest.fn().mockResolvedValue(requirementFields.map((referenceName) => ({ referenceName, allowedValues: [], alwaysRequired: false })));
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem, linkParentChild: jest.fn(), discoverFieldsDetailed, discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) } as any,
+      'redis://unused',
+    );
+    return { service, createWorkItem, update };
+  };
+
+  it('writes an accepted impact to the field Start chose, as escaped HTML, and never into the description', async () => {
+    const { service, createWorkItem } = confirmService(
+      [drafted('n0', { impactAccepted: true, impact: { text: 'Keeps <the> bus up.', edited: true } }), drafted('n1')],
+      { businessImpact: { options: [chosen], chosen } },
+      ['System.Title', JUSTIFICATION],
+    );
+    await service.confirm('job-1');
+    const [first, second] = createWorkItem.mock.calls.map((c) => c[1]);
+    expect(first[JUSTIFICATION]).toBe('<p>Keeps &lt;the&gt; bus up.</p>');
+    expect(first['System.Description']).not.toContain('bus up');
+    expect(second).not.toHaveProperty(JUSTIFICATION); // drafted but not accepted: not written
+  });
+
+  it('writes nothing to the field, and warns once, when the type no longer has it', async () => {
+    const { service, createWorkItem, update } = confirmService(
+      [drafted('n0', { impactAccepted: true }), drafted('n1', { impactAccepted: true })],
+      { businessImpact: { options: [chosen], chosen } },
+      ['System.Title'],
+    );
+    await service.confirm('job-1');
+    expect(createWorkItem.mock.calls.every((c) => !(JUSTIFICATION in c[1]))).toBe(true);
+    const warnings = update.mock.calls.map((c) => c[0].data?.warnings).find(Boolean) as { kind: string; nodeIds: string[] }[];
+    const missing = warnings.filter((w) => w.kind === 'business_impact_field_missing');
+    expect(missing).toHaveLength(1);
+    expect(missing[0].nodeIds).toEqual(['n0', 'n1']);
+  });
+
+  it('a job without a stored choice writes no impact field', async () => {
+    const { service, createWorkItem } = confirmService([drafted('n0', { impactAccepted: true })], null, ['System.Title', JUSTIFICATION]);
+    await service.confirm('job-1');
+    expect(createWorkItem.mock.calls[0][1]).not.toHaveProperty(JUSTIFICATION);
+  });
+});
+
+describe('queuePayloadOf: the business-impact framing', () => {
+  const base = {
+    id: 'job-1', attempt: 1, areaPath: 'P\\A', adoProject: 'P', parentWorkItemId: null, userId: 'u', dedupScope: 'area_path', mode: 'survey',
+    originalFilename: 'f.docx', requestedModel: null, documentOverview: null, fileRulebook: null, fileRulebookHash: null,
+  } as any;
+  const chosen = { referenceName: 'Microsoft.VSTS.CMMI.Justification', name: 'Justification', framing: 'justification' };
+
+  it('carries the framing Start stored, SURVEY only', () => {
+    expect(queuePayloadOf({ ...base, targetProfile: { businessImpact: { chosen } } }, Buffer.from('x')).impactFraming).toBe('justification');
+    expect(queuePayloadOf({ ...base, mode: 'baseline', targetProfile: { businessImpact: { chosen } } }, Buffer.from('x'))).not.toHaveProperty('impactFraming');
+    expect(queuePayloadOf({ ...base, targetProfile: null }, Buffer.from('x'))).not.toHaveProperty('impactFraming');
   });
 });

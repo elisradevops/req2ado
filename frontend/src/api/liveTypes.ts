@@ -17,6 +17,7 @@ export const STAGE_NAMES = [
   'link',
   'trace',
   'criteria',
+  'impact',
   'dedup',
   'write_ado',
 ] as const;

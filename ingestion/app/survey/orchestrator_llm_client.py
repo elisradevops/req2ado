@@ -53,6 +53,7 @@ from app.request_identity import user_scope
 from app.survey._response_schemas import (
     CONFORMANCE_VERDICTS,
     acceptance_criteria_schema,
+    business_impact_schema,
     checklist_definitions_schema,
     checklist_extraction_schema,
     document_orientation_schema,
@@ -1995,6 +1996,58 @@ class OrchestratorLlmClient:
             if isinstance(entry, dict)
             and isinstance(entry.get("id"), str)
             and entry["id"] in items_by_id
+        }
+        _tag_prompt(result, identity, self._model)
+        if key is not None and len(result) == len(items_by_id):
+            self._cache.set(key, result)
+        return result
+
+    def draft_business_impact(
+        self,
+        items_by_id: dict[str, dict],
+        framing: str,
+        user_id: str | None = None,
+        background: str | None = None,
+    ) -> dict[str, dict]:
+        """Backs app.leveling.business_impact: a short business impact ({id, impact, basis}) per requirement. `framing` is the code-written
+        definition of the Azure DevOps field the text goes to (business_impact.FRAMINGS), never document text. Returns {node_id: entry};
+        ids not asked about are dropped, a missing id is simply absent. `background` is the job's context primer, context only. A document
+        with requirements in two languages is asked once per language (_by_script)."""
+        result: dict[str, dict] = {}
+        for script, group in self._by_script(items_by_id, lambda node_id: _text_of(items_by_id[node_id].get("text"))):
+            result.update(self._draft_business_impact_in(script, group, framing, user_id, background))
+        return result
+
+    def _draft_business_impact_in(
+        self, script: str | None, items_by_id: dict[str, dict], framing: str, user_id: str | None, background: str | None
+    ) -> dict[str, dict]:
+        after, language_blocks = self._language(script=script)
+        call = build_call(
+            "draft_business_impact",
+            blocks=[
+                *([DataBlock("background", background)] if background else []),
+                *language_blocks,
+                DataBlock("source", json.dumps(items_by_id, ensure_ascii=False)),
+            ],
+            markers={"framing": framing},
+            after=after,
+        )
+        params = self._params(schema=business_impact_schema(), max_tokens=3000)
+        identity = call.identity
+        key = None
+        if self._cache is not None and user_id:  # a call without a user id shares no cached answer
+            key = payload_key(call.payload(params), user_scope(user_id))
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+        parsed = self._chat_json(call, params, user_id=user_id)
+        entries = parsed.get("items") if isinstance(parsed, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        result = {
+            entry["id"]: entry
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"] in items_by_id
         }
         _tag_prompt(result, identity, self._model)
         if key is not None and len(result) == len(items_by_id):
