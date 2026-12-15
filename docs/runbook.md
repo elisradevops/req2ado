@@ -113,6 +113,16 @@ skipped" (confirmed with the skip left alone) or "created anyway" ("Create as ne
   The log keeps no title for the matched item, so these pairs are scored on the texts alone, close to but not the same as the real check's scores.
   The export is what lasts: save it before the 30 days are up.
 
+### The organisation knowledge base
+
+Each Azure DevOps organisation can have one knowledge base that every user's jobs read beside their own. Set `ORG_KB_ENABLED=true` in `.env` and
+recreate `orchestrator`, `pipeline-worker` and `ingestion`. Then list who may change it in `REQ2ADO_KB_ADMIN_EMAILS` (emails, comma-separated, any
+case); with no one listed nobody can add or remove files, and the Knowledge Base page's Organisation tab is read-only for everyone. Its text is used
+for every user, including people without SharePoint access to its files.
+
+When the organisation's rubric and a user's own disagree, the organisation's wins: the user sees each conflict on their own tab and as a warning on
+the job. Switching `ORG_KB_ENABLED` off restores the previous behaviour; the organisation's files stay stored until an administrator removes them.
+
 ### Who can change the duplicate threshold
 
 By default every signed-in user can change the similarity threshold in Settings (the app has no roles). To limit it, set `REQ2ADO_ADMIN_USER_IDS` in

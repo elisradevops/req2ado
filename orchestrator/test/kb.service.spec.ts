@@ -23,8 +23,8 @@ describe('KbService', () => {
 
     expect(ingestionClient.ingestUrl).toHaveBeenCalledWith('https://contoso.sharepoint.com/x', 'Project\\Area1', 'SRD', 'user-tok', null);
     expect(prisma.ingestedDocument.upsert).toHaveBeenCalledWith({
-      where: { userId_driveItemId: { userId: 'Project\\Area1', driveItemId: 'drive-1' } },
-      create: { userId: 'Project\\Area1', driveItemId: 'drive-1', name: 'doc.pdf', sizeBytes: 1024, mimeType: 'application/pdf', docType: 'SRD', retrievalMode: null, chunkCount: 3 },
+      where: { scopeKey_driveItemId: { scopeKey: 'Project\\Area1', driveItemId: 'drive-1' } },
+      create: { userId: 'Project\\Area1', scopeKey: 'Project\\Area1', driveItemId: 'drive-1', name: 'doc.pdf', sizeBytes: 1024, mimeType: 'application/pdf', docType: 'SRD', retrievalMode: null, chunkCount: 3 },
       update: { name: 'doc.pdf', sizeBytes: 1024, mimeType: 'application/pdf', docType: 'SRD', retrievalMode: null, chunkCount: 3, ingestedAt: expect.any(Date) },
     });
     expect(result).toEqual(ingestResult);
@@ -125,10 +125,10 @@ describe('KbService', () => {
     await service.ingestFolderUrl('https://contoso.sharepoint.com/folder', 'u', null);
 
     expect(prisma.ingestedDocument.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { userId_driveItemId: { userId: 'u', driveItemId: 'drive-b' } }, update: expect.objectContaining({ chunkCount: 7 }) }),
+      expect.objectContaining({ where: { scopeKey_driveItemId: { scopeKey: 'u', driveItemId: 'drive-b' } }, update: expect.objectContaining({ chunkCount: 7 }) }),
     );
     expect(prisma.ingestedDocument.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { userId_driveItemId: { userId: 'u', driveItemId: 'drive-a' } }, create: expect.objectContaining({ chunkCount: 2 }) }),
+      expect.objectContaining({ where: { scopeKey_driveItemId: { scopeKey: 'u', driveItemId: 'drive-a' } }, create: expect.objectContaining({ chunkCount: 2 }) }),
     );
   });
 
@@ -159,7 +159,7 @@ describe('KbService', () => {
 
     await service.listDocuments('Project\\Area1');
 
-    expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith({ where: { userId: 'Project\\Area1' }, orderBy: { ingestedAt: 'desc' } });
+    expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith({ where: { scopeKey: 'Project\\Area1' }, orderBy: { ingestedAt: 'desc' } });
   });
 
   it('listDocuments() returns all documents ordered newest-first when userId is omitted', async () => {
@@ -188,10 +188,10 @@ describe('KbService', () => {
     expect(ingestionClient.ingestFolderUrl).toHaveBeenCalledWith('https://contoso.sharepoint.com/folder', 'Project\\Area1', 'SRD', false, 'user-tok');
     expect(prisma.ingestedDocument.upsert).toHaveBeenCalledTimes(2);
     expect(prisma.ingestedDocument.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { userId_driveItemId: { userId: 'Project\\Area1', driveItemId: 'drive-a' } } }),
+      expect.objectContaining({ where: { scopeKey_driveItemId: { scopeKey: 'Project\\Area1', driveItemId: 'drive-a' } } }),
     );
     expect(prisma.ingestedDocument.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { userId_driveItemId: { userId: 'Project\\Area1', driveItemId: 'drive-b' } } }),
+      expect.objectContaining({ where: { scopeKey_driveItemId: { scopeKey: 'Project\\Area1', driveItemId: 'drive-b' } } }),
     );
     expect(result).toEqual(folderResult);
   });
@@ -414,7 +414,7 @@ describe('KbService', () => {
     });
   });
   describe('setRetrievalMode()', () => {
-    const document = { id: 'doc-1', userId: 'Project\\Area1', driveItemId: 'drive-1', name: 'guide.pptx', retrievalMode: null };
+    const document = { id: 'doc-1', userId: 'Project\\Area1', scopeKey: 'Project\\Area1', driveItemId: 'drive-1', name: 'guide.pptx', retrievalMode: null };
 
     it('retags the stored chunks and records the mode on the row', async () => {
       const ingestionClient = { setRetrievalMode: jest.fn().mockResolvedValue(undefined) };
@@ -472,8 +472,8 @@ describe('KbService', () => {
 
       expect(id).toBe('row-1');
       expect(prisma.ingestedDocument.upsert).toHaveBeenCalledWith({
-        where: { userId_driveItemId: { userId: 'u', driveItemId: 'item-1' } },
-        create: { userId: 'u', driveItemId: 'item-1', name: 'Sub/guide.pptx', sizeBytes: 5, mimeType: 'application/pdf', docType: 'SRD', retrievalMode: 'always_include', chunkCount: 3 },
+        where: { scopeKey_driveItemId: { scopeKey: 'u', driveItemId: 'item-1' } },
+        create: { userId: 'u', scopeKey: 'u', driveItemId: 'item-1', name: 'Sub/guide.pptx', sizeBytes: 5, mimeType: 'application/pdf', docType: 'SRD', retrievalMode: 'always_include', chunkCount: 3 },
         update: { name: 'Sub/guide.pptx', sizeBytes: 5, mimeType: 'application/pdf', docType: 'SRD', retrievalMode: 'always_include', chunkCount: 3, ingestedAt: expect.any(Date) },
       });
     });
@@ -624,7 +624,7 @@ describe('KbService', () => {
       return { service, ingestionClient, prisma, profileScheduler };
     }
 
-    const doc = (id: string, driveId: string | null) => ({ id, userId: 'u', name: `${id}.pdf`, driveItemId: `item-${id}`, driveId });
+    const doc = (id: string, driveId: string | null) => ({ id, userId: 'u', scopeKey: 'u', name: `${id}.pdf`, driveItemId: `item-${id}`, driveId });
 
     it('recordIngestedDocument() stores the library the file came from', async () => {
       const { service, prisma } = build();
@@ -716,7 +716,7 @@ describe('KbService', () => {
 
         await service.switchDrive('user-7', 'drive-NEW');
 
-        expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'user-7' } }));
+        expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { scopeKey: 'user-7' } }));
       });
     });
   });
@@ -808,7 +808,7 @@ describe('KbService.reconcileOrphans()', () => {
     await service.reconcileOrphans('user-7', true);
 
     expect(ingestionClient.listKbSources).toHaveBeenCalledWith('user-7');
-    expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'user-7' } }));
+    expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { scopeKey: 'user-7' } }));
   });
 });
 
@@ -881,7 +881,7 @@ describe('KbService: a file whose chunks were stored but whose row could not be 
   it('removes the chunks of each file of a folder whose row failed, marks it failed, and leaves the others alone', async () => {
     const { service, ingestionClient, prisma } = build();
     prisma.ingestedDocument.upsert.mockImplementation(async (args: any) => {
-      if (args.where.userId_driveItemId.driveItemId === 'item-bad') throw new Error('db down');
+      if (args.where.scopeKey_driveItemId.driveItemId === 'item-bad') throw new Error('db down');
       return { id: 'row' };
     });
     const files = [

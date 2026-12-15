@@ -30,13 +30,21 @@ const LABEL: Record<'legacy' | 'unsupported', { word: string; why: string }> = {
 // does not read ("Not supported") -- used to stay and keep grounding scoring. Those two kinds are labelled, can be shown alone, and removed
 // together after one confirmation. Adding stays in the folder tree. `refreshKey` changes after a file is added or removed below: the list is
 // read again in place, keeping what is shown until the new answer lands. `onRemoved` reports what a removal did, for the page to announce.
+//
+// `organisation`: the organisation's knowledge base (the page's Organisation tab); `canRemove` false for a user who is not one of its
+// administrators: they see what is in it and cannot change it. The check for unlisted content is the user's own knowledge base's only.
 export function KbIngestedList({
   refreshKey = 0,
   onRemoved,
+  organisation = false,
+  canRemove = true,
 }: {
   refreshKey?: number;
   onRemoved?: (summary: { removed: number; failed: string[] }) => void;
+  organisation?: boolean;
+  canRemove?: boolean;
 }): React.ReactElement {
+  const where = organisation ? "the organisation's knowledge base" : 'your knowledge base';
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const [checkOpen, setCheckOpen] = useState(false);
   const [filter, setFilter] = useState<Filter>(null);
@@ -95,11 +103,14 @@ export function KbIngestedList({
       <div className="flex flex-col gap-2 p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-title">
-            In your knowledge base <span className="font-normal text-ink-3">{state.documents.length.toLocaleString('en-US')}</span>
+            {organisation ? "In the organisation's knowledge base" : 'In your knowledge base'}{' '}
+            <span className="font-normal text-ink-3">{state.documents.length.toLocaleString('en-US')}</span>
           </h2>
-          <Button variant="ghost" size="sm" onClick={() => setCheckOpen(true)}>
-            Check for unlisted content
-          </Button>
+          {!organisation && (
+            <Button variant="ghost" size="sm" onClick={() => setCheckOpen(true)}>
+              Check for unlisted content
+            </Button>
+          )}
         </div>
         {(counts.legacy > 0 || counts.unsupported > 0) && (
           <div className="flex flex-wrap items-center gap-2">
@@ -117,7 +128,7 @@ export function KbIngestedList({
                   {`${LABEL[kind].word} · ${counts[kind]}`}
                 </Button>
               ))}
-            {activeFilter && (
+            {activeFilter && canRemove && (
               <Button size="sm" variant="outline" className="ml-auto text-danger-ink" onClick={() => setPending(shown)}>
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 {`Remove all ${shown.length}`}
@@ -126,9 +137,11 @@ export function KbIngestedList({
           </div>
         )}
         {state.documents.length === 0 ? (
-          <p className="text-sm text-ink-2">No documents yet. Browse a folder below and add files to use them as reference.</p>
+          <p className="text-sm text-ink-2">
+            {canRemove ? 'No documents yet. Browse a folder below and add files to use them as reference.' : 'No documents yet. An administrator adds them.'}
+          </p>
         ) : (
-          <ul aria-label="In your knowledge base" className="flex flex-col divide-y divide-hairline text-sm">
+          <ul aria-label={organisation ? "In the organisation's knowledge base" : 'In your knowledge base'} className="flex flex-col divide-y divide-hairline text-sm">
             {shown.map((document) => {
               const label = document.status === 'legacy' || document.status === 'unsupported' ? LABEL[document.status] : null;
               return (
@@ -146,15 +159,17 @@ export function KbIngestedList({
                   </span>
                   <span className="text-xs text-ink-3">{document.retrievalMode === 'always_include' ? 'Always included' : 'Used when relevant'}</span>
                   <span className="text-xs text-ink-3">Added {formatDate(document.ingestedAt)}</span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Remove ${document.name} from your knowledge base`}
-                    title="Remove from your knowledge base"
-                    onClick={() => setPending([document])}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Button>
+                  {canRemove && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`Remove ${document.name} from ${where}`}
+                      title={`Remove from ${where}`}
+                      onClick={() => setPending([document])}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Button>
+                  )}
                 </li>
               );
             })}
@@ -171,11 +186,11 @@ export function KbIngestedList({
               <strong>
                 <bdi dir="auto">{single.name}</bdi>
               </strong>{' '}
-              will no longer be judged against or cited by With AI review jobs. This deletes its stored content and cannot be undone.
+              will no longer be judged against or cited by {organisation ? "anyone's" : ''} With AI review jobs. This deletes its stored content and cannot be undone.
             </>
           ) : (
             <>
-              These {pending?.length ?? 0} files will no longer be judged against or cited by With AI review jobs. This deletes their stored
+              These {pending?.length ?? 0} files will no longer be judged against or cited by {organisation ? "anyone's" : ''} With AI review jobs. This deletes their stored
               content and cannot be undone.
             </>
           )
@@ -185,7 +200,7 @@ export function KbIngestedList({
         isConfirming={removing}
         variant="destructive"
       />
-      <KbUnlistedContentDialog open={checkOpen} onOpenChange={setCheckOpen} />
+      {!organisation && <KbUnlistedContentDialog open={checkOpen} onOpenChange={setCheckOpen} />}
     </Card>
   );
 }

@@ -888,7 +888,11 @@ export async function runPipelineJob(
         : null;
     // A job built from a claimed reading never reads or stores the result cache: a cached tree of another engine or reading must not stand in.
     if (deps.resultCache && job.mode === 'survey' && job.userId && !sseJob) {
-      cacheKbVersion = await kbVersionFor(deps.prisma as never, job.userId);
+      // The organisation's knowledge base, when the job reads it (kb-scope.ts), is part of what the result depends on.
+      const orgScope = (await deps.ingestionClient.orgScopeOf?.(job.userId)) ?? null;
+      cacheKbVersion = orgScope
+        ? await kbVersionFor(deps.prisma as never, job.userId, orgScope)
+        : await kbVersionFor(deps.prisma as never, job.userId);
       cacheScope = (await deps.ingestionClient.cacheScope?.(job.userId)) ?? null; // not readable: nothing is cached on a guess
       cacheKey = keyFor(cacheScope?.profile ?? null);
       if (cacheKey !== null) {
@@ -1211,7 +1215,7 @@ export async function runPipelineJob(
     const tree = levelResult as {
       nodes: LeveledNode[];
       warnings?: LeveledWarning[];
-      kb_citations?: { source_file: string; similarity: number; relevance: string; inclusion?: string }[];
+      kb_citations?: { source_file: string; similarity: number; relevance: string; inclusion?: string; scope?: string | null }[];
       kb_coverage?: { files_available: number; files_cited: number } | null;
       trace_links?: LeveledTraceLink[];
       excluded_figure_ids?: string[];
@@ -1715,6 +1719,8 @@ export async function runPipelineJob(
           similarity: c.similarity,
           relevance: c.relevance,
           inclusion: c.inclusion,
+          // Which knowledge base, when the organisation's was read beside the user's own; left out otherwise (kb-scope.ts).
+          ...(c.scope ? { scope: c.scope } : {}),
         })) as any,
         // Explicit NULL when ingestion reported no coverage (BASELINE, SURVEY
         // without KB grounding, listing failure) so a re-run never keeps a

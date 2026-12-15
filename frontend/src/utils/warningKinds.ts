@@ -527,6 +527,15 @@ export const KIND_META: Record<string, KindMeta> = {
     chip: 'Without knowledge base',
     unit: ['item', 'items'],
   },
+  kb_conflicts_with_organisation: {
+    title: "Your knowledge base conflicts with the organisation's",
+    group: 'info',
+    short: "Entries of your own knowledge base were overridden by your organisation's.",
+    means: "Where your knowledge base and your organisation's say different things (a category, a pinned or removed category, a definition, a term, how an obligation is stated), the organisation's was used to score this job. The details list each one with both versions.",
+    todo: "Nothing required for this job. To end the conflict, change your own documents or rubric on the Knowledge base page.",
+    chip: 'KB conflicts',
+    unit: ['entry', 'entries'],
+  },
   columns_not_imported: {
     title: 'Columns not imported',
     group: 'info',
@@ -817,6 +826,14 @@ function groupFromSeverity(severity: WarningSeverity | undefined): WarningGroup 
 // missing Customer ID record the pipeline's sentence is written for engineers, so the panel says the same thing in plain words, from the items
 // the record names. A record that names none, and every other kind, shows its own text.
 export function warningRecordText(record: WarningRecord): string {
+  if (record.kind === 'kb_conflicts_with_organisation') {
+    // Each overridden entry with both versions, so the job says what the organisation's replaced (owner decision 2026-12-15).
+    const conflicts = Array.isArray(record.detail?.conflicts) ? (record.detail.conflicts as { kind?: unknown; name?: unknown; personal?: unknown; organisation?: unknown }[]) : [];
+    const listed = conflicts
+      .filter((conflict) => typeof conflict?.name === 'string')
+      .map((conflict) => conflict.kind === 'document' ? `“${conflict.name as string}”: in both, the organisation's copy was used` : `“${conflict.name as string}”: yours ${typeof conflict.personal === 'string' ? `“${conflict.personal}”` : '(removed)'}, the organisation's ${typeof conflict.organisation === 'string' ? `“${conflict.organisation}”` : '(none)'}`);
+    return listed.length > 0 ? `${record.raw} ${listed.join('; ')}.` : record.raw;
+  }
   if (record.kind === 'missing_source_reference' && record.nodeIds.length > 0) {
     const count = record.nodeIds.length;
     return `${count.toLocaleString()} ${count === 1 ? 'requirement has' : 'requirements have'} no Customer ID. None was invented.`;

@@ -58,8 +58,17 @@ from app.kb.profile import (
     scoring_inputs,
     standard_requires,
 )
+from app.kb.profile import _key as _profile_key
 from app.kb.retrieval import retrieve_context
 from app.kb.rubric import RubricOverrides, apply_overrides, rubric_view, validate_overrides
+from app.kb.scopes import (
+    ActingAs,
+    KbConflict,
+    TwoScopeKbReader,
+    is_org_scope,
+    merge_profiles,
+    organisation_wordings,
+)
 from app.language_policy import policy_for_document
 from app.level_stream import NDJSON, ndjson_stream
 from app.leveling.description_text import description_for_model
@@ -100,8 +109,10 @@ from app.logging_context import JobIdLogFilter, job_id_scope
 from app.quality.criteria_retrieval import CriteriaRetriever
 from app.redaction.redactor import redact_canonical_doc
 from app.request_identity import (
+    KB_ORG_SCOPE_HEADER,
     PRIMER_HEADER,
     USER_ID_HEADER,
+    resolve_org_scope,
     resolve_primer_context,
     resolve_user_id,
 )
@@ -299,21 +310,99 @@ def _effective_rubric(user_id: str, base: KbProfile) -> KbProfile:
     return effective if effective.categories else default_profile()
 
 
-def _profile_for_job(user_id: str | None, job_model: str | None) -> KbProfile | None:
+def _kb_reader(org_scope: str | None):
+    """What scoring, chat and the rewrite check read the knowledge base through: both the user's and the organisation's when the
+    organisation's is on and named (app.kb.scopes.TwoScopeKbReader), else the user's own store, exactly as before."""
+    if settings.org_kb_enabled and is_org_scope(org_scope):
+        return TwoScopeKbReader(_kb_vector_store, org_scope)
+    return _kb_vector_store
+
+
+def _document_conflicts(user_id: str, org_scope: str | None) -> list[KbConflict]:
+    """The user's own documents the organisation's knowledge base holds too (only the organisation's copy is read): reported like every
+    other conflict. Never fails the caller: the list only informs."""
+    reader = _kb_reader(org_scope)
+    if not isinstance(reader, TwoScopeKbReader):
+        return []
+    try:
+        return reader.document_conflicts(user_id)
+    except Exception:  # noqa: BLE001 -- a notice must never fail a job or the knowledge-base page
+        logger.warning("Could not compare the user's documents with the organisation's", exc_info=True)
+        return []
+
+
+def kb_conflicts_warning(conflicts: list[KbConflict]) -> IntegrityWarning:
+    """The job's notice that the organisation's knowledge base overrode some of the user's own, with each entry and both values."""
+    count = len(conflicts)
+    return IntegrityWarning.make(
+        WarningKind.KB_CONFLICTS_WITH_ORGANISATION,
+        f"{count} of your knowledge-base entries {'was' if count == 1 else 'were'} overridden by the organisation's.",
+        detail={"conflicts": [c.model_dump() for c in conflicts]},
+    )
+
+
+def _org_rubric(org_scope: str | None) -> tuple[KbProfile, RubricOverrides] | None:
+    """The organisation's stored rubric and its administrators' pins and removals, when the organisation knowledge base is on, the
+    orchestrator named the organisation and it has a profile with categories. Never built here: a job must not build the organisation's
+    profile with its own user's model connection (the orchestrator has it built with an administrator's when the organisation's changes)."""
+    if not settings.org_kb_enabled or not is_org_scope(org_scope):
+        return None
+    try:
+        stored = _kb_profile_store.get(org_scope)
+    except Exception:  # noqa: BLE001 -- the organisation's rubric sharpens scoring; it must never fail a job
+        logger.warning("The organisation's KB profile could not be read; scoring with the user's own", exc_info=True)
+        return None
+    if stored is None or not stored.categories:
+        return None
+    return stored, _overrides_of(org_scope)
+
+
+def _merged_with_org(
+    user_id: str,
+    personal: KbProfile | None,
+    org: tuple[KbProfile, RubricOverrides],
+    conflicts_out: list[KbConflict] | None,
+) -> KbProfile:
+    """The organisation's rubric with the user's own added (app.kb.scopes.merge_profiles); what it overrode goes to `conflicts_out`."""
+    own = personal if personal is not None and personal.source == "kb" else None
+    merged, conflicts = merge_profiles(org[0], org[1], own, _overrides_of(user_id))
+    if conflicts_out is not None:
+        conflicts_out.extend(conflicts)
+    return merged if merged.categories else default_profile()
+
+
+def _profile_for_job(
+    user_id: str | None,
+    job_model: str | None,
+    org_scope: str | None = None,
+    conflicts_out: list[KbConflict] | None = None,
+) -> KbProfile | None:
     """The rubric this job is scored with: the user's KB profile, built when stale (pinned to the configured model, else to the model that
     built the stored one), with their pins and removals; with no KB or a KB that yields no categories, the built-in default rubric. None only
     without a user or with profile scoring switched off (scoring then behaves as it did before rubrics).
+
+    With the organisation's knowledge base (`org_scope`, app.kb.scopes) its rubric is the base and the user's is added to it; what of the
+    user's it overrode is appended to `conflicts_out`.
 
     `degraded` is set on the result when the job did not get the rubric it should have (the build failed or came back incomplete): it is then
     the last good stored rubric of the user, or the built-in one if nothing is stored. Such a result must not be cached as if it were the user's."""
     if not user_id or not settings.kb_profile_scoring:
         return None
+    org = _org_rubric(org_scope)
+
+    def finish(personal: KbProfile | None) -> KbProfile:
+        if org is not None:
+            return _merged_with_org(user_id, personal, org, conflicts_out)
+        return _effective_rubric(
+            user_id, personal if personal is not None and personal.categories else default_profile()
+        )
+
     stored: KbProfile | None = None
     try:
         stored = _kb_profile_store.get(user_id)
         model = settings.kb_profile_model or (stored.built_with if stored else None) or job_model
         if not model:
-            return _effective_rubric(user_id, default_profile())
+            return finish(None)
         profile = ensure_profile(
             user_id, _kb_vector_store, _kb_profile_store, _make_profile_client(model), model=model
         )
@@ -324,31 +413,36 @@ def _profile_for_job(user_id: str | None, job_model: str | None) -> KbProfile | 
                 "KB profile build was incomplete; scoring with the last stored profile, if any"
             )
             profile, degraded = stored, True
-        effective = _effective_rubric(
-            user_id, profile if profile is not None and profile.categories else default_profile()
-        )
+        effective = finish(profile)
         return effective.model_copy(update={"degraded": True}) if degraded else effective
     except Exception:  # noqa: BLE001 -- the rubric improves scoring; it must never fail a job
         logger.warning(
             "KB profile unavailable for this job; scoring with the last stored rubric, if any",
             exc_info=True,
         )
-        base = stored if stored is not None and stored.categories else default_profile()
-        return _effective_rubric(user_id, base).model_copy(update={"degraded": True})
+        return finish(stored).model_copy(update={"degraded": True})
 
 
-def _stored_profile_or_none(user_id: str | None) -> KbProfile | None:
+def _stored_profile_or_none(user_id: str | None, org_scope: str | None = None) -> KbProfile | None:
     """The rubric for a chat turn, a rescore, a rewrite check and the cache scope (never built here): the user's stored KB profile, else the
-    built-in default rubric. None without a user."""
+    built-in default rubric; merged into the organisation's when `org_scope` names one (app.kb.scopes). None without a user."""
     if not user_id:
         return None
     try:
         stored = _kb_profile_store.get(user_id)
     except Exception:  # noqa: BLE001 -- the rubric only sharpens a rewrite
         stored = None
+    org = _org_rubric(org_scope)
+    if org is not None:
+        return _merged_with_org(user_id, stored, org, None)
     return _effective_rubric(
         user_id, stored if stored is not None and stored.categories else default_profile()
     )
+
+
+def _stored_rubric(user_id: str | None, org_scope: str | None) -> KbProfile | None:
+    """_stored_profile_or_none with the organisation's merged in only when the caller named one: without it, the call is the one it always was."""
+    return _stored_profile_or_none(user_id, org_scope) if org_scope else _stored_profile_or_none(user_id)
 
 
 def _make_profile_client(model: str) -> OrchestratorLlmClient:
@@ -1282,6 +1376,7 @@ def _build_survey_tree_with_scoring(
     primer_context: str | None = None,
     rubric_report: dict | None = None,
     impact_framing: str | None = None,
+    org_scope: str | None = None,
 ) -> WorkItemTree:
     """Wraps build_survey_tree so BOTH the (possibly network-calling)
     CriteriaRetriever construction above AND the tree-building itself run
@@ -1324,7 +1419,12 @@ def _build_survey_tree_with_scoring(
         # from deep inside the build; it is a no-op unless LIVE_PROGRESS is on.
         if settings.live_progress and job_id is not None:
             publish_document_map(_narration_redis, job_id, doc)
-        profile = _profile_for_job(user_id, model)
+        # The organisation's knowledge base beside the user's own (app.kb.scopes), when it is on and the orchestrator named it.
+        conflicts: list[KbConflict] = []
+        profile = _profile_for_job(user_id, model, org_scope, conflicts) if org_scope else _profile_for_job(user_id, model)
+        kb_reader = _kb_reader(org_scope)
+        if user_id:
+            conflicts.extend(_document_conflicts(user_id, org_scope))
         if (
             rubric_report is not None
         ):  # what this job was scored with, for the route to report (the result cache keys on it)
@@ -1352,7 +1452,7 @@ def _build_survey_tree_with_scoring(
                 else [],
                 (lambda sample: find_forms(sample, user_id=user_id)) if find_forms else None,
             )
-        return build_survey_tree(
+        tree = build_survey_tree(
             doc,
             rulebook=_rulebook_of(doc),
             analysis_client=client,
@@ -1361,7 +1461,7 @@ def _build_survey_tree_with_scoring(
             user_id=user_id,
             kb_profile=profile,
             embed_client=_embed_client,
-            vector_store=_kb_vector_store,
+            vector_store=kb_reader,
             link_type_client=client if link_type_catalog else None,
             link_type_catalog=link_type_catalog,
             # Same client, same "only wired when actually usable" convention as
@@ -1424,6 +1524,9 @@ def _build_survey_tree_with_scoring(
             business_impact_client=client,
             business_impact_framing=impact_framing,
         )
+        if conflicts:
+            tree.warnings.append(kb_conflicts_warning(conflicts))
+        return tree
 
 
 class DedupCheckRequest(BaseModel):
@@ -1506,6 +1609,8 @@ class KbIngestUrlRequest(BaseModel):
     # The acting user's own SharePoint token, from the orchestrator's credential vault. Required for every SharePoint call: there is no
     # server-wide token (_user_graph_token).
     graph_token: str | None = None
+    # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
+    kb_scope: str | None = None
 
 
 class KbIngestItemRequest(BaseModel):
@@ -1516,6 +1621,8 @@ class KbIngestItemRequest(BaseModel):
     doc_type: str | None = None
     retrieval_mode: str | None = None
     graph_token: str | None = None
+    # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
+    kb_scope: str | None = None
 
 
 class KbIngestDriveItemRequest(BaseModel):
@@ -1525,6 +1632,8 @@ class KbIngestDriveItemRequest(BaseModel):
     doc_type: str | None = None
     retrieval_mode: Literal["retrieve", "always_include"] | None = None
     graph_token: str | None = None
+    # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
+    kb_scope: str | None = None
 
 
 class KbBrowseFolderRequest(BaseModel):
@@ -2406,6 +2515,7 @@ async def _survey_level(
     primer_context: str | None,
     rubric_report: dict,
     impact_framing: str | None = None,
+    org_scope: str | None = None,
 ) -> WorkItemTree:
     """The SURVEY run of /level: the clients for the job's model, then the build in the threadpool. The caller owns the cancellation scope.
     `rubric_report` is filled with the rubric the job was scored with."""
@@ -2459,8 +2569,9 @@ async def _survey_level(
         model,
         primer_context,
         rubric_report,
-        # Only when the target has a business-impact field: every other run keeps the call it always made.
+        # Only when the target has a business-impact field / an organisation knowledge base: every other run keeps the call it always made.
         **({"impact_framing": impact_framing} if impact_framing else {}),
+        **({"org_scope": org_scope} if org_scope else {}),
     )
     tree = await run_in_threadpool(_with_requirement_titles, tree, _rulebook_of(doc), client, user_id)
     # With AI review offers wording changes for the items the document's grammar built; they are never applied (app.leveling.suggestions).
@@ -2782,8 +2893,11 @@ async def level(
     # Identity and the document overview travel in headers (see app.request_identity), never in the URL.
     x_user_id: str | None = Header(default=None, alias=USER_ID_HEADER),
     x_primer_context: str | None = Header(default=None, alias=PRIMER_HEADER),
+    # The caller's organisation knowledge base (app.kb.scopes), read beside the user's own when ORG_KB_ENABLED is on.
+    x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER),
 ) -> WorkItemTree:
     user_id = resolve_user_id(x_user_id)
+    org_scope = resolve_org_scope(x_kb_org_scope)
     primer_context = resolve_primer_context(x_primer_context)
     rulebook = _rulebook_of(doc)  # fail fast on a rulebook that does not parse
     # The stored rulebook was studied on another parse (the wizard's study, an earlier ingestion version, a user's edit): it is used only if the
@@ -2820,6 +2934,7 @@ async def level(
                         primer_context,
                         rubric_report,
                         impact_framing,
+                        org_scope,
                     )
                 _raise_if_budget_stopped(token)
                 tree.warnings.extend(stale_rulebook)
@@ -2840,7 +2955,15 @@ async def level(
                 rubric_report: dict = {}
                 try:
                     tree = await _survey_level(
-                        doc, model, user_id, link_type_catalog, job_id, primer_context, rubric_report, impact_framing
+                        doc,
+                        model,
+                        user_id,
+                        link_type_catalog,
+                        job_id,
+                        primer_context,
+                        rubric_report,
+                        impact_framing,
+                        org_scope,
                     )
                 except job_cancel.LlmBudgetExceeded as exc:
                     raise HTTPException(
@@ -2922,7 +3045,7 @@ class ScoreItemResponse(BaseModel):
     quality_confidence: str | None
 
 
-async def _rescoring_kb_context(user_id: str | None, text: str) -> str | None:
+async def _rescoring_kb_context(user_id: str | None, text: str, org_scope: str | None = None) -> str | None:
     """The context a rescore is judged with: the same one the original scoring used (the user's KB profile: pass conditions and
     mandatory rules, small and constant), so a new score is comparable with the old one. Only a user without a profile falls back
     to chunks retrieved for the text (what every score used before profiles)."""
@@ -2930,7 +3053,7 @@ async def _rescoring_kb_context(user_id: str | None, text: str) -> str | None:
         return None
     # Same switch as the job's own scoring (_profile_for_job): a rescore must be judged in the frame the job was.
     profile = (
-        await run_in_threadpool(_stored_profile_or_none, user_id)
+        await run_in_threadpool(_stored_rubric, user_id, org_scope)
         if settings.kb_profile_scoring
         else None
     )
@@ -2940,24 +3063,25 @@ async def _rescoring_kb_context(user_id: str | None, text: str) -> str | None:
             return context
     # Blocking embed + vector-store calls: off the event loop, like every other blocking call here (a blocked loop fails /health).
     kb_context, _ = await run_in_threadpool(
-        retrieve_context, user_id, description_for_model(text), _embed_client, _kb_vector_store
+        retrieve_context, user_id, description_for_model(text), _embed_client, _kb_reader(org_scope)
     )
     return kb_context
 
 
-async def _rescoring_standard_requires(user_id: str | None) -> frozenset[str]:
+async def _rescoring_standard_requires(user_id: str | None, org_scope: str | None = None) -> frozenset[str]:
     """What the user's standard requires (app.kb.profile.standard_requires), from the profile the job was scored with, so a rescore
     judges the same categories the job did."""
     if not user_id or not settings.kb_profile_scoring:
         return frozenset()
-    return standard_requires(await run_in_threadpool(_stored_profile_or_none, user_id))
+    return standard_requires(await run_in_threadpool(_stored_rubric, user_id, org_scope))
 
 
 @app.post("/score-item", response_model=ScoreItemResponse)
-async def score_item(body: ScoreItemRequest) -> ScoreItemResponse:
+async def score_item(body: ScoreItemRequest, x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER)) -> ScoreItemResponse:
     if not body.description.strip():
         raise HTTPException(status_code=400, detail="description must not be blank")
-    kb_context = await _rescoring_kb_context(body.user_id, body.description)
+    org_scope = resolve_org_scope(x_kb_org_scope)
+    kb_context = await _rescoring_kb_context(body.user_id, body.description, org_scope)
     # Mirrors /level's own construct-probe-then-construct-real pattern (see
     # that route's comment for why _resolve_caps's optional live /api/show
     # lookup must be threadpool-dispatched, not run inline in an async
@@ -2988,7 +3112,7 @@ async def score_item(body: ScoreItemRequest) -> ScoreItemResponse:
         top_k=_SURVEY_TOP_K,
         min_p=_SURVEY_MIN_P,
     )
-    client.standard_requires = await _rescoring_standard_requires(body.user_id)
+    client.standard_requires = await _rescoring_standard_requires(body.user_id, org_scope)
 
     def _score() -> tuple:
         return score_single_requirement_text(
@@ -3041,7 +3165,7 @@ def _score_view(scored: tuple) -> dict:
 
 
 @app.post("/rewrite/compare")
-async def rewrite_compare(body: RewriteCompareRequest) -> dict:
+async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER)) -> dict:
     """Original and proposal scored in ONE call (one frame, one rubric, the profile's context), plus the deterministic checks of
     app.chat.rewrite_check. The delta is only meaningful because of that: two separate scorings were never comparable."""
     if not body.original_description.strip() or not body.proposed_description.strip():
@@ -3061,11 +3185,12 @@ async def rewrite_compare(body: RewriteCompareRequest) -> dict:
             "categoryDeltas": {},
             "warnings": warnings,
         }
-    kb_context = await _rescoring_kb_context(body.user_id, body.original_description)
+    org_scope = resolve_org_scope(x_kb_org_scope)
+    kb_context = await _rescoring_kb_context(body.user_id, body.original_description, org_scope)
     checklist = body.category_checklist
     if not checklist and body.user_id and settings.kb_profile_scoring:
         names, _definitions, _context = scoring_inputs(
-            await run_in_threadpool(_stored_profile_or_none, body.user_id)
+            await run_in_threadpool(_stored_rubric, body.user_id, org_scope)
         )
         checklist = names
     probe_client = OrchestratorLlmClient(
@@ -3087,7 +3212,7 @@ async def rewrite_compare(body: RewriteCompareRequest) -> dict:
         min_p=_SURVEY_MIN_P,
     )
     client.request_timeout_seconds = REWRITE_PREDICTION_SECONDS + CAPPED_CALL_GRACE_SECONDS
-    client.standard_requires = await _rescoring_standard_requires(body.user_id)
+    client.standard_requires = await _rescoring_standard_requires(body.user_id, org_scope)
 
     def _score() -> dict:
         return score_texts_together(
@@ -3171,13 +3296,13 @@ class ScoreExplainRequest(BaseModel):
 
 
 @app.post("/score-explain")
-async def score_explain(body: ScoreExplainRequest) -> dict:
+async def score_explain(body: ScoreExplainRequest, x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER)) -> dict:
     """The reason for each low category of an item, on demand: from the user's rubric (the knowledge base's pass conditions, as pinned by the
     user) when there is one, otherwise from the built-in rubric and its design philosophy. One model call; it explains, it never rewrites."""
     if not body.description.strip():
         raise HTTPException(status_code=400, detail="description must not be blank")
     rubric = (
-        await run_in_threadpool(_stored_profile_or_none, body.user_id)
+        await run_in_threadpool(_stored_rubric, body.user_id, resolve_org_scope(x_kb_org_scope))
         if body.user_id
         else default_profile()
     )
@@ -3864,6 +3989,8 @@ class KbProfileRequest(BaseModel):
     model: str
     # Re-read every document and rebuild even though nothing changed (a stored extraction is otherwise reused for good).
     refresh: bool = False
+    # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
+    kb_scope: str | None = None
 
 
 def _profile_response(profile: KbProfile) -> dict:
@@ -3880,12 +4007,15 @@ def _profile_response(profile: KbProfile) -> dict:
 async def kb_build_profile(body: KbProfileRequest) -> dict:
     """The user's KB profile: the stored one while their documents and the model are unchanged, otherwise rebuilt from
     every document and stored. 404 when the user has no KB documents."""
+    # The organisation's (kb_scope) is built from its documents with the acting administrator's model connection (app.kb.scopes.ActingAs).
+    storage_key, _embed, _checklist = _kb_storage(body)
+    client = _make_profile_client(body.model)
     profile = await run_in_threadpool(
         ensure_profile,
-        body.user_id,
+        storage_key,
         _kb_vector_store,
         _kb_profile_store,
-        _make_profile_client(body.model),
+        client if storage_key == body.user_id else ActingAs(client, body.user_id),
         model=body.model,
         refresh=body.refresh,
     )
@@ -3907,13 +4037,16 @@ def _ingestion_version() -> str | None:
 @app.get("/cache-scope")
 async def cache_scope(
     x_user_id: str | None = Header(default=None, alias=USER_ID_HEADER),
+    x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER),
 ) -> dict:
     """What a stored job result depends on besides the file: this ingestion build (its version and the fingerprint of its code and
     prompts), and the version of the rubric the user's jobs are scored with (null without a user). The orchestrator puts both in its
     result-cache key, so changed code, a changed prompt or a changed rubric never serves old results. The user comes in the header:
     identity does not travel in URLs."""
     user = resolve_user_id(x_user_id)
-    profile = await run_in_threadpool(_stored_profile_or_none, user) if user else None
+    profile = (
+        await run_in_threadpool(_stored_rubric, user, resolve_org_scope(x_kb_org_scope)) if user else None
+    )
     version = _ingestion_version()
     if version is not None:
         # The package version changes only on a release; the code's own fingerprint changes with any code or prompt change.
@@ -3940,7 +4073,43 @@ def _rubric_base(user_id: str) -> KbProfile:
     return stored if stored is not None and stored.categories else default_profile()
 
 
-def _rubric_view_for(user_id: str) -> dict:
+def _rubric_view_with_org(user_id: str, org: tuple[KbProfile, RubricOverrides]) -> dict:
+    """The user's own part of a rubric merged into the organisation's: their categories with the pins and removals that hold (those on an
+    organisation category do not, app.kb.scopes), the organisation's categories beside them, and every conflict with both values."""
+    stored = _kb_profile_store.get(user_id)
+    own = stored if stored is not None and stored.categories else KbProfile(version="none", built_with=org[0].built_with)
+    overrides = _kb_profile_store.get_overrides(user_id)
+    merged, conflicts = merge_profiles(org[0], org[1], stored if stored is not None and stored.source == "kb" else None, overrides)
+    taken = organisation_wordings(*org)
+    holding = RubricOverrides(
+        pinned=[p for p in overrides.pinned if _profile_key(p.name) not in taken],
+        removed=[n for n in overrides.removed if _profile_key(n) not in taken],
+    )
+    view = rubric_view(apply_overrides(own, holding), own, holding)
+    organisation = apply_overrides(*org)
+    view["version"] = merged.version
+    view["organisation"] = {
+        "version": organisation.version,
+        "categories": [{"name": c.name, "passCondition": c.pass_condition} for c in organisation.categories],
+    }
+    view["conflicts"] = [c.model_dump() for c in conflicts]
+    return view
+
+
+def _rubric_view_for(user_id: str, org_scope: str | None = None) -> dict:
+    org = _org_rubric(org_scope)
+    documents = _document_conflicts(user_id, org_scope)
+    if org is not None:
+        view = _rubric_view_with_org(user_id, org)
+        view["conflicts"] += [c.model_dump() for c in documents]
+        return view
+    view = _rubric_view_alone(user_id)
+    if documents:
+        view["conflicts"] = [c.model_dump() for c in documents]
+    return view
+
+
+def _rubric_view_alone(user_id: str) -> dict:
     base = _rubric_base(user_id)
     overrides = _kb_profile_store.get_overrides(user_id)
     effective = apply_overrides(base, overrides)
@@ -3954,17 +4123,23 @@ def _rubric_view_for(user_id: str) -> dict:
 @app.get("/kb/rubric")
 async def kb_get_rubric(
     x_user_id: str | None = Header(default=None, alias=USER_ID_HEADER),
+    x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER),
 ) -> dict:
     """The rubric the user's jobs are graded against: every category with its pass condition, whether it is pinned, where it comes from (the
     knowledge base, the built-in default, or the user's own) and what was removed. Never builds anything. The user comes in the header."""
     user = resolve_user_id(x_user_id)
     if not user:
         raise HTTPException(status_code=400, detail="a user is required")
-    return await run_in_threadpool(_rubric_view_for, user)
+    org = resolve_org_scope(x_kb_org_scope)
+    return await run_in_threadpool(_rubric_view_for, user, org) if org else await run_in_threadpool(_rubric_view_for, user)
 
 
 @app.put("/kb/rubric")
-async def kb_put_rubric(body: RubricPutRequest) -> dict:
+async def kb_put_rubric(
+    body: RubricPutRequest,
+    x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER),
+) -> dict:
+    org = resolve_org_scope(x_kb_org_scope)
     try:
         overrides = validate_overrides(
             [{"name": p.name, "pass_condition": p.passCondition} for p in body.pinned], body.removed
@@ -3973,12 +4148,13 @@ async def kb_put_rubric(body: RubricPutRequest) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     def store() -> dict:
-        if not apply_overrides(_rubric_base(body.user_id), overrides).categories:
+        # Beside the organisation's rubric the user's own may be left with none: the organisation's categories still grade every job.
+        if _org_rubric(org) is None and not apply_overrides(_rubric_base(body.user_id), overrides).categories:
             raise HTTPException(
                 status_code=400, detail="the rubric must keep at least one category"
             )
         _kb_profile_store.put_overrides(body.user_id, overrides)
-        return _rubric_view_for(body.user_id)
+        return _rubric_view_for(body.user_id, org) if org else _rubric_view_for(body.user_id)
 
     return await run_in_threadpool(store)
 
@@ -4000,21 +4176,37 @@ def _user_graph_token(body: BaseModel) -> str:
     return token
 
 
+def _kb_storage(body) -> tuple[str, object, object | None]:
+    """Where an ingest stores and which clients it calls the model with: the user's own knowledge base with their own clients, or, with
+    `kb_scope`, the organisation's, embedded and read through the acting administrator's model connection (app.kb.scopes.ActingAs).
+    The orchestrator decides who may write the organisation's; this only refuses what can never be right."""
+    scope = getattr(body, "kb_scope", None)
+    if scope is None:
+        return body.user_id, _embed_client, _checklist_client
+    if not settings.org_kb_enabled:
+        raise HTTPException(status_code=409, detail="The organisation knowledge base is switched off")
+    if not is_org_scope(scope):
+        raise HTTPException(status_code=400, detail="kb_scope must name an organisation knowledge base")
+    checklist = ActingAs(_checklist_client, body.user_id) if _checklist_client is not None else None
+    return scope, ActingAs(_embed_client, body.user_id), checklist
+
+
 @app.post("/kb/ingest-url", response_model=IngestResult)
 async def kb_ingest_url(body: KbIngestUrlRequest) -> IngestResult:
     # Token from env (SHAREPOINT_TOKEN / GRAPH_TOKEN). GraphClient raises
     # ValueError if unset — mapped to 400 below. ingest_document_from_url
     # makes synchronous httpx calls; run in the threadpool like /level and
     # the old /kb/sync so it never blocks the single-worker event loop.
+    storage_key, embed_client, checklist_client = _kb_storage(body)
     try:
         graph_client = GraphClient(_user_graph_token(body), settings.graph_base_url)
         return await run_in_threadpool(
             ingest_document_from_url,
             body.url,
-            body.user_id,
+            storage_key,
             body.doc_type,
             graph_client,
-            _embed_client,
+            embed_client,
             _kb_vector_store,
             # KB ingestion shares SURVEY's figure-significance filter (with no
             # document_context) -- an insignificant figure is dropped and will
@@ -4034,7 +4226,7 @@ async def kb_ingest_url(body: KbIngestUrlRequest) -> IngestResult:
                 if _vision_client is not None
                 else None
             ),
-            checklist_client=_checklist_client,
+            checklist_client=checklist_client,
             retrieval_mode=body.retrieval_mode,
         )
     except ValueError as exc:
@@ -4053,15 +4245,16 @@ async def kb_ingest_folder_url(body: KbIngestUrlRequest) -> FolderIngestResult:
     # response rather than raised — one bad file must not abort the batch.
     # Listing the folder itself (validate_share_url, list_folder_children)
     # can still fail with ValueError/GraphApiError, mapped the same way.
+    storage_key, embed_client, checklist_client = _kb_storage(body)
     try:
         graph_client = GraphClient(_user_graph_token(body), settings.graph_base_url)
         return await run_in_threadpool(
             ingest_folder_from_url,
             body.url,
-            body.user_id,
+            storage_key,
             body.doc_type,
             graph_client,
-            _embed_client,
+            embed_client,
             _kb_vector_store,
             body.recursive,
             # KB ingestion shares SURVEY's figure-significance filter (with no
@@ -4077,7 +4270,7 @@ async def kb_ingest_folder_url(body: KbIngestUrlRequest) -> FolderIngestResult:
                 if _vision_client is not None
                 else None
             ),
-            checklist_client=_checklist_client,
+            checklist_client=checklist_client,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4097,6 +4290,7 @@ async def kb_ingest_item(body: KbIngestItemRequest) -> IngestResult:
     # lets the tree view's per-row "ingest" action work without that file's
     # own sharing link. Same token/threadpool/error-mapping reasoning as
     # every other Graph-backed route here.
+    storage_key, embed_client, checklist_client = _kb_storage(body)
     try:
         graph_client = GraphClient(_user_graph_token(body), settings.graph_base_url)
         return await run_in_threadpool(
@@ -4105,9 +4299,9 @@ async def kb_ingest_item(body: KbIngestItemRequest) -> IngestResult:
             body.item_id,
             body.download_url,
             body.doc_type,
-            body.user_id,
+            storage_key,
             graph_client,
-            _embed_client,
+            embed_client,
             _kb_vector_store,
             # KB ingestion shares SURVEY's figure-significance filter (with no
             # document_context) -- an insignificant figure is dropped and will
@@ -4122,7 +4316,7 @@ async def kb_ingest_item(body: KbIngestItemRequest) -> IngestResult:
                 if _vision_client is not None
                 else None
             ),
-            checklist_client=_checklist_client,
+            checklist_client=checklist_client,
             retrieval_mode=body.retrieval_mode,
         )
     except ValueError as exc:
@@ -4137,16 +4331,17 @@ async def kb_ingest_drive_item(body: KbIngestDriveItemRequest) -> IngestResult:
     # Ingests one file addressed by drive + item id (not a pre-signed download URL): the batch runner queues files and
     # ingests them later, when a URL it was handed at browse time may have expired, so the file is looked up and downloaded
     # here, now. Same token/threadpool/error-mapping reasoning as /kb/ingest-item above.
+    storage_key, embed_client, checklist_client = _kb_storage(body)
     try:
         graph_client = GraphClient(_user_graph_token(body), settings.graph_base_url)
         return await run_in_threadpool(
             ingest_drive_item,
             body.drive_id,
             body.item_id,
-            body.user_id,
+            storage_key,
             body.doc_type,
             graph_client,
-            _embed_client,
+            embed_client,
             _kb_vector_store,
             # Closes over body.user_id -- see /kb/ingest-url's identical comment.
             describe_figure=(
@@ -4158,7 +4353,7 @@ async def kb_ingest_drive_item(body: KbIngestDriveItemRequest) -> IngestResult:
                 if _vision_client is not None
                 else None
             ),
-            checklist_client=_checklist_client,
+            checklist_client=checklist_client,
             retrieval_mode=body.retrieval_mode,
         )
     except ValueError as exc:
@@ -4326,7 +4521,7 @@ async def kb_sharepoint_status(body: KbSharePointStatusRequest) -> KbSharePointS
 
 
 @app.post("/chat/{job_id}/{local_id}/turn")
-async def chat_turn(job_id: str, local_id: str, body: ChatTurnRequest) -> dict[str, bool]:
+async def chat_turn(job_id: str, local_id: str, body: ChatTurnRequest, x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER)) -> dict[str, bool]:
     # ChatLlmClient and RedisChatPublisher are fully async (httpx.AsyncClient,
     # redis.asyncio) — no run_in_threadpool needed for those, unlike /level
     # and /kb/ingest-*, which wrap synchronous httpx.Client calls. However,
@@ -4346,9 +4541,9 @@ async def chat_turn(job_id: str, local_id: str, body: ChatTurnRequest) -> dict[s
         body.model,
         body.user_id,
         _embed_client,
-        _kb_vector_store,
+        _kb_reader(resolve_org_scope(x_kb_org_scope)),
         chat_client,
         _chat_redis_publisher,
-        profile=await run_in_threadpool(_stored_profile_or_none, body.user_id),
+        profile=await run_in_threadpool(_stored_rubric, body.user_id, resolve_org_scope(x_kb_org_scope)),
     )
     return {"ok": True}

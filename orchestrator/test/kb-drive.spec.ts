@@ -31,7 +31,7 @@ describe('findDriveConflict()', () => {
 
     await findDriveConflict(prisma, 'user-7', 'drive-A');
 
-    expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith({ where: { userId: 'user-7' }, select: { driveId: true } });
+    expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith({ where: { scopeKey: 'user-7' }, select: { driveId: true } });
   });
 });
 

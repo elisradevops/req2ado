@@ -155,16 +155,25 @@ export function hashCatalog(catalog: { referenceName: string; name: string; sema
   return createHash('sha256').update(JSON.stringify(normal)).digest('hex').slice(0, 24);
 }
 
-/** A version of the user's knowledge base: its documents and when each was ingested. null when it cannot be read. */
-export async function kbVersionFor(prisma: PrismaClient, userId: string): Promise<string | null> {
+/**
+ * A version of the knowledge base a user's jobs read: their own documents and when each was ingested, and with `orgScope` (kb-scope.ts)
+ * their organisation's too, so a change to either stops serving older results. null when it cannot be read.
+ */
+export async function kbVersionFor(prisma: PrismaClient, userId: string, orgScope?: string | null): Promise<string | null> {
   try {
-    const rows = await prisma.ingestedDocument.findMany({ where: { userId }, select: { id: true, ingestedAt: true } });
-    if (rows.length === 0) return 'no-kb';
-    const normal = rows.map((r) => `${r.id}|${new Date(r.ingestedAt).toISOString()}`).sort();
-    return createHash('sha256').update(JSON.stringify(normal)).digest('hex').slice(0, 24);
+    const own = await scopeVersion(prisma, userId);
+    if (!orgScope) return own;
+    return `${own}+org.${await scopeVersion(prisma, orgScope)}`;
   } catch {
     return null;
   }
+}
+
+async function scopeVersion(prisma: PrismaClient, scopeKey: string): Promise<string> {
+  const rows = await prisma.ingestedDocument.findMany({ where: { scopeKey }, select: { id: true, ingestedAt: true } });
+  if (rows.length === 0) return 'no-kb';
+  const normal = rows.map((r) => `${r.id}|${new Date(r.ingestedAt).toISOString()}`).sort();
+  return createHash('sha256').update(JSON.stringify(normal)).digest('hex').slice(0, 24);
 }
 
 /** The version of the running release (its package.json), or null when it cannot be read: then nothing is cached, because

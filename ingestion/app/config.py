@@ -254,6 +254,8 @@ class Settings(BaseSettings):
     # Requirement scoring from the user's KB profile (one fixed category list built from every KB document) instead of the
     # single best-matching document's checklist. "False" restores the earlier behaviour (KB_PROFILE_SCORING=false).
     kb_profile_scoring: bool = True
+    # The organisation knowledge base beside each user's own (app.kb.scopes). Off: only the user's own is read, as before.
+    org_kb_enabled: bool = False
     # The structure engine (owner decision 2026-12-01: the Semantic Structure Engine, SSE, replaces the legacy builders: a model reads the
     # document's sections and requirements once, and code builds the tree from that reading). "sse" (the default) builds every
     # new job from a reading of the document (made inside the job; a reading kept from the wizard's preview needs

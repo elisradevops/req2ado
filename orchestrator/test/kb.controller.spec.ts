@@ -283,7 +283,8 @@ describe('KbController', () => {
       const args = Reflect.getMetadata(ROUTE_ARGS_METADATA, KbController, 'browseFolder') as Record<string, { index: number; data?: string }>;
       const bound = Object.entries(args).map(([key, v]) => ({ type: Number(key.split(':')[0]), index: v.index, data: v.data }));
       const bodyFields = bound.filter((b) => b.type === RouteParamtypes.BODY).map((b) => b.data).sort();
-      expect(bodyFields).toEqual(['path', 'url']);
+      // scope: which knowledge base (own / organisation), also in the body.
+      expect(bodyFields).toEqual(['path', 'scope', 'url']);
       expect(bound.some((b) => b.type === RouteParamtypes.QUERY)).toBe(false);
     });
 

@@ -1,3 +1,4 @@
+import { ownerOf, type KbOwner } from './kb-scope';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
 import { KbDriveMismatchException, findDriveConflict } from './kb-drive';
@@ -227,13 +228,14 @@ export class KbIngestBatchService {
    * backstop, not the usual path); a file already waiting in another of the user's active batches is created as `skipped`
    * instead of being ingested twice.
    */
-  async create(userId: string, raw: unknown): Promise<KbIngestBatchView> {
+  async create(kbOwner: string | KbOwner, raw: unknown): Promise<KbIngestBatchView> {
+    const { scopeKey, actorId: userId } = ownerOf(kbOwner);
     const input = parseBatchInput(raw);
 
-    const driveConflict = await findDriveConflict(this.prisma, userId, input.driveId);
+    const driveConflict = await findDriveConflict(this.prisma, scopeKey, input.driveId);
     if (driveConflict) throw new KbDriveMismatchException(driveConflict);
 
-    const activeBatches = await this.prisma.kbIngestBatch.findMany({ where: { userId, status: { in: ACTIVE_BATCH_STATUSES } }, select: { id: true } });
+    const activeBatches = await this.prisma.kbIngestBatch.findMany({ where: { scopeKey, status: { in: ACTIVE_BATCH_STATUSES } }, select: { id: true } });
     if (activeBatches.length >= KB_INGEST_MAX_ACTIVE_BATCHES) {
       throw new ConflictException(`You already have ${KB_INGEST_MAX_ACTIVE_BATCHES} batches in progress. Wait for one to finish, or cancel it.`);
     }
@@ -252,6 +254,7 @@ export class KbIngestBatchService {
       const batch = await tx.kbIngestBatch.create({
         data: {
           userId,
+          scopeKey,
           driveId: input.driveId,
           folderItemId: input.folderItemId,
           folderPath: input.folderPath,
@@ -280,18 +283,19 @@ export class KbIngestBatchService {
       });
       return batch.id;
     });
-    return (await this.get(userId, batchId))!;
+    return (await this.get({ scopeKey, actorId: userId }, batchId))!;
   }
 
   // A batch is for one library. If the knowledge base has moved to a KNOWN other one since, its files must not be added back. Older
   // documents with no recorded library do not count here: nothing was switched, and they are cleared when new files are added.
-  private async assertSameLibrary(userId: string, driveId: string): Promise<void> {
-    const conflict = await findDriveConflict(this.prisma, userId, driveId);
+  private async assertSameLibrary(scopeKey: string, driveId: string): Promise<void> {
+    const conflict = await findDriveConflict(this.prisma, scopeKey, driveId);
     if (conflict && conflict.otherDrive > 0) throw new KbDriveMismatchException(conflict);
   }
 
-  async get(userId: string, id: string): Promise<KbIngestBatchView | null> {
-    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, userId } });
+  /** One batch of this knowledge base (the user's own, or the organisation's for its administrators); null when it is not one of its. */
+  async get(kbOwner: string | KbOwner, id: string): Promise<KbIngestBatchView | null> {
+    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, scopeKey: ownerOf(kbOwner).scopeKey } });
     if (!batch) return null;
     const items = await this.prisma.kbIngestBatchItem.findMany({ where: { batchId: id }, orderBy: { ordinal: 'asc' } });
     return toBatchView(batch, items, true);
@@ -308,10 +312,11 @@ export class KbIngestBatchService {
   }
 
   /** The user's recent batches, newest first, with counts but without their files. */
-  async list(userId: string, options: { active?: boolean; limit?: number }): Promise<KbIngestBatchView[]> {
+  async list(kbOwner: string | KbOwner, options: { active?: boolean; limit?: number }): Promise<KbIngestBatchView[]> {
+    const { scopeKey } = ownerOf(kbOwner);
     const limit = Math.min(Math.max(options.limit ?? 10, 1), 50);
     const batches = await this.prisma.kbIngestBatch.findMany({
-      where: { userId, ...(options.active ? { status: { in: ACTIVE_BATCH_STATUSES } } : {}) },
+      where: { scopeKey, ...(options.active ? { status: { in: ACTIVE_BATCH_STATUSES } } : {}) },
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
@@ -331,10 +336,11 @@ export class KbIngestBatchService {
    * taken back, and the work it does is kept). The batch is `cancelled` once nothing is running; until then it stays
    * `running` with `cancelRequested` set, and the runner finishes it.
    */
-  async cancel(userId: string, id: string): Promise<KbIngestBatchView | null> {
-    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, userId } });
+  async cancel(kbOwner: string | KbOwner, id: string): Promise<KbIngestBatchView | null> {
+    const owner = ownerOf(kbOwner);
+    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, scopeKey: owner.scopeKey } });
     if (!batch) return null;
-    if (FINISHED_BATCH_STATUSES.includes(batch.status as KbIngestBatchStatus)) return this.get(userId, id);
+    if (FINISHED_BATCH_STATUSES.includes(batch.status as KbIngestBatchStatus)) return this.get(owner, id);
 
     const now = new Date();
     await this.prisma.kbIngestBatchItem.updateMany({ where: { batchId: id, state: 'queued' }, data: { state: 'cancelled', reason: 'cancelled', finishedAt: now } });
@@ -347,17 +353,18 @@ export class KbIngestBatchService {
         ...(running === 0 ? { status: 'cancelled', pauseReason: null, finishedAt: now } : {}),
       },
     });
-    return this.get(userId, id);
+    return this.get(owner, id);
   }
 
   /** Puts the failed files of a finished (or paused) batch back in the queue with a fresh count of attempts. */
-  async retryFailed(userId: string, id: string): Promise<KbIngestBatchView | null> {
-    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, userId } });
+  async retryFailed(kbOwner: string | KbOwner, id: string): Promise<KbIngestBatchView | null> {
+    const owner = ownerOf(kbOwner);
+    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, scopeKey: owner.scopeKey } });
     if (!batch) return null;
     if (batch.status !== 'paused' && batch.status !== 'completed_with_errors' && batch.status !== 'failed') {
       throw new ConflictException('Only a finished or paused batch can have its failed files retried.');
     }
-    await this.assertSameLibrary(userId, batch.driveId);
+    await this.assertSameLibrary(owner.scopeKey, batch.driveId);
     const retried = await this.prisma.kbIngestBatchItem.updateMany({
       where: { batchId: id, state: 'failed' },
       data: { state: 'queued', attempts: 0, errorKind: null, reason: null, nextAttemptAt: null, leaseUntil: null, startedAt: null, finishedAt: null },
@@ -368,7 +375,7 @@ export class KbIngestBatchService {
       // Built again at the end of the retry: what the retried files add is not in the rubric yet.
       data: { status: 'queued', pauseReason: null, finishedAt: null, profileScheduledAt: null, version: { increment: 1 } },
     });
-    return this.get(userId, id);
+    return this.get(owner, id);
   }
 
   /**
@@ -386,12 +393,13 @@ export class KbIngestBatchService {
   }
 
   /** Continues a paused batch (the runner also does this by itself once the reason, such as an expired token, is fixed). */
-  async resume(userId: string, id: string): Promise<KbIngestBatchView | null> {
-    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, userId } });
+  async resume(kbOwner: string | KbOwner, id: string): Promise<KbIngestBatchView | null> {
+    const owner = ownerOf(kbOwner);
+    const batch = await this.prisma.kbIngestBatch.findFirst({ where: { id, scopeKey: owner.scopeKey } });
     if (!batch) return null;
     if (batch.status !== 'paused') throw new ConflictException('Only a paused batch can be resumed.');
-    await this.assertSameLibrary(userId, batch.driveId);
+    await this.assertSameLibrary(owner.scopeKey, batch.driveId);
     await this.prisma.kbIngestBatch.update({ where: { id }, data: { status: 'queued', pauseReason: null, version: { increment: 1 } } });
-    return this.get(userId, id);
+    return this.get(owner, id);
   }
 }

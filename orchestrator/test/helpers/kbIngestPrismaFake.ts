@@ -154,9 +154,10 @@ export function makeKbIngestPrismaFake(initial: { batches?: Row[]; items?: Row[]
   let clock = new Date('2026-11-12T09:00:00.000Z');
   let sequence = 0;
   const tables: Record<'kbIngestBatch' | 'kbIngestBatchItem' | 'ingestedDocument', Row[]> = {
-    kbIngestBatch: (initial.batches ?? []).map((row) => ({ ...BATCH_DEFAULTS, createdAt: clock, ...row })),
+    // A seeded row with no scope is the user's own knowledge base, as the scope-key migration fills every existing row.
+    kbIngestBatch: (initial.batches ?? []).map((row) => ({ ...BATCH_DEFAULTS, createdAt: clock, scopeKey: row.userId, ...row })),
     kbIngestBatchItem: (initial.items ?? []).map((row) => ({ ...ITEM_DEFAULTS, ...row })),
-    ingestedDocument: (initial.documents ?? []).map((row) => ({ ...row })),
+    ingestedDocument: (initial.documents ?? []).map((row) => ({ scopeKey: row.userId, ...row })),
   };
   const defaultsFor = (table: keyof typeof tables): Row => (table === 'kbIngestBatch' ? BATCH_DEFAULTS : table === 'kbIngestBatchItem' ? ITEM_DEFAULTS : {});
 

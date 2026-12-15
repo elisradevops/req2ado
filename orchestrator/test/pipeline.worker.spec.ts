@@ -2079,6 +2079,44 @@ describe('runPipelineJob', () => {
     expect(fakeIngestionClient.level).toHaveBeenCalledWith({ blocks: [] }, 'survey', undefined, [], 'gemma4:12b', 'job-xyz', undefined, undefined, expect.any(AbortSignal));
   });
 
+  it('keeps which knowledge base each citation came from, when the organisation\'s was read beside the user\'s own', async () => {
+    fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+    fakeIngestionClient.level.mockResolvedValue({
+      nodes: [],
+      kb_citations: [
+        { source_file: 'org.docx', similarity: 0.9, relevance: 'relevant', scope: 'organisation' },
+        { source_file: 'mine.docx', similarity: 0.7, relevance: 'unknown', scope: null },
+      ],
+    });
+    fakeDryRunService.diff.mockResolvedValue([]);
+
+    await runPipelineJob(
+      { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'survey', fileBuffer: Buffer.from(''), filename: 'x.txt' },
+      {
+        ingestionClient: fakeIngestionClient as any,
+        dryRunService: fakeDryRunService as any,
+        idempotencyService: fakeIdempotencyService as any,
+        prisma: fakePrisma as any,
+        jobEventsPublisher: fakeJobEventsPublisher as any,
+        mcpClient: fakeMcpClient as any,
+        backfillService: fakeBackfillService as any,
+        adoCredentialResolver: fakeAdoCredentialResolver as any,
+        defaultLlmModel: 'gemma4:12b',
+      },
+    );
+
+    expect(fakePrisma.job.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          kbCitations: [
+            { sourceFile: 'org.docx', similarity: 0.9, relevance: 'relevant', inclusion: undefined, scope: 'organisation' },
+            { sourceFile: 'mine.docx', similarity: 0.7, relevance: 'unknown', inclusion: undefined },
+          ],
+        }),
+      }),
+    );
+  });
+
   it("persists the tree's kb_citations onto the Job row alongside dryRunDiff, mapped to camelCase", async () => {
     fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
     fakeIngestionClient.level.mockResolvedValue({

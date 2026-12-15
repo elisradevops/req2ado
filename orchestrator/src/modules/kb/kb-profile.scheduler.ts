@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import type { IngestionHttpClient } from '../pipeline/ingestion-http.client';
 import { closeWhenReady } from '../../common/queue-errors';
+import { isOrgScope, ownerOf, type KbOwner } from './kb-scope';
 
 const logger = new Logger('KbProfile');
 
@@ -10,10 +11,16 @@ export const KB_PROFILE_QUEUE = 'req2ado-kb-profile';
 const DEBOUNCE_MS = 20_000;
 
 export interface ProfileQueue {
-  add(name: string, data: { userId: string }, opts: { jobId: string; delay: number; removeOnComplete: boolean; removeOnFail: boolean }): Promise<unknown>;
+  add(name: string, data: ProfileJobData, opts: { jobId: string; delay: number; removeOnComplete: boolean; removeOnFail: boolean }): Promise<unknown>;
   close?(): Promise<unknown>;
   // BullMQ's Queue.getJob: lets the page ask whether a build is waiting or running.
   getJob?(id: string): Promise<{ getState(): Promise<string> } | null | undefined>;
+}
+
+/** The knowledge base to build (`userId`, its scope key, named so for queued jobs from before the organisation's) and whose model builds it. */
+export interface ProfileJobData {
+  userId: string;
+  actorId?: string;
 }
 
 export interface ProfileModelResolver {
@@ -45,14 +52,14 @@ export class KbProfileScheduler implements OnModuleInit, OnModuleDestroy {
   private worker?: { close(): Promise<void> };
   /** Users whose build is running now, and those that changed meanwhile (a queue add with the active job id is ignored). */
   private readonly running = new Set<string>();
-  private readonly changedWhileRunning = new Set<string>();
+  private readonly changedWhileRunning = new Map<string, string>();
 
   constructor(private readonly deps: KbProfileSchedulerDeps) {}
 
   async onModuleInit(): Promise<void> {
     if (!this.deps.redisUrl) return;
     const { Worker } = await import('bullmq');
-    const worker = new Worker(KB_PROFILE_QUEUE, async (job) => this.run(job.data as { userId: string }), {
+    const worker = new Worker(KB_PROFILE_QUEUE, async (job) => this.run(job.data as ProfileJobData), {
       connection: { url: this.deps.redisUrl } as never,
       concurrency: 1,
       // A profile build is a run of slow local-LLM calls. BullMQ's 30s lock default declared it stalled while it was
@@ -100,33 +107,47 @@ export class KbProfileScheduler implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async schedule(userId: string): Promise<void> {
+  /**
+   * A build of this knowledge base after the quiet period. The organisation's is built with the model connection of the administrator who
+   * changed it last (kb-scope.ts): the organisation has none of its own, and a job never builds it.
+   */
+  async schedule(owner: string | KbOwner): Promise<void> {
+    const { scopeKey: userId, actorId } = ownerOf(owner);
     if (this.running.has(userId)) {
-      this.changedWhileRunning.add(userId);
+      this.changedWhileRunning.set(userId, actorId);
       return;
     }
+    const data: ProfileJobData = actorId === userId ? { userId } : { userId, actorId };
     try {
-      await this.deps.queue.add('build', { userId }, { jobId: profileJobId(userId), delay: DEBOUNCE_MS, removeOnComplete: true, removeOnFail: true });
+      await this.deps.queue.add('build', data, { jobId: profileJobId(userId), delay: DEBOUNCE_MS, removeOnComplete: true, removeOnFail: true });
     } catch (err) {
       logger.warn(`could not schedule a KB profile build: ${(err as Error).message}`);
     }
   }
 
-  async run(data: { userId: string }): Promise<void> {
+  async run(data: ProfileJobData): Promise<void> {
     this.running.add(data.userId);
     try {
       await this.build(data);
     } finally {
       this.running.delete(data.userId);
-      if (this.changedWhileRunning.delete(data.userId)) await this.schedule(data.userId);
+      const actorId = this.changedWhileRunning.get(data.userId);
+      if (actorId !== undefined) {
+        this.changedWhileRunning.delete(data.userId);
+        await this.schedule({ scopeKey: data.userId, actorId });
+      }
     }
   }
 
-  private async build(data: { userId: string }): Promise<void> {
+  private async build(data: ProfileJobData): Promise<void> {
     try {
-      const model = this.deps.profileModel || (await this.deps.resolver.resolve(data.userId))?.chatModel;
+      const actorId = data.actorId ?? data.userId;
+      if (isOrgScope(actorId)) return; // an organisation's build without an administrator: nobody's model to build it with
+      const model = this.deps.profileModel || (await this.deps.resolver.resolve(actorId))?.chatModel;
       if (!model) return; // no model connection: the first job builds it lazily with its own model
-      const built = await this.deps.ingestion.buildKbProfile(data.userId, model);
+      const built = isOrgScope(data.userId)
+        ? await this.deps.ingestion.buildKbProfile(actorId, model, data.userId)
+        : await this.deps.ingestion.buildKbProfile(data.userId, model);
       if (built) logger.log(`KB profile ready: documents=${built.docsInKb} contributing=${built.docsContributing} model=${built.builtWith}`);
     } catch (err) {
       logger.warn(`KB profile build failed: ${(err as Error).message}`);

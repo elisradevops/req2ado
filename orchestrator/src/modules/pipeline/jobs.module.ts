@@ -32,6 +32,8 @@ import { BackfillController } from '../writeback/backfill.controller';
 import { LlmModule } from '../llm/llm.module';
 import { OpenWebUiClientFactory } from '../llm/openwebui-client.factory';
 import { AuthModule } from '../auth/auth.module';
+import { orgKbEnabled, orgScopeResolver } from '../kb/kb-scope';
+import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import { BatchController } from '../batch/batch.controller';
 import { BatchService } from '../batch/batch.service';
 import { BatchPumpService } from '../batch/batch-pump.service';
@@ -121,12 +123,12 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
     },
     {
       provide: IngestionHttpClient,
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) =>
+      inject: [ConfigService, AdoCredentialResolver],
+      useFactory: (config: ConfigService, credentials: AdoCredentialResolver) =>
         new IngestionHttpClient(config.get<string>('INGESTION_BASE_URL')!, config.get<number>('INGESTION_REQUEST_TIMEOUT_MS')!, {
           idleTimeoutMs: config.get<number>('INGESTION_IDLE_TIMEOUT_MS')!,
           maxDurationMs: config.get<number>('LEVEL_MAX_DURATION_MS')!,
-        }),
+        }).useOrgScope(orgScopeResolver(orgKbEnabled(config.get('ORG_KB_ENABLED')), credentials)),
     },
     {
       // The store the worker's result cache and document-overview cache live in; JobsService.delete() clears a job's entries from it.
@@ -215,7 +217,11 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
           `${release ?? 'unknown'}+${config.get<string>('RESULT_CACHE_VERSION')}`,
           config.get<boolean>('RESULT_CACHE_ENABLED') === true && release !== null,
         );
-        return new ResultCacheProbe(cache, (userId) => kbVersionFor(prisma, userId), (userId) => ingestionClient.cacheScope(userId));
+        return new ResultCacheProbe(
+          cache,
+          async (userId) => kbVersionFor(prisma, userId, await ingestionClient.orgScopeOf(userId)),
+          (userId) => ingestionClient.cacheScope(userId),
+        );
       },
     },
     {

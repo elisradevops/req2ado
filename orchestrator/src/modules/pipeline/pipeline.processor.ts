@@ -14,6 +14,7 @@ import { McpClient } from './mcp.client';
 import { runPipelineJob, type PipelineJobInput } from './pipeline.worker';
 import { CredentialVaultService } from '../auth/credential-vault.service';
 import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
+import { orgScopeResolver } from '../kb/kb-scope';
 import { LlmConfigResolver } from '../auth/llm-config.resolver';
 import { OpenWebUiClientFactory, type OpenWebUiGlobalConfig } from '../llm/openwebui-client.factory';
 import { createLimitStore } from '../llm/server-limiter';
@@ -77,6 +78,8 @@ const mcpClient = new McpClient(`${config.MCP_URL}/api/ado`, config.MCP_BEARER, 
 const backfillService = new BackfillService(mcpClient, ingestionClient, idempotencyService);
 const credentialVault = new CredentialVaultService(prisma, config.CREDENTIAL_ENC_KEY, config.CREDENTIAL_ENC_KEY_PREVIOUS);
 const adoCredentialResolver = new AdoCredentialResolver(credentialVault);
+// The organisation knowledge base beside each user's own (kb-scope.ts): the job's scoring reads both when ORG_KB_ENABLED is on.
+ingestionClient.useOrgScope(orgScopeResolver(config.ORG_KB_ENABLED, adoCredentialResolver));
 // Settings window (NEW-07) -- reuses this process's own `prisma`, same
 // per-process-singleton pattern every other client here follows.
 const settingsService = new SettingsService(prisma);

@@ -256,7 +256,10 @@ def _resolve_kb_citations(
             relevance = KbCitationRelevance.UNKNOWN
         citations.append(
             KbCitation(
-                source_file=raw["source_file"], similarity=raw["similarity"], relevance=relevance
+                source_file=raw["source_file"],
+                similarity=raw["similarity"],
+                relevance=relevance,
+                scope=raw.get("scope"),
             )
         )
     return citations
@@ -300,6 +303,7 @@ def _merge_always_include_context(
                 similarity=c["similarity"],
                 relevance=KbCitationRelevance.RELEVANT,
                 inclusion="always",
+                scope=c.get("scope"),
             )
             for c in always_include_raw
         ),

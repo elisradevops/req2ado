@@ -5,6 +5,10 @@ import { useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { FolderTree } from 'lucide-react';
 import {
+  getKbScopes,
+  setKbScope,
+  type KbScope,
+  type KbScopes,
   browseSharedFolder,
   browseSubfolder,
   deleteIngestedDocument,
@@ -17,6 +21,7 @@ import {
   type SharePointStatus,
 } from '../api/kb';
 import { SharePointFolderTree } from '../components/SharePointFolderTree';
+import { inOrganisationOnly } from '../components/KbIngestStatusChip';
 import { KbSourceBar } from '../components/KbSourceBar';
 import { KbAddDialog } from '../components/KbAddDialog';
 import { KbAddBatchDialog } from '../components/KbAddBatchDialog';
@@ -24,6 +29,8 @@ import { KbSwitchLibraryDialog } from '../components/KbSwitchLibraryDialog';
 import { KbIngestQueue } from '../components/KbIngestQueue';
 import { KbFileList } from '../components/KbFileList';
 import { KbIngestedList } from '../components/KbIngestedList';
+import { KbConflictsNotice } from '../components/KbConflictsNotice';
+import { cn } from '../lib/cn';
 import { KbFileDetailPane } from '../components/KbFileDetailPane';
 import { RubricDialog } from '../components/RubricDialog';
 import { KbHealthSummary } from '../components/KbHealthSummary';
@@ -113,8 +120,131 @@ const ROOT_FOLDER: CurrentFolder = { id: null, driveId: null, path: '', name: 'R
 
 const SHAREPOINT_UNREACHABLE: SharePointStatus = { status: 'unreachable', expiresInSeconds: null };
 
+const SCOPES_OFF: KbScopes = { organisationEnabled: false, isAdmin: false };
+
+// The Knowledge Base page: the user's own knowledge base and, when the organisation knowledge base is on (owner decisions 2026-12-15), a tab
+// for their organisation's. Everyone's jobs read the organisation's; only its administrators change it. Each tab is its own content,
+// mounted fresh with the knowledge-base requests pointed at it (api/kb.ts setKbScope). The panel itself stays mounted when the tabs
+// appear, so the user's own content is not loaded twice.
 export function KnowledgeBase(): React.ReactElement {
   usePageTitle('Knowledge base');
+  const [scopes, setScopes] = useState<KbScopes>(SCOPES_OFF);
+  const [scope, setScope] = useState<KbScope>('own');
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => getKbScopes())
+      .then((value) => {
+        if (!cancelled) setScopes(value ?? SCOPES_OFF);
+      })
+      .catch(() => {
+        if (!cancelled) setScopes(SCOPES_OFF);
+      });
+    return () => {
+      cancelled = true;
+      setKbScope('own');
+    };
+  }, []);
+
+  const choose = (next: KbScope) => {
+    if (next === scope) return;
+    // The batch on show belongs to the other knowledge base: the new tab finds its own.
+    useKbIngestStore.getState().reset();
+    setKbScope(next);
+    setScope(next);
+  };
+
+  const organisation = scope === 'organisation';
+  return (
+    <div className="flex flex-col gap-4">
+      <PageHeader
+        title="Knowledge base"
+        description={
+          organisation
+            ? "Your organisation's reference documents. Every With AI review job in your organisation uses them for context."
+            : scopes.organisationEnabled
+              ? "Your own reference documents. With AI review jobs you start use them beside your organisation's. Other users do not see them."
+              : 'Your reference documents. With AI review jobs you start use them for context. Other users do not see them.'
+        }
+      />
+      {scopes.organisationEnabled && <KbScopeTabs scope={scope} onChange={choose} />}
+      <div
+        id="kb-scope-panel"
+        role={scopes.organisationEnabled ? 'tabpanel' : undefined}
+        aria-labelledby={scopes.organisationEnabled ? `kb-scope-tab-${scope}` : undefined}
+        className="flex flex-col gap-4"
+      >
+        {organisation && !scopes.isAdmin ? (
+          <KbOrganisationReadOnly key="organisation-read" />
+        ) : (
+          <KnowledgeBaseContent key={scope} scope={scope} organisationEnabled={scopes.organisationEnabled} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+const SCOPE_TABS: { value: KbScope; label: string }[] = [
+  { value: 'own', label: 'My knowledge base' },
+  { value: 'organisation', label: 'Organisation knowledge base' },
+];
+
+// The two tabs, as WAI-ARIA tabs: arrow keys move between them, the selected one is the only tab stop.
+function KbScopeTabs({ scope, onChange }: { scope: KbScope; onChange: (scope: KbScope) => void }): React.ReactElement {
+  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const move = (event: React.KeyboardEvent, index: number) => {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+    if (step === 0) return;
+    event.preventDefault();
+    const next = SCOPE_TABS[(index + step + SCOPE_TABS.length) % SCOPE_TABS.length].value;
+    onChange(next);
+    refs.current[next]?.focus();
+  };
+  return (
+    <div role="tablist" aria-label="Knowledge bases" className="flex border-b border-hairline-strong">
+      {SCOPE_TABS.map((tab, index) => {
+        const selected = tab.value === scope;
+        return (
+          <button
+            key={tab.value}
+            ref={(element) => {
+              refs.current[tab.value] = element;
+            }}
+            id={`kb-scope-tab-${tab.value}`}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            aria-controls="kb-scope-panel"
+            tabIndex={selected ? 0 : -1}
+            onClick={() => onChange(tab.value)}
+            onKeyDown={(event) => move(event, index)}
+            className={cn(
+              '-mb-px border-b-2 px-3 py-2 text-sm font-semibold transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus',
+              selected ? 'border-accent text-ink-1' : 'border-transparent text-ink-3 hover:text-ink-1',
+            )}
+          >
+            {tab.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// The organisation's knowledge base for a user who is not one of its administrators: what is in it, never a way to change it.
+function KbOrganisationReadOnly(): React.ReactElement {
+  return (
+    <>
+      <Alert severity="info">
+        Every With AI review job in your organisation uses these documents. Only an administrator can add or remove them: ask an
+        administrator.
+      </Alert>
+      <KbIngestedList organisation canRemove={false} />
+    </>
+  );
+}
+
+function KnowledgeBaseContent({ scope, organisationEnabled }: { scope: KbScope; organisationEnabled: boolean }): React.ReactElement {
   const { showToast, showErrorToast } = useToast();
   const userId = useUserId();
   // What is typed in the URL field.
@@ -616,7 +746,9 @@ export function KnowledgeBase(): React.ReactElement {
         });
         if (mine !== scanSeq.current || result.cancelled) break;
         foldersDone += last.folders;
-        const files = options?.onlyNew ? result.files.filter((walked) => !isIngested(walked.entry)) : result.files;
+        // Never a file the organisation's knowledge base already holds (inOrganisationOnly): jobs read it from there.
+        const addable = result.files.filter((walked) => !inOrganisationOnly(walked.entry, isIngested(walked.entry)));
+        const files = options?.onlyNew ? addable.filter((walked) => !isIngested(walked.entry)) : addable;
         filesDone += files.length;
         found.set(folder.id, { files, notices: result.partial });
         if (result.expired) {
@@ -744,9 +876,16 @@ export function KnowledgeBase(): React.ReactElement {
   const breadcrumbSegments = currentFolder.path ? currentFolder.path.split('/') : [];
 
   return (
-    <div className="flex flex-col gap-4">
-      <PageHeader title="Knowledge base" description="Your reference documents. With AI review jobs you start use them for context. Other users do not see them." />
+    <>
+      {scope === 'organisation' && (
+        <Alert severity="info">
+          Everyone in your organisation uses the files you add here: their text guides every With AI review job, including for people without
+          access to them in SharePoint.
+        </Alert>
+      )}
+      {scope === 'own' && organisationEnabled && <KbConflictsNotice refreshKey={kbListVersion} />}
       <KbIngestedList
+        organisation={scope === 'organisation'}
         refreshKey={kbListVersion}
         onRemoved={({ removed, failed }) => {
           if (removed > 0) showToast(removed === 1 ? 'Removed 1 file from the knowledge base.' : `Removed ${removed} files from the knowledge base.`, 'success');
@@ -949,6 +1088,6 @@ export function KnowledgeBase(): React.ReactElement {
         <KbIngestReport open={reportOpen} onOpenChange={setReportOpen} batch={ingestBatch} rubric={rubric} onCustomizeRubric={() => setRubricOpen(true)} />
       )}
       <RubricDialog open={rubricOpen} onOpenChange={setRubricOpen} />
-    </div>
+    </>
   );
 }

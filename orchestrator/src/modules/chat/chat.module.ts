@@ -5,6 +5,8 @@ import Redis from 'ioredis';
 import { SUBSCRIBER_REDIS_OPTIONS } from '../../common/redis-subscriber';
 import { LlmModule } from '../llm/llm.module';
 import { AuthModule } from '../auth/auth.module';
+import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
+import { orgKbEnabled, orgScopeResolver } from '../kb/kb-scope';
 import { ChatController } from './chat.controller';
 import { ChatGateway } from './chat.gateway';
 import { ChatService } from './chat.service';
@@ -36,9 +38,14 @@ import { ChatService } from './chat.service';
     },
     {
       provide: ChatService,
-      inject: [PrismaClient, ConfigService, 'CHAT_REDIS_CLIENT'],
-      useFactory: (prisma: PrismaClient, config: ConfigService, redis: Redis) =>
-        new ChatService(prisma, config.get<string>('INGESTION_BASE_URL')!, redis),
+      inject: [PrismaClient, ConfigService, 'CHAT_REDIS_CLIENT', AdoCredentialResolver],
+      useFactory: (prisma: PrismaClient, config: ConfigService, redis: Redis, credentials: AdoCredentialResolver) =>
+        new ChatService(
+          prisma,
+          config.get<string>('INGESTION_BASE_URL')!,
+          redis,
+          orgScopeResolver(orgKbEnabled(config.get('ORG_KB_ENABLED')), credentials),
+        ),
     },
     // Registered as a plain class provider (not useFactory) — NestJS's
     // WebSocket gateway auto-discovery (SocketModule.connectGatewayToServer)

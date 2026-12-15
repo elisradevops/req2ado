@@ -93,3 +93,23 @@ describe('KbCitationChips: one chip per file (F9)', () => {
     expect(screen.getByText(/always included/i)).toBeInTheDocument();
   });
 });
+
+describe('KbCitationChips with the organisation knowledge base', () => {
+  it('says which knowledge base each file is in when the organisation’s was read too', () => {
+    render(
+      <KbCitationChips
+        citations={[
+          { sourceFile: 'org.docx', similarity: 0.9, relevance: 'relevant', scope: 'organisation' },
+          { sourceFile: 'mine.docx', similarity: 0.8, relevance: 'relevant', scope: 'personal' },
+        ]}
+      />,
+    );
+    expect(screen.getByText(/Organisation KB · org\.docx/)).toBeInTheDocument();
+    expect(screen.getByText(/My KB · mine\.docx/)).toBeInTheDocument();
+  });
+
+  it('says nothing about it when only the user’s own was read', () => {
+    render(<KbCitationChips citations={[{ sourceFile: 'mine.docx', similarity: 0.8, relevance: 'relevant' }]} />);
+    expect(screen.queryByText(/KB ·/)).toBeNull();
+  });
+});

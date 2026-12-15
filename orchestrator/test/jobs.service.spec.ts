@@ -6330,6 +6330,8 @@ describe('JobsService.getById', () => {
       dryRunDiff: [{ localId: 'n0', attachFigureIds: [] }],
       warnings: [],
       kbCitations: ['doc-a.docx'],
+      // A job without a target profile (every one before it existed) has no business-impact field.
+      businessImpactField: null,
       // A historical job predates the kbCoverage column -- null (unknown),
       // never an error or a fabricated zero.
       kbCoverage: null,

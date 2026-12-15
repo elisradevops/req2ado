@@ -11,7 +11,7 @@ import { Spinner } from '../ui/Spinner';
 import { Skeleton } from '../ui/Skeleton';
 import { Tooltip } from '../ui/Tooltip';
 import { TextField } from '../ui/TextField';
-import { KbIngestStatusChip, hasNoVectors } from './KbIngestStatusChip';
+import { KbIngestStatusChip, hasNoVectors, inOrganisationOnly } from './KbIngestStatusChip';
 import { TableHeaderCell } from '../ui/TableHeaderCell';
 import { EmptyState } from '../ui/EmptyState';
 import { cn } from '../lib/cn';
@@ -90,7 +90,8 @@ export function KbFileList({
 
   // A file can be added when it has a download link; a folder never. The selection covers what the search leaves showing.
   const selectable = checkedIds !== undefined && onToggleChecked !== undefined && onSetChecked !== undefined;
-  const eligible = visible.filter((entry) => !entry.isFolder && entry.downloadUrl);
+  // Not one the organisation's knowledge base already holds (inOrganisationOnly): jobs read it from there.
+  const eligible = visible.filter((entry) => !entry.isFolder && entry.downloadUrl && !inOrganisationOnly(entry, isIngested(entry)));
   const eligibleIds = eligible.map((entry) => entry.id);
   const checkedCount = eligibleIds.filter((id) => checkedIds?.has(id)).length;
   const allChecked = eligibleIds.length > 0 && checkedCount === eligibleIds.length;
@@ -254,7 +255,7 @@ export function KbFileList({
                   >
                     {selectable && (
                       <td className="w-9 py-2 pl-3.5 pr-0" onClick={(e) => e.stopPropagation()}>
-                        {!entry.isFolder && entry.downloadUrl && (
+                        {!entry.isFolder && entry.downloadUrl && !inOrganisationOnly(entry, ingested) && (
                           <Checkbox checked={checkedIds.has(entry.id)} onCheckedChange={() => onToggleChecked(entry)} ariaLabel={`Select ${entry.name}`} />
                         )}
                         {entry.isFolder && reachIntoFolders && (
@@ -282,7 +283,7 @@ export function KbFileList({
                     <td className="hidden px-3.5 py-2 font-mono text-xs tabular-nums text-ink-3 md:table-cell">{entry.isFolder ? '—' : formatFileSize(entry.sizeBytes)}</td>
                     <td className="px-3.5 py-2">
                       {!entry.isFolder && (
-                        <KbIngestStatusChip ingested={ingested} chunkCount={chunkCountOf(entry)} />
+                        <KbIngestStatusChip ingested={ingested} chunkCount={chunkCountOf(entry)} inOrganisation={!!entry.inOrganisation} />
                       )}
                     </td>
                     <td className="px-3.5 py-2 text-right">
@@ -312,7 +313,7 @@ export function KbFileList({
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
                             </Tooltip>
-                          ) : entry.downloadUrl ? (
+                          ) : entry.downloadUrl && !inOrganisationOnly(entry, ingested) ? (
                             <Tooltip content="Add this file to your knowledge base">
                               <button
                                 type="button"

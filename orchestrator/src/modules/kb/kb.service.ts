@@ -1,3 +1,4 @@
+import { isOrgScope, ownerOf, type KbOwner } from './kb-scope';
 import { createHash } from 'node:crypto';
 import { ConflictException, HttpException, Injectable, Logger } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
@@ -126,6 +127,9 @@ export interface BrowseFolderEntry {
   // The matched row's retrieval mode ('always_include' | 'retrieve' | null),
   // so a re-ingest from the explorer can preserve it instead of resetting it.
   retrievalMode: string | null;
+  // On the user's own tab: the organisation's knowledge base holds this file (matched by driveItemId too). Jobs read it from there,
+  // so the page does not offer to add it to the user's own. Always false on the organisation's tab and with no organisation knowledge base.
+  inOrganisation: boolean;
   // Files only -- Graph's pre-signed download URL, passed straight through
   // from ingestion so a tree row's ingest action can call POST
   // /kb/ingest-item without a share link for this specific file.
@@ -146,6 +150,16 @@ export function cleanPastedToken(pasted: string): string {
     .replace(/\s+/g, '');
 }
 
+/** A user's own knowledge base as the plain user id every caller passed before the organisation's existed; the organisation's as the owner. */
+function plain(owner: KbOwner): string | KbOwner {
+  return isOrgScope(owner.scopeKey) ? owner : owner.scopeKey;
+}
+
+/** The extra argument that sends an ingest to the organisation's knowledge base; none for a user's own (the call it always was). */
+function orgScopeArg(owner: KbOwner): [string] | [] {
+  return isOrgScope(owner.scopeKey) ? [owner.scopeKey] : [];
+}
+
 @Injectable()
 export class KbService {
   constructor(
@@ -154,7 +168,7 @@ export class KbService {
     private readonly credentialVault: CredentialVaultService,
     // Rebuilds the user's KB profile in the background after a change of their knowledge base (never fails the action).
     private readonly profileScheduler?: {
-      schedule(userId: string): Promise<void>;
+      schedule(owner: string | KbOwner): Promise<void>;
       activity?(userId: string): Promise<'idle' | 'queued' | 'building'>;
       hasModel?(userId: string): Promise<boolean>;
     },
@@ -216,16 +230,19 @@ export class KbService {
 
   async ingestUrl(
     url: string,
-    userId: string,
+    kbOwner: string | KbOwner,
     docType: string | null,
     retrievalMode: string | null = null,
   ): Promise<IngestUrlResult> {
-    const graphToken = await this.requireGraphToken(userId);
-    const result = await this.ingestionClient.ingestUrl(url, userId, docType, graphToken, retrievalMode);
+    const owner = ownerOf(kbOwner);
+    const { scopeKey, actorId } = owner;
+    const graphToken = await this.requireGraphToken(actorId);
+    const result = await this.ingestionClient.ingestUrl(url, actorId, docType, graphToken, retrievalMode, ...orgScopeArg(owner));
     await this.prisma.ingestedDocument.upsert({
-      where: { userId_driveItemId: { userId, driveItemId: result.driveitemId } },
+      where: { scopeKey_driveItemId: { scopeKey, driveItemId: result.driveitemId } },
       create: {
-        userId,
+        userId: actorId,
+        scopeKey,
         driveItemId: result.driveitemId,
         name: result.documentName,
         sizeBytes: result.sizeBytes,
@@ -246,22 +263,27 @@ export class KbService {
         ingestedAt: new Date(),
       },
     });
-    await this.profileScheduler?.schedule(userId);
+    await this.profileScheduler?.schedule(plain(owner));
     return result;
   }
 
   /** The rubric the user's jobs are graded against (the KB's or the built-in one), with their pins and removals. */
-  async getRubric(userId: string): Promise<Rubric> {
-    return this.ingestionClient.getRubric(userId);
+  /**
+   * The rubric a knowledge base grades with. The user's own: with their organisation's merged in and the conflicts listed, when the
+   * organisation's is on (the ingestion client sends the organisation). The organisation's (an `org:` scope): its own, with its pins.
+   */
+  async getRubric(kbOwner: string | KbOwner): Promise<Rubric> {
+    return this.ingestionClient.getRubric(ownerOf(kbOwner).scopeKey);
   }
 
-  async putRubric(userId: string, input: { pinned: { name: string; passCondition: string }[]; removed: string[] }): Promise<Rubric> {
-    return this.ingestionClient.putRubric(userId, input);
+  async putRubric(kbOwner: string | KbOwner, input: { pinned: { name: string; passCondition: string }[]; removed: string[] }): Promise<Rubric> {
+    return this.ingestionClient.putRubric(ownerOf(kbOwner).scopeKey, input);
   }
 
-  async listDocuments(userId?: string): Promise<IngestedDocumentSummary[]> {
+  /** The files of one knowledge base (its scope key: a user's id or the organisation's); every one with no scope given. */
+  async listDocuments(scopeKey?: string): Promise<IngestedDocumentSummary[]> {
     const rows = await this.prisma.ingestedDocument.findMany({
-      where: userId ? { userId } : {},
+      where: scopeKey ? { scopeKey } : {},
       orderBy: { ingestedAt: 'desc' },
     });
     return rows.map((row) => ({ ...row, status: kbFileStatus(row) }));
@@ -277,16 +299,17 @@ export class KbService {
    * rather than throwing, since "not found" and "not yours" should look
    * identical to the caller (no id enumeration signal either way).
    */
-  async deleteDocument(id: string, expectedUserId: string): Promise<IngestedDocumentSummary | null> {
+  async deleteDocument(id: string, kbOwner: string | KbOwner): Promise<IngestedDocumentSummary | null> {
+    const owner = ownerOf(kbOwner);
     const document = await this.prisma.ingestedDocument.findUnique({ where: { id } });
-    if (!document || document.userId !== expectedUserId) {
+    if (!document || document.scopeKey !== owner.scopeKey) {
       return null;
     }
-    await this.ingestionClient.deleteDocument(document.userId, document.name, document.driveItemId);
+    await this.ingestionClient.deleteDocument(document.scopeKey, document.name, document.driveItemId);
     await this.prisma.ingestedDocument.delete({ where: { id } });
     // An audit line for a destructive action: the file and a short hash of the user (for correlating events, not for identifying a person).
-    logger.log(`KB document removed: user=${createHash('sha256').update(document.userId).digest('hex').slice(0, 10)} file="${document.name}" id=${id}`);
-    await this.profileScheduler?.schedule(document.userId);
+    logger.log(`KB document removed: user=${createHash('sha256').update(owner.actorId).digest('hex').slice(0, 10)} scope=${isOrgScope(owner.scopeKey) ? 'organisation' : 'own'} file="${document.name}" id=${id}`);
+    await this.profileScheduler?.schedule(plain(owner));
     return { ...document, status: kbFileStatus(document) };
   }
 
@@ -297,12 +320,12 @@ export class KbService {
    * have. Scoped like deleteDocument: null (caller maps to 404) for a missing
    * row or another user's.
    */
-  async setRetrievalMode(id: string, expectedUserId: string, retrievalMode: 'retrieve' | 'always_include'): Promise<IngestedDocumentSummary | null> {
+  async setRetrievalMode(id: string, kbOwner: string | KbOwner, retrievalMode: 'retrieve' | 'always_include'): Promise<IngestedDocumentSummary | null> {
     const document = await this.prisma.ingestedDocument.findUnique({ where: { id } });
-    if (!document || document.userId !== expectedUserId) {
+    if (!document || document.scopeKey !== ownerOf(kbOwner).scopeKey) {
       return null;
     }
-    await this.ingestionClient.setRetrievalMode(document.userId, document.driveItemId, retrievalMode);
+    await this.ingestionClient.setRetrievalMode(document.scopeKey, document.driveItemId, retrievalMode);
     const updated = await this.prisma.ingestedDocument.update({ where: { id }, data: { retrievalMode } });
     return { ...updated, status: kbFileStatus(updated) };
   }
@@ -316,23 +339,42 @@ export class KbService {
    * IngestedDocument.name for a folder-ingested file stores its full
    * relative path, not just its own filename.
    */
-  async browseFolder(url: string, userId: string, pathPrefix: string): Promise<BrowseFolderEntry[]> {
-    const graphToken = await this.requireGraphToken(userId);
+  // `organisationScope`: the user's organisation knowledge base, when browsing their own (KbScopeService.organisationOf); its files are marked.
+  async browseFolder(url: string, kbOwner: string | KbOwner, pathPrefix: string, organisationScope?: string | null): Promise<BrowseFolderEntry[]> {
+    const { scopeKey, actorId } = ownerOf(kbOwner);
+    const graphToken = await this.requireGraphToken(actorId);
     const children = await this.ingestionClient.browseFolder(url, graphToken);
-    return this.withIngestedFlag(children, userId, pathPrefix);
+    return this.withIngestedFlag(children, scopeKey, pathPrefix, organisationScope);
   }
 
-  async browseChildren(driveId: string, itemId: string, userId: string, pathPrefix: string): Promise<BrowseFolderEntry[]> {
-    const graphToken = await this.requireGraphToken(userId);
+  async browseChildren(
+    driveId: string,
+    itemId: string,
+    kbOwner: string | KbOwner,
+    pathPrefix: string,
+    organisationScope?: string | null,
+  ): Promise<BrowseFolderEntry[]> {
+    const { scopeKey, actorId } = ownerOf(kbOwner);
+    const graphToken = await this.requireGraphToken(actorId);
     const children = await this.ingestionClient.browseChildren(driveId, itemId, graphToken);
-    return this.withIngestedFlag(children, userId, pathPrefix);
+    return this.withIngestedFlag(children, scopeKey, pathPrefix, organisationScope);
   }
 
-  private async withIngestedFlag(children: FolderChild[], userId: string, pathPrefix: string): Promise<BrowseFolderEntry[]> {
+  private async withIngestedFlag(
+    children: FolderChild[],
+    scopeKey: string,
+    pathPrefix: string,
+    organisationScope?: string | null,
+  ): Promise<BrowseFolderEntry[]> {
     const documents = await this.prisma.ingestedDocument.findMany({
-      where: { userId },
+      where: { scopeKey },
       select: { id: true, driveItemId: true, chunkCount: true, retrievalMode: true },
     });
+    const inOrganisation = new Set(
+      organisationScope && organisationScope !== scopeKey
+        ? (await this.prisma.ingestedDocument.findMany({ where: { scopeKey: organisationScope }, select: { driveItemId: true } })).map((d) => d.driveItemId)
+        : [],
+    );
     // Matched by driveItemId -- the stable Graph drive-item identity, which
     // survives a SharePoint rename/move. Confirmed real bug (fixed here):
     // matching by name/fullName alone meant a renamed/moved file no longer
@@ -351,6 +393,7 @@ export class KbService {
         ingestedDocumentId,
         chunkCount: ingestedDocumentId !== null ? (chunkCountByDriveItemId.get(child.id) ?? null) : null,
         retrievalMode: ingestedDocumentId !== null ? (retrievalModeByDriveItemId.get(child.id) ?? null) : null,
+        inOrganisation: !child.isFolder && inOrganisation.has(child.id),
       };
     });
   }
@@ -361,11 +404,12 @@ export class KbService {
    * is returned either way (the previous one while a new one builds). With none stored: `none` when a build could start,
    * `no_model` when the user has no model connection to build it with (the first job builds it then, with its own).
    */
-  async getProfile(userId: string): Promise<KbProfileView> {
-    const activityPromise: Promise<'idle' | 'queued' | 'building'> = this.profileScheduler?.activity?.(userId) ?? Promise.resolve('idle');
-    const [stored, activity] = await Promise.all([this.ingestionClient.getKbProfile(userId), activityPromise]);
+  async getProfile(kbOwner: string | KbOwner): Promise<KbProfileView> {
+    const { scopeKey, actorId } = ownerOf(kbOwner);
+    const activityPromise: Promise<'idle' | 'queued' | 'building'> = this.profileScheduler?.activity?.(scopeKey) ?? Promise.resolve('idle');
+    const [stored, activity] = await Promise.all([this.ingestionClient.getKbProfile(scopeKey), activityPromise]);
     if (!stored) {
-      const hasModel = (await this.profileScheduler?.hasModel?.(userId)) ?? true;
+      const hasModel = (await this.profileScheduler?.hasModel?.(actorId)) ?? true;
       return {
         state: activity !== 'idle' ? activity : hasModel ? 'none' : 'no_model',
         builtAt: null,
@@ -406,17 +450,19 @@ export class KbService {
    * ingestion, shared by the single-file and the batch paths.
    */
   async recordIngestedDocument(
-    userId: string,
+    kbOwner: string | KbOwner,
     result: IngestUrlResult,
     options: { relativePath: string; docType: string | null; retrievalMode: string | null; driveId?: string },
   ): Promise<string> {
+    const { scopeKey, actorId } = ownerOf(kbOwner);
     const { relativePath, docType, retrievalMode, driveId } = options;
     // Left out when unknown, so an ingest path that does not know the library never blanks one that was recorded.
     const drive = driveId ? { driveId } : {};
     const row = await this.prisma.ingestedDocument.upsert({
-      where: { userId_driveItemId: { userId, driveItemId: result.driveitemId } },
+      where: { scopeKey_driveItemId: { scopeKey, driveItemId: result.driveitemId } },
       create: {
-        userId,
+        userId: actorId,
+        scopeKey,
         driveItemId: result.driveitemId,
         name: relativePath,
         sizeBytes: result.sizeBytes,
@@ -446,11 +492,11 @@ export class KbService {
    * the file: a re-ingest of a listed file keeps its old row, and deleting its fresh chunks would leave a listed document with none. When
    * that cannot be told (the lookup fails too), nothing is removed: reconcileOrphans finds whatever is left.
    */
-  private async removeChunksIfUnlisted(userId: string, name: string, driveItemId: string): Promise<void> {
+  private async removeChunksIfUnlisted(scopeKey: string, name: string, driveItemId: string): Promise<void> {
     try {
-      const row = await this.prisma.ingestedDocument.findUnique({ where: { userId_driveItemId: { userId, driveItemId } }, select: { id: true } });
+      const row = await this.prisma.ingestedDocument.findUnique({ where: { scopeKey_driveItemId: { scopeKey, driveItemId } }, select: { id: true } });
       if (row) return;
-      await this.ingestionClient.deleteDocument(userId, name, driveItemId);
+      await this.ingestionClient.deleteDocument(scopeKey, name, driveItemId);
       logger.warn(`KB: removed the stored chunks of "${name}" (${driveItemId}) because its document row could not be saved`);
     } catch (error) {
       logger.warn(`KB: could not remove the stored chunks of "${name}" (${driveItemId}) after its row failed to save: ${error instanceof Error ? error.message : String(error)}`);
@@ -459,14 +505,14 @@ export class KbService {
 
   /** recordIngestedDocument for a file ingestion has just stored: when the row cannot be saved, the chunks are not left behind unlisted. */
   private async recordStoredDocument(
-    userId: string,
+    kbOwner: string | KbOwner,
     result: IngestUrlResult,
     options: { relativePath: string; docType: string | null; retrievalMode: string | null; driveId?: string },
   ): Promise<string> {
     try {
-      return await this.recordIngestedDocument(userId, result, options);
+      return await this.recordIngestedDocument(kbOwner, result, options);
     } catch (error) {
-      await this.removeChunksIfUnlisted(userId, options.relativePath, result.driveitemId);
+      await this.removeChunksIfUnlisted(ownerOf(kbOwner).scopeKey, options.relativePath, result.driveitemId);
       throw error;
     }
   }
@@ -480,6 +526,8 @@ export class KbService {
    */
   async ingestDriveItem(input: {
     userId: string;
+    // The knowledge base it goes into (kb-scope.ts); absent: the user's own. `userId` is then the one acting (token and model).
+    scopeKey?: string;
     driveId: string;
     itemId: string;
     relativePath: string;
@@ -489,14 +537,15 @@ export class KbService {
     signal?: AbortSignal;
   }): Promise<IngestUrlResult & { ingestedDocumentId: string }> {
     const { userId, driveId, itemId, relativePath, docType, retrievalMode, scheduleProfile = true, signal } = input;
+    const owner: KbOwner = { scopeKey: input.scopeKey ?? userId, actorId: userId };
     // The one-library rule, checked per file as ingestItem does: the knowledge base may have taken files of another library since
     // this batch was queued (a single file added meanwhile), and nothing here would stop this one landing beside them.
-    const conflict = await findDriveConflict(this.prisma, userId, driveId);
+    const conflict = await findDriveConflict(this.prisma, owner.scopeKey, driveId);
     if (conflict) throw new KbDriveMismatchException(conflict);
     const graphToken = await this.requireGraphToken(userId);
-    const result = await this.ingestionClient.ingestDriveItem(driveId, itemId, userId, docType, graphToken, retrievalMode, signal);
-    const ingestedDocumentId = await this.recordStoredDocument(userId, result, { relativePath, docType, retrievalMode, driveId });
-    if (scheduleProfile) await this.profileScheduler?.schedule(userId);
+    const result = await this.ingestionClient.ingestDriveItem(driveId, itemId, userId, docType, graphToken, retrievalMode, signal, ...orgScopeArg(owner));
+    const ingestedDocumentId = await this.recordStoredDocument(plain(owner), result, { relativePath, docType, retrievalMode, driveId });
+    if (scheduleProfile) await this.profileScheduler?.schedule(plain(owner));
     return { ...result, ingestedDocumentId };
   }
 
@@ -513,23 +562,24 @@ export class KbService {
     itemId: string,
     downloadUrl: string,
     relativePath: string,
-    userId: string,
+    kbOwner: string | KbOwner,
     docType: string | null,
     retrievalMode: string | null = null,
     driveId?: string,
   ): Promise<IngestUrlResult & { ingestedDocumentId: string }> {
+    const owner = ownerOf(kbOwner);
     if (driveId) {
-      const conflict = await findDriveConflict(this.prisma, userId, driveId);
+      const conflict = await findDriveConflict(this.prisma, owner.scopeKey, driveId);
       if (conflict) throw new KbDriveMismatchException(conflict);
     }
-    const graphToken = await this.requireGraphToken(userId);
-    const result = await this.ingestionClient.ingestItem(name, itemId, downloadUrl, userId, docType, graphToken, retrievalMode);
+    const graphToken = await this.requireGraphToken(owner.actorId);
+    const result = await this.ingestionClient.ingestItem(name, itemId, downloadUrl, owner.actorId, docType, graphToken, retrievalMode, ...orgScopeArg(owner));
     // Returned so the tree row that triggered this can immediately offer a
     // remove action -- IngestUrlResult alone only carries the Graph
     // driveitemId, not the Prisma row's own id that DELETE
     // /kb/documents/:id needs.
-    const ingestedDocumentId = await this.recordStoredDocument(userId, result, { relativePath, docType, retrievalMode, driveId });
-    await this.profileScheduler?.schedule(userId);
+    const ingestedDocumentId = await this.recordStoredDocument(plain(owner), result, { relativePath, docType, retrievalMode, driveId });
+    await this.profileScheduler?.schedule(plain(owner));
     return { ...result, ingestedDocumentId };
   }
 
@@ -541,17 +591,18 @@ export class KbService {
    * the job. The profile is rebuilt once at the end.
    */
   async switchDrive(userId: string, driveId: string): Promise<{ removed: number; failed: { id: string; name: string }[] }> {
-    const active = await this.prisma.kbIngestBatch.count({ where: { userId, status: { in: ['queued', 'running', 'paused'] } } });
+    const active = await this.prisma.kbIngestBatch.count({ where: { scopeKey: userId, status: { in: ['queued', 'running', 'paused'] } } });
     if (active > 0) {
       throw new ConflictException({ code: 'kb_batch_active', message: 'Files are still being added. Wait for them to finish, or cancel them, then switch.' });
     }
-    const documents = await this.prisma.ingestedDocument.findMany({ where: { userId } });
+    // The user's own knowledge base only: the organisation's has no library switch (kb-drive.ts), and files the user added to it stay.
+    const documents = await this.prisma.ingestedDocument.findMany({ where: { scopeKey: userId } });
     const doomed = documents.filter((document) => document.driveId !== driveId);
     let removed = 0;
     const failed: { id: string; name: string }[] = [];
     for (const document of doomed) {
       try {
-        await this.ingestionClient.deleteDocument(document.userId, document.name, document.driveItemId);
+        await this.ingestionClient.deleteDocument(document.scopeKey, document.name, document.driveItemId);
         await this.prisma.ingestedDocument.delete({ where: { id: document.id } });
         removed += 1;
       } catch (error) {
@@ -574,13 +625,13 @@ export class KbService {
    * Content being added by a single upload at this very moment has chunks before its row, so run it when nothing is being added.
    */
   async reconcileOrphans(userId: string, dryRun: boolean): Promise<KbReconcileResult> {
-    const active = await this.prisma.kbIngestBatch.count({ where: { userId, status: { in: ['queued', 'running', 'paused'] } } });
+    const active = await this.prisma.kbIngestBatch.count({ where: { scopeKey: userId, status: { in: ['queued', 'running', 'paused'] } } });
     if (active > 0) {
       throw new ConflictException({ code: 'kb_batch_active', message: 'Files are still being added. Wait for them to finish, or cancel them, then clean up.' });
     }
     const [sources, documents] = await Promise.all([
       this.ingestionClient.listKbSources(userId),
-      this.prisma.ingestedDocument.findMany({ where: { userId }, select: { driveItemId: true } }),
+      this.prisma.ingestedDocument.findMany({ where: { scopeKey: userId }, select: { driveItemId: true } }),
     ]);
     const known = new Set(documents.map((document) => document.driveItemId));
     const orphans: KbOrphanSource[] = sources
@@ -611,12 +662,14 @@ export class KbService {
 
   async ingestFolderUrl(
     url: string,
-    userId: string,
+    kbOwner: string | KbOwner,
     docType: string | null,
     recursive = false,
   ): Promise<FolderIngestUrlResult> {
-    const graphToken = await this.requireGraphToken(userId);
-    const result = await this.ingestionClient.ingestFolderUrl(url, userId, docType, recursive, graphToken);
+    const owner = ownerOf(kbOwner);
+    const { scopeKey, actorId } = owner;
+    const graphToken = await this.requireGraphToken(actorId);
+    const result = await this.ingestionClient.ingestFolderUrl(url, actorId, docType, recursive, graphToken, ...orgScopeArg(owner));
     const toPersist = result.files.filter((f) => f.status !== 'failed' && f.driveitemId);
     // allSettled: the KB (Chroma) side already succeeded for every file in
     // toPersist, so one file's Prisma upsert rejecting must not throw away
@@ -624,9 +677,10 @@ export class KbService {
     const settled = await Promise.allSettled(
       toPersist.map((f) =>
         this.prisma.ingestedDocument.upsert({
-          where: { userId_driveItemId: { userId, driveItemId: f.driveitemId! } },
+          where: { scopeKey_driveItemId: { scopeKey, driveItemId: f.driveitemId! } },
           create: {
-            userId,
+            userId: actorId,
+            scopeKey,
             driveItemId: f.driveitemId!,
             name: f.relativePath ?? f.file,
             sizeBytes: f.sizeBytes ?? 0,
@@ -652,10 +706,10 @@ export class KbService {
         const file = toPersist[i];
         file.status = 'failed';
         file.reason = `KB store succeeded but database persistence failed: ${outcome.reason?.message ?? outcome.reason}`;
-        await this.removeChunksIfUnlisted(userId, file.relativePath ?? file.file, file.driveitemId!);
+        await this.removeChunksIfUnlisted(scopeKey, file.relativePath ?? file.file, file.driveitemId!);
       }
     }
-    await this.profileScheduler?.schedule(userId);
+    await this.profileScheduler?.schedule(plain(owner));
     return result;
   }
 }
