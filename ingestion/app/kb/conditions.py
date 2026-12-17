@@ -328,19 +328,25 @@ def _merged(entries: list[tuple[Condition, list[Statement]]]) -> list[tuple[Cond
 
 
 def _verify(
-    category: dict, entries: list[tuple[Condition, list[Statement]]], client: object, user_id: str | None
+    category: dict,
+    entries: list[tuple[Condition, list[Statement]]],
+    client: object,
+    user_id: str | None,
+    fixed: int = 0,
 ) -> tuple[list[tuple[Condition, list[Statement]]], bool, list[Statement]]:
     """The conditions checked in a separate call (decomposed, as Chain-of-Verification does): a condition the model worded itself must
     be stated by its quotes, else it gets the KB's own words (one worded as one of its statements keeps them: _grounded checked those
     words); a condition requiring the same thing as an earlier one is merged into it (one thing is never graded twice); a condition only
     the project's records could show is returned as dropped statements (never the category's definition). Returns (entries, ok,
-    dropped)."""
+    dropped). The first `fixed` entries are conditions a previous build settled: never re-worded, dropped or merged away; a new
+    condition may be merged into one of them."""
     asked = {
         i
         for i, (c, members) in enumerate(entries)
-        if _key(c.text) not in {_key(m.own_words) for m in members} | {_key(m.quote) for m in members}
+        if i >= fixed
+        and _key(c.text) not in {_key(m.own_words) for m in members} | {_key(m.quote) for m in members}
     }
-    if not entries:
+    if len(entries) <= fixed:
         return entries, True, []
     supported: set[int] = set()
     same_as: dict[int, int] = {}
@@ -366,10 +372,10 @@ def _verify(
             n = ids[verdict["id"]]
             if verdict.get("supported") is True:
                 supported.add(n)
-            if verdict.get("text_can_show") is False:
+            if verdict.get("text_can_show") is False and n >= fixed:
                 records_only.add(n)
             target = verdict.get("same_as")
-            if target in ids and ids[target] < n:
+            if target in ids and ids[target] < n and n >= fixed:
                 same_as[n] = ids[target]
 
     def root(n: int) -> int:
@@ -495,6 +501,101 @@ def _synthesise(category: Category, members: list[Statement], client: object, us
     return [c for c, _ in verified], pairs, unplaced, ok
 
 
+def condition_method() -> str:
+    """How conditions are learned (the converge and check prompts): a build by another method converges every category again."""
+    return hashlib.sha256(
+        json.dumps([load_prompt("synthesize_category_conditions"), load_prompt("verify_category_conditions")]).encode()
+    ).hexdigest()[:24]
+
+
+def _sentence(source: str, shown: str) -> tuple[str, str]:
+    return source, _key(shown)
+
+
+def _carry_over(category: Category, members: list[Statement], held: Category, client: object, user_id: str | None):
+    """(conditions, unplaced, ok) for a category the previous build learned by the same method: every sentence it placed stays under
+    the same condition (same words, same id) or stays not graded with the same reason, with no call; only new sentences are converged,
+    and only the conditions they start are checked. A condition left with no sentence is dropped."""
+    where: dict[tuple[str, str], int | str] = {}
+    for n, c in enumerate(held.conditions):
+        for q in c.quotes:
+            where[_sentence(q.source, q.shown())] = n
+    for u in held.unplaced:
+        where.setdefault(_sentence(u.source, u.quote), u.reason)
+    kept: dict[int, list[Statement]] = {n: [] for n in range(len(held.conditions))}
+    unplaced: list[UngradedStatement] = []
+    new: list[Statement] = []
+    for s in members:
+        place = where.get(_sentence(s.source, s.shown))
+        if isinstance(place, int):
+            kept[place].append(s)
+        elif isinstance(place, str):
+            unplaced.append(UngradedStatement(quote=s.shown, source=s.source, reason=place))
+        else:
+            new.append(s)
+    carried = [(_condition(held.conditions[n].text, ms), ms) for n, ms in kept.items() if ms]
+    if not new:
+        return [c for c, _ in carried], unplaced, True
+    payload = {
+        "name": category.name,
+        "also_called": [m for m in category.merged_from if _key(m) != _key(category.name)],
+        "definition": category.pass_condition or "",
+    }
+    synthesise = getattr(client, "synthesize_category_conditions", None)
+    fresh: list[tuple[Condition, list[Statement]]] = []
+    ok = True
+    if synthesise is None:
+        fresh = [(_condition(s.own_words, [s]), [s]) for s in new]
+    else:
+        ids = {f"s{i + 1}": s for i, s in enumerate(members)}
+        new_ids = {i for i, s in ids.items() if any(s is n for n in new)}
+        try:
+            answer = synthesise(
+                payload,
+                [
+                    {"id": i, "statement": s.own_words, "quote": s.quote, "context": s.context, "source": s.source, "kind": s.kind}
+                    for i, s in ids.items()
+                ],
+                [{"text": c.text} for c, _ in carried],
+                user_id=user_id,
+            )
+        except Exception as exc:  # noqa: BLE001 -- each new sentence is its own condition; the build is not stored and retries
+            logger.warning("KB condition merge failed: %s", redact_identity(" ".join(str(exc).split()))[:200])
+            answer, ok = None, False
+        if answer is None:
+            fresh = [(_condition(s.own_words, [s]), [s]) for s in new]
+        else:
+            answer = answer if isinstance(answer, dict) else {}
+            texts = [e.get("text") if isinstance(e, dict) else None for e in answer.get("conditions") or []]
+            carried_at = {_key(c.text): k for k, (c, _) in enumerate(carried)}
+            grouped: dict[int, list[Statement]] = {}
+            placed: set[str] = set()
+            for a in answer.get("assignments") or []:
+                if not isinstance(a, dict) or a.get("id") not in new_ids or a["id"] in placed:
+                    continue
+                index, s = a.get("condition"), ids[a["id"]]
+                if type(index) is int and 0 <= index < len(texts) and isinstance(texts[index], str) and texts[index].strip():
+                    placed.add(a["id"])
+                    if _key(texts[index]) in carried_at:  # joins a condition the previous build settled
+                        carried[carried_at[_key(texts[index])]][1].append(s)
+                    else:
+                        grouped.setdefault(index, []).append(s)
+                elif a.get("rejected_because") in _REJECTED_BECAUSE:
+                    placed.add(a["id"])
+                    unplaced.append(_unplaced(category.name, s, _REJECTED_BECAUSE[a["rejected_because"]]))
+            fresh = [(_condition(_standing(texts[k], ms), ms), ms) for k, ms in grouped.items()]
+            for i in sorted(new_ids - placed):
+                s = ids[i]
+                if s.kind == "definition":  # the category's own definition is always one of its conditions
+                    fresh.append((_condition(s.own_words, [s]), [s]))
+                else:
+                    unplaced.append(_unplaced(category.name, s, "the model placed it under none of this category's conditions"))
+    carried = [(_condition(c.text, ms), ms) for c, ms in carried]
+    checked, done, dropped = _verify(payload, [*carried, *_merged(fresh)], client, user_id, fixed=len(carried))
+    unplaced += [_unplaced(category.name, s, _REJECTED_BECAUSE["project_record"]) for s in dropped]
+    return [c for c, _ in checked], unplaced, ok and done
+
+
 def learn_conditions(
     categories: list[Category],
     statements: list[Statement],
@@ -510,13 +611,19 @@ def learn_conditions(
     held = previous.categories if previous else []
     earlier = {c.condition_basis: c for c in held if c.condition_basis and (c.conditions or c.unplaced)}
     current_of = {_key(c.name): c.conditions for c in held}
+    method = condition_method()
+    same_method = {
+        _key(c.name): c for c in held if c.condition_method == method and (c.conditions or c.unplaced)
+    }
     out: list[Category] = []
     conflicts: list[Conflict] = []
     ok = True
     for category in categories:
         members = [s for s in statements if s.category == category.name]
         if not members:
-            out.append(category.model_copy(update={"conditions": [], "condition_basis": None, "unplaced": []}))
+            out.append(
+                category.model_copy(update={"conditions": [], "condition_basis": None, "condition_method": None, "unplaced": []})
+            )
             continue
         basis = condition_basis(category.name, members, category.pass_condition or "")
         if basis in earlier:
@@ -528,6 +635,15 @@ def learn_conditions(
                 for c in (previous.conflicts if previous else [])
                 if c.kind == "contradiction" and c.key == category.name
             )
+        elif _key(category.name) in same_method:
+            conditions, unplaced, done = _carry_over(category, members, same_method[_key(category.name)], client, user_id)
+            pairs = []
+            conflicts.extend(
+                c.model_copy(deep=True)
+                for c in (previous.conflicts if previous else [])
+                if c.kind == "contradiction" and c.key == category.name
+            )
+            ok = ok and done
         else:
             conditions, pairs, unplaced, done = _synthesise(
                 category, members, client, user_id, current_of.get(_key(category.name), [])
@@ -538,6 +654,7 @@ def learn_conditions(
                 update={
                     "conditions": conditions,
                     "condition_basis": basis if conditions or unplaced else None,
+                    "condition_method": method if conditions or unplaced else None,
                     "unplaced": unplaced,
                 }
             )

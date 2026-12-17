@@ -114,6 +114,9 @@ class Category(BaseModel):
     # The KB sentences about this category that the model placed under none of its conditions, with its reason: listed as not graded
     # on the KB page (never made a condition by themselves), and reused with the conditions.
     unplaced: list[UngradedStatement] = Field(default_factory=list)
+    # How the conditions were learned (app.kb.conditions.condition_method): a rebuild by the same method carries every sentence's place
+    # over and converges only new sentences; None on profiles stored before it existed (then the category converges again).
+    condition_method: str | None = None
 
 
 class TypeDefinition(BaseModel):

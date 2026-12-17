@@ -529,3 +529,105 @@ def test_a_single_condition_is_asked_whether_the_text_can_show_it() -> None:
                       statement="feasibility and testability are accepted")
     [learned], _, _ = learn_conditions([_necessary()], [ACCEPTED, extra], client)
     assert learned.conditions == [] and len(learned.unplaced) == 2
+
+
+# --- a rebuild carries the previous build's decisions over, sentence by sentence (2026-12-17) --------------------------------------
+# A rebuild after one KB document changed re-converged whole categories at temperature 1: conditions nobody touched moved, merged or
+# split. Now a sentence the previous build placed stays where it was (same words, same id); only new sentences are converged and checked.
+
+SCOPE = Statement(quote="Include requirements that are needed to satisfy the defined scope.", source="Std.pdf", category="Necessary?",
+                  statement="Include requirements that are needed to satisfy the defined scope.")
+NEW = Statement(quote="Every requirement states why it exists.", source="Guide.pptx", category="Necessary?",
+                statement="Every requirement states why it exists.")
+
+
+def _first_build():
+    def answer(category, statements, current):
+        return {"conditions": [{"text": "A valid source and rationale are recorded.",
+                                "statement_ids": _ids(statements, DEFINITION, CHECKLIST, "rationale")},
+                               {"text": SCOPE.quote, "statement_ids": _ids(statements, SCOPE.quote)}],
+                "contradictions": [], "rejected": []}
+
+    [first], _, ok = learn_conditions([_necessary()], [*_necessary_statements(), SCOPE], ConvergeClient(answer))
+    assert ok
+    return first, KbProfile(version="v", built_with="m", categories=[first])
+
+
+def _reshuffle(category, statements, current):
+    """A model that splits what the first build merged: old sentences must not move."""
+    return {"conditions": [{"text": DEFINITION, "statement_ids": _ids(statements, DEFINITION)},
+                           {"text": CHECKLIST, "statement_ids": _ids(statements, CHECKLIST, NEW.quote)},
+                           {"text": "rationale", "statement_ids": _ids(statements, "rationale")},
+                           {"text": SCOPE.quote, "statement_ids": _ids(statements, SCOPE.quote)}],
+            "contradictions": [], "rejected": []}
+
+
+def test_a_new_sentence_leaves_every_condition_it_does_not_join_exactly_as_it_was() -> None:
+    first, previous = _first_build()
+    client = ConvergeClient(_reshuffle)
+    [second], _, ok = learn_conditions([_necessary()], [*_necessary_statements(), SCOPE, NEW], client, previous=previous)
+    assert ok
+    kept = {c.text: c for c in second.conditions}
+    for c in first.conditions:
+        assert kept[c.text].id == c.id
+        assert {(q.source, q.quote) for q in c.quotes} <= {(q.source, q.quote) for q in kept[c.text].quotes}
+    assert "rationale" not in kept and DEFINITION not in kept  # the model's reshuffle of old sentences is ignored
+
+
+def test_a_new_sentence_the_check_finds_the_same_as_a_kept_condition_joins_it() -> None:
+    first, previous = _first_build()
+    merged = "A valid source and rationale are recorded."
+    client = ConvergeClient(_reshuffle, same={CHECKLIST: merged})
+    [second], _, _ = learn_conditions([_necessary()], [*_necessary_statements(), SCOPE, NEW], client, previous=previous)
+    assert [c.text for c in second.conditions] == [c.text for c in first.conditions]
+    joined = next(c for c in second.conditions if c.text == merged)
+    assert ("Guide.pptx", NEW.quote) in {(q.source, q.quote) for q in joined.quotes}
+
+
+def test_a_new_sentence_about_something_new_starts_its_own_condition() -> None:
+    _, previous = _first_build()
+
+    def answer(category, statements, current):
+        return {"conditions": [{"text": NEW.quote, "statement_ids": _ids(statements, NEW.quote)}], "contradictions": [], "rejected": []}
+
+    [second], _, _ = learn_conditions([_necessary()], [*_necessary_statements(), SCOPE, NEW], ConvergeClient(answer), previous=previous)
+    assert [c.text for c in second.conditions][-1] == NEW.quote and len(second.conditions) == 3
+
+
+def test_only_new_sentences_and_new_conditions_are_checked() -> None:
+    first, previous = _first_build()
+    client = ConvergeClient(_reshuffle, verdicts={"A valid source and rationale are recorded.": False},
+                            records_only=(SCOPE.quote,))
+    [second], _, _ = learn_conditions([_necessary()], [*_necessary_statements(), SCOPE, NEW], client, previous=previous)
+    assert [c.text for c in second.conditions][:2] == [c.text for c in first.conditions]  # kept words are never re-judged
+
+
+def test_a_removed_sentence_leaves_its_condition_and_an_emptied_condition_goes_without_a_call() -> None:
+    _, previous = _first_build()
+    client = ConvergeClient(_reshuffle)
+    [second], _, ok = learn_conditions([_necessary()], _necessary_statements(), client, previous=previous)
+    assert ok and client.synthesis == [] and client.verified == []
+    assert [c.text for c in second.conditions] == ["A valid source and rationale are recorded."]
+
+
+def test_what_was_not_graded_stays_not_graded_with_its_reason() -> None:
+    def answer(category, statements, current):
+        return {"conditions": [{"text": DEFINITION, "statement_ids": _ids(statements, DEFINITION, CHECKLIST)}],
+                "contradictions": [], "rejected": [{"id": _ids(statements, "rationale")[0], "reason": "a project step"}]}
+
+    [first], _, _ = learn_conditions([_necessary()], _necessary_statements(), ConvergeClient(answer))
+    previous = KbProfile(version="v", built_with="m", categories=[first])
+    client = ConvergeClient(_reshuffle)
+    [second], _, _ = learn_conditions([_necessary()], [*_necessary_statements(), NEW], client, previous=previous)
+    assert [u.quote for u in second.unplaced if u.reason == first.unplaced[0].reason] == [f"{READY_ROW}: rationale"]
+
+
+def test_a_changed_learning_method_converges_again_from_the_start(monkeypatch) -> None:
+    from app.kb import conditions as module
+
+    _, previous = _first_build()
+    real = module.load_prompt
+    monkeypatch.setattr(module, "load_prompt", lambda n, *a, **k: real(n, *a, **k) + (" v9" if n == "synthesize_category_conditions" else ""))
+    [second], _, _ = learn_conditions([_necessary()], [*_necessary_statements(), SCOPE, NEW], ConvergeClient(_reshuffle), previous=previous)
+    assert "rationale" not in {c.text for c in second.conditions}  # _standing still words a bare item on its own
+    assert DEFINITION in {c.text for c in second.conditions}  # the model's new answer is used for every sentence
