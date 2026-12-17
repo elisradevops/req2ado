@@ -77,11 +77,13 @@ import { AboutFilePanel } from '../components/AboutFilePanel';
 import { ProgressBanner, PHASE_SUBLABEL } from '../components/ProgressBanner';
 import { ActivityFeed, useActivityLog } from '../components/ActivityFeed';
 import { Disclosure } from '../ui/Disclosure';
+import { TreeFold } from '../components/TreeFold';
 import { LiveStatusRegion } from '../components/liveRun/LiveStatusRegion';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { formatDate, formatDateTime } from '../utils/formatDateTime';
 import { lifecyclePhases, type LifecycleKey } from '../components/JobLifecycleSteps';
 import { PhaseRail, type PhaseRailRow } from '../components/jobPhase/PhaseRail';
+import { StepsFold } from '../components/jobPhase/StepsFold';
 import { PhaseSummary } from '../components/jobPhase/PhaseSummary';
 import { stepSubLabelsFor } from '../utils/liveStage';
 import { DiffTree, type DryRunDiffEntry } from '../components/DiffTree';
@@ -153,11 +155,11 @@ import type {
   WorkItemTypeCatalogEntry,
 } from '../api/ado';
 import { NotFound } from './NotFound';
-import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar, shouldShowNothingWrittenLine, reviewHeadline, phaseRailOrientation } from './jobDetailLayout';
+import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar, shouldShowNothingWrittenLine, reviewHeadline, phaseRailOrientation, shouldFoldTree, treeFoldTitle } from './jobDetailLayout';
 import { SafetyLine } from '../components/SafetyLine';
 import { itemsCsv } from '../utils/itemsCsv';
 import { jobReport } from '../utils/jobReport';
-import { Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
+import { Check, Download, Ellipsis, FileX2, ListOrdered, RotateCw, Sheet, ShieldCheck, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
 import { IconButton } from '../ui/IconButton';
 import { WriteBar } from '../components/WriteBar';
 import { EmptyState } from '../ui/EmptyState';
@@ -3386,12 +3388,31 @@ export function JobDetail(): React.ReactElement {
       {!liveLayout && status && (
         <div data-testid="review-header">
           <h2 className="text-title">{reviewHeadline(status)}</h2>
-          {showTiles && summary && (
-            <p className="text-sm text-ink-2">{`${summary.created} new · ${summary.reused} reused · ${summary.dedupSkipped} skipped as duplicate`}</p>
-          )}
+          {/* One line of counts (owner, 2026-12-17: the header was too crowded): what the run did, then what it proposes by type. */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm text-ink-2">
+            {showTiles && summary && <p>{`${summary.created} new · ${summary.reused} reused · ${summary.dedupSkipped} skipped as duplicate`}</p>}
+            {status === 'diff_ready' && diff.length > 0 && (
+              <>
+                {showTiles && summary && <span aria-hidden="true" className="h-3.5 w-px bg-hairline-strong" />}
+                {/* Plan S8: in review, what the job proposes, by type. */}
+                <p data-testid="review-counts">
+                  Proposed:{' '}
+                  {(['Epic', 'Feature', 'Requirement'] as const)
+                    .map((type) => {
+                      const n = diff.filter((entry) => entry.type === type && !entry.excluded).length;
+                      return `${n.toLocaleString()} ${type}${n === 1 ? '' : 's'}`;
+                    })
+                    .join(' · ')}
+                  {diff.some((entry) => entry.excluded) ? ` (${diff.filter((entry) => entry.excluded).length.toLocaleString()} excluded)` : ''}
+                </p>
+              </>
+            )}
+          </div>
         </div>
       )}
       {!liveLayout && status && (
+        // Two closed strips share a row (owner, 2026-12-17: the review header was too crowded); alone, one spans the row.
+        <div data-testid="review-details-row" className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 lg:[&>*:only-child]:col-span-2">
         <Disclosure
           key={id}
           // Where a run stopped is the first thing to read about a job that did not finish.
@@ -3418,81 +3439,7 @@ export function JobDetail(): React.ReactElement {
             />
           )}
         </Disclosure>
-      )}
-      {actionableWarningCount === 0 && trackableKinds.length > 0 && (
-        <Alert severity="success" className="mb-4">
-          All warnings handled. You can approve the diff.
-        </Alert>
-      )}
-      {status === 'pending' && !liveLayout && (
-        <Alert severity="info">
-          <span className="flex items-center gap-2">
-            <Spinner /> {QUEUED_COPY}
-          </span>
-        </Alert>
-      )}
-      {isRunDetailStatus(status) && stage && mode && startedAt && !liveLayout && (
-        <ProgressBanner
-          stage={stage}
-          startedAt={startedAt}
-          mode={mode as 'baseline' | 'survey'}
-          narrations={mergedNarrations}
-          completedSectionIndices={completedSectionIndices}
-          jobId={id}
-        />
-      )}
-      {status === 'diff_ready' && (
-        <DuplicateSkipApprovals
-          localIds={skipsToApprove}
-          onShow={() => {
-            handleFocusKind(UNAPPROVED_DUPLICATE_SKIP, skipsToApprove, kindMeta(UNAPPROVED_DUPLICATE_SKIP).title);
-            goAndFocus('proposed-tree');
-          }}
-          onApproveAll={handleApproveAllSkips}
-        />
-      )}
-      <div id="integrity-warnings" tabIndex={-1} className="outline-none">
-        <CollapsibleWarnings
-          warnings={mergedWarnings}
-          foldable={status === 'diff_ready'}
-          openRequest={warningsOpenRequest}
-          gateCount={status === 'diff_ready' ? actionableWarningCount : undefined}
-          fixGroupTitle={status !== null && ['succeeded', 'failed', 'rejected', 'cancelled'].includes(status) ? 'Flagged before writing' : undefined}
-          readOnly={status !== null && status !== 'diff_ready'}
-          focusedKind={focusWarning?.kind ?? null}
-          reviewedIds={handledIds}
-          leftOutIds={leftOutIds}
-          // Marking is advisory review state on a still-editable job; once
-          // the job leaves diff_ready the server refuses it.
-          onAcknowledge={status === 'diff_ready' ? handleAcknowledge : undefined}
-          onRetryEnhancement={status === 'diff_ready' ? handleRetryEnhancement : undefined}
-          onCancelRetry={() => {
-            retryCancelRef.current = true;
-          }}
-          retryProgress={retryProgress}
-          onFocusKind={handleFocusKind}
-          onJumpToNode={(localId) => {
-            // Matches onOpenDetails below exactly -- previously this only
-            // switched tabs and set selection, which (a) never scrolled the
-            // target into view (DiffTree's own useEffect on selectedId below
-            // handles that) and (b) never opened the dialog, so "Review item"
-            // looked like it did nothing on any list of real size.
-            setTab('tree');
-            setSelectedId(localId);
-            updateDialogOpen(true);
-          }}
-          adoIdByLocalId={adoIdByLocalId}
-          titleByLocalId={titleByLocalId}
-          orgUrl={orgUrl}
-          project={teamProject}
-        />
-      </div>
-      {externalParentBlockedReason && (
-        <Alert id="external-parent-gate" tabIndex={-1} severity="warning" data-testid="external-parent-gate-alert">
-          {externalParentBlockedReason}
-        </Alert>
-      )}
-      {status === 'diff_ready' && includedRequirementCount > 0 && (() => {
+        {status === 'diff_ready' && includedRequirementCount > 0 && (() => {
         const isValueAllowed = (val: string, field: RequirementFieldDescriptor | null): boolean => {
           const wanted = val.trim().toLowerCase().replace(/\s+/g, ' ');
           if (!wanted || !field) return false;
@@ -3583,6 +3530,81 @@ export function JobDetail(): React.ReactElement {
           </div>
         );
       })()}
+        </div>
+      )}
+      {actionableWarningCount === 0 && trackableKinds.length > 0 && (
+        <Alert severity="success" className="mb-4">
+          All warnings handled. You can approve the diff.
+        </Alert>
+      )}
+      {status === 'pending' && !liveLayout && (
+        <Alert severity="info">
+          <span className="flex items-center gap-2">
+            <Spinner /> {QUEUED_COPY}
+          </span>
+        </Alert>
+      )}
+      {isRunDetailStatus(status) && stage && mode && startedAt && !liveLayout && (
+        <ProgressBanner
+          stage={stage}
+          startedAt={startedAt}
+          mode={mode as 'baseline' | 'survey'}
+          narrations={mergedNarrations}
+          completedSectionIndices={completedSectionIndices}
+          jobId={id}
+        />
+      )}
+      {status === 'diff_ready' && (
+        <DuplicateSkipApprovals
+          localIds={skipsToApprove}
+          onShow={() => {
+            handleFocusKind(UNAPPROVED_DUPLICATE_SKIP, skipsToApprove, kindMeta(UNAPPROVED_DUPLICATE_SKIP).title);
+            goAndFocus('proposed-tree');
+          }}
+          onApproveAll={handleApproveAllSkips}
+        />
+      )}
+      <div id="integrity-warnings" tabIndex={-1} className="outline-none">
+        <CollapsibleWarnings
+          warnings={mergedWarnings}
+          foldable={status === 'diff_ready'}
+          openRequest={warningsOpenRequest}
+          gateCount={status === 'diff_ready' ? actionableWarningCount : undefined}
+          fixGroupTitle={status !== null && ['succeeded', 'failed', 'rejected', 'cancelled'].includes(status) ? 'Flagged before writing' : undefined}
+          readOnly={status !== null && status !== 'diff_ready'}
+          focusedKind={focusWarning?.kind ?? null}
+          reviewedIds={handledIds}
+          leftOutIds={leftOutIds}
+          // Marking is advisory review state on a still-editable job; once
+          // the job leaves diff_ready the server refuses it.
+          onAcknowledge={status === 'diff_ready' ? handleAcknowledge : undefined}
+          onRetryEnhancement={status === 'diff_ready' ? handleRetryEnhancement : undefined}
+          onCancelRetry={() => {
+            retryCancelRef.current = true;
+          }}
+          retryProgress={retryProgress}
+          onFocusKind={handleFocusKind}
+          onJumpToNode={(localId) => {
+            // Matches onOpenDetails below exactly -- previously this only
+            // switched tabs and set selection, which (a) never scrolled the
+            // target into view (DiffTree's own useEffect on selectedId below
+            // handles that) and (b) never opened the dialog, so "Review item"
+            // looked like it did nothing on any list of real size.
+            setTab('tree');
+            setSelectedId(localId);
+            updateDialogOpen(true);
+          }}
+          adoIdByLocalId={adoIdByLocalId}
+          titleByLocalId={titleByLocalId}
+          orgUrl={orgUrl}
+          project={teamProject}
+        />
+      </div>
+      {externalParentBlockedReason && (
+        <Alert id="external-parent-gate" tabIndex={-1} severity="warning" data-testid="external-parent-gate-alert">
+          {externalParentBlockedReason}
+        </Alert>
+      )}
       {status === 'diff_ready' && id && (
         <UnattachedAssets
           jobId={id}
@@ -3601,6 +3623,11 @@ export function JobDetail(): React.ReactElement {
       )}
       {excludedSummaryText && <p className="text-sm text-ink-3">{excludedSummaryText}</p>}
       {showTabs ? (
+        <TreeFold
+          folded={shouldFoldTree(status)}
+          title={treeFoldTitle(status)}
+          summary={`${diff.length.toLocaleString()} ${diff.length === 1 ? 'item' : 'items'} · open to see each one`}
+        >
         <Tabs
           value={tab}
           onValueChange={(value) => (value === 'audit' ? handleShowAudit() : setTab(value as 'tree' | 'audit'))}
@@ -3655,7 +3682,8 @@ export function JobDetail(): React.ReactElement {
                   <div className="flex flex-wrap items-center gap-2 border-b border-hairline p-3">
                     {status === 'diff_ready' && reviewQueue.length > 0 && (
                       <>
-                    <Button ref={queueButtonRef} size="sm" variant="outline" onClick={handleStartReviewQueue}>
+                    <Button ref={queueButtonRef} size="sm" variant="outlineAccent" onClick={handleStartReviewQueue}>
+                      <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
                       {activeReviewGroup ? `Review in ${REVIEW_GROUP_META[activeReviewGroup].title} · ` : 'Review in risk order · '}{reviewQueue.length.toLocaleString()}
                     </Button>
                     {bulk.items.length > 0 && (
@@ -3702,9 +3730,11 @@ export function JobDetail(): React.ReactElement {
                               activeReviewGroup === group ? meta.onClass : meta.offClass,
                             )}
                           >
-                            <GroupIcon className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+                            <GroupIcon className={cn('h-3.5 w-3.5 flex-none', activeReviewGroup === group ? 'text-accent-ink' : meta.iconClass)} aria-hidden="true" />
                             {/* the count ticks as items are decided (research #2); the button's name carries the number as text */}
                             {meta.title} · <AnimatedNumber value={reviewGroups[group].length} />
+                            {/* Selected is a check as well as a tint: colour is never the only cue (WCAG 1.4.1) */}
+                            {activeReviewGroup === group && <Check className="h-3.5 w-3.5 flex-none" strokeWidth={2.5} aria-hidden="true" />}
                           </button>
                         </Tooltip>
                       );
@@ -3917,6 +3947,7 @@ export function JobDetail(): React.ReactElement {
             </div>
           )}
         </Tabs>
+        </TreeFold>
       ) : isRunDetailStatus(status) || status === 'pending' ? (
         // Real bug this fixes (confirmed live): shouldShowTabs also returns
         // false for a genuinely RUNNING job before its first diff/audit
@@ -4141,26 +4172,15 @@ export function JobDetail(): React.ReactElement {
                 externalParent ?? (parentWorkItemId != null ? { id: parentWorkItemId } : null)
               }
               writeState={status === 'succeeded' ? 'written' : status === 'diff_ready' ? (createdItemCount > 0 ? 'partial' : 'proposed') : undefined}
+              // Plan S6: where the items land changes here, before the write, without reading the file again.
+              action={
+                id && teamProject && areaPath && status && ['pending', 'running', 'diff_ready', 'failed', 'cancelled'].includes(status) && createdItemCount === 0 ? (
+                  <Button size="sm" variant="ghost" onClick={() => setDestinationOpen(true)} data-testid="change-destination">
+                    Change where items land
+                  </Button>
+                ) : undefined
+              }
             />
-            {/* Plan S8: in review, what the job proposes, by type, beside where it lands. */}
-            {status === 'diff_ready' && diff.length > 0 && (
-              <p className="mt-1 text-sm text-ink-2" data-testid="review-counts">
-                Proposed:{' '}
-                {(['Epic', 'Feature', 'Requirement'] as const)
-                  .map((type) => {
-                    const n = diff.filter((entry) => entry.type === type && !entry.excluded).length;
-                    return `${n.toLocaleString()} ${type}${n === 1 ? '' : 's'}`;
-                  })
-                  .join(' · ')}
-                {diff.some((entry) => entry.excluded) ? ` (${diff.filter((entry) => entry.excluded).length.toLocaleString()} excluded)` : ''}
-              </p>
-            )}
-            {/* Plan S6: where the items land changes here, before the write, without reading the file again. */}
-            {id && teamProject && areaPath && status && ['pending', 'running', 'diff_ready', 'failed', 'cancelled'].includes(status) && createdItemCount === 0 && (
-              <Button size="sm" variant="ghost" className="mt-1 -ml-2.5" onClick={() => setDestinationOpen(true)} data-testid="change-destination">
-                Change where items land
-              </Button>
-            )}
           </div>
         )}
         {id && destinationOpen && teamProject && areaPath && status && (
@@ -4472,13 +4492,22 @@ export function JobDetail(): React.ReactElement {
         <div className={cn('grid grid-cols-1 gap-4', railOrientation === 'vertical' && 'lg:grid-cols-[17.5rem_minmax(0,1fr)]', !writeBar && 'mb-4')}>
           {/* Sticky: the review list is long, and the phases stay beside it. */}
           <div className={cn(railOrientation === 'vertical' && 'lg:sticky lg:top-4 lg:self-start')}>
-            <PhaseRail
-              orientation={railOrientation}
-              rows={phaseRailRows}
-              selectedKey={viewKey}
-              liveKey={phaseModel.liveKey}
-              onSelect={(key) => setPickedPhase(key === phaseModel.liveKey ? null : key)}
-            />
+            {(() => {
+              const rail = (
+                <PhaseRail
+                  orientation={railOrientation}
+                  rows={phaseRailRows}
+                  selectedKey={viewKey}
+                  liveKey={phaseModel.liveKey}
+                  onSelect={(key) => setPickedPhase(key === phaseModel.liveKey ? null : key)}
+                />
+              );
+              // In review the finished steps are one closed line (owner, 2026-12-17); a written, failed or rejected job keeps its strip.
+              if (status !== 'diff_ready') return rail;
+              const done = phaseModel.phases.filter((phase) => phase.state === 'done').length;
+              const now = phaseModel.phases.find((phase) => phase.key === phaseModel.liveKey)?.label;
+              return <StepsFold summary={`${done} of ${phaseModel.phases.length} steps done${now ? ` · ${now} now` : ''}`}>{rail}</StepsFold>;
+            })()}
           </div>
           <div id="phase-view" role="tabpanel" tabIndex={0} aria-labelledby={`phase-tab-${viewKey}`} className="flex min-w-0 flex-col gap-4 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus">
             {viewKey !== phaseModel.liveKey &&

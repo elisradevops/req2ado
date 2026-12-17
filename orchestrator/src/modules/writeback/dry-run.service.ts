@@ -56,6 +56,9 @@ export interface QualityCheckResult {
   conditionId?: string | null;
   condition?: string;
   source?: string;
+  // Each thing the condition asks for, as the model read it; `needed` is false for a part the condition's own wording leaves out for this
+  // item, `quote` is "" when no words of the item show it. Absent on checks graded before parts were kept.
+  parts?: { asks: string; quote: string; needed: boolean }[];
 }
 
 // Mirrors ingestion's quality_category_checklist (app.workitem.model) --

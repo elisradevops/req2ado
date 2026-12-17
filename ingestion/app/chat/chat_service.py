@@ -125,6 +125,16 @@ _VERDICT_WORDS = {
 }
 
 
+def _parts_note(check: dict) -> str:
+    """For a failed check, what its needed parts show and what is missing (a part the item does not need is left out: nothing to fix there)."""
+    if check.get("verdict") != "fail":
+        return ""
+    parts = [p for p in check.get("parts") or [] if isinstance(p, dict) and p.get("asks") and p.get("needed") is not False]
+    shown = [f'{p["asks"]} ("{p["quote"]}")' for p in parts if p.get("quote")]
+    missing = [str(p["asks"]) for p in parts if not p.get("quote")]
+    return "".join([f"; shown: {', '.join(shown)}" if shown else "", f"; missing: {', '.join(missing)}" if missing else ""])
+
+
 def quality_checks_note(item: dict) -> str | None:
     """The item's stored check results (grading by checks, app.leveling.checks.grading), each with the words it rests on, and the facts the
     checks read besides the text (its identifier and the source references the document states), so the assistant explains a score from
@@ -137,7 +147,7 @@ def quality_checks_note(item: dict) -> str | None:
     for check in checks:
         answer = _VERDICT_WORDS.get(str(check.get("verdict")), str(check.get("verdict")))
         evidence = f' (rests on: "{check["evidence"]}")' if check.get("evidence") else ""
-        lines.append(f"- {check.get('category')}: {check['question']} -> {answer}{evidence}")
+        lines.append(f"- {check.get('category')}: {check['question']} -> {answer}{evidence}{_parts_note(check)}")
     customer_id = item.get("customerId")
     refs = [r for r in item.get("traceRefs") or [] if isinstance(r, str) and r.strip()]
     lines.append(f"Identifier: {customer_id}" if customer_id else "Identifier: none")

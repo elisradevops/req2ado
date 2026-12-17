@@ -110,7 +110,7 @@ describe('ConfirmDialog variants', () => {
     expect(confirmButton()).not.toBeDisabled();
   });
 
-  it('destructive uses the danger button and wraps its description in a tinted consequence callout', () => {
+  it('destructive uses the filled danger button and wraps its description in a tinted consequence callout', () => {
     render(
       <ConfirmDialog
         open
@@ -123,8 +123,8 @@ describe('ConfirmDialog variants', () => {
       />,
     );
     // class pin: jsdom has no layout (no computed colours)
-    expect(confirmButton().className).toContain('bg-surface');
-    expect(confirmButton().className).toContain('text-danger');
+    expect(confirmButton().className).toContain('bg-danger');
+    expect(confirmButton().className).toContain('text-white');
     const description = screen.getByText('This permanently removes the job.');
     expect(description.closest('.bg-danger-soft')).not.toBeNull();
   });

@@ -70,7 +70,7 @@ export function ConfirmDialog({
   const showTickHint = needsAcknowledgement && !acknowledged && !isConfirming && !confirmDisabled;
   const reasonShown = !!confirmDisabled && !!confirmDisabledReason;
   const describedBy = [reasonShown ? reasonId : null, showTickHint ? hintId : null].filter(Boolean).join(' ') || undefined;
-  const buttonVariant = variant === 'destructive' ? 'danger' : variant === 'irreversible' ? 'cta' : 'primary';
+  const buttonVariant = variant === 'destructive' ? 'dangerSolid' : variant === 'irreversible' ? 'cta' : 'primary';
   const consequenceCallout =
     variant === 'destructive' && description ? (
       <div id={consequenceId} className="flex items-start gap-2 rounded-md border border-danger-border bg-danger-soft p-2.5 text-sm text-danger-ink">

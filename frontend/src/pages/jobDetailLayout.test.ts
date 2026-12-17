@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar, shouldShowNothingWrittenLine, phaseRailOrientation } from './jobDetailLayout';
+import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar, shouldShowNothingWrittenLine, phaseRailOrientation, shouldFoldTree, treeFoldTitle } from './jobDetailLayout';
 
 describe('isRunDetailStatus', () => {
   it('is true only for running and writing', () => {
@@ -75,5 +75,21 @@ describe('phaseRailOrientation', () => {
   it('is a list beside the view while the run is live and a strip once it is over', () => {
     for (const status of ['pending', 'running', 'writing']) expect(phaseRailOrientation(status)).toBe('vertical');
     for (const status of ['diff_ready', 'succeeded', 'rejected', 'failed', 'cancelled', null]) expect(phaseRailOrientation(status)).toBe('horizontal');
+  });
+});
+
+// Owner, 2026-12-17: once the write is approved the process is the page's focus, not the tree; the items stay one click away.
+describe('shouldFoldTree', () => {
+  it('folds the tree while a write runs and after it finished, never while the job waits for review', () => {
+    expect(shouldFoldTree('writing')).toBe(true);
+    expect(shouldFoldTree('succeeded')).toBe(true);
+    for (const status of ['diff_ready', 'pending', 'running', 'failed', 'cancelled', 'rejected', null]) {
+      expect(shouldFoldTree(status)).toBe(false);
+    }
+  });
+
+  it('names the fold by what the items are now', () => {
+    expect(treeFoldTitle('writing')).toBe('Items being written');
+    expect(treeFoldTitle('succeeded')).toBe('Written items');
   });
 });

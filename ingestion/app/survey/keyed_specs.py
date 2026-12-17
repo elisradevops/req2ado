@@ -232,13 +232,13 @@ CHECK_ANSWERS_SPEC = KeyedSpec(
                     "id": {"type": "string"},
                     "answer": {"type": "string", "enum": list(CHECK_ANSWERS)},
                     "quote": {"type": "string"},
-                    # Each thing the question asks for, with the words that show it ("" when none do).
+                    # Each thing the question asks for, whether this item needs it (decided first: the model writes the fields in this order), and the words that show it ("" when none do).
                     "parts": {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": {"asks": {"type": "string"}, "quote": {"type": "string"}},
-                            "required": ["asks", "quote"],
+                            "properties": {"asks": {"type": "string"}, "needed": {"type": "boolean"}, "quote": {"type": "string"}},
+                            "required": ["asks", "needed", "quote"],
                             "additionalProperties": False,
                         },
                     },
@@ -250,7 +250,7 @@ CHECK_ANSWERS_SPEC = KeyedSpec(
     },
     field_prompts={
         "answers": "'answers' (a list of {\"id\", \"answer\", \"quote\", \"parts\"} objects, one for every question of that item; "
-        "'parts' is a list of {\"asks\", \"quote\"}, one for each thing the question asks for)"
+        "'parts' is a list of {\"asks\", \"needed\", \"quote\"}, one for each thing the question asks for)"
     },
     id_noun="item id",
 )

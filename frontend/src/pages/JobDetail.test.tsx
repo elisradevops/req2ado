@@ -19,6 +19,16 @@ async function pressMark(user: { click: (el: Element) => Promise<void>; keyboard
   else await user.keyboard('a');
 }
 
+// Owner, 2026-12-17: in review the phase tabs sit behind a closed "Steps" line; a test that reads or picks a phase opens it first.
+async function openSteps(): Promise<void> {
+  fireEvent.click(await screen.findByRole('button', { name: /^Steps/ }));
+}
+
+// Owner, 2026-12-17: once the write is approved the item tree sits in a closed fold (writing, written). A test that reads items opens it first.
+async function openTreeFold(): Promise<void> {
+  fireEvent.click(await screen.findByRole('button', { name: /^(Written items|Items being written)/ }));
+}
+
 vi.mock('../api/jobs');
 vi.mock('../api/chat');
 vi.mock('../api/events', async () => {
@@ -196,6 +206,21 @@ describe('JobDetail', () => {
     expect(await screen.findByTestId('review-counts')).toHaveTextContent('Proposed: 1 Epic · 1 Feature · 2 Requirements (1 excluded)');
   });
 
+  // Owner, 2026-12-17 ("too crowded"): in review the counts are one line in the review header, and the action that changes where the items
+  // land is in the destination bar, not a line of its own.
+  it('in review keeps the counts together in the review header and the change-destination action inside the destination bar', async () => {
+    vi.spyOn(jobsApi, 'getSummary').mockResolvedValue({ created: 2, reused: 0, dedupSkipped: 0, flagged: 0, warnings: [] });
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-hd', status: 'diff_ready', areaPath: 'Project\\Area1', adoProject: 'Project', mode: 'baseline', createdItemCount: 0,
+      dryRunDiff: [{ localId: 'r1', parentLocalId: null, type: 'Requirement', title: 'Item r1', description: '', action: 'create', customerId: null, tags: [] }],
+    } as any);
+    renderAt('job-hd');
+    const counts = await screen.findByTestId('review-counts');
+    expect(counts.closest('[data-testid="review-header"]')).not.toBeNull();
+    const change = screen.getByTestId('change-destination');
+    expect(change.closest('[data-destination-row]')).not.toBeNull();
+  });
+
   it('says in the Write bar that nothing is left to write when every new item is excluded', async () => {
     useAuthStore.getState().login('https://ado.example', 'Jane', 'user-1');
     afterEachStops.push(() => useAuthStore.getState().logout());
@@ -326,6 +351,7 @@ describe('JobDetail', () => {
       warnings: [{ kind: 'low_grounding', severity: 'needs_review', nodeIds: ['r1'], detail: {}, raw: 'Low overlap.' }],
     } as any);
     renderAt('job-done', { keepWarningsFolded: true });
+    await openTreeFold();
     await waitFor(() => expect(screen.getByText('Done item')).toBeInTheDocument());
     expect(await screen.findByRole('region', { name: /integrity warnings/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^integrity warnings/i })).not.toBeInTheDocument();
@@ -630,6 +656,7 @@ describe('JobDetail', () => {
     } as any);
     renderAt('job-ws');
 
+    await openTreeFold();
     await waitFor(() => expect(screen.getByText('Written req')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: /mark reviewed|mark all reviewed/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/needs review/i)).not.toBeInTheDocument();
@@ -1214,6 +1241,7 @@ describe('JobDetail', () => {
       vi.spyOn(jobsApi, 'getAudit').mockResolvedValue(entries);
       vi.spyOn(jobsApi, 'getDebugCaptures').mockResolvedValue([]);
       renderAt('job-dd');
+      await openTreeFold();
       const { default: userEvent } = await import('@testing-library/user-event');
       await waitFor(() => expect(screen.getByRole('tab', { name: /audit/i })).toBeInTheDocument());
       await userEvent.click(screen.getByRole('tab', { name: /audit/i }));
@@ -1821,6 +1849,7 @@ describe('JobDetail', () => {
 
     renderAt('job-29');
 
+    await openTreeFold();
     await waitFor(() => expect(screen.getByText('Written items (0)')).toBeInTheDocument());
     expect(screen.queryByText(/excluded as decorative/i)).not.toBeInTheDocument();
   });
@@ -1948,6 +1977,7 @@ describe('JobDetail', () => {
 
     renderAt('job-25');
 
+    await openTreeFold();
     await waitFor(() => expect(screen.getByRole('tab', { name: /(proposed|written) items/i })).toBeInTheDocument());
     expect(screen.queryByText(/figure description/i)).not.toBeInTheDocument();
   });
@@ -2603,6 +2633,7 @@ describe('JobDetail', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
     await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
 
+    await openTreeFold();
     await waitFor(() => expect(screen.getByText('#777')).toBeInTheDocument());
     expect(screen.getByText('Trace links failed to write to Azure DevOps')).toBeInTheDocument();
   });
@@ -2828,7 +2859,8 @@ describe('JobDetail', () => {
 
     await act(async () => onStage!('succeeded'));
 
-    await waitFor(() => expect(screen.getByText(/written items \(\d+\)/i)).toBeInTheDocument());
+    // The page moved on: the items are now the written ones, in their fold.
+    expect(await screen.findByRole('button', { name: /^Written items/ })).toBeInTheDocument();
     expect(getJobSpy.mock.calls.length).toBeGreaterThan(callsBefore);
   });
 
@@ -3300,6 +3332,7 @@ describe('JobDetail', () => {
         documentOverview: { synopsis: 'About a backplane.', caveat: null },
       } as any);
       renderAt('job-50');
+      await openSteps();
       fireEvent.click(await screen.findByRole('tab', { name: /^Parse/ })); // figures and the overview belong to the Parse phase
       // collapsed: it must not compete with the job's own progress; one click opens it
       await userEvent.click(await screen.findByRole('button', { name: /show/i }));
@@ -3329,6 +3362,7 @@ describe('JobDetail', () => {
         documentOverview: { synopsis: 'First line. Second line.', caveat: null, lines: ['First line.', 'Second line.'] },
       } as any);
       renderAt('job-51');
+      await openSteps();
       fireEvent.click(await screen.findByRole('tab', { name: /^Parse/ })); // figures and the overview belong to the Parse phase
       await userEvent.click(await screen.findByRole('button', { name: /show/i }));
       expect(await screen.findByText('First line.')).toBeInTheDocument();
@@ -3461,6 +3495,7 @@ describe('JobDetail', () => {
         dryRunDiff: [{ localId: 'a', parentLocalId: null, type: 'Epic', title: 'Row one', description: '', action: 'create', customerId: null, tags: [] }],
       } as any);
       renderAt('job-42');
+      await openTreeFold();
       await waitFor(() => expect(screen.getByText('Row one')).toBeInTheDocument());
       expect(screen.queryByRole('button', { name: /^new item$/i })).not.toBeInTheDocument();
     });
@@ -5331,6 +5366,7 @@ describe('JobDetail: the phase rail while a run is in progress (DESIGN.md §11.3
 
   it('keeps the same phase rail once the run is no longer in progress, with Review in view and no live marker', async () => {
     await mountRunning({ status: 'diff_ready', stage: 'diff_ready' });
+    await openSteps();
     expect(await screen.findByRole('tablist', { name: 'Run phases' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /^Review/ })).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByText('● Live')).not.toBeInTheDocument();
@@ -5410,6 +5446,7 @@ describe('JobDetail: the review state puts the task first (DESIGN.md §11.3.5, r
       dryRunDiff: [{ localId: 'e1', parentLocalId: null, type: 'Epic', title: 'Radar', description: '', action: 'create', customerId: null, tags: [] }],
     } as any);
     renderAt('job-rv');
+    if (status === 'succeeded') await openTreeFold();
     await screen.findByText('Radar');
   }
 
@@ -5427,6 +5464,7 @@ describe('JobDetail: the review state puts the task first (DESIGN.md §11.3.5, r
     expect(strip).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('button', { name: /Run log/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/Document overview/)).not.toBeInTheDocument();
+    await openSteps();
     expect(screen.getByRole('tab', { name: /Dedup check/ })).toBeInTheDocument(); // the rail is the stepper now
 
     fireEvent.click(strip);
@@ -5435,6 +5473,7 @@ describe('JobDetail: the review state puts the task first (DESIGN.md §11.3.5, r
 
   it('shows the document overview with the Parse phase, and Back to review returns to the items', async () => {
     await mountReview();
+    await openSteps();
     fireEvent.click(await screen.findByRole('tab', { name: /^Parse/ }));
     expect(await screen.findByText(/Document overview/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Back to review' }));
@@ -5513,6 +5552,7 @@ describe('JobDetail: review-state follow-ups from the independent review', () =>
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ mode: 'survey', createdAt: new Date().toISOString(), dryRunDiff: [entry], ...job } as any);
     renderAt(String(job.id));
+    if (job.status === 'succeeded' || job.status === 'writing') await openTreeFold();
     await screen.findByText('Radar');
   }
 
@@ -5812,6 +5852,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       dryRunDiff: [req('r1')], warnings: [duplicateIds(['r1'])],
     } as any);
     renderAt('gate-9');
+    await openTreeFold();
     await screen.findByText('Title r1');
     expect(screen.queryByText(/to fix before writing/i)).not.toBeInTheDocument();
   });

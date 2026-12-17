@@ -395,6 +395,11 @@ easing value above matches `index.css` exactly.
 | Streaming / in-flight | `live` | A chip or icon **only while a stream is actually open** | A terminal status; anything static |
 | Success | `ok` family | Completed steps, positive deltas, succeeded status, the BASELINE marker on the ETA band | Ambient decoration |
 | Destructive / error | `danger` family | Failed status, delete actions, validation errors, the Stop control while streaming | Anything reversible-and-safe |
+| Destructive option beside the main action (Reject) | `Button` `dangerGhost`: `danger-ink` text, no border, no fill; `danger-soft` on hover | A destructive choice that sits among other options, next to the yellow Write | A red outline or a filled red beside the yellow control: two loud colours competing |
+| Required destructive confirm | `Button` `dangerSolid`: white on `danger`, `danger-hover` on hover | The confirm button of a `ConfirmDialog` `destructive` (Reject job, Delete, Cancel run) | Anywhere outside a confirm dialog |
+| Guided secondary action | `Button` `outlineAccent`: `accent-ink` text, `accent` border, `accent-soft` on hover | The one way into the work on a page that already has its yellow commit (Review in risk order) | A second one on the same view; a commit action |
+| Blocked primary action | `Button` `outline`: `action` text, `field-border` border | The write bar's **Fix N items** while something blocks the write (it goes to the blocker; it does not write) | The black `primary` or the yellow `cta` (neither means "go and fix") |
+| Filter chip | Rest: `surface`, `hairline-strong` border, `ink-2` text. Selected: `accent-soft`, `accent-soft-border`, `accent-ink`, plus a check mark. The icon alone carries severity (`danger`, `warning`, `ok`, `ink-3`) | The review group chips (Fix before writing, Check, Clean, Structure) | A tinted fill by severity at rest; colour as the only sign of "selected" (WCAG 1.4.1) |
 | Caution | `warning` family | Risk flags, quality categories below the passing band, non-blocking parse notes | Errors (use danger) |
 | Informational | `info` family | Neutral system messages, the file-type badge, the ETA scope chip | Success or caution |
 | ADO type/state colours | `wt-*`, `state-*` | Badges that mirror real ADO metadata | Anything not sourced from ADO data |
@@ -467,6 +472,11 @@ here with its computed ratio **before merge**.
 | `job-written` / `job-written-soft` (`ok-ink` / `ok-soft`) | 6.92:1 | yes — the "Written" chip's word and icon. On `surface-alt`: 7.14:1. |
 | `job-partial` / `job-partial-soft` (`warning-ink` / `warning-soft`) | 6.63:1 | yes — the "Partly written" chip's word and icon. On `surface-alt`: 6.69:1. |
 | `job-failed` / `job-failed-soft` (`danger-ink` / `danger-soft`) | 7.66:1 | yes — the "Failed" chip's word and icon. |
+| white / `danger` | 4.55:1 | yes — the label of `dangerSolid` (the destructive confirm). On `danger-hover`: 5.91:1. |
+| `danger-ink` / `surface` | 8.97:1 | yes — `dangerGhost` (Reject). On `canvas`: 8.14:1; on its `danger-soft` hover: 7.66:1. |
+| `accent-ink` / `surface` | 9.93:1 | yes — `outlineAccent`'s label; its `accent` border on `surface` is 6.29:1. |
+| `accent-ink` / `accent-soft` | 8.88:1 | yes — a selected filter chip's word. |
+| `danger` / `warning` / `ok` / `ink-3` icon on `surface` | 4.55 / 5.02 / 5.02 / 5.50:1 | yes — the filter chips' severity icons (floor 3:1). |
 
 `--color-hairline` is exempt from the 3:1 floor: it is a decorative divider, not
 a control boundary. The moment a hairline is load-bearing — an input edge, a
@@ -2890,7 +2900,7 @@ root regrouping) are worth little, so the bar moves while the slow work runs; th
 
 #### §11.3.6 — The write gate is a hard block (built 2026-11-13)
 
-**Amended 2026-11-25 (§11.3.7):** while blocked the bar shows a primary **Fix N items** button in place of the soft-disabled Write; it
+**Amended 2026-11-25 (§11.3.7):** while blocked the bar shows a **Fix N items** button (a neutral outline since 2026-12-17, not the black primary) in place of the soft-disabled Write; it
 goes to the first blocker as described here. Everything else in this section is unchanged.
 
 **Rule (owner decision, 2026-11-12).** While any **Fix before writing** kind is open, Write is not available. It stays
@@ -2957,7 +2967,7 @@ durable `job_failed` event, when there is one, still takes precedence. Reading t
   it on. Absent for a job built without a rulebook.
 - **The Write bar is sticky** to the bottom of the screen (amending §11.3.5's "normal last item"). Being positioned also keeps its
   screen-reader text inside it.
-- **The Write bar names its next step.** While blocked: a primary **Fix N items** button that goes to the first blocker (§11.3.6). When clear:
+- **The Write bar names its next step.** While blocked: a neutral-outline **Fix N items** button that goes to the first blocker (§11.3.6). When clear:
   the `cta` **Write N items**, or **Write N of M items** when some are left out, named "… to Azure DevOps" for assistive tech. Signal yellow
   stays on that button alone (§16.7).
 
@@ -4626,6 +4636,7 @@ Append-only. Every renamed or removed token, and every closed §1.8 divergence.
 | **Write-time duplicate check, 2026-11-14** | `confirm()` looks up each remaining `create` by source hash just before writing; a match whose Azure DevOps item still exists becomes a reuse (audit line: "N items were already written by another job and were linked instead of created again"); a mapping whose item was deleted is forgotten; it runs on a retry, skipping what the job already wrote and any "create anyway" item; every failure means "create as planned" | `orchestrator/src/modules/pipeline/jobs.service.ts` (`linkItemsWrittenByAnotherJob`). It matches the identity hash, which still includes the file name, so it catches the same file run twice, not two different files sharing a requirement (that needs content-aware identity, not built). The write preview counts shown before the click are computed before this step. |
 | **Server safety and Wizard re-runs, 2026-11-14** | `reject()` is status-guarded; written jobs age from `completedAt`; preview returns `fileHash`; `GET /jobs/cached-result` answers whether the result cache holds this file for a mode and model (one shared `fileHashOf`, content only, name excluded); the step 3 AI summary is cached in memory (200 entries, 24 h, `fresh: true` on "Write it again"); the "already ran a file with this name" note shows on steps 2 and 3; the document map numbers from 1 and its number column is no longer a fixed width; a batch starts from the last mode and destination and says why Start is unavailable | `orchestrator/src/modules/pipeline/{jobs.service,job-retention.service,jobs.controller,result-cache,document-summary}.ts`, `ingestion/app/loaders/{docx,pdf}_loader.py`, `frontend/src/pages/{NewJobWizard,BatchJobWizard}.tsx`, `frontend/src/utils/eta.ts`. The probe can answer yes while the job still runs in full (a changed link-type catalog or missing figure rows are checked only at run time). |
 | **Knowledge base, 2026-11-14** | A read-only list of what the knowledge base already holds, from the app's own record, shown with or without a SharePoint connection | `components/KbIngestedList.tsx`, `pages/KnowledgeBase.tsx`. The list loads once; it does not refresh after an add or remove in the tree below until the page is reloaded. |
+| **Button and chip colours, 2026-12-17** | Reject is `dangerGhost`; a destructive `ConfirmDialog` confirm is `dangerSolid`; the blocked **Fix N items** is `outline`; **Review in risk order** is `outlineAccent` with an icon; the review group chips are neutral at rest, accent-tinted with a check when selected, severity on the icon only (§2, §3). No token added or removed | `ui/Button.tsx`, `ui/ConfirmDialog.tsx`, `components/WriteBar.tsx`, `components/reviewGroupMeta.ts`, `pages/JobDetail.tsx` (+ their tests) |
 
 ### §18.1 — Open migrations
 

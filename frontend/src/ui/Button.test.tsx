@@ -50,3 +50,23 @@ describe('Button', () => {
     expect(onClick).toHaveBeenCalledTimes(1);
   });
 });
+
+// Owner-approved colour table, 2026-12-17 (Carbon: filled danger for the required destructive step, a ghost when it is one of several options).
+describe('Button danger variants', () => {
+  it('dangerGhost is red text with no border and no fill at rest: a destructive option beside the main action', () => {
+    render(<Button variant="dangerGhost">Reject</Button>);
+    const c = screen.getByRole('button', { name: 'Reject' }).className;
+    expect(c).toContain('text-danger-ink');
+    expect(c).not.toMatch(/(^| )border-danger/);
+    expect(c).not.toMatch(/(^| )bg-(danger|surface)( |$)/);
+  });
+
+  it('dangerSolid is the filled red of the required destructive step, white on red', () => {
+    render(<Button variant="dangerSolid">Reject job</Button>);
+    const c = screen.getByRole('button', { name: 'Reject job' }).className;
+    expect(c).toContain('bg-danger');
+    expect(c).toContain('text-white');
+    expect(c).toContain('hover:bg-danger-hover');
+  });
+});
+

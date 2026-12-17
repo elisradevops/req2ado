@@ -239,3 +239,18 @@ describe('formatDestinationPreview', () => {
     expect(screen.getByText('…\\Mechanical')).toBeInTheDocument();
   });
 });
+
+// Owner, 2026-12-17: the review header is too crowded. The action that changes the destination sits in the bar it changes, not on a line of its own.
+describe('DestinationBar action', () => {
+  it('draws an action inside its row, beside the path it changes', () => {
+    render(<DestinationBar compact teamProject="P" areaPath="P\\Area" action={<button type="button">Change it</button>} />);
+    const button = screen.getByRole('button', { name: 'Change it' });
+    expect(button.closest('[data-destination-row]')).not.toBeNull();
+  });
+
+  it('draws no action when none is given', () => {
+    render(<DestinationBar compact teamProject="P" areaPath="P\\Area" />);
+    expect(screen.queryByRole('button', { name: 'Change it' })).toBeNull();
+  });
+});
+

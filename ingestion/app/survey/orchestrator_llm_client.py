@@ -1511,7 +1511,7 @@ class OrchestratorLlmClient:
     # Questions per checks call: each answer is ~15 tokens, so a call stays well inside every output budget.
     _CHECK_QUESTIONS_PER_CALL = 120
     # 2: answers cached before 2026-12-17 may hold a run that said "no" to everything (replayed on every later run of the same file).
-    CHECKS_PASS_VERSION = 2
+    CHECKS_PASS_VERSION = 3
     # An item with at least this many answers and not one "yes" is asked once more on its own: a model that says "no" to all of a long
     # batch is often not reading each item (seen live 2026-12-17: the same file graded 16-39% by one run and 0% by two others).
     _SUSPECT_ALL_NO_MIN_QUESTIONS = 8
@@ -1568,7 +1568,7 @@ class OrchestratorLlmClient:
                     "answer": a["answer"],
                     "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
                     "parts": [
-                        {"asks": p["asks"], "quote": p["quote"]}
+                        {"asks": p["asks"], "quote": p["quote"], "needed": p.get("needed") is not False}
                         for p in a.get("parts") or []
                         if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
                     ],

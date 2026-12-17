@@ -82,6 +82,9 @@ class CheckResult:
     condition_id: str | None = None
     condition: str = ""
     source: str = ""
+    # Each thing the question asks for, as the model read it: {"asks", "quote" (only words the item or its relatives contain), "needed"}.
+    # "needed" is false for a part the condition's own qualifier ("where needed", "applicable") leaves out for this item. Empty without parts.
+    parts: tuple[dict, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -93,6 +96,7 @@ class CheckResult:
             "source": self.source,
             "verdict": self.verdict,
             "evidence": self.evidence,
+            "parts": [dict(p) for p in self.parts],
         }
 
 
@@ -105,6 +109,20 @@ class ItemGrade:
     issues: set[str]
     # The categories with at least one unmet condition, in the rubric's order.
     failed_categories: list[str] = field(default_factory=list)
+
+
+def _read_parts(raw: object, flat: str) -> tuple[list[dict], list[bool]]:
+    """The model's parts as kept on a result, and whether the model gave words for each. A kept quote is one the item or its relatives
+    contain (`flat`, casefolded); a part is needed unless the model said, with a real false, that the condition leaves it out here."""
+    parts: list[dict] = []
+    stated: list[bool] = []
+    for part in raw if isinstance(raw, list) else []:
+        if not isinstance(part, Mapping):
+            continue
+        quote = " ".join(str(part.get("quote") or "").split())[:MAX_EVIDENCE_CHARS]
+        stated.append(bool(quote))
+        parts.append({"asks": str(part.get("asks") or ""), "quote": quote if quote and quote.casefold() in flat else "", "needed": part.get("needed") is not False})
+    return parts, stated
 
 
 def grade_item(
@@ -131,17 +149,22 @@ def grade_item(
             verdict = _VERDICT_OF_ANSWER.get(raw, UNANSWERED) if isinstance(raw, str) else UNANSWERED
             quote = " ".join(str(answer.get("quote") or "").split()) if isinstance(answer, dict) else ""
             evidence = quote[:MAX_EVIDENCE_CHARS] if quote and quote.casefold() in flat else ""
-            parts = answer.get("parts") if isinstance(answer, dict) else None
-            if verdict == PASS and isinstance(parts, list) and parts:
-                # A question asking for several things passes only when every one is shown (owner finding 2026-12-17): a part the
+            parts, stated = _read_parts(answer.get("parts") if isinstance(answer, dict) else None, flat)
+            needed = [i for i, p in enumerate(parts) if p["needed"]]
+            # A "yes" is judged by the needed parts alone; so is a "no" once the model has said some part is not needed (that "no" rested
+            # on parts the condition does not ask for). A "no" whose parts are all needed stands as the model gave it.
+            if parts and (verdict == PASS or (verdict == FAIL and len(needed) < len(parts))):
+                # A question asking for several things passes only when every needed one is shown (owner finding 2026-12-17): a part the
                 # model found no words for is a "no"; a part quoting words the item and its relatives lack rests on nothing.
-                shown = [" ".join(str(p.get("quote") or "").split()) for p in parts if isinstance(p, dict)]
-                if any(not q for q in shown):
-                    verdict = FAIL
-                elif any(q.casefold() not in flat for q in shown):
+                if not needed:
+                    verdict, evidence = NOT_APPLICABLE, ""
+                elif any(not stated[i] for i in needed):
+                    verdict, evidence = FAIL, ""
+                elif any(not parts[i]["quote"] for i in needed):
                     verdict, evidence = UNCERTAIN, ""
                 else:
-                    evidence = " · ".join(dict.fromkeys(shown))[:MAX_EVIDENCE_CHARS]
+                    verdict = PASS
+                    evidence = " · ".join(dict.fromkeys(str(parts[i]["quote"]) for i in needed))[:MAX_EVIDENCE_CHARS]
             if verdict == PASS and not evidence:
                 verdict = UNCERTAIN  # a "yes" that shows no words rests on nothing
             verdicts.append(verdict)
@@ -156,6 +179,7 @@ def grade_item(
                     condition.id if condition else None,
                     condition.text if condition else "",
                     ", ".join(dict.fromkeys(q.source for q in condition.quotes)) if condition else "",
+                    tuple(parts),
                 )
             )
         applicable = [v for v in verdicts if v in (PASS, FAIL)]
