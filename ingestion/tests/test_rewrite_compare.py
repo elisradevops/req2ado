@@ -31,6 +31,10 @@ BODY = {
 }
 
 
+async def _no_check_sets(*_a, **_k) -> list:
+    return []
+
+
 def _patch(monkeypatch, handler, profile=PROFILE) -> None:
     original_init = OrchestratorLlmClient.__init__
 
@@ -43,6 +47,8 @@ def _patch(monkeypatch, handler, profile=PROFILE) -> None:
     monkeypatch.setattr(OrchestratorLlmClient, "__init__", patched_init)
     monkeypatch.setattr("app.main.settings.llm_proxy_bearer", "test-bearer")
     monkeypatch.setattr("app.main._stored_profile_or_none", lambda user_id: profile)
+    # These tests are about the 0-4 levels path: no check sets (grading by checks has its own test below).
+    monkeypatch.setattr("app.main._rescoring_check_sets", _no_check_sets)
     monkeypatch.setattr(
         "app.main._resolve_caps",
         lambda *a, **k: type("Caps", (), {"context_budget_tokens": 8000})(),
@@ -324,3 +330,55 @@ def test_a_category_found_not_applicable_is_shown_and_left_out_of_both_scores(mo
     body = client.post("/rewrite/compare", json=BODY).json()
     assert body["before"]["categoryStatus"] == {"Clear and unambiguous": "not_applicable"}
     assert body["before"]["score"] == 50 and body["after"]["score"] == 75 and body["delta"] == 25
+
+
+def test_a_rewrite_compared_under_a_rubric_with_checks_is_graded_by_them_for_both_texts(monkeypatch) -> None:
+    from app.kb.profile import category_check_sets
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        payload = json.loads(block_text(messages[1]["content"]))
+        if 'yes/no "questions"' in messages[0]["content"]:
+            calls.append("checks")
+            answers = {
+                k: {"answers": [{"id": q, "answer": "yes", "quote": "within 5 ms"} for q in v["questions"]]} for k, v in payload.items()
+            }
+            return httpx.Response(200, json={"content": json.dumps(answers)})
+        calls.append("levels")
+        return httpx.Response(200, json={"content": json.dumps({k: {"levels": [4], "findings": []} for k in payload})})
+
+    _patch(monkeypatch, handler)
+
+    async def sets(*_a, **_k):
+        return category_check_sets(PROFILE)
+
+    monkeypatch.setattr("app.main._rescoring_check_sets", sets)
+    response = client.post("/rewrite/compare", json=BODY)
+
+    assert response.status_code == 200, response.text
+    assert calls == ["levels", "checks"]  # both texts in one levels call (completeness only) and one checks call
+    body = response.json()
+    # Check-graded texts: the overall is the plain average of the graded categories, and the delta is after - before.
+    assert body["before"]["score"] == 100 and body["after"]["score"] == 100 and body["delta"] == 0
+    assert body["categoryDeltas"] and set(body["categoryDeltas"].values()) == {0}
+    assert body["before"]["failedCategories"] == [] and body["after"]["failedCategories"] == []
+
+
+def test_both_texts_are_judged_with_the_items_parents_and_children(monkeypatch) -> None:
+    # Owner rule (2026-12-16): the original and the proposal are versions of one item; both are judged with its parents and children.
+    seen: dict = {}
+
+    def fake_together(texts, scoring_client, retriever, kb, checklist, user_id=None, relatives=None):
+        seen["relatives"] = relatives
+        return {"before": None, "after": None}
+
+    _patch(monkeypatch, lambda request: httpx.Response(500))
+    monkeypatch.setattr("app.main.score_texts_together", fake_together)
+    parents = [{"type": "Feature", "title": "Receiver", "text": "The receiver feature."}]
+
+    response = client.post("/rewrite/compare", json={**BODY, "parents": parents, "children": []})
+
+    assert response.status_code == 200
+    assert seen["relatives"] == {"parents": parents, "children": []}

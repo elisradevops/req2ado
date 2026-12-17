@@ -149,6 +149,9 @@ export interface FolderTreeEntry {
   // On the user's own tab: the organisation's knowledge base holds this file, and jobs read it from there, so it is not offered to add
   // (inOrganisationOnly). Absent from an older backend and on the organisation's own tab.
   inOrganisation?: boolean;
+  // On the organisation's tab: the administrator's own knowledge base holds this file. Adding it here is allowed; their own copy is then
+  // no longer read. Absent from an older backend and on the user's own tab.
+  inOwn?: boolean;
 }
 
 // A POST body, not a query string: the sharing link opens the folder (DESIGN.md §11.7.1) and a query string ends up in proxy and access
@@ -247,6 +250,37 @@ export interface RubricCategory {
   origin: 'kb' | 'default' | 'custom';
   sources: string[];
   mergedFrom: string[];
+  // What the knowledge base shows as meeting / missing it (verbatim).
+  goodExamples?: string[];
+  badExamples?: string[];
+  // What the knowledge base states it requires, each condition with the sentences stating it (absent from an ingestion that predates them).
+  conditions?: RubricCondition[];
+  // The fixed checks it is judged by; checksDrafted false: none were drafted and the one check is its pass condition.
+  checks?: RubricCheck[];
+  checksDrafted?: boolean;
+  // Whether the user's pin sets the checks, and what the rubric derived (what an unpin hands back; null for the user's own).
+  checksPinned?: boolean;
+  baseChecks?: RubricCheck[] | null;
+}
+
+/**
+ * One thing the knowledge base states a category requires: `origin` 'rule' when it comes from an organisation rule, each sentence stating it
+ * with its document, and whether a check tests it (`checked` false: past the per-category check limit, listed but not graded).
+ */
+export interface RubricCondition {
+  id: string;
+  text: string;
+  origin: 'kb' | 'rule' | string;
+  quotes: { quote: string; source: string }[];
+  checked: boolean;
+}
+
+/** One fixed check of a category: a yes/no question the AI model answers (owner rule, 2026-12-16). */
+export interface RubricCheck {
+  kind: 'judgment';
+  question: string;
+  // The knowledge-base condition it tests (absent or null: a check a person wrote).
+  conditionId?: string | null;
 }
 
 /** The rubric the user's jobs are graded against: derived from their knowledge base, or the built-in one, with their pins and removals applied. */
@@ -258,7 +292,11 @@ export interface Rubric {
   removed: string[];
   // With the organisation's knowledge base, on the user's own rubric: the organisation's categories (they grade every job first) and each
   // entry of the user's own that the organisation's overrode. Absent without it.
-  organisation?: { version: string; categories: { name: string; passCondition: string | null }[] };
+  organisation?: {
+    version: string;
+    // What the KB states each requires and how it is judged (absent from an ingestion that predates them). No weights.
+    categories: { name: string; passCondition: string | null; conditions?: RubricCondition[]; checks?: RubricCheck[]; checksDrafted?: boolean }[];
+  };
   conflicts?: KbConflict[];
 }
 
@@ -271,7 +309,7 @@ export interface KbConflict {
 }
 
 export interface RubricInput {
-  pinned: { name: string; passCondition: string }[];
+  pinned: { name: string; passCondition: string; checks?: RubricCheck[] }[];
   removed: string[];
 }
 
@@ -395,6 +433,15 @@ export interface KbProfileDocument {
   rules: number;
   typeDefinitions: number;
   glossary: number;
+  // A user chose to use it although it was judged not relevant ("Use it anyway").
+  usedAnyway?: boolean;
+}
+
+// Uses a file the rubric judged not relevant anyway, or takes that back; the rubric is rebuilt. `requestedAt` is the server's time: a rubric
+// built before it does not reflect the choice yet.
+export async function setKbFileUsedAnyway(file: string, use: boolean): Promise<{ useAnyway: string[]; requestedAt: string }> {
+  const response = await httpClient.put<{ useAnyway: string[]; requestedAt: string }>('/kb/documents/use-anyway', { file, use }, ...scopeArgs());
+  return response.data;
 }
 
 export interface KbProfile {
@@ -406,10 +453,23 @@ export interface KbProfile {
   docsContributing: number;
   truncated: boolean;
   docs: KbProfileDocument[];
-  conflicts: { kind: string; key: string; variantCount: number }[];
+  // `contradiction`: two conditions of one category the documents state differently (an administrator decides); each variant with the
+  // documents stating it.
+  conflicts: { kind: string; key: string; variantCount: number; variants?: { text: string; sources: string[] }[] }[];
+  // The stored rubric no longer matches the documents (one was added, changed or removed since it was built): jobs use the last build.
+  outdated?: boolean;
+  // Normative sentences no graded category took, each with why: writing guidance only, never part of a grade.
+  ungraded?: { quote: string; source: string; reason: string }[];
 }
 
 export async function getKbProfile(): Promise<KbProfile> {
   const response = await httpClient.get<KbProfile>('/kb/profile', ...scopeArgs());
+  return response.data;
+}
+
+// Rebuilds the grading rubric now (the KB page's Rebuild, #10); the organisation's only for an administrator. `requestedAt` is the server's
+// time: a rubric built before it is not the rebuild yet.
+export async function rebuildProfile(): Promise<{ requestedAt: string }> {
+  const response = await httpClient.post<{ requestedAt: string }>('/kb/profile/rebuild', ...bodilessPostScopeArgs());
   return response.data;
 }

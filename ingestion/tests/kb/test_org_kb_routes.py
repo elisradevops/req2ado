@@ -33,7 +33,9 @@ def store(monkeypatch) -> InMemoryProfileStore:
 
 def test_the_rubric_view_shows_the_organisations_categories_and_each_conflict(store) -> None:
     view = client.get("/kb/rubric", headers=HEADERS).json()
-    assert view["organisation"]["categories"] == [{"name": "Testable", "passCondition": "measurable"}]
+    (testable,) = view["organisation"]["categories"]
+    assert (testable["name"], testable["passCondition"], testable["conditions"]) == ("Testable", "measurable", [])
+    assert "weight" not in testable
     assert [c["name"] for c in view["categories"]] == ["testable", "Traceable"]
     assert view["conflicts"] == [
         {"kind": "category", "name": "testable", "personal": "has a test", "organisation": "measurable"}

@@ -864,6 +864,78 @@ describe('runPipelineJob', () => {
     );
   });
 
+  it('carries the failed categories and the proposal\'s check results, and a proposal with no overall number still travels', async () => {
+    const checks = [{ category: 'Traceable', kind: 'judgment', question: 'Source?', codeId: null, verdict: 'fail', evidence: '' }];
+    fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+    fakeIngestionClient.level.mockResolvedValue({
+      nodes: [
+        {
+          local_id: 'n0', fidelity_hash: 'hashA', customer_id: 'CUST-1', quality_score: null, quality_checks: checks, quality_failed_categories: ['Traceable'],
+          proposed_quality_score: null, proposed_quality_category_scores: {}, proposed_quality_checks: checks, proposed_quality_failed_categories: ['Traceable'],
+        },
+      ],
+    });
+    fakeDryRunService.diff.mockResolvedValue([]);
+
+    await runPipelineJob(
+      { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline', fileBuffer: Buffer.from(''), filename: 'x.txt' },
+      {
+        ingestionClient: fakeIngestionClient as any,
+        dryRunService: fakeDryRunService as any,
+        idempotencyService: fakeIdempotencyService as any,
+        prisma: fakePrisma as any,
+        jobEventsPublisher: fakeJobEventsPublisher as any,
+        mcpClient: fakeMcpClient as any,
+        backfillService: fakeBackfillService as any,
+        adoCredentialResolver: fakeAdoCredentialResolver as any,
+        defaultLlmModel: 'gemma4:12b',
+      },
+    );
+
+    expect(fakeDryRunService.diff).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          localId: 'n0', qualityScore: null, qualityFailedCategories: ['Traceable'],
+          proposedQualityScore: null, proposedQualityChecks: checks, proposedQualityFailedCategories: ['Traceable'],
+        }),
+      ],
+      fakeIdempotencyService,
+      expect.any(Function),
+      expect.any(Function),
+    );
+  });
+
+  it('carries the check results and weights of grading by checks to the dry-run diff input', async () => {
+    const checks = [{ category: 'Traceable', kind: 'code', question: 'Has an id?', codeId: 'has_identifier', verdict: 'pass', evidence: 'SRS-7' }];
+    fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
+    fakeIngestionClient.level.mockResolvedValue({
+      nodes: [{ local_id: 'n0', fidelity_hash: 'hashA', customer_id: 'CUST-1', quality_checks: checks, quality_category_weights: { Traceable: 40 } }],
+    });
+    fakeDryRunService.diff.mockResolvedValue([]);
+
+    await runPipelineJob(
+      { id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: null, mode: 'baseline', fileBuffer: Buffer.from(''), filename: 'x.txt' },
+      {
+        ingestionClient: fakeIngestionClient as any,
+        dryRunService: fakeDryRunService as any,
+        idempotencyService: fakeIdempotencyService as any,
+        prisma: fakePrisma as any,
+        jobEventsPublisher: fakeJobEventsPublisher as any,
+        mcpClient: fakeMcpClient as any,
+        backfillService: fakeBackfillService as any,
+        adoCredentialResolver: fakeAdoCredentialResolver as any,
+        defaultLlmModel: 'gemma4:12b',
+      },
+    );
+
+    expect(fakeDryRunService.diff).toHaveBeenCalledWith(
+      [expect.objectContaining({ localId: 'n0', qualityChecks: checks, qualityCategoryWeights: { Traceable: 40 } })],
+      fakeIdempotencyService,
+      expect.any(Function),
+      expect.any(Function),
+    );
+  });
+
   it('carries parent_local_id/type/title/description from ingestion through to the dry-run diff input', async () => {
     fakeIngestionClient.ingest.mockResolvedValue({ blocks: [] });
     fakeIngestionClient.level.mockResolvedValue({

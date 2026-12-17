@@ -174,16 +174,29 @@ def _score(level: float) -> float:
     return level * 100 / MAX_LEVEL
 
 
-def overall_from_scores(category_scores: dict[str, int]) -> int:
-    """The overall score from exactly the category scores a breakdown shows (0-100 each): the mean of the quality categories, gated by
-    completeness (score x completeness / 100). A category judged not applicable or without sufficient evidence has no score here, so it
-    is outside the mean. Anyone can recompute the score from the breakdown."""
-    quality = [score for name, score in category_scores.items() if name != COMPLETENESS]
+def overall_from_scores(category_scores: dict[str, int], weights: dict[str, float] | None = None) -> int:
+    """The overall score from exactly the category scores a breakdown shows (0-100 each): the mean of the quality categories, weighted by
+    `weights` when the rubric states a weight for every one of them (else equal), gated by completeness (score x completeness / 100). A
+    category judged not applicable or without sufficient evidence has no score here, so it is outside the mean. Anyone can recompute the
+    score from the breakdown and the weights shown beside it."""
+    quality = {name: score for name, score in category_scores.items() if name != COMPLETENESS}
     completeness = category_scores.get(COMPLETENESS)
     if not quality:
         return round(completeness or 0)
     gate = 1.0 if completeness is None else completeness / 100
-    return round(sum(quality) / len(quality) * gate)
+    if weights and all(weights.get(name, 0) > 0 for name in quality):
+        total = sum(weights[name] for name in quality)
+        return round(sum(score * weights[name] for name, score in quality.items()) / total * gate)
+    return round(sum(quality.values()) / len(quality) * gate)
+
+
+def overall_of_graded_categories(category_scores: dict[str, int]) -> int | None:
+    """A check-graded item's overall grade (owner, 2026-12-16): the plain average of its graded category percentages, each category
+    counting the same (no weights), gated by completeness as every overall score is. Categories with a status instead of a percentage
+    (pending in ADO, reviewer, not judged) are not in the map, so they stay out of it. None when no category is graded."""
+    if not any(name != COMPLETENESS for name in category_scores):
+        return None
+    return overall_from_scores(category_scores)
 
 
 def is_borderline(levels: dict[str, int]) -> bool:

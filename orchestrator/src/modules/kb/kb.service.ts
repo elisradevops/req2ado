@@ -1,8 +1,8 @@
 import { isOrgScope, ownerOf, type KbOwner } from './kb-scope';
 import { createHash } from 'node:crypto';
-import { ConflictException, HttpException, Injectable, Logger } from '@nestjs/common';
+import { ConflictException, HttpException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
-import type { FolderChild, IngestionHttpClient, Rubric, SharePointStatus } from '../pipeline/ingestion-http.client';
+import type { FolderChild, IngestionHttpClient, Rubric, RubricPinInput, SharePointStatus } from '../pipeline/ingestion-http.client';
 import { CredentialVaultService, userOwnerKey } from '../auth/credential-vault.service';
 import { kbFileStatus, type KbFileStatus } from './kb-file-types';
 import { KbDriveMismatchException, findDriveConflict } from './kb-drive';
@@ -46,8 +46,15 @@ export interface KbProfileView {
   docsInKb: number;
   docsContributing: number;
   truncated: boolean;
-  docs: { file: string; status: string; reason: string | null; categories: number; rules: number; typeDefinitions: number; glossary: number }[];
-  conflicts: { kind: string; key: string; variantCount: number }[];
+  // The stored profile no longer matches the knowledge base (a document added, changed or removed, or a use-anyway choice made since
+  // it was built): the page shows a notice beside Rebuild. False when none is stored.
+  outdated: boolean;
+  // usedAnyway: a user chose to use the file although it was judged not relevant.
+  docs: { file: string; status: string; reason: string | null; categories: number; rules: number; typeDefinitions: number; glossary: number; usedAnyway: boolean }[];
+  // `contradiction`: two conditions of one category the KB states differently (an admin decides); each variant with the documents stating it.
+  conflicts: { kind: string; key: string; variantCount: number; variants: { text: string; sources: string[] }[] }[];
+  // What the KB states as normative but about no graded category, with the reason: listed as not graded on the page.
+  ungraded: { quote: string; source: string; reason: string }[];
 }
 
 /** Stored KB content with no matching document on the KB page (see KbService.reconcileOrphans). */
@@ -101,6 +108,12 @@ export interface FolderIngestUrlResult {
   files: FolderIngestFile[];
 }
 
+/** The other knowledge base a folder listing marks files of (see BrowseFolderEntry.inOrganisation / inOwn). */
+export interface BrowseBeside {
+  kind: 'organisation' | 'own';
+  scopeKey: string;
+}
+
 export interface BrowseFolderEntry {
   id: string;
   name: string;
@@ -130,6 +143,9 @@ export interface BrowseFolderEntry {
   // On the user's own tab: the organisation's knowledge base holds this file (matched by driveItemId too). Jobs read it from there,
   // so the page does not offer to add it to the user's own. Always false on the organisation's tab and with no organisation knowledge base.
   inOrganisation: boolean;
+  // On the organisation's tab: the acting administrator's own knowledge base holds this file. Adding it to the organisation's is allowed;
+  // their own copy is then no longer read. Always false on the user's own tab.
+  inOwn: boolean;
   // Files only -- Graph's pre-signed download URL, passed straight through
   // from ingestion so a tree row's ingest action can call POST
   // /kb/ingest-item without a share link for this specific file.
@@ -276,17 +292,60 @@ export class KbService {
     return this.ingestionClient.getRubric(ownerOf(kbOwner).scopeKey);
   }
 
-  async putRubric(kbOwner: string | KbOwner, input: { pinned: { name: string; passCondition: string }[]; removed: string[] }): Promise<Rubric> {
+  async putRubric(kbOwner: string | KbOwner, input: { pinned: RubricPinInput[]; removed: string[] }): Promise<Rubric> {
     return this.ingestionClient.putRubric(ownerOf(kbOwner).scopeKey, input);
+  }
+
+  /**
+   * Queues a rebuild of the knowledge base's grading rubric (the KB page's Rebuild, #10): the organisation's with the acting administrator
+   * as the actor (their model connection builds it), a user's own with theirs. `requestedAt` is this server's time: a rubric built before
+   * it is the old one.
+   */
+  async rebuildProfile(kbOwner: string | KbOwner): Promise<{ requestedAt: string }> {
+    if (!this.profileScheduler) throw new ServiceUnavailableException('Rubric builds are not available on this server.');
+    const requestedAt = new Date().toISOString();
+    await this.profileScheduler.schedule(plain(ownerOf(kbOwner)));
+    return { requestedAt };
+  }
+
+  /**
+   * Uses a file the rubric judged not relevant anyway, or takes that back (owner finding 2026-12-15), then queues a rebuild of the rubric.
+   * `requestedAt` is this server's time: a rubric built before it does not reflect the choice yet.
+   */
+  async setUseAnyway(kbOwner: string | KbOwner, file: string, use: boolean): Promise<{ useAnyway: string[]; requestedAt: string }> {
+    const owner = ownerOf(kbOwner);
+    const requestedAt = new Date().toISOString();
+    const result = await this.ingestionClient.putRelevanceOverride(owner.scopeKey, file, use);
+    await this.profileScheduler?.schedule(plain(owner));
+    return { useAnyway: result.useAnyway, requestedAt };
   }
 
   /** The files of one knowledge base (its scope key: a user's id or the organisation's); every one with no scope given. */
   async listDocuments(scopeKey?: string): Promise<IngestedDocumentSummary[]> {
-    const rows = await this.prisma.ingestedDocument.findMany({
-      where: scopeKey ? { scopeKey } : {},
-      orderBy: { ingestedAt: 'desc' },
-    });
-    return rows.map((row) => ({ ...row, status: kbFileStatus(row) }));
+    const [rows, live] = await Promise.all([
+      this.prisma.ingestedDocument.findMany({
+        where: scopeKey ? { scopeKey } : {},
+        orderBy: { ingestedAt: 'desc' },
+      }),
+      scopeKey ? this.liveChunkCounts(scopeKey) : Promise.resolve(null),
+    ]);
+    return rows.map((row) => ({ ...row, chunkCount: live ? (live.get(row.driveItemId) ?? 0) : row.chunkCount, status: kbFileStatus(row) }));
+  }
+
+  /**
+   * How many chunks the vector store holds now for each file of this knowledge base (keyed by drive item id), so the KB page shows a
+   * file whose chunks are gone as holding none -- e.g. rows from before the embedding model became part of the store's collection
+   * name (2026-08-31), whose chunks no reader reaches any more. The row's own chunkCount is a snapshot of the last ingest. Null when
+   * the store cannot be read: the page then shows the snapshot.
+   */
+  private async liveChunkCounts(scopeKey: string): Promise<Map<string, number> | null> {
+    try {
+      const sources = await this.ingestionClient.listKbSources(scopeKey);
+      return new Map(sources.flatMap((source) => (source.source_id === null ? [] : [[source.source_id, source.chunks] as [string, number]])));
+    } catch (error) {
+      logger.warn(`KB chunk counts unavailable, showing the last ingest's: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
   }
 
   /**
@@ -339,12 +398,13 @@ export class KbService {
    * IngestedDocument.name for a folder-ingested file stores its full
    * relative path, not just its own filename.
    */
-  // `organisationScope`: the user's organisation knowledge base, when browsing their own (KbScopeService.organisationOf); its files are marked.
-  async browseFolder(url: string, kbOwner: string | KbOwner, pathPrefix: string, organisationScope?: string | null): Promise<BrowseFolderEntry[]> {
+  // `beside`: the other knowledge base whose files are marked: the user's organisation's when browsing their own
+  // (KbScopeService.organisationOf), the administrator's own when browsing the organisation's.
+  async browseFolder(url: string, kbOwner: string | KbOwner, pathPrefix: string, beside?: BrowseBeside): Promise<BrowseFolderEntry[]> {
     const { scopeKey, actorId } = ownerOf(kbOwner);
     const graphToken = await this.requireGraphToken(actorId);
     const children = await this.ingestionClient.browseFolder(url, graphToken);
-    return this.withIngestedFlag(children, scopeKey, pathPrefix, organisationScope);
+    return this.withIngestedFlag(children, scopeKey, pathPrefix, beside);
   }
 
   async browseChildren(
@@ -352,27 +412,31 @@ export class KbService {
     itemId: string,
     kbOwner: string | KbOwner,
     pathPrefix: string,
-    organisationScope?: string | null,
+    beside?: BrowseBeside,
   ): Promise<BrowseFolderEntry[]> {
     const { scopeKey, actorId } = ownerOf(kbOwner);
     const graphToken = await this.requireGraphToken(actorId);
     const children = await this.ingestionClient.browseChildren(driveId, itemId, graphToken);
-    return this.withIngestedFlag(children, scopeKey, pathPrefix, organisationScope);
+    return this.withIngestedFlag(children, scopeKey, pathPrefix, beside);
   }
 
   private async withIngestedFlag(
     children: FolderChild[],
     scopeKey: string,
     pathPrefix: string,
-    organisationScope?: string | null,
+    beside?: BrowseBeside,
   ): Promise<BrowseFolderEntry[]> {
-    const documents = await this.prisma.ingestedDocument.findMany({
-      where: { scopeKey },
-      select: { id: true, driveItemId: true, chunkCount: true, retrievalMode: true },
-    });
-    const inOrganisation = new Set(
-      organisationScope && organisationScope !== scopeKey
-        ? (await this.prisma.ingestedDocument.findMany({ where: { scopeKey: organisationScope }, select: { driveItemId: true } })).map((d) => d.driveItemId)
+    const [documents, live] = await Promise.all([
+      this.prisma.ingestedDocument.findMany({
+        where: { scopeKey },
+        select: { id: true, driveItemId: true, chunkCount: true, retrievalMode: true },
+      }),
+      this.liveChunkCounts(scopeKey),
+    ]);
+    const besideScope = beside && beside.scopeKey !== scopeKey ? beside : null;
+    const heldBeside = new Set(
+      besideScope
+        ? (await this.prisma.ingestedDocument.findMany({ where: { scopeKey: besideScope.scopeKey }, select: { driveItemId: true } })).map((d) => d.driveItemId)
         : [],
     );
     // Matched by driveItemId -- the stable Graph drive-item identity, which
@@ -383,7 +447,7 @@ export class KbService {
     // required, unique-per-user column (schema.prisma), so every row has
     // one -- no fallback needed.
     const idByDriveItemId = new Map(documents.map((d) => [d.driveItemId, d.id]));
-    const chunkCountByDriveItemId = new Map(documents.map((d) => [d.driveItemId, d.chunkCount ?? null]));
+    const chunkCountByDriveItemId = new Map(documents.map((d) => [d.driveItemId, live ? (live.get(d.driveItemId) ?? 0) : (d.chunkCount ?? null)]));
     const retrievalModeByDriveItemId = new Map(documents.map((d) => [d.driveItemId, d.retrievalMode ?? null]));
     return children.map((child) => {
       const ingestedDocumentId = !child.isFolder ? (idByDriveItemId.get(child.id) ?? null) : null;
@@ -393,7 +457,8 @@ export class KbService {
         ingestedDocumentId,
         chunkCount: ingestedDocumentId !== null ? (chunkCountByDriveItemId.get(child.id) ?? null) : null,
         retrievalMode: ingestedDocumentId !== null ? (retrievalModeByDriveItemId.get(child.id) ?? null) : null,
-        inOrganisation: !child.isFolder && inOrganisation.has(child.id),
+        inOrganisation: !child.isFolder && besideScope?.kind === 'organisation' && heldBeside.has(child.id),
+        inOwn: !child.isFolder && besideScope?.kind === 'own' && heldBeside.has(child.id),
       };
     });
   }
@@ -418,8 +483,10 @@ export class KbService {
         docsInKb: 0,
         docsContributing: 0,
         truncated: false,
+        outdated: false,
         docs: [],
         conflicts: [],
+        ungraded: [],
       };
     }
     const profile = stored.profile ?? {};
@@ -431,6 +498,7 @@ export class KbService {
       docsInKb: stored.docsInKb,
       docsContributing: stored.docsContributing,
       truncated: profile.truncated ?? false,
+      outdated: stored.outdated ?? false,
       docs: (profile.docs ?? []).map((d) => ({
         file: d.file,
         status: d.status,
@@ -439,8 +507,15 @@ export class KbService {
         rules: d.rules,
         typeDefinitions: d.type_definitions,
         glossary: d.glossary,
+        usedAnyway: d.used_anyway ?? false,
       })),
-      conflicts: (profile.conflicts ?? []).map((c) => ({ kind: c.kind, key: c.key, variantCount: c.variants.length })),
+      conflicts: (profile.conflicts ?? []).map((c) => ({
+        kind: c.kind,
+        key: c.key,
+        variantCount: c.variants.length,
+        variants: c.variants.map((v) => ({ text: v.text ?? '', sources: v.sources ?? [] })),
+      })),
+      ungraded: (profile.ungraded ?? []).map((u) => ({ quote: u.quote, source: u.source, reason: u.reason ?? '' })),
     };
   }
 

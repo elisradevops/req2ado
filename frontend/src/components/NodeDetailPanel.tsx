@@ -6,6 +6,7 @@ import { TagChips } from './TagChips';
 import { resolveWinningTag } from '../utils/requirementClassification';
 import { REQUIREMENT_TAG_LABELS } from '../utils/labels';
 import { QualityGauge, type QualityCategoryScores } from './QualityGauge';
+import { ConditionMeters } from './ConditionMeter';
 import { ScoreExplanationPanel } from './ScoreExplanationPanel';
 import { explainScore } from '../api/jobs';
 import { TraceLinkChips } from './TraceLinkChips';
@@ -112,6 +113,7 @@ export function NodeDetailPanel({
   hideEditButton,
   onAskAssistant,
   onReviewSuggestion,
+  onShowQuality,
   onSuggestFromItems,
   onAddDiscussion,
   evidenceSlot,
@@ -186,6 +188,8 @@ export function NodeDetailPanel({
   onAskAssistant?: () => void;
   // Opens the comparison of a suggestion kept with the item.
   onReviewSuggestion?: () => void;
+  // Opens the quality details (the issue list's "Show" on the quality issue).
+  onShowQuality?: () => void;
   // An Epic or Feature with no text of its own: asks the assistant to restate it from the items under it (the chat's own "Restate it from
   // its items"). The answer is a proposal, applied only when accepted. Absent = no such action (no included items, or no assistant).
   onSuggestFromItems?: () => void;
@@ -907,6 +911,7 @@ export function NodeDetailPanel({
   // changes state (stale notice + Re-check quality, Not scored yet + Score this item, Rescored.) outside it, in view and in tab order.
   // An item that maps to one that already exists is not created, so "Not scored yet" would invite a score for nothing.
   const foldQuality = typeof evidenceSlot === 'function';
+  const checkGraded = (entry.qualityChecks?.length ?? 0) > 0;
   const showQualityPanel = entry.type === 'Requirement' && !(entry.qualityScore == null && (entry.action === 'reuse' || entry.action === 'dedup_skip'));
   // Stale (edited since last scored): dimmed, never zeroed -- the last-known numbers stay on screen, only their freshness is in question.
   // See DryRunDiffEntry.qualityStale's own doc comment. The key forces a remount on node switch: QualityGauge owns its own
@@ -920,8 +925,35 @@ export function NodeDetailPanel({
           : 'Placed under a generated Feature for the Azure DevOps hierarchy; in the document it sits directly under its section.'}
       </p>
     ) : null;
+  // C10: the score above is the original statement's. The rewrite enrichment proposed has its own score, shown apart, never in its place.
+  const proposalScoreLine =
+    entry.statement && entry.proposedQualityScore != null ? (
+      <div className="mt-2 flex flex-col gap-1 border-t border-hairline pt-2 text-xs text-ink-2" data-testid="proposal-score">
+        <p>
+          <span className="font-medium text-ink-1">Original statement</span> ({checkGraded ? 'graded' : 'scored'} above): {entry.statement}
+        </p>
+        <p>
+          <span className="font-medium text-ink-1">Proposed rewrite</span> {checkGraded ? 'grades' : 'scores'}{' '}
+          <span className="font-mono tabular-nums">{Math.round(entry.proposedQualityScore)}</span>
+          {checkGraded ? '%' : ' / 100'}. It is a proposal: the original statement and its {checkGraded ? 'grade' : 'score'} are unchanged.
+        </p>
+      </div>
+    ) : null;
+  // Graded by the knowledge base's conditions (owner decision 2026-12-15): the condition meters replace the gauge and "Why this score?",
+  // also when no category could be graded (no overall grade).
   const qualityGauge =
-    showQualityPanel && entry.qualityScore != null ? (
+    showQualityPanel && checkGraded ? (
+      <div className={cn(entry.qualityStale && 'opacity-50')}>
+        <ConditionMeters
+          key={entry.localId}
+          checks={entry.qualityChecks ?? []}
+          categoryScores={entry.qualityCategoryScores}
+          categoryStatus={entry.qualityCategoryStatus}
+          overall={entry.qualityScore}
+        />
+        {proposalScoreLine}
+      </div>
+    ) : showQualityPanel && entry.qualityScore != null ? (
       <div className={cn(entry.qualityStale && 'opacity-50')}>
         <QualityGauge
           key={entry.localId}
@@ -935,25 +967,12 @@ export function NodeDetailPanel({
           previousIssues={preRescoreSnapshot?.issues}
           flat={foldQuality}
         />
-        {entry.statement && entry.proposedQualityScore != null && (
-          // C10: the score above is the original statement's. The rewrite enrichment proposed has its own score, shown apart, never
-          // in its place.
-          <div className="mt-2 flex flex-col gap-1 border-t border-hairline pt-2 text-xs text-ink-2" data-testid="proposal-score">
-            <p>
-              <span className="font-medium text-ink-1">Original statement</span> (scored above): {entry.statement}
-            </p>
-            <p>
-              <span className="font-medium text-ink-1">Proposed rewrite</span> scores{' '}
-              <span className="font-mono tabular-nums">{Math.round(entry.proposedQualityScore)}</span> / 100. It is a proposal: the original
-              statement and its score are unchanged.
-            </p>
-          </div>
-        )}
+        {proposalScoreLine}
       </div>
     ) : null;
   // Why each low category got its score, on demand: only for a score that still describes the current text.
   const qualityExplanation =
-    showQualityPanel && entry.qualityScore != null && jobId && !entry.qualityStale && entry.qualityCategoryScores && Object.keys(entry.qualityCategoryScores).length > 0 ? (
+    showQualityPanel && !checkGraded && entry.qualityScore != null && jobId && !entry.qualityStale && entry.qualityCategoryScores && Object.keys(entry.qualityCategoryScores).length > 0 ? (
       <ScoreExplanationPanel
         load={() => explainScore(jobId, entry.localId)}
         resetKey={`${jobId}:${entry.localId}:${entry.qualityScore}:${JSON.stringify(entry.qualityCategoryScores)}`}
@@ -966,7 +985,7 @@ export function NodeDetailPanel({
         {rescoreReason ?? <>Scoring did not finish. The item{entry.qualityScore != null ? ' and its last score are' : ' is'} unchanged.</>}
       </p>
     ) : null;
-  const qualityActions = !showQualityPanel ? null : entry.qualityScore != null ? (
+  const qualityActions = !showQualityPanel ? null : entry.qualityScore != null || checkGraded ? (
     entry.qualityStale || rescoreFailed ? (
       <div className="flex w-full items-center justify-between gap-2">
         {failedLine ??
@@ -1175,7 +1194,7 @@ export function NodeDetailPanel({
         </div>
       )}
       {mappingNote}
-      <IssuesList issues={issues} onAsk={onAskAssistant} onReview={onReviewSuggestion} showWhenClean={!isParentEntry && canEdit && entry.qualityScore != null} />
+      <IssuesList issues={issues} onAsk={onAskAssistant} onReview={onReviewSuggestion} onShowQuality={onShowQuality} showWhenClean={!isParentEntry && canEdit && (entry.qualityScore != null || checkGraded)} />
       {duplicateSlot}
       {/* 'excluded' has no message of its own here -- the dialog header
           already shows a dedicated "Excluded from this run" badge right
@@ -1372,7 +1391,7 @@ export function NodeDetailPanel({
       )}
       {!foldQuality && showQualityPanel && (
         <div className="flex flex-col gap-1.5 rounded-sm border border-hairline bg-surface-alt p-2.5">
-          {entry.qualityScore != null ? (
+          {entry.qualityScore != null || checkGraded ? (
             <>
               {qualityGauge}
               {qualityExplanation}

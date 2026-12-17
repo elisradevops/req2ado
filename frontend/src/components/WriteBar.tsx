@@ -12,6 +12,7 @@ export function WriteBar({
   blockedCount,
   blockedConflicts = 0,
   blockedConflictItems = 0,
+  nextItem = null,
   externalBlocker = null,
   onWrite,
   onReject,
@@ -30,6 +31,8 @@ export function WriteBar({
   // Confirmed conflicts still to acknowledge (one per conflict), and the items they cover: counted apart from the items above.
   blockedConflicts?: number;
   blockedConflictItems?: number;
+  // The item Write takes the reviewer to first, by its title, and why (#7). Shown only while an item blocks the write.
+  nextItem?: { title: string; reason: string } | null;
   // Blocker at the destination / external-parent boundary (e.g. multiple top-level Epics still included).
   externalBlocker?: { buttonLabel: string; reason: string } | null;
   onWrite: () => void;
@@ -62,10 +65,12 @@ export function WriteBar({
       ? `Fix ${[itemsText, conflictsText].filter(Boolean).join(', ')}`
       : `Acknowledge ${conflictsText}`;
   const showNothingToWrite = nothingToWrite && !blocked && canWriteToAdo;
+  const showNext = itemBlocked && !externalBlocker && !!nextItem;
   const describedBy =
     [
       externalBlocker ? 'write-external-reason' : null,
       itemBlocked ? 'write-blocked-reason' : null,
+      showNext ? 'write-next-item' : null,
       !canWriteToAdo ? 'write-ado-reason' : null,
       showNothingToWrite ? 'write-nothing-reason' : null,
     ]
@@ -165,6 +170,11 @@ export function WriteBar({
                 </>
               )}{' '}
               before writing
+            </p>
+          )}
+          {showNext && nextItem && (
+            <p id="write-next-item" className="min-w-0 text-xs text-ink-2 max-md:break-words md:truncate" title={`${nextItem.title} · ${nextItem.reason}`}>
+              Next: <bdi className="font-medium text-ink-1">{nextItem.title}</bdi> · {nextItem.reason}
             </p>
           )}
           {!canWriteToAdo && (

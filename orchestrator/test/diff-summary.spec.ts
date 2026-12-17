@@ -1,4 +1,4 @@
-import { buildExclusionChecker, filterExcludedDiffEntries, isFlaggedDiffEntry, summarizeDiffEntries } from '../src/modules/pipeline/diff-summary';
+import { buildExclusionChecker, filterExcludedDiffEntries, isFlaggedDiffEntry, itemRelatives, summarizeDiffEntries } from '../src/modules/pipeline/diff-summary';
 
 describe('summarizeDiffEntries', () => {
   it('aggregates create/reuse/dedup_skip counts', () => {
@@ -138,5 +138,77 @@ describe('buildExclusionChecker / filterExcludedDiffEntries', () => {
       { localId: 'n1', parentLocalId: 'n0', action: 'reuse' },
     ];
     expect(filterExcludedDiffEntries(diff)).toEqual(diff);
+  });
+});
+
+// Grading by KB conditions (2026-12-16): any unmet condition flags the item, whatever its overall average.
+describe('isFlaggedDiffEntry: check-graded items', () => {
+  it('flags a Requirement with a failed category even when its average is high', () => {
+    expect(isFlaggedDiffEntry({ type: 'Requirement', qualityScore: 93, qualityFailedCategories: ['Traceable?'] })).toBe(true);
+  });
+
+  it('does not flag a check-graded Requirement that meets every condition, or one with no graded category (null score)', () => {
+    expect(isFlaggedDiffEntry({ type: 'Requirement', qualityScore: 100, qualityFailedCategories: [] })).toBe(false);
+    expect(isFlaggedDiffEntry({ type: 'Requirement', qualityScore: null, qualityFailedCategories: [] })).toBe(false);
+  });
+
+  it('counts it in the summary', () => {
+    expect(summarizeDiffEntries([{ action: 'create', type: 'Requirement', qualityScore: 93, qualityFailedCategories: ['T'] }]).flagged).toBe(1);
+  });
+});
+
+// An item graded by KB conditions before its failed categories were stored (job c06e2753, PWR-010: Traceable? 0%, overall 86, no list) is still
+// flagged: a category below 100% has an unmet condition. Mirrors the frontend's failedCategoriesOf (utils/diffFlagging.ts).
+describe('isFlaggedDiffEntry: graded by conditions without a stored failed-category list', () => {
+  const stored = {
+    type: 'Requirement',
+    qualityScore: 86,
+    qualityChecks: [{ category: 'Traceable?', verdict: 'fail' }],
+    qualityCategoryScores: { 'Complete?': 100, 'Traceable?': 0, completeness_as_requirement: 60 },
+  };
+
+  it('flags a category below 100%', () => {
+    expect(isFlaggedDiffEntry(stored)).toBe(true);
+  });
+
+  it('does not flag when every graded category is at 100% (completeness aside), and the below-50 rule does not apply', () => {
+    expect(isFlaggedDiffEntry({ ...stored, qualityScore: 40, qualityCategoryScores: { 'Complete?': 100, completeness_as_requirement: 40 } })).toBe(false);
+  });
+
+  it('keeps a stored list as it is, even an empty one', () => {
+    expect(isFlaggedDiffEntry({ ...stored, qualityFailedCategories: [] })).toBe(false);
+  });
+
+  it('still flags a number-only item below 50', () => {
+    expect(isFlaggedDiffEntry({ type: 'Requirement', qualityScore: 40 })).toBe(true);
+  });
+});
+
+describe('itemRelatives', () => {
+  // Owner rule (2026-12-16): the model grades each item from the item and its parents/children.
+  const diff = [
+    { localId: 'e', parentLocalId: null, type: 'Epic', title: 'Power', description: '<p>Epic text</p>' },
+    { localId: 'f', parentLocalId: 'e', type: 'Feature', title: 'Supply', description: 'Feature text' },
+    { localId: 'r', parentLocalId: 'f', type: 'Requirement', title: 'Voltage', description: 'The PSU shall deliver 28 V.' },
+    { localId: 'c', parentLocalId: 'r', type: 'Requirement', title: 'Ripple', description: 'Ripple below 50 mV.' },
+  ];
+
+  it('gives the ancestors nearest first and the direct children, each as type, title and text', () => {
+    expect(itemRelatives(diff, 'r')).toEqual({
+      parents: [
+        { type: 'Feature', title: 'Supply', text: 'Feature text' },
+        { type: 'Epic', title: 'Power', text: '<p>Epic text</p>' },
+      ],
+      children: [{ type: 'Requirement', title: 'Ripple', text: 'Ripple below 50 mV.' }],
+    });
+  });
+
+  it('gives empty lists for a root with no children and stops on a cycle', () => {
+    expect(itemRelatives([{ localId: 'x', parentLocalId: null, type: 'Requirement', title: 'X', description: '' }], 'x')).toEqual({ parents: [], children: [] });
+    const cycle = [
+      { localId: 'a', parentLocalId: 'b', type: 'Requirement', title: 'A', description: '' },
+      { localId: 'b', parentLocalId: 'a', type: 'Feature', title: 'B', description: '' },
+    ];
+    expect(itemRelatives(cycle, 'a').parents.map((p) => p.title)).toEqual(['B']);
   });
 });

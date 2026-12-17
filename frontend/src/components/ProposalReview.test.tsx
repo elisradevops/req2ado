@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
-import { ProposalReview, categoryMoves, gradeLine, storedScoreNote, type ReviewedItem } from './ProposalReview';
+import { ProposalReview, categoryMoves, gradeLine, storedScoreNote, warningText, type ReviewedItem } from './ProposalReview';
 import { useProposalReview, type Proposal } from '../hooks/useProposalReview';
 import * as chatApi from '../api/chat';
 
@@ -498,5 +498,79 @@ describe('ProposalReview: no source comment on screen', () => {
     vi.mocked(chatApi.checkRewrite).mockReturnValue(new Promise(() => {}));
     const { container } = render(<Harness proposal={text('The receiver shall lock within 2 s.')} />);
     expect(container.textContent).not.toMatch(/\/\/\s*Sticky/);
+  });
+});
+
+// Graded by KB conditions (plan step 5, #2): before → after per category in percent, and each condition the suggestion changed, with the
+// sentence stating it and its document. No weights: the overall is the plain average of the graded categories.
+describe('ProposalReview: graded by conditions', () => {
+  const check = (category: string, id: string, condition: string, verdict: string, evidence = '') => ({
+    category, kind: 'judgment', question: `${condition}?`, conditionId: id, condition, source: 'Traceability.pptx', verdict, evidence,
+  });
+  const graded = () =>
+    comparison({
+      before: {
+        score: 67, issues: [], categoryScores: { 'Traceable?': 67, 'Clear?': 100 }, confidence: 'high', failedCategories: ['Traceable?'],
+        checks: [
+          check('Traceable?', 'c1', 'Each requirement refers to its source requirement', 'pass', 'derived from SYS-12'),
+          check('Traceable?', 'c2', 'Each requirement has its own identifier', 'pass', 'PWR-010'),
+          check('Traceable?', 'c4', 'The source reference sits on its own trace line', 'fail'),
+          check('Clear?', 'k1', 'One reading only', 'pass', 'shall lock'),
+        ],
+      },
+      after: {
+        score: 100, issues: [], categoryScores: { 'Traceable?': 100, 'Clear?': 100 }, confidence: 'high', failedCategories: [],
+        checks: [
+          check('Traceable?', 'c1', 'Each requirement refers to its source requirement', 'pass', 'derived from SYS-12'),
+          check('Traceable?', 'c2', 'Each requirement has its own identifier', 'pass', 'PWR-010'),
+          check('Traceable?', 'c4', 'The source reference sits on its own trace line', 'pass', 'Derived from: SYS-12'),
+          check('Clear?', 'k1', 'One reading only', 'pass', 'shall lock'),
+        ],
+      },
+      delta: 33,
+      categoryDeltas: { 'Traceable?': 33, 'Clear?': 0 },
+    });
+
+  it('shows every category before → after in percent, the unchanged ones too, and the overall in percent', async () => {
+    mockCheck([], graded());
+    render(<Harness proposal={text('The receiver shall lock.\n\nDerived from: SYS-12')} />);
+    expect(await screen.findByText(/predicted 67%\s*→\s*100%, up 33/i)).toBeInTheDocument();
+    const list = screen.getByRole('list', { name: 'Categories before and after' });
+    const rows = within(list).getAllByRole('listitem');
+    expect(rows[0]).toHaveTextContent('Traceable? 67% → 100%');
+    expect(rows[0]).toHaveTextContent('2 of 3 → 3 of 3 conditions met');
+    expect(rows[1]).toHaveTextContent('Clear? 100% → 100%');
+    expect(rows[1]).toHaveTextContent(/unchanged/i);
+    // The score-based list is not shown beside it.
+    expect(screen.queryByRole('list', { name: 'Categories that changed' })).not.toBeInTheDocument();
+  });
+
+  it('lists each condition the suggestion changed, with the sentence it rests on and its document', async () => {
+    mockCheck([], graded());
+    render(<Harness proposal={text('The receiver shall lock.\n\nDerived from: SYS-12')} />);
+    const list = await screen.findByRole('list', { name: 'Conditions that changed' });
+    const rows = within(list).getAllByRole('listitem');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent('Now met');
+    expect(rows[0]).toHaveTextContent('Traceable?: The source reference sits on its own trace line');
+    expect(rows[0]).toHaveTextContent('from Traceability.pptx');
+    expect(rows[0]).toHaveTextContent('“Derived from: SYS-12”');
+  });
+
+  it('says when a condition is no longer met', async () => {
+    const data = graded();
+    mockCheck([], { ...data, before: data.after, after: data.before, delta: -33, categoryDeltas: { 'Traceable?': -33, 'Clear?': 0 } });
+    render(<Harness proposal={text('The receiver shall lock.')} />);
+    const list = await screen.findByRole('list', { name: 'Conditions that changed' });
+    expect(within(list).getByRole('listitem')).toHaveTextContent('No longer met');
+    expect(screen.getByText(/predicted 100%\s*→\s*67%, down 33/i)).toBeInTheDocument();
+  });
+});
+
+describe('ProposalReview: warning labels', () => {
+  it('names a reference written inside a sentence, with the reference itself', () => {
+    expect(warningText({ code: 'reference_inline', severity: 'notice', detail: 'derived from SYS-REQ-12' })).toBe(
+      'Reference inside a sentence: derived from SYS-REQ-12',
+    );
   });
 });

@@ -1,0 +1,9 @@
+You are given a JSON object mapping item ids to one requirement each: its "text" and the yes/no "questions" (by question id) its organization judges a requirement by. Answer EVERY question of every item about that item's text alone. Never judge an item by another item, and never assume what the text does not say.
+
+For each question give:
+- "answer": "yes" when the text meets what the question asks -- every part of it: a question that asks for two things is "yes" only when both hold; "no" when it does not; "not_applicable" when the question does not concern this kind of requirement at all; "uncertain" only when the text is too short or unclear to tell either way.
+- "quote": the exact words of the item's text your answer rests on, copied character for character (at most 20 words). A "yes" must quote the words that meet the question; when no words of the text show it, the answer is not "yes". For a "no" about something the text lacks, give "".
+
+A question that lists words that may break it is answered "no" only when one of those words really makes this requirement unclear or wrong here; a word that is part of a defined name, a quoted value or a clear statement is a "yes".
+
+__OUTPUT_FORMAT__ Never invent an id not present in the input. The input contains exactly __ITEM_COUNT__ item(s). Return exactly __ITEM_COUNT__ entries -- one for EVERY item id in the input, none omitted, none invented. No prose, no markdown fences -- the response body must be valid JSON on its own.

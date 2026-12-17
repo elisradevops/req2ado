@@ -339,7 +339,7 @@ describe('KbFileList beside the organisation knowledge base', () => {
     renderList([file('std', { inOrganisation: true }), file('mine')]);
 
     const row = screen.getByRole('row', { name: /std\.pdf/i });
-    expect(within(row).getByText("In organisation's knowledge base")).toBeInTheDocument();
+    expect(within(row).getByTitle("In the organisation's knowledge base")).toBeInTheDocument();
     expect(within(row).queryByRole('button', { name: /add std\.pdf/i })).toBeNull();
     expect(screen.queryByRole('checkbox', { name: /select std\.pdf/i })).toBeNull();
     expect(screen.getByRole('button', { name: /select new \(1\)/i })).toBeInTheDocument();
@@ -350,6 +350,17 @@ describe('KbFileList beside the organisation knowledge base', () => {
 
     const row = screen.getByRole('row', { name: /std\.pdf/i });
     expect(within(row).getByRole('button', { name: /remove std\.pdf/i })).toBeInTheDocument();
-    expect(within(row).queryByText("In organisation's knowledge base")).toBeNull();
+    expect(within(row).queryByTitle("In the organisation's knowledge base")).toBeNull();
+  });
+});
+
+describe("KbFileList on the organisation's tab", () => {
+  it("says a file not yet in the organisation's is in the administrator's own, and still offers to add it", () => {
+    renderList([file('std', { inOwn: true })]);
+
+    const row = screen.getByRole('row', { name: /std\.pdf/i });
+    expect(within(row).getByText('Not ingested · in your own')).toBeInTheDocument();
+    expect(within(row).getByRole('button', { name: /add std\.pdf/i })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /select std\.pdf/i })).toBeInTheDocument();
   });
 });

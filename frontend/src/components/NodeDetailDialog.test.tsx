@@ -1349,3 +1349,33 @@ describe('NodeDetailDialog: an Epic or Feature', () => {
     expect(screen.queryByRole('button', { name: /suggest from its items/i })).not.toBeInTheDocument();
   });
 });
+
+// Owner, 2026-12-16 ("too cluttered"): the quality is ONE issue; its Show opens the quality details, where the categories are listed once.
+describe('NodeDetailDialog: the quality issue opens the quality details', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(chatApi.getChatHistory).mockResolvedValue([]);
+    vi.mocked(chatApi.listModels).mockResolvedValue([]);
+    vi.mocked(jobsApi.getFigureFile).mockResolvedValue(null);
+  });
+
+  it('lists the quality once at the top and opens the details on Show', () => {
+    const graded = {
+      ...ENTRY,
+      type: 'Requirement',
+      qualityScore: 55,
+      qualityCategoryScores: { 'Traceable?': 0, 'Clear?': 100 },
+      qualityFailedCategories: ['Traceable?'],
+      qualityChecks: [
+        { category: 'Traceable?', kind: 'judgment', question: 'Source?', condition: 'Refers to its source requirement.', source: 'T.pptx', verdict: 'fail', evidence: '' },
+        { category: 'Clear?', kind: 'judgment', question: 'One reading?', condition: 'Can be read only one way.', source: 'T.pptx', verdict: 'pass', evidence: 'shall' },
+      ],
+    } as DryRunDiffEntry;
+    renderDialog({ entry: graded, jobStatus: 'diff_ready' });
+    expect(screen.getByTestId('issue-quality-conditions')).toHaveTextContent('Quality 55% · 1 of 2 categories needs work.');
+    expect(screen.queryByText(/Traceable\? 0%/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Quality details' })).not.toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId('issue-quality-conditions')).getByRole('button', { name: 'Show' }));
+    expect(screen.getByRole('region', { name: 'Quality details' })).toHaveTextContent('Refers to its source requirement.');
+  });
+});

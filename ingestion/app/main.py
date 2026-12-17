@@ -35,7 +35,7 @@ from app.dedup.check_for_duplicates import DuplicateCheckResult, check_for_dupli
 from app.dedup.embedding_blend import embed_titles_and_texts
 from app.dedup.orchestrator_embed_client import OrchestratorEmbedClient
 from app.dedup.vector_store import ChromaVectorStore
-from app.dispatch import dispatch_by_extension
+from app.dispatch import dispatch_by_extension, tesseract_languages
 from app.http_errors import describe_exception, exception_details
 from app.kb.browse_service import FolderChildSummary, browse_shared_folder, browse_subfolder
 from app.kb.default_rubric import default_profile
@@ -53,14 +53,23 @@ from app.kb.kb_vector_store import KbVectorStore
 from app.kb.profile import (
     ChromaProfileStore,
     KbProfile,
+    category_check_sets,
     ensure_profile,
+    profile_is_outdated,
     render_authoring_standard,
     scoring_inputs,
     standard_requires,
 )
 from app.kb.profile import _key as _profile_key
 from app.kb.retrieval import retrieve_context
-from app.kb.rubric import RubricOverrides, apply_overrides, rubric_view, validate_overrides
+from app.kb.rubric import (
+    RubricOverrides,
+    apply_overrides,
+    checks_view,
+    conditions_view,
+    rubric_view,
+    validate_overrides,
+)
 from app.kb.scopes import (
     ActingAs,
     KbConflict,
@@ -71,6 +80,7 @@ from app.kb.scopes import (
 )
 from app.language_policy import policy_for_document
 from app.level_stream import NDJSON, ndjson_stream
+from app.leveling.checks.model import effective_checks
 from app.leveling.description_text import description_for_model
 from app.leveling.document_grammar import document_code_shape, requirement_coverage
 from app.leveling.document_map import publish_document_map
@@ -105,6 +115,7 @@ from app.leveling.suggestions import write_suggestions
 from app.leveling.tree_builder import build_baseline_tree, figure_id_by_block_id
 from app.leveling.tree_proof import proof_warnings
 from app.loaders.docx_pagination import annotate_docx_pages
+from app.loaders.figure_utils import model_written
 from app.logging_context import JobIdLogFilter, job_id_scope
 from app.quality.criteria_retrieval import CriteriaRetriever
 from app.redaction.redactor import redact_canonical_doc
@@ -849,9 +860,13 @@ def _describe_figure(
 def _with_transcription(description: str, visible_text: str | None, purpose: str) -> str:
     """A KB caption is the description followed by the image's own text (the survey caption is
     the description alone)."""
-    if purpose != "kb" or not isinstance(visible_text, str) or not visible_text.strip():
+    if purpose != "kb":
         return description
-    return f"{description}\n{_strip_degenerate_continuation(visible_text)}"
+    # A KB description is marked as the model's words (never quoted as the knowledge base's); the image's own text is not.
+    marked = model_written(description)
+    if not isinstance(visible_text, str) or not visible_text.strip():
+        return marked
+    return f"{marked}\n{_strip_degenerate_continuation(visible_text)}"
 
 
 # Consecutive failed vision calls after which captioning stops for the rest
@@ -1441,6 +1456,9 @@ def _build_survey_tree_with_scoring(
         if hasattr(client, "standard_requires"):
             # What the organization's standard requires beyond the built-in scoring categories (none without a profile).
             client.standard_requires = standard_requires(profile)
+        if hasattr(client, "category_checks"):
+            # Each scored category's fixed checks and weight (grading by checks); [] without a profile.
+            client.category_checks = category_check_sets(profile)
         if hasattr(client, "language_policy"):
             # The output-language policy (app.language_policy): code reads the document's script; the obligation form is the
             # organization's (its profile), else the document's own.
@@ -1594,6 +1612,16 @@ class DedupDeleteRequest(BaseModel):
     area_path: str
 
 
+# Tesseract language codes joined by "+" or "," (eng, heb+eng, "eng,heb" as the Helm values write OCR_LANGUAGES): the
+# value reaches the OCR command line; dispatch.tesseract_languages turns the commas into "+".
+_OCR_LANGUAGES_PATTERN = r"^[a-z_]{3,16}([+,][a-z_]{3,16})*$"
+
+
+def _kb_ocr_languages(value: str | None) -> str | None:
+    """The KB request's OCR languages in Tesseract's form, so a document stores the same value however the list was written."""
+    return tesseract_languages(value) if value else None
+
+
 class KbIngestUrlRequest(BaseModel):
     url: str
     user_id: str
@@ -1611,6 +1639,8 @@ class KbIngestUrlRequest(BaseModel):
     graph_token: str | None = None
     # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
     kb_scope: str | None = None
+    # Tesseract languages for a scanned page or image (the orchestrator's OCR_LANGUAGES, e.g. "heb+eng"); None reads English.
+    languages: str | None = Field(default=None, pattern=_OCR_LANGUAGES_PATTERN)
 
 
 class KbIngestItemRequest(BaseModel):
@@ -1623,6 +1653,8 @@ class KbIngestItemRequest(BaseModel):
     graph_token: str | None = None
     # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
     kb_scope: str | None = None
+    # Tesseract languages for a scanned page or image (the orchestrator's OCR_LANGUAGES, e.g. "heb+eng"); None reads English.
+    languages: str | None = Field(default=None, pattern=_OCR_LANGUAGES_PATTERN)
 
 
 class KbIngestDriveItemRequest(BaseModel):
@@ -1634,6 +1666,8 @@ class KbIngestDriveItemRequest(BaseModel):
     graph_token: str | None = None
     # The organisation's knowledge base (`org:<hash>`, app.kb.scopes) instead of the user's own; the user is then the administrator acting.
     kb_scope: str | None = None
+    # Tesseract languages for a scanned page or image (the orchestrator's OCR_LANGUAGES, e.g. "heb+eng"); None reads English.
+    languages: str | None = Field(default=None, pattern=_OCR_LANGUAGES_PATTERN)
 
 
 class KbBrowseFolderRequest(BaseModel):
@@ -1667,6 +1701,10 @@ class ChatTurnItem(BaseModel):
     # Where the item sits in its document (parents, siblings, linked items, captions), built by the orchestrator from the job's
     # own data; see app.chat.context_pack.
     context: dict | None = None
+    # Grading by checks: the item's check results, and the facts they read besides its text (app.chat.chat_service.quality_checks_note).
+    qualityChecks: list[dict] | None = None
+    customerId: str | None = None
+    traceRefs: list[str] = []
 
 
 class ChatTurnMessage(BaseModel):
@@ -2262,6 +2300,7 @@ async def source_excerpt(
                 )
             digest.update(chunk)
             tmp.write(chunk)
+    languages = tesseract_languages(languages)
     cache_key = f"{digest.hexdigest()}\x00{Path(filename).suffix.lower()}\x00{languages}"
     # The parse owns the temp file (it removes it when done): if the caller gives up on a slow parse, this request is cancelled, but the
     # parse thread keeps running and must still have its file, so it finishes, fills the cache and the next open is instant.
@@ -3018,6 +3057,14 @@ async def level(
     )
 
 
+class RelativeItem(BaseModel):
+    """A parent or child of the item being scored, as the model reads it beside the item."""
+
+    type: str = ""
+    title: str = ""
+    text: str = ""
+
+
 class ScoreItemRequest(BaseModel):
     """CR-7d rescore: re-judge ONE already-formalized requirement's current
     title+description after a manual/AI-chat edit, without re-running the
@@ -3030,6 +3077,21 @@ class ScoreItemRequest(BaseModel):
     category_checklist: list[str] | None = None
     user_id: str | None = None
     model: str | None = None
+    # The item's place in the tree ({type, title, text} each; parents nearest first): the model grades it with them, as the job did
+    # (owner rule, 2026-12-16). None: not known (an older orchestrator).
+    parents: list[RelativeItem] | None = None
+    children: list[RelativeItem] | None = None
+
+
+def _relatives(parents: list[RelativeItem] | None, children: list[RelativeItem] | None) -> dict | None:
+    """The item's parents and children as scoring sends them with it; None when the caller sent neither."""
+    if parents is None and children is None:
+        return None
+    def view(item: RelativeItem) -> dict:
+        # Descriptions come as stored (HTML): the model reads them as text, like the item itself.
+        return {"type": item.type, "title": item.title, "text": description_for_model(item.text)}
+
+    return {"parents": [view(p) for p in parents or []], "children": [view(c) for c in children or []]}
 
 
 class ScoreItemResponse(BaseModel):
@@ -3043,6 +3105,11 @@ class ScoreItemResponse(BaseModel):
     # response the orchestrator's IngestionHttpClient.scoreItem parses. null
     # when the model said nothing usable (see scoring._parse_confidence).
     quality_confidence: str | None
+    # Grading by the rubric's checks: one result per check and the categories with an unmet condition; null when not graded by checks.
+    # A check-graded item's quality_score is the plain average of its graded categories (no weights). quality_category_weights: legacy.
+    quality_checks: list[dict] | None = None
+    quality_failed_categories: list[str] | None = None
+    quality_category_weights: dict[str, float] | None = None
 
 
 async def _rescoring_kb_context(user_id: str | None, text: str, org_scope: str | None = None) -> str | None:
@@ -3074,6 +3141,14 @@ async def _rescoring_standard_requires(user_id: str | None, org_scope: str | Non
     if not user_id or not settings.kb_profile_scoring:
         return frozenset()
     return standard_requires(await run_in_threadpool(_stored_rubric, user_id, org_scope))
+
+
+async def _rescoring_check_sets(user_id: str | None, org_scope: str | None = None) -> list:
+    """The rubric's check sets (app.kb.profile.category_check_sets) from the profile the job was scored with, so a rescore grades by the
+    same checks the job did."""
+    if not user_id or not settings.kb_profile_scoring:
+        return []
+    return category_check_sets(await run_in_threadpool(_stored_rubric, user_id, org_scope))
 
 
 @app.post("/score-item", response_model=ScoreItemResponse)
@@ -3113,6 +3188,7 @@ async def score_item(body: ScoreItemRequest, x_kb_org_scope: str | None = Header
         min_p=_SURVEY_MIN_P,
     )
     client.standard_requires = await _rescoring_standard_requires(body.user_id, org_scope)
+    client.category_checks = await _rescoring_check_sets(body.user_id, org_scope)
 
     def _score() -> tuple:
         return score_single_requirement_text(
@@ -3122,15 +3198,20 @@ async def score_item(body: ScoreItemRequest, x_kb_org_scope: str | None = Header
             kb_context,
             body.category_checklist,
             user_id=body.user_id,
+            relatives=_relatives(body.parents, body.children),
         )
 
-    score, issues, category_scores, confidence, category_status = await run_in_threadpool(_score)
+    scored = await run_in_threadpool(_score)
+    score, issues, category_scores, confidence, category_status = scored
     return ScoreItemResponse(
         quality_score=score,
         quality_issues=issues,
         quality_category_scores=category_scores,
         quality_category_status=category_status,
         quality_confidence=confidence.value if confidence is not None else None,
+        quality_checks=getattr(scored, "checks", None),
+        quality_failed_categories=getattr(scored, "failed_categories", None),
+        quality_category_weights=getattr(scored, "weights", None),
     )
 
 
@@ -3151,6 +3232,9 @@ class RewriteCompareRequest(BaseModel):
     model: str | None = None
     # Only the checks that need no model, answered at once: the prediction can take as long as a model call does.
     warnings_only: bool = False
+    # The item's parents and children (see ScoreItemRequest): both versions are judged with them.
+    parents: list[RelativeItem] | None = None
+    children: list[RelativeItem] | None = None
 
 
 def _score_view(scored: tuple) -> dict:
@@ -3161,6 +3245,9 @@ def _score_view(scored: tuple) -> dict:
         "categoryScores": categories,
         "categoryStatus": category_status,
         "confidence": confidence.value if confidence is not None else None,
+        # Grading by checks: each condition's result and the categories with an unmet one (no overall score then); null otherwise.
+        "checks": getattr(scored, "checks", None),
+        "failedCategories": getattr(scored, "failed_categories", None),
     }
 
 
@@ -3213,6 +3300,7 @@ async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | Non
     )
     client.request_timeout_seconds = REWRITE_PREDICTION_SECONDS + CAPPED_CALL_GRACE_SECONDS
     client.standard_requires = await _rescoring_standard_requires(body.user_id, org_scope)
+    client.category_checks = await _rescoring_check_sets(body.user_id, org_scope)
 
     def _score() -> dict:
         return score_texts_together(
@@ -3222,6 +3310,7 @@ async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | Non
             kb_context,
             checklist,
             user_id=body.user_id,
+            relatives=_relatives(body.parents, body.children),
         )
 
     try:
@@ -3255,8 +3344,10 @@ async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | Non
             "warnings": warnings,
         }
     before, after = scored["before"], scored["after"]
-    if before is None or after is None or before[0] is None or after[0] is None:
-        # Never a made-up comparison: without both scores there is no delta, but the warnings stand.
+    graded_by_checks = getattr(before, "checks", None) is not None and getattr(after, "checks", None) is not None
+    if before is None or after is None or ((before[0] is None or after[0] is None) and not graded_by_checks):
+        # Never a made-up comparison: without both scores there is no delta, but the warnings stand. Check-graded texts with no graded
+        # category have no overall number: their categories are still compared, and the overall delta stays null.
         return {
             "before": _score_view(before) if before else nothing,
             "after": _score_view(after) if after else nothing,
@@ -3268,7 +3359,7 @@ async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | Non
     return {
         "before": _score_view(before),
         "after": _score_view(after),
-        "delta": after[0] - before[0],
+        "delta": after[0] - before[0] if before[0] is not None and after[0] is not None else None,
         "categoryDeltas": {
             name: (after[2] or {})[name] - (before[2] or {})[name] for name in shared
         },
@@ -3993,9 +4084,12 @@ class KbProfileRequest(BaseModel):
     kb_scope: str | None = None
 
 
-def _profile_response(profile: KbProfile) -> dict:
+def _profile_response(profile: KbProfile, *, outdated: bool) -> dict:
     return {
         "version": profile.version,
+        # The stored profile no longer matches the KB (a document added, changed or removed, or a use-anyway choice made since it was
+        # built): the KB page shows a notice beside Rebuild. A degraded build is never stored, so it is outdated from the start.
+        "outdated": outdated,
         "builtWith": profile.built_with,
         "docsInKb": profile.docs_in_kb,
         "docsContributing": profile.docs_contributing,
@@ -4021,7 +4115,7 @@ async def kb_build_profile(body: KbProfileRequest) -> dict:
     )
     if profile is None:
         raise HTTPException(status_code=404, detail="No knowledge-base documents for this user")
-    return _profile_response(profile)
+    return _profile_response(profile, outdated=profile.degraded)
 
 
 def _ingestion_version() -> str | None:
@@ -4059,6 +4153,9 @@ async def cache_scope(
 class RubricPinBody(BaseModel):
     name: str
     passCondition: str
+    # A KB admin's checks for it ({kind, question}) and its weight; absent = keep what the rubric derived.
+    checks: list[dict] | None = None
+    weight: float | None = None
 
 
 class RubricPutRequest(BaseModel):
@@ -4090,7 +4187,18 @@ def _rubric_view_with_org(user_id: str, org: tuple[KbProfile, RubricOverrides]) 
     view["version"] = merged.version
     view["organisation"] = {
         "version": organisation.version,
-        "categories": [{"name": c.name, "passCondition": c.pass_condition} for c in organisation.categories],
+        # What the KB states each requires and how it is judged (one check per condition, its fixed checks, or its pass condition as one
+        # question): shown, read only. No weights (owner decision 2026-12-15).
+        "categories": [
+            {
+                "name": c.name,
+                "passCondition": c.pass_condition,
+                "conditions": conditions_view(c),
+                "checks": checks_view(effective_checks(c.checks, c.pass_condition, c.name, c.conditions)),
+                "checksDrafted": bool(c.checks),
+            }
+            for c in organisation.categories
+        ],
     }
     view["conflicts"] = [c.model_dump() for c in conflicts]
     return view
@@ -4142,7 +4250,11 @@ async def kb_put_rubric(
     org = resolve_org_scope(x_kb_org_scope)
     try:
         overrides = validate_overrides(
-            [{"name": p.name, "pass_condition": p.passCondition} for p in body.pinned], body.removed
+            [
+                {"name": p.name, "pass_condition": p.passCondition, "checks": p.checks, "weight": p.weight}
+                for p in body.pinned
+            ],
+            body.removed,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4159,12 +4271,40 @@ async def kb_put_rubric(
     return await run_in_threadpool(store)
 
 
+class RelevanceOverrideRequest(BaseModel):
+    # The knowledge base's scope key (a user's own, or the organisation's), as the rubric's.
+    user_id: str
+    file: str
+    # True: read this file although it was judged not relevant ("Use it anyway"); False: take that back.
+    use: bool
+
+
+@app.put("/kb/relevance-override")
+async def kb_put_relevance_override(body: RelevanceOverrideRequest) -> dict:
+    """Stores a user's choice to use a knowledge-base file that was judged not relevant (owner finding 2026-12-15), or takes it back. The
+    choice is part of the profile's version, so the next build reads the file without the relevance judgment. Returns every file used anyway."""
+    file = body.file.strip()
+    if not file:
+        raise HTTPException(status_code=400, detail="a file is required")
+
+    def store() -> list[str]:
+        if file not in _kb_vector_store.list_documents(body.user_id):
+            raise HTTPException(status_code=404, detail="No such file in this knowledge base")
+        current = _kb_profile_store.get_relevance_overrides(body.user_id)
+        files = current | {file} if body.use else current - {file}
+        _kb_profile_store.put_relevance_overrides(body.user_id, frozenset(files))
+        return sorted(files)
+
+    return {"useAnyway": await run_in_threadpool(store)}
+
+
 @app.get("/kb/profile")
 async def kb_get_profile(user_id: str) -> dict:
     profile = await run_in_threadpool(_kb_profile_store.get, user_id)
     if profile is None:
         raise HTTPException(status_code=404, detail="No stored KB profile for this user")
-    return _profile_response(profile)
+    outdated = await run_in_threadpool(profile_is_outdated, user_id, _kb_vector_store, _kb_profile_store, profile)
+    return _profile_response(profile, outdated=outdated)
 
 
 def _user_graph_token(body: BaseModel) -> str:
@@ -4228,6 +4368,7 @@ async def kb_ingest_url(body: KbIngestUrlRequest) -> IngestResult:
             ),
             checklist_client=checklist_client,
             retrieval_mode=body.retrieval_mode,
+            languages=_kb_ocr_languages(body.languages),
         )
     except ValueError as exc:
         # SSRF/scheme/host/size/content-type violation, or missing token.
@@ -4271,6 +4412,7 @@ async def kb_ingest_folder_url(body: KbIngestUrlRequest) -> FolderIngestResult:
                 else None
             ),
             checklist_client=checklist_client,
+            languages=_kb_ocr_languages(body.languages),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4318,6 +4460,7 @@ async def kb_ingest_item(body: KbIngestItemRequest) -> IngestResult:
             ),
             checklist_client=checklist_client,
             retrieval_mode=body.retrieval_mode,
+            languages=_kb_ocr_languages(body.languages),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4355,6 +4498,7 @@ async def kb_ingest_drive_item(body: KbIngestDriveItemRequest) -> IngestResult:
             ),
             checklist_client=checklist_client,
             retrieval_mode=body.retrieval_mode,
+            languages=_kb_ocr_languages(body.languages),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

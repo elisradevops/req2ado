@@ -163,3 +163,28 @@ describe('KbIngestReport', () => {
     expect(text.className).not.toContain('truncate');
   });
 });
+
+describe('KbIngestReport: use a file the rubric judged not relevant', () => {
+  const ready = read('ready', profile({ docs: [doc('file1.pdf', 'not_relevant', { reason: 'About slide layout.' }), doc('file2.pdf', 'contributed', { usedAnyway: true, categories: 2, rules: 1 })] }));
+
+  it('offers "Use it anyway" on a file judged not relevant and sends the choice', async () => {
+    const onUseAnyway = vi.fn().mockResolvedValue(undefined);
+    renderReport(batch([item(1, 'added', { chunksInStore: 3 }), item(2, 'added', { chunksInStore: 3 })]), ready, { onUseAnyway });
+    expect(within(row('file1.pdf')).getByText(/not used by the rubric: about slide layout/i)).toBeInTheDocument();
+    await userEvent.setup().click(within(row('file1.pdf')).getByRole('button', { name: 'Use it anyway' }));
+    expect(onUseAnyway).toHaveBeenCalledWith('file1.pdf', true);
+  });
+
+  it('says a file is used by choice and lets the user take it back', async () => {
+    const onUseAnyway = vi.fn().mockResolvedValue(undefined);
+    renderReport(batch([item(1, 'added', { chunksInStore: 3 }), item(2, 'added', { chunksInStore: 3 })]), ready, { onUseAnyway });
+    expect(within(row('file2.pdf')).getByText(/used because you chose to: 2 categories, 1 rule/i)).toBeInTheDocument();
+    await userEvent.setup().click(within(row('file2.pdf')).getByRole('button', { name: 'Stop using it' }));
+    expect(onUseAnyway).toHaveBeenCalledWith('file2.pdf', false);
+  });
+
+  it('offers nothing while the rubric is not ready, or without a handler', () => {
+    renderReport(batch([item(1, 'added', { chunksInStore: 3 })]), read('waiting', profile({ docs: [doc('file1.pdf', 'not_relevant')] })), { onUseAnyway: vi.fn() });
+    expect(screen.queryByRole('button', { name: 'Use it anyway' })).not.toBeInTheDocument();
+  });
+});

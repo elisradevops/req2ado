@@ -243,6 +243,14 @@ export class McpClient {
     return this.call('ado_query_ids', { fieldMatch, project }, credential);
   }
 
+  // A bounded search inside one project (mcp-ado-server ado_search_work_items): every filter is in the query, newest change first.
+  async searchWorkItems(
+    query: { project: string; titleWords?: string[]; titleEquals?: string; types?: string[]; areaPath?: string; top: number },
+    credential?: AdoRequestCredential,
+  ): Promise<number[]> {
+    return this.call('ado_search_work_items', query, credential);
+  }
+
   // project: overrides mcp-ado-server's configured default -- was
   // previously missing here, so an attachment could be created into the
   // wrong project's attachment store on a job outside the server's default.

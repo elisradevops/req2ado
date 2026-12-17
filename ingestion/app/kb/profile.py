@@ -30,18 +30,38 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.kb.condition_model import Condition, UngradedStatement
+from app.kb.conditions import (
+    STATEMENT_RUNS,
+    find_statements,
+    learn_conditions,
+    statements_cache_file,
+    ungraded,
+)
 from app.language_policy import OBLIGATION_FORMS_MAX
 from app.leveling.bounded_chunks import run_chunks_bounded
+from app.leveling.checks.grading import CategoryCheckSet
+from app.leveling.checks.model import (
+    CheckSpec,
+    checks_for_conditions,
+    effective_checks,
+    normalise_checks,
+    valid_weight,
+)
 from app.leveling.score_levels import STANDARD_REQUIREMENTS
 from app.prompts import load_prompt
 from app.request_identity import redact_identity
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "kb-profile-5"
+SCHEMA_VERSION = "kb-profile-7"
 WINDOW_CHARS = 10_000
 WINDOW_OVERLAP = 500
 RELEVANCE_EXCERPT_CHARS = 1_500
+# The relevance excerpt is the document's start plus this many evenly spaced parts of the rest (owner finding 2026-12-15: a Hebrew deck about
+# requirement classification was judged on its title and agenda slides alone, and dropped).
+RELEVANCE_SAMPLES = 4
+_SAMPLE_GAP = "\n[…]\n"
 MAX_CATEGORIES = 40
 # The model decides which categories exist (it merges the ones that judge the same quality); this is only a safety ceiling for a
 # list that would make scoring answers too large. Scoring batches already shrink as the list grows (scoring_chunk_node_limit).
@@ -54,6 +74,9 @@ CONSOLIDATION_RUNS = 3
 EXTRACTION_RUNS = 3
 MAX_RULES = 60
 MAX_GLOSSARY = 80
+# Per category: the good and bad examples the documents give, verbatim (they make a check question concrete).
+MAX_EXAMPLES = 3
+MAX_EXAMPLE_CHARS = 300
 
 ItemType = Literal["epic", "feature", "requirement"]
 DocStatus = Literal["contributed", "not_relevant", "extracted_nothing", "failed"]
@@ -76,6 +99,24 @@ class Category(BaseModel):
     seen_in: dict[str, list[int]] = Field(default_factory=dict)
     # How to improve an item that misses this category (the built-in rubric states it; a knowledge-base category usually does not).
     guidance: str | None = None
+    # What the documents show as a requirement that meets (good) or misses (bad) this category, verbatim; at most MAX_EXAMPLES each.
+    good_examples: list[str] = Field(default_factory=list)
+    bad_examples: list[str] = Field(default_factory=list)
+    # Its weight in the total, only when a document states one (never invented); None = not stated.
+    weight: float | None = None
+    # The fixed checks it is judged by (app.leveling.checks.model), drafted once per build; empty = judged by its pass condition.
+    checks: list[CheckSpec] = Field(default_factory=list)
+    # What the knowledge base states this category requires, learned from every document by content (app.kb.conditions); empty = none
+    # found (or a profile stored before it existed): judged by its pass condition.
+    conditions: list[Condition] = Field(default_factory=list)
+    # What the conditions were learned from (app.kb.conditions.condition_basis): a rebuild with the same basis reuses them.
+    condition_basis: str | None = None
+    # The KB sentences about this category that the model placed under none of its conditions, with its reason: listed as not graded
+    # on the KB page (never made a condition by themselves), and reused with the conditions.
+    unplaced: list[UngradedStatement] = Field(default_factory=list)
+    # How the conditions were learned (app.kb.conditions.condition_method): a rebuild by the same method carries every sentence's place
+    # over and converges only new sentences; None on profiles stored before it existed (then the category converges again).
+    condition_method: str | None = None
 
 
 class TypeDefinition(BaseModel):
@@ -103,7 +144,8 @@ class GlossaryTerm(BaseModel):
 
 
 class Conflict(BaseModel):
-    kind: Literal["category", "type_definition"]
+    # `contradiction`: two conditions of one category that the knowledge base states differently (an admin decides).
+    kind: Literal["category", "type_definition", "contradiction"]
     key: str
     variants: list[Variant]
 
@@ -116,6 +158,8 @@ class DocumentStatus(BaseModel):
     rules: int = 0
     type_definitions: int = 0
     glossary: int = 0
+    # A user chose to use it although it was judged not relevant ("Use it anyway"): it was read without the relevance judgment.
+    used_anyway: bool = False
 
 
 class KbProfile(BaseModel):
@@ -135,6 +179,8 @@ class KbProfile(BaseModel):
     # issue. Empty on a profile stored before it existed; such a profile is stale anyway (build_version), so the next job rebuilds it.
     standard_requires: list[StandardRequirement] = Field(default_factory=list)
     conflicts: list[Conflict] = Field(default_factory=list)
+    # What the knowledge base states as normative but about no graded category, with the reason (app.kb.conditions): shown, never dropped.
+    ungraded: list[UngradedStatement] = Field(default_factory=list)
     truncated: bool = False
     # When it was built (UTC, ISO). Informational only: never part of `version`, absent on profiles stored before it existed.
     built_at: str | None = None
@@ -164,6 +210,8 @@ class KbProfileClient(Protocol):
     #   -> [{name, pass_condition, merged_from}].
     # A client without it, or one that fails, leaves the deterministic list (capped).
     # Optional: find_standard_requirements(rules, categories, user_id=None) -> {name: quote}. A client without it requires nothing.
+    # Optional: draft_category_checks(categories, user_id=None) -> [{name, checks: [{kind, question, covers}]}]. A client
+    #   without it leaves every category judged by its pass condition (app.leveling.checks.model.effective_checks).
 
 
 class ProfileStore(Protocol):
@@ -194,9 +242,25 @@ def extraction_version() -> str:
         WINDOW_CHARS,
         WINDOW_OVERLAP,
         RELEVANCE_EXCERPT_CHARS,
+        RELEVANCE_SAMPLES,
         EXTRACTION_RUNS,
     ]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
+
+
+def relevance_excerpt(text: str, budget: int = RELEVANCE_EXCERPT_CHARS, samples: int = RELEVANCE_SAMPLES) -> str:
+    """What the relevance judgment reads: the whole text when it fits `budget`, else its start (half the budget) and `samples` evenly spaced
+    parts of the rest, separated by a gap marker, within the same budget. Deterministic: a pure function of the text."""
+    if len(text) <= budget:
+        return text
+    head = budget // 2
+    piece = max(1, (budget - head - samples * len(_SAMPLE_GAP)) // samples)
+    span = len(text) - head - piece
+    parts = [text[:head]]
+    for i in range(samples):
+        start = head + span * (i + 1) // samples
+        parts.append(text[start : start + piece])
+    return _SAMPLE_GAP.join(parts)
 
 
 def _fingerprint(text: str, model: str) -> str:
@@ -227,9 +291,16 @@ class InMemoryProfileStore:
         self._profiles: dict[str, str] = {}
         self._documents: dict[str, dict[str, tuple[str, dict]]] = {}
         self._overrides: dict[str, str] = {}
+        self._relevance: dict[str, frozenset[str]] = {}
 
     def document_cache(self, user_id: str) -> DocumentCache:
         return _MemoryDocumentCache(self._documents.setdefault(user_id, {}))
+
+    def get_relevance_overrides(self, user_id: str) -> frozenset[str]:
+        return self._relevance.get(user_id, frozenset())
+
+    def put_relevance_overrides(self, user_id: str, files: frozenset[str]) -> None:
+        self._relevance[user_id] = frozenset(files)
 
     def get_overrides(self, user_id: str):
         from app.kb.rubric import RubricOverrides
@@ -272,15 +343,20 @@ def build_version() -> str:
         extraction_version(),
         load_prompt("consolidate_kb_categories"),
         load_prompt("find_standard_requirements"),
+        load_prompt("draft_category_checks"),
+        load_prompt("classify_kb_statements"),
+        load_prompt("synthesize_category_conditions"),
+        load_prompt("verify_category_conditions"),
+        STATEMENT_RUNS,
         CONSOLIDATION_RUNS,
         MAX_SCORING_CATEGORIES,
     ]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
 
-def profile_version(documents: dict[str, str], model: str) -> str:
-    """Changes with any document's text, the set of documents, the building model, or how a profile is built (build_version); nothing
-    else."""
+def profile_version(documents: dict[str, str], model: str, use_anyway: frozenset[str] = frozenset()) -> str:
+    """Changes with any document's text, the set of documents, the building model, how a profile is built (build_version), or the files
+    a user chose to use anyway (only those still in the knowledge base); nothing else."""
     parts = [
         SCHEMA_VERSION,
         build_version(),
@@ -288,6 +364,7 @@ def profile_version(documents: dict[str, str], model: str) -> str:
         sorted(
             (name, hashlib.sha256(text.encode()).hexdigest()) for name, text in documents.items()
         ),
+        sorted(use_anyway & set(documents)),
     ]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
@@ -302,6 +379,24 @@ def _empty() -> dict:
     }
 
 
+def _examples(*lists: object) -> list[str]:
+    """Examples pooled from several lists, in order, first spelling wins, duplicates (case, spacing) dropped, at most MAX_EXAMPLES."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for items in lists:
+        for item in items if isinstance(items, list) else []:
+            text = " ".join(str(item).split()) if isinstance(item, str) else ""
+            if text and len(text) <= MAX_EXAMPLE_CHARS and _key(text) not in seen:
+                seen.add(_key(text))
+                out.append(text)
+    return out[:MAX_EXAMPLES]
+
+
+def _ranked_examples(counts: dict[str, int]) -> list[str]:
+    """The examples most runs or documents gave (ties alphabetical): independent of the order they came in."""
+    return _examples(sorted(counts, key=lambda t: (-counts[t], t)))
+
+
 def _union(into: dict, extracted: dict) -> None:
     """Adds one window's answer to a document's, first spelling wins, duplicates dropped."""
     seen = {
@@ -314,18 +409,26 @@ def _union(into: dict, extracted: dict) -> None:
         },
     }
     for c in extracted.get("categories") or []:
-        if (
-            isinstance(c, dict)
-            and str(c.get("name", "")).strip()
-            and _key(c["name"]) not in seen["categories"]
-        ):
-            seen["categories"].add(_key(c["name"]))
-            into["categories"].append(
-                {
-                    "name": " ".join(c["name"].split()),
-                    "pass_condition": " ".join(str(c.get("pass_condition") or "").split()) or None,
-                }
-            )
+        if not (isinstance(c, dict) and str(c.get("name", "")).strip()):
+            continue
+        if _key(c["name"]) in seen["categories"]:
+            # The same category in a later window: its examples and stated weight still count.
+            earlier = next(e for e in into["categories"] if _key(e["name"]) == _key(c["name"]))
+            for side in ("good_examples", "bad_examples"):
+                earlier[side] = _examples(earlier.get(side), c.get(side))
+            if earlier.get("weight") is None:
+                earlier["weight"] = valid_weight(c.get("weight"))
+            continue
+        seen["categories"].add(_key(c["name"]))
+        into["categories"].append(
+            {
+                "name": " ".join(c["name"].split()),
+                "pass_condition": " ".join(str(c.get("pass_condition") or "").split()) or None,
+                "good_examples": _examples(c.get("good_examples")),
+                "bad_examples": _examples(c.get("bad_examples")),
+                "weight": valid_weight(c.get("weight")),
+            }
+        )
     for r in extracted.get("rules") or []:
         if isinstance(r, str) and r.strip() and _key(r) not in seen["rules"]:
             seen["rules"].add(_key(r))
@@ -362,16 +465,30 @@ def _union(into: dict, extracted: dict) -> None:
 def _combine_runs(run_results: list[dict]) -> dict:
     """One document's extraction from its runs. Every wording of a category is kept as its own candidate, with the runs that produced
     it; its pass condition is the most common one and its spelling the most common (ties alphabetical), so the result does not depend
-    on the order the runs are in. Rules, glossary terms and type definitions are pooled across the runs."""
+    on the order the runs are in. Examples are those most runs gave; a weight is kept only when more than half of the runs that produced
+    the category stated that same weight. Rules, glossary terms and type definitions are pooled across the runs."""
     combined = _empty()
     cats: dict[str, dict] = {}
     for run, result in enumerate(run_results):
         for category in result["categories"]:
             entry = cats.setdefault(
                 _key(category["name"]),
-                {"spellings": {}, "conditions": {}, "runs": [], "first": len(cats)},
+                {
+                    "spellings": {},
+                    "conditions": {},
+                    "runs": [],
+                    "first": len(cats),
+                    "good_examples": {},
+                    "bad_examples": {},
+                    "weights": {},
+                },
             )
             entry["runs"].append(run)
+            for side in ("good_examples", "bad_examples"):
+                for example in _examples(category.get(side)):
+                    entry[side][example] = entry[side].get(example, 0) + 1
+            if (weight := valid_weight(category.get("weight"))) is not None:
+                entry["weights"][weight] = entry["weights"].get(weight, 0) + 1
             entry["spellings"][category["name"]] = entry["spellings"].get(category["name"], 0) + 1
             condition = category.get("pass_condition")
             if condition:
@@ -380,11 +497,18 @@ def _combine_runs(run_results: list[dict]) -> dict:
     for entry in sorted(cats.values(), key=lambda e: (-len(e["runs"]), e["first"])):
         spelling = min(entry["spellings"], key=lambda t: (-entry["spellings"][t], t))
         conditions = entry["conditions"]
+        weights = entry["weights"]
+        weight = min(weights, key=lambda w: (-weights[w], w)) if weights else None
         combined["categories"].append(
             {
                 "name": spelling,
                 "pass_condition": min(conditions, key=lambda t: (-conditions[t], t))
                 if conditions
+                else None,
+                "good_examples": _ranked_examples(entry["good_examples"]),
+                "bad_examples": _ranked_examples(entry["bad_examples"]),
+                "weight": weight
+                if weight is not None and weights[weight] * 2 > len(entry["runs"])
                 else None,
                 "runs": entry["runs"],
             }
@@ -433,13 +557,14 @@ def build_profile(
     previous: KbProfile | None = None,
     cache: DocumentCache | None = None,
     read_cache: bool = True,
+    use_anyway: frozenset[str] = frozenset(),
 ) -> KbProfile:
     """Maps every document, then merges. Never raises for a document: each ends with a recorded status. `previous` (the profile
     this one replaces) only lends its category names and groups to the merge. `cache` holds each document's earlier extraction: a
     document whose text, the model and the extraction are unchanged is not read again (`read_cache=False` re-reads everything and
     replaces what was stored), so a rebuild keeps what its unchanged documents said. Only complete results are stored."""
     started = time.monotonic()
-    version = profile_version(documents, model)
+    version = profile_version(documents, model, use_anyway)
     extracted: dict[str, dict] = {}
     statuses: list[DocumentStatus] = []
     cached_documents = 0
@@ -450,6 +575,14 @@ def build_profile(
         remembered = (
             _cache_get(cache, name, fingerprint) if cache is not None and read_cache else None
         )
+        forced = name in use_anyway
+        if remembered is not None and (
+            (forced and remembered.get("status") == "not_relevant")
+            or (not forced and remembered.get("forced"))
+        ):
+            # The user chose to use it: read it, whatever it was judged before. Or they took that back: what was read only because of
+            # their choice was never judged, so it is judged now.
+            remembered = None
         if remembered is not None:
             cached_documents += 1
             if remembered.get("status") == "not_relevant":
@@ -475,16 +608,19 @@ def build_profile(
                 )
             continue
         verdict_ok = True
-        try:
-            verdict = client.judge_kb_document_relevance(
-                name, text[:RELEVANCE_EXCERPT_CHARS], user_id=user_id
-            )
-            relevant = bool(verdict.get("relevant", True)) if isinstance(verdict, dict) else True
-            reason = str(verdict.get("reason") or "")[:300] if isinstance(verdict, dict) else ""
-        except Exception as exc:  # noqa: BLE001 -- relevant unless clearly not: a failed judgement never drops a document
-            logger.warning("KB relevance judgement failed for %s: %s", name, exc)
-            relevant, reason, verdict_ok = True, "", False
-            degraded = True
+        if forced:
+            relevant, reason = True, ""  # "Use it anyway": no judgment to make
+        else:
+            try:
+                verdict = client.judge_kb_document_relevance(
+                    name, relevance_excerpt(text), user_id=user_id
+                )
+                relevant = bool(verdict.get("relevant", True)) if isinstance(verdict, dict) else True
+                reason = str(verdict.get("reason") or "")[:300] if isinstance(verdict, dict) else ""
+            except Exception as exc:  # noqa: BLE001 -- relevant unless clearly not: a failed judgement never drops a document
+                logger.warning("KB relevance judgement failed for %s: %s", name, exc)
+                relevant, reason, verdict_ok = True, "", False
+                degraded = True
         if not relevant:
             statuses.append(
                 DocumentStatus(
@@ -538,21 +674,53 @@ def build_profile(
             )
             if cache is not None and verdict_ok and not errors:
                 _cache_put(
-                    cache, name, fingerprint, {"status": "contributed", "extracted": combined}
+                    cache,
+                    name,
+                    fingerprint,
+                    {"status": "contributed", "extracted": combined, **({"forced": True} if forced else {})},
                 )
     if cache is not None:
-        _cache_keep_only(cache, set(documents))
+        _cache_keep_only(cache, set(documents) | {statements_cache_file(n) for n in documents})
+    statuses = [
+        s.model_copy(update={"used_anyway": True}) if s.file in use_anyway else s for s in statuses
+    ]
     profile = merge_document_profiles(extracted, model, version, statuses)
     stats: dict = {}
     profile.categories, cut = consolidate_categories(
         profile.categories, client, user_id, previous, stats
     )
     profile.truncated = profile.truncated or cut
+    statements, statements_ok = find_statements(
+        {n: documents[n] for n in extracted},
+        [
+            {
+                "name": c.name,
+                "also_called": [m for m in c.merged_from if _key(m) != _key(c.name)],
+                "pass_condition": c.pass_condition or "",
+            }
+            for c in profile.categories
+        ],
+        client,
+        model=model,
+        user_id=user_id,
+        cache=cache,
+    )
+    profile.categories, contradictions, conditions_ok = learn_conditions(
+        profile.categories, statements, client, user_id, previous
+    )
+    profile.conflicts = sorted([*profile.conflicts, *contradictions], key=lambda c: (c.kind, c.key))
+    profile.ungraded = [*ungraded(statements), *(u for c in profile.categories for u in c.unplaced)]
     profile.standard_requires, requires_ok = find_standard_requires(profile, client, user_id)
+    profile.categories, checks_ok = draft_category_checks(
+        profile.categories, client, user_id, previous
+    )
     # A build that could not read every document, or whose merge pass got no answer at all, is used but never stored as current.
     profile.degraded = (
         degraded
         or not requires_ok
+        or not checks_ok
+        or not statements_ok
+        or not conditions_ok
         or (stats.get("runs_asked", 0) > 0 and stats.get("runs_answered", 0) == 0)
     )
     # Counts only: category names are the company's own material.
@@ -769,6 +937,9 @@ def consolidate_categories(
                 sources=sorted({src for m in members for src in m.sources}),
                 merged_from=[m.name for m in members],
                 seen_in={doc: sorted(runs) for doc, runs in pooled.items()},
+                good_examples=_examples(*(m.good_examples for m in ranked)),
+                bad_examples=_examples(*(m.bad_examples for m in ranked)),
+                weight=next((m.weight for m in ranked if m.weight is not None), None),
             )
         )
     # A quality most runs did not produce (in one document) is a one-off; if nothing would survive, keep the candidates.
@@ -802,9 +973,23 @@ def merge_document_profiles(
         for index, c in enumerate(extracted[name]["categories"]):
             key = _key(c["name"])
             entry = categories.setdefault(
-                key, {"name": c["name"], "sources": [], "index": index, "seen_in": {}}
+                key,
+                {
+                    "name": c["name"],
+                    "sources": [],
+                    "index": index,
+                    "seen_in": {},
+                    "good_examples": {},
+                    "bad_examples": {},
+                    "weights": {},
+                },
             )
             entry["sources"].append(name)
+            for side in ("good_examples", "bad_examples"):
+                for example in _examples(c.get(side)):
+                    entry[side][example] = entry[side].get(example, 0) + 1
+            if (weight := valid_weight(c.get("weight"))) is not None:
+                entry["weights"][weight] = entry["weights"].get(weight, 0) + 1
             entry["seen_in"][name] = sorted(
                 set(entry["seen_in"].get(name, [])) | set(c.get("runs") or [0])
             )
@@ -842,12 +1027,17 @@ def merge_document_profiles(
         variants = sorted(
             category_variants.get(key, {}).values(), key=lambda v: (-len(v.sources), v.sources[0])
         )
+        weights = entry["weights"]
         out_categories.append(
             Category(
                 name=entry["name"],
                 pass_condition=variants[0].text if variants else None,
                 sources=entry["sources"],
                 seen_in=entry["seen_in"],
+                good_examples=_ranked_examples(entry["good_examples"]),
+                bad_examples=_ranked_examples(entry["bad_examples"]),
+                # The weight most documents state (ties: the smaller); None when none states one.
+                weight=min(weights, key=lambda w: (-weights[w], w)) if weights else None,
             )
         )
         if len(variants) > 1:
@@ -908,6 +1098,46 @@ def _lock_for(user_id: str) -> threading.Lock:
         return _build_locks.setdefault(user_id, threading.Lock())
 
 
+def _profile_inputs(user_id: str, kb: KbDocuments, store: ProfileStore) -> tuple[dict[str, str], frozenset[str]]:
+    """What a profile is built from: the text of every KB document that has any, and the files the user chose to use anyway."""
+    texts: dict[str, str] = {}
+    for name in kb.list_documents(user_id):
+        text, _truncated = kb.get_document(user_id, name)
+        if text:
+            texts[name] = text
+    read_forced = getattr(store, "get_relevance_overrides", None)
+    use_anyway = frozenset(read_forced(user_id)) if read_forced else frozenset()
+    return texts, use_anyway
+
+
+def profile_is_outdated(user_id: str, kb: KbDocuments, store: ProfileStore, profile: KbProfile) -> bool:
+    """True when the stored profile no longer matches the knowledge base: a document added, changed or removed, a use-anyway choice made,
+    or the way profiles are built changed since it was built. Compared with the model it was built with, so it says nothing about a
+    different model; the next build with another model rebuilds anyway."""
+    texts, use_anyway = _profile_inputs(user_id, kb, store)
+    return profile.version != profile_version(texts, profile.built_with, use_anyway)
+
+
+def _stamp_condition_method(user_id: str, store: ProfileStore, profile: KbProfile) -> KbProfile:
+    """A current profile stored before categories recorded their condition method. Its version matches, so today's prompts learned its
+    conditions: stamp them (and store it) so the next KB change carries them over instead of re-learning every category once."""
+    from app.kb.conditions import condition_method
+
+    unstamped = [c for c in profile.categories if (c.conditions or c.unplaced) and c.condition_method is None]
+    if not unstamped:
+        return profile
+    method = condition_method()
+    stamped = profile.model_copy(
+        update={
+            "categories": [
+                c.model_copy(update={"condition_method": method}) if c in unstamped else c for c in profile.categories
+            ]
+        }
+    )
+    store.put(user_id, stamped)
+    return stamped
+
+
 def ensure_profile(
     user_id: str,
     kb: KbDocuments,
@@ -924,20 +1154,16 @@ def ensure_profile(
 
     A rebuild reuses the stored extraction of every unchanged document (see DocumentCache); `refresh=True` re-reads all of them."""
     with _lock_for(user_id):
-        texts: dict[str, str] = {}
-        for name in kb.list_documents(user_id):
-            text, _truncated = kb.get_document(user_id, name)
-            if text:
-                texts[name] = text
+        texts, use_anyway = _profile_inputs(user_id, kb, store)
         if not texts:
             return None
         existing = store.get(user_id)
         if (
             existing is not None
             and not refresh
-            and existing.version == profile_version(texts, model)
+            and existing.version == profile_version(texts, model, use_anyway)
         ):
-            return existing
+            return _stamp_condition_method(user_id, store, existing)
         make_cache = getattr(store, "document_cache", None)
         profile = build_profile(
             texts,
@@ -948,6 +1174,7 @@ def ensure_profile(
             previous=None if refresh else existing,
             cache=make_cache(user_id) if make_cache else None,
             read_cache=not refresh,
+            use_anyway=use_anyway,
         )
         profile.built_at = datetime.now(UTC).isoformat()
         if profile.degraded:
@@ -997,6 +1224,21 @@ class ChromaProfileStore:
     def put_overrides(self, user_id: str, overrides) -> None:
         self._kb_store.put_profile_part(
             user_id, "rubric-overrides", overrides.model_dump_json(), "rubric-overrides"
+        )
+
+    def get_relevance_overrides(self, user_id: str) -> frozenset[str]:
+        """The files a user chose to use although they were judged not relevant ("Use it anyway"); empty when unreadable."""
+        raw = self._kb_store.get_profile_part(user_id, "relevance-overrides")
+        try:
+            files = json.loads(raw) if raw else []
+        except ValueError:
+            logger.warning("Stored relevance overrides could not be read; ignoring them")
+            return frozenset()
+        return frozenset(f for f in files if isinstance(f, str)) if isinstance(files, list) else frozenset()
+
+    def put_relevance_overrides(self, user_id: str, files: frozenset[str]) -> None:
+        self._kb_store.put_profile_part(
+            user_id, "relevance-overrides", json.dumps(sorted(files)), "relevance-overrides"
         )
 
 
@@ -1078,6 +1320,85 @@ _LIFECYCLE_TERMS = (
 _PINNED_SOURCE = "(pinned)"
 
 
+def _check_basis(category: Category) -> tuple:
+    """What a category's drafted checks were written from: while it is unchanged, so are its checks."""
+    return (
+        _key(category.name),
+        _key(category.pass_condition or ""),
+        tuple(_key(e) for e in category.good_examples),
+        tuple(_key(e) for e in category.bad_examples),
+        # Each condition's id is its text's hash: a reworded, added or removed condition re-drafts the checks.
+        tuple(c.id for c in category.conditions),
+    )
+
+
+def draft_category_checks(
+    categories: list[Category],
+    client: object,
+    user_id: str | None = None,
+    previous: KbProfile | None = None,
+) -> tuple[list[Category], bool]:
+    """Every category's fixed checks, drafted ONCE per build so every job asks the same questions (owner request 2026-12-15).
+
+    A category the `previous` profile already held with the same name, pass condition and examples keeps its checks: a rebuild does not
+    re-sample them. The rest go to the model in one call; every check it writes is a question the model answers when grading (owner rule,
+    2026-12-16); its answer is checked (normalise_checks: unknown kinds dropped, earlier kinds read as model questions, at most MAX_CHECKS
+    kept). A category with KB conditions gets one check
+    per condition (each check names the condition it covers; a condition the answer leaves uncovered is judged by its own words:
+    checks_for_conditions). A category without conditions that the answer gives nothing usable for keeps no checks and is judged by its pass
+    condition. Returns (categories, ok); ok is False only when the call failed, so the build is not stored and the
+    next job tries again."""
+    earlier = {
+        _check_basis(c): c.checks for c in (previous.categories if previous else []) if c.checks
+    }
+    out: list[Category] = []
+    todo: list[int] = []
+    for category in categories:
+        reuse = category.checks or earlier.get(_check_basis(category))
+        if reuse:
+            out.append(category.model_copy(update={"checks": [c.model_copy() for c in reuse]}))
+        else:
+            out.append(category)
+            todo.append(len(out) - 1)
+    draft = getattr(client, "draft_category_checks", None)
+    if not todo or draft is None:
+        return out, True
+    payload = [
+        {
+            "name": out[i].name,
+            "pass_condition": out[i].pass_condition or "",
+            "good_examples": out[i].good_examples,
+            "bad_examples": out[i].bad_examples,
+            "conditions": [
+                {"id": c.id, "text": c.text, "quotes": [{"quote": q.shown(), "source": q.source} for q in c.quotes]}
+                for c in out[i].conditions
+            ],
+        }
+        for i in todo
+    ]
+    try:
+        answer = draft(payload, user_id=user_id)
+    except Exception as exc:  # noqa: BLE001 -- without checks a category is judged by its pass condition; the next build retries
+        logger.warning(
+            "KB category check drafting failed: %s", redact_identity(" ".join(str(exc).split()))[:200]
+        )
+        return out, False
+    drafted: dict[str, object] = {}
+    for entry in answer or []:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            drafted.setdefault(_key(entry["name"]), entry.get("checks"))
+    for i in todo:
+        conditions = out[i].conditions
+        if conditions:
+            given = normalise_checks(drafted.get(_key(out[i].name)), condition_ids={c.id for c in conditions})
+            checks = checks_for_conditions(given, conditions)
+        else:
+            checks = normalise_checks(drafted.get(_key(out[i].name)))
+        if checks:
+            out[i] = out[i].model_copy(update={"checks": checks})
+    return out, True
+
+
 def is_document_level_category(category: Category) -> bool:
     """Whether a rubric category is about the document itself (its owner, approver, status, baseline, history) rather than the wording of a
     requirement. By name only, and only when at least two different lifecycle terms appear, so an ordinary quality that touches one word
@@ -1130,6 +1451,19 @@ def scoring_inputs(
         lines += [f"- {r.text}" for r in profile.rules]
     context = "\n".join(lines)
     return names, definitions, RubricText(context[:SCORING_CONTEXT_MAX_CHARS])
+
+
+def category_check_sets(profile: KbProfile | None) -> list[CategoryCheckSet]:
+    """The fixed checks and KB conditions of every category scoring judges (the same list scoring_inputs names, in its order): what a scoring
+    client grades by (app.leveling.checks.grading). A category without drafted checks is judged by its pass condition. [] without a profile."""
+    if profile is None or not profile.categories:
+        return []
+    return [
+        CategoryCheckSet(
+            c.name, tuple(effective_checks(c.checks, c.pass_condition, c.name, c.conditions)), tuple(c.conditions)
+        )
+        for c in _scored_categories(profile)
+    ]
 
 
 AUTHORING_STANDARD_MAX_CHARS = 6_000

@@ -1,10 +1,11 @@
 import { categoryLabel, weakestCategory } from '../utils/qualityCategories';
-import { isScoredType } from '../utils/diffFlagging';
+import { failedCategoriesOf, isCheckGraded, isScoredType } from '../utils/diffFlagging';
 import type { DryRunDiffEntry } from './DiffTree';
 import { SourceProvenance } from './SourceProvenance';
 import { Disclosure } from '../ui/Disclosure';
 import { clampScore } from './QualityGauge';
 import { QualityRow } from './QualityRow';
+import { COMPLETENESS } from './ConditionMeter';
 import type { KbCitation } from './KbCitationChips';
 import { SOURCE_KIND_LABEL, useEntrySource } from './SourcePane';
 import { Skeleton, useSkeletonCrossfade } from '../ui/Skeleton';
@@ -28,6 +29,7 @@ export function EvidenceStrip({
   quality,
   sourceInPane = false,
   actions,
+  openQualityRequest = 0,
 }: {
   entry: DryRunDiffEntry;
   // The item's job: with it, the strip quotes the item's original wording (GET /jobs/:id/diff/:localId/source). Without it, the plain line.
@@ -44,10 +46,17 @@ export function EvidenceStrip({
   sourceInPane?: boolean;
   // The item dialog's score actions (Not scored yet / Score this item, Re-check, Try again), drawn on the quality row.
   actions?: React.ReactNode;
+  // The issue list's "Show" (a counter): opens the quality details.
+  openQualityRequest?: number;
 }): React.ReactElement | null {
   // Only Requirements are scored: an Epic or Feature never names a weakest area, whatever its stored data holds.
   // Every criterion at its maximum has no weakest area (owner finding 2026-12-13: "Weakest area: …, 100 of 100" read as a problem).
-  const weakest = entry.qualityStale || !isScoredType(entry.type) ? null : weakestCategory(entry.qualityCategoryScores, entry.qualityCategoryChecklist, 100);
+  // Graded by KB conditions, the item names the categories that fail instead (owner rules 2026-12-15: every category a percentage).
+  const checkGraded = isCheckGraded(entry);
+  const failed = failedCategoriesOf(entry).map((name) => categoryLabel(name));
+  const graded = Math.max(failed.length, Object.keys(entry.qualityCategoryScores ?? {}).filter((key) => key !== COMPLETENESS).length);
+  const weakest =
+    entry.qualityStale || !isScoredType(entry.type) || checkGraded ? null : weakestCategory(entry.qualityCategoryScores, entry.qualityCategoryChecklist, 100);
   // Knowledge-base references explain a score, so an unscored Epic or Feature has none to show.
   const hasCitations = isScoredType(entry.type) && !!kbCitations && kbCitations.length > 0;
   const noteApplies = jobMode === 'survey' && entry.type === 'Requirement' && entry.action === 'create' &&
@@ -127,8 +136,10 @@ export function EvidenceStrip({
         score={entry.qualityScore}
         stale={!!entry.qualityStale}
         weakest={weakest ? { label: categoryLabel(weakest.key).replace(/[.。]$/, ''), score: weakest.score } : null}
+        conditions={checkGraded ? { failed, graded } : null}
         actions={actions}
         details={why || undefined}
+        openRequest={openQualityRequest}
       />
     );
     if (sourceInPane) return row;
@@ -148,8 +159,10 @@ export function EvidenceStrip({
     // area. It is the score alone: warnings stay in the issues list and the reviewed state in the footer, each said once, apart.
     const summaryParts: string[] = [];
     if (quality && entry.qualityScore != null) {
-      summaryParts.push(`Quality ${clampScore(entry.qualityScore)}/100${entry.qualityStale ? ', scored before your last edit' : ''}`);
+      const value = checkGraded ? `${Math.round(clampScore(entry.qualityScore))}%` : `${clampScore(entry.qualityScore)}/100`;
+      summaryParts.push(`Quality ${value}${entry.qualityStale ? ', scored before your last edit' : ''}`);
     }
+    if (checkGraded && failed.length > 0) summaryParts.push(`Fails: ${failed.join(', ')}`);
     if (weakest) summaryParts.push(`Weakest area: ${categoryLabel(weakest.key).replace(/[.。]$/, '')}, ${weakest.score}/100`);
     if (sourceInPane && !hasWhy) return null;
     return (

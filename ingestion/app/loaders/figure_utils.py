@@ -9,6 +9,26 @@ _FIGURE_CAPTION_PATTERN = re.compile(r"^Figure\s+[\w.]+[:.]?\s*(.*)$", re.IGNORE
 _CAPTION_LABEL_PATTERN = re.compile(r"^\s*(Figure|Fig\.?|Table|איור|טבלה)\s*(\d+(?:[.\-]\d+)*)[a-zA-Z]?(?=[\s:.\-–—)]|$)", re.IGNORECASE)
 
 
+# A vision model's own description of a knowledge-base image is wrapped in these marks: it helps a reader place what the image shows, but
+# it is the model's words, never the document's, so it is never quoted as what the knowledge base states (app.kb.conditions). The image's
+# own transcribed text is left unmarked. The marks are rare enough never to occur in a document.
+MODEL_TEXT_OPEN = "\u27e6"
+MODEL_TEXT_CLOSE = "\u27e7"
+_MODEL_TEXT = re.compile(re.escape(MODEL_TEXT_OPEN) + ".*?" + re.escape(MODEL_TEXT_CLOSE), re.DOTALL)
+# Invisible bidirectional controls (LRM/RLM, embeddings and overrides, isolates): Hebrew text often carries them, and they are not words.
+_BIDI_CONTROLS = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def model_written(text: str) -> str:
+    """`text` marked as written by a model (see MODEL_TEXT_OPEN); its own marks are removed so the span closes where it should."""
+    return MODEL_TEXT_OPEN + text.replace(MODEL_TEXT_OPEN, "").replace(MODEL_TEXT_CLOSE, "") + MODEL_TEXT_CLOSE
+
+
+def document_words(text: str) -> str:
+    """`text` without what a model wrote into it and without invisible bidi controls: what the document itself says."""
+    return _BIDI_CONTROLS.sub("", _MODEL_TEXT.sub(" ", text))
+
+
 def caption_label(text: str) -> tuple[str, str] | None:
     """("figure" | "table", number) for a line that opens with a numbered caption label, else None. "Fig." and the Hebrew words are
     the same kinds; the number keeps its own dots and dashes ("3-2")."""

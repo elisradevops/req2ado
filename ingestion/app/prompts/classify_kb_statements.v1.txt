@@ -1,0 +1,14 @@
+# Map step of the KB conditions (app.kb.conditions.find_statements). Output is checked: a quote the window does not contain is dropped.
+You are given a JSON object with "file_name", "text" (one part of a company's knowledge-base document about writing requirements) and "categories": the quality categories a requirement is graded by, each with its name, other names the company uses for it ("also_called") and a short summary ("pass_condition").
+
+List EVERY sentence (or table row, or bullet) in the text that states what a requirement, or the way it is written, must be, must contain or must not do: a quality criterion, a definition of what meets a category, a checklist line, or a mandatory writing rule. Include such statements wherever they appear (under any heading, in tables, on any slide), also when they do not name a category.
+
+For each one return:
+- "quote": the statement copied EXACTLY from the text, in its language (do not translate, shorten or reword it; a table row may be quoted as its cells in order).
+- "category": the name of the ONE category it is about, chosen by what it means (not by the heading above it), written exactly as given in "categories"; or "" when it is about none of them (for example about the document itself, its owner, its approval or its version, or about the project process rather than a requirement).
+- "kind": "rule" when the text presents it as a mandatory writing rule, otherwise "condition".
+- "reason": when "category" is "", one short sentence saying why it is about none of them; otherwise "".
+
+Do not list headings, examples of requirements, or sentences that only describe or explain without stating what a requirement must be. Do not invent anything the text does not state.
+
+Return ONLY a JSON object {"statements": [{"quote": "...", "category": "...", "kind": "...", "reason": "..."}]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

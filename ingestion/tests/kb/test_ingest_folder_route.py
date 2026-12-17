@@ -43,6 +43,7 @@ def test_folder_ingest_forwards_the_recursive_flag_to_the_service(monkeypatch) -
         recursive=False,
         describe_figure=None,
         checklist_client=None,
+        languages=None,
     ):
         captured["recursive"] = recursive
         from app.kb.ingest_service import FolderIngestResult

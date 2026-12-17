@@ -800,6 +800,19 @@ def project_for_ado(tree: WorkItemTree, doc_title: str, doc: CanonicalDoc | None
     return tree
 
 
+# A section this service drafted and appended to a description (acceptance_criteria.py, business_impact.py): one flat
+# <div data-r2a="..."> after a newline, the shape orchestrator description-html.ts lifts off.
+_GENERATED_SECTION = re.compile(r'\n?<div data-r2a="[a-z-]+">[\s\S]*?</div>')
+
+
+def _split_generated(text: str | None) -> tuple[str, list[str]]:
+    """(the text without the drafted sections, the sections in order)."""
+    if not text:
+        return text or "", []
+    sections = [m.group(0).lstrip("\n") for m in _GENERATED_SECTION.finditer(text)]
+    return (_GENERATED_SECTION.sub("", text).rstrip() if sections else text), sections
+
+
 def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     reading = doc.structure_reading or {}
     mode = tree.nodes[0].mode if tree.nodes else WorkItemMode.BASELINE
@@ -834,6 +847,12 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
         source = by_original.get(node.local_id)
         if source is None:
             continue
+        # The sections drafted after enrichment (proposed acceptance criteria, the business impact) are not a rewrite of the document's
+        # text: they are lifted off before the comparison and kept on the written description, where the orchestrator separates each one
+        # into its own review (owner finding 2026-12-15: the impact reached the rewrite suggestion as raw markup).
+        node.description, generated = _split_generated(node.description)
+        if node.description_suggestion:
+            node.description_suggestion = _split_generated(node.description_suggestion)[0] or None
         if node.type == WorkItemType.REQUIREMENT and node.statement is not None and node.description != source.description:
             # The document's own description (the statement, its notes and trace, the tables that belong to it) is what is written
             # unless the reviewer accepts the rewrite (the existing suggestion flow). A rewrite of the statement keeps what follows the
@@ -853,6 +872,8 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
             for html in assets.rendered.get(node.local_id, []):
                 if html not in (node.description or ""):
                     node.description = "\n\n".join([node.description or "", html]).strip()
+        if generated:
+            node.description = "\n".join([node.description, *generated]) if node.description else "\n".join(generated)
     tree.warnings = [w for w in tree.warnings if w.kind not in _STRUCTURE_PASS_KINDS]
     project_for_ado(tree, _doc_title(doc), doc)
     return tree

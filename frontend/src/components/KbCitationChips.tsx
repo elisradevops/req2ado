@@ -65,6 +65,8 @@ const RELEVANCE_PRESENTATION: Record<KbCitation['relevance'], RelevancePresentat
   },
 };
 
+const NEUTRAL = { bg: 'var(--color-surface-alt)', color: 'var(--color-ink-2)', border: 'var(--color-hairline-strong)' } as const;
+
 export function KbCitationChips({ citations }: { citations: KbCitation[] | undefined }): React.ReactElement {
   return (
     <div className="flex flex-wrap gap-1">
@@ -73,7 +75,11 @@ export function KbCitationChips({ citations }: { citations: KbCitation[] | undef
         const retrieved = cited.filter((c) => c.inclusion !== 'always').sort((a, b) => b.similarity - a.similarity);
         const alsoAlways = retrieved.length > 0 && cited.some((c) => c.inclusion === 'always');
         const citation = retrieved[0] ?? cited[0];
-        const presentation = RELEVANCE_PRESENTATION[citation.relevance];
+        const judged = RELEVANCE_PRESENTATION[citation.relevance];
+        // #5: a file included in full in every job is there on purpose; a "not relevant" verdict on one section is said in words, not in
+        // danger colours.
+        const included = cited.some((c) => c.inclusion === 'always');
+        const presentation = included && citation.relevance === 'not_relevant' ? { ...judged, ...NEUTRAL } : judged;
         const Icon = presentation.Icon;
         // A malformed/missing similarity value must not render a literal
         // "NaN%" in the tooltip -- NaN.toFixed(0) returns the string "NaN",

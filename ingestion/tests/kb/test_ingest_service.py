@@ -1088,16 +1088,38 @@ def test_an_unchanged_pptx_already_on_the_current_parser_is_skipped(
 
 
 @patch("app.kb.ingest_service.dispatch_by_extension")
-def test_an_unchanged_docx_without_a_parse_version_is_still_skipped(
+def test_an_unchanged_text_file_without_a_parse_version_is_still_skipped(
     mock_dispatch, tmp_path
 ) -> None:
-    store = _legacy_store(tmp_path, "doc.docx", DOCX_CONTENT)
+    from app.kb.ingest_service import _store_document
 
-    result = _store("doc.docx", store)
+    store = _legacy_store(tmp_path, "notes.txt", TXT_CONTENT)
+
+    result = _store_document(
+        "notes.txt", "item-1", TXT_CONTENT, "Project\\Area1", None, FakeEmbedClient(), store
+    )
 
     assert result.skipped_unchanged is True
     mock_dispatch.assert_not_called()
     assert store.existing_parse_version("Project\\Area1", "item-1") is None
+
+
+@pytest.mark.parametrize("name", ["doc.docx", "old.doc", "sheet.xlsx", "guide.pdf", "scan.png", "deck.pptx"])
+def test_every_format_the_kb_now_reads_differently_carries_a_parse_version(name) -> None:
+    from app.kb.ingest_service import parse_version_for
+
+    assert parse_version_for(name) is not None
+
+
+@patch("app.kb.ingest_service.dispatch_by_extension")
+def test_an_unchanged_docx_ingested_before_its_parse_version_is_parsed_again(mock_dispatch, tmp_path) -> None:
+    mock_dispatch.return_value = _fake_doc("Text boxes and diagrams now read")
+    store = _legacy_store(tmp_path, "doc.docx", DOCX_CONTENT)
+
+    result = _store("doc.docx", store)
+
+    assert result.skipped_unchanged is False
+    assert mock_dispatch.call_count == 1
 
 
 @patch("app.kb.ingest_service.dispatch_by_extension")
@@ -1430,3 +1452,72 @@ def test_a_folder_ingest_reports_the_drive_of_each_file(mock_dispatch, tmp_path)
     )
 
     assert [f.drive_id for f in result.files] == ["drive-9"]
+
+
+# ---- The KB reads a scanned page with the job's OCR languages, and again when they change ----
+
+PDF_CONTENT = b"%PDF-1.7\n" + b"0" * 20
+
+
+def _store_pdf(store: KbVectorStore, languages: str | None):
+    from app.kb.ingest_service import _store_document
+
+    return _store_document(
+        "guide.pdf", "item-1", PDF_CONTENT, "Project\\Area1", None, FakeEmbedClient(), store, languages=languages
+    )
+
+
+@patch("app.kb.ingest_service.dispatch_by_extension")
+def test_a_kb_document_is_read_for_the_kb_with_the_ocr_languages_it_is_given(mock_dispatch, tmp_path) -> None:
+    mock_dispatch.return_value = _fake_doc("text")
+
+    _store_pdf(KbVectorStore(persist_path=str(tmp_path)), "heb+eng")
+
+    assert mock_dispatch.call_args.kwargs["languages"] == "heb+eng"
+    assert mock_dispatch.call_args.kwargs["for_kb"] is True
+
+
+@patch("app.kb.ingest_service.dispatch_by_extension")
+def test_a_kb_document_with_no_ocr_languages_is_read_in_english(mock_dispatch, tmp_path) -> None:
+    mock_dispatch.return_value = _fake_doc("text")
+
+    _store_pdf(KbVectorStore(persist_path=str(tmp_path)), None)
+
+    assert mock_dispatch.call_args.kwargs["languages"] == "eng"
+
+
+@patch("app.kb.ingest_service.dispatch_by_extension")
+def test_an_unchanged_pdf_read_with_other_ocr_languages_is_read_again(mock_dispatch, tmp_path) -> None:
+    mock_dispatch.return_value = _fake_doc("text")
+    store = KbVectorStore(persist_path=str(tmp_path))
+    _store_pdf(store, None)
+    mock_dispatch.reset_mock()
+
+    result = _store_pdf(store, "heb+eng")
+
+    assert result.skipped_unchanged is False
+    assert mock_dispatch.call_count == 1
+    assert store.existing_ocr_languages("Project\\Area1", "item-1") == "heb+eng"
+
+
+@patch("app.kb.ingest_service.dispatch_by_extension")
+def test_an_unchanged_pdf_read_with_the_same_ocr_languages_is_skipped(mock_dispatch, tmp_path) -> None:
+    mock_dispatch.return_value = _fake_doc("text")
+    store = KbVectorStore(persist_path=str(tmp_path))
+    _store_pdf(store, "heb+eng")
+    mock_dispatch.reset_mock()
+
+    result = _store_pdf(store, "heb+eng")
+
+    assert result.skipped_unchanged is True
+    mock_dispatch.assert_not_called()
+
+
+@patch("app.kb.ingest_service.dispatch_by_extension")
+def test_a_file_read_without_ocr_stores_no_ocr_languages(mock_dispatch, tmp_path) -> None:
+    mock_dispatch.return_value = _fake_doc("text")
+    store = KbVectorStore(persist_path=str(tmp_path))
+
+    _store("deck.pptx", store)
+
+    assert store.existing_ocr_languages("Project\\Area1", "item-1") is None

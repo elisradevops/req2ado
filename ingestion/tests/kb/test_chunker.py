@@ -271,3 +271,22 @@ def test_a_document_of_only_empty_figure_placeholders_produces_no_chunk() -> Non
     blocks = [Block(id="b0", kind=BlockKind.FIGURE, text="[FIGURE: none]", source_ref=REF)]
 
     assert chunk_canonical_doc(_doc(blocks)) == []
+
+
+def test_a_table_row_with_a_line_break_in_a_cell_stays_one_markdown_row() -> None:
+    from app.canonical.model import CanonicalDoc, Document, DocumentFormat, SourceRef, Table, TableCell
+    from app.kb.chunker import chunk_canonical_doc
+
+    table = Table(
+        id="t0",
+        cells=[
+            [TableCell(text="Principle", is_header=True), TableCell(text="Application", is_header=True)],
+            [TableCell(text="Traceable"), TableCell(text="Each derived requirement traces upward to an approved\nsource.")],
+        ],
+        source_ref=SourceRef(document_path="x.pdf", start_offset=0, end_offset=1, page=1),
+    )
+    doc = CanonicalDoc(document=Document(path="x.pdf", format=DocumentFormat.PDF, sha256="0"), blocks=[], tables=[table])
+
+    text = chunk_canonical_doc(doc)[0].text
+
+    assert "| Traceable | Each derived requirement traces upward to an approved source. |" in text.splitlines()

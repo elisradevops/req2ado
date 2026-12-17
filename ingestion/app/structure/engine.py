@@ -28,8 +28,8 @@ Integrity policy (never delete, invent or re-parent silently):
 
 from __future__ import annotations
 
-import logging
 import hashlib
+import logging
 import re
 import statistics
 import time
@@ -65,6 +65,8 @@ def _margin_lines(path: str) -> dict[int, list[str]]:
     the PDF itself). A bar inside the text column, or any other pipe, is not a revision mark."""
     import pdfplumber
 
+    from app.loaders.bidi_text import logical_order
+
     out: dict[int, list[str]] = {}
     try:
         with pdfplumber.open(path) as pdf:
@@ -80,7 +82,8 @@ def _margin_lines(path: str) -> dict[int, list[str]]:
                         (c for c in body if abs(c["top"] - bar["top"]) < 2 and c["x0"] > bar["x1"]),
                         key=lambda c: c["x0"],
                     )
-                    line = "".join(c["text"] for c in same_row)
+                    # In reading order, like the loader's own lines (app.loaders.bidi_text), so a Hebrew line still matches.
+                    line = logical_order("".join(c["text"] for c in same_row))
                     if line:
                         out.setdefault(number, []).append(line)
     except Exception:  # noqa: BLE001 -- no layout evidence: no bar is removed, the text stays as read

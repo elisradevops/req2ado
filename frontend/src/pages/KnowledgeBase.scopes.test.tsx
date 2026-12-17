@@ -65,7 +65,7 @@ describe('KnowledgeBase with the organisation knowledge base', () => {
     expect(within(list).getByText('Org standard.pdf')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /remove/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /check for unlisted content/i })).toBeNull();
-    expect(screen.getByText(/only an administrator can add or remove them: ask an administrator/i)).toBeInTheDocument();
+    expect(screen.getByText('Only an administrator can add or remove these documents: ask an administrator.')).toBeInTheDocument();
     // Never the SharePoint folder browser, which only administrators may use for the organisation's.
     expect(kbApi.browseSharedFolder).not.toHaveBeenCalled();
   });
@@ -76,7 +76,13 @@ describe('KnowledgeBase with the organisation knowledge base', () => {
     vi.mocked(kbApi.listIngestedDocuments).mockResolvedValue([DOC]);
     await userEvent.click(await screen.findByRole('tab', { name: 'Organisation knowledge base' }));
 
-    expect(await screen.findByText(/everyone in your organisation uses the files you add here/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "Your organisation's reference documents. Every With AI review job in your organisation uses them, including for people who cannot open them in SharePoint.",
+      ),
+    ).toBeInTheDocument();
+    // Said once: no second banner repeating it under the tabs.
+    expect(screen.queryByText(/everyone in your organisation uses the files you add here/i)).toBeNull();
     const list = await screen.findByRole('list', { name: /in the organisation's knowledge base/i });
     expect(within(list).getByRole('button', { name: /remove org standard\.pdf from the organisation's knowledge base/i })).toBeInTheDocument();
   });
@@ -94,33 +100,49 @@ describe('KnowledgeBase with the organisation knowledge base', () => {
     expect(kbApi.setKbScope).toHaveBeenLastCalledWith('own');
   });
 
-  it('lists on the user’s own tab each entry of theirs the organisation’s overrides, with both versions', async () => {
+  it('says in one line how many of the user’s entries the organisation’s overrides, with one way to review them', async () => {
     vi.mocked(kbApi.getKbScopes).mockResolvedValue({ organisationEnabled: true, isAdmin: false });
     vi.mocked(kbApi.getRubric).mockResolvedValue({
       version: 'v', source: 'kb', builtAt: null, removed: [], categories: [],
-      conflicts: [{ kind: 'category', name: 'Testable', personal: 'Has a test case', organisation: 'Has a measurable pass criterion' }],
+      organisation: { version: 'o', categories: [{ name: 'Testable', passCondition: 'Has a measurable pass criterion' }] },
+      conflicts: [
+        { kind: 'category', name: 'Testable', personal: 'Has a test case', organisation: 'Has a measurable pass criterion' },
+        { kind: 'obligation_form', name: 'must', personal: 'must', organisation: 'shall' },
+      ],
     });
     renderPage();
     const notice = await screen.findByTestId('kb-conflicts-notice');
-    expect(within(notice).getByText(/1 entry of your knowledge base conflicts with the organisation's/i)).toBeInTheDocument();
-    expect(within(notice).getByText(/organisation's version is used in every job/i)).toBeInTheDocument();
-    const item = within(within(notice).getByRole('list')).getByRole('listitem');
-    expect(item).toHaveTextContent('Category “Testable”');
-    expect(item).toHaveTextContent('Yours: Has a test case');
-    expect(item).toHaveTextContent('Organisation: Has a measurable pass criterion');
+    expect(notice).toHaveTextContent("2 of your entries are overridden by the organisation's knowledge base. Jobs use the organisation's.");
+    expect(within(notice).queryByRole('list')).toBeNull();
+    await userEvent.click(within(notice).getByRole('button', { name: 'Review differences' }));
+    const dialog = await screen.findByRole('dialog');
+    const table = within(dialog).getByRole('table');
+    expect(within(table).getByRole('rowheader', { name: 'Category “Testable”' })).toBeInTheDocument();
+    expect(within(table).getByRole('rowheader', { name: 'Obligation wording' })).toBeInTheDocument();
   });
 
-  it('says a file in both knowledge bases is read from the organisation’s only', async () => {
+  it('marks a file of the user’s that the organisation’s holds too, on its own row', async () => {
     vi.mocked(kbApi.getKbScopes).mockResolvedValue({ organisationEnabled: true, isAdmin: false });
+    vi.mocked(kbApi.listIngestedDocuments).mockResolvedValue([{ ...DOC, id: 'p1', userId: 'user-1', name: 'Org standard.pdf' }] as never);
     vi.mocked(kbApi.getRubric).mockResolvedValue({
       version: 'v', source: 'kb', builtAt: null, removed: [], categories: [],
       conflicts: [{ kind: 'document', name: 'Org standard.pdf', personal: 'your copy', organisation: "the organisation's copy" }],
     });
     renderPage();
-    const item = within(within(await screen.findByTestId('kb-conflicts-notice')).getByRole('list')).getByRole('listitem');
-    expect(item).toHaveTextContent('File “Org standard.pdf”');
-    expect(item).toHaveTextContent("Also in the organisation's knowledge base: only its copy is used. Remove yours to end the conflict.");
-    expect(item).not.toHaveTextContent('Yours:');
+    const row = await screen.findByText("Also in the organisation's · yours is not used");
+    expect(row.closest('li')).toHaveTextContent('Org standard.pdf');
+    expect(screen.getByTestId('kb-conflicts-notice')).toHaveTextContent('1 of your entries is overridden');
+  });
+
+  it('shows a placeholder instead of a description until it knows which knowledge bases there are', async () => {
+    let answer: (value: kbApi.KbScopes) => void = () => {};
+    vi.mocked(kbApi.getKbScopes).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    renderPage();
+    expect(screen.getByTestId('kb-description-loading')).toBeInTheDocument();
+    expect(screen.queryByText(/reference documents/)).toBeNull();
+    answer({ organisationEnabled: true, isAdmin: false });
+    expect(await screen.findByText(/Your own reference documents/)).toBeInTheDocument();
+    expect(screen.queryByTestId('kb-description-loading')).toBeNull();
   });
 
   it('shows no conflicts notice when nothing conflicts', async () => {

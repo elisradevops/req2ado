@@ -111,16 +111,28 @@ describe("the user's own folder browser beside the organisation knowledge base",
     const vault = { get: jest.fn(async () => JSON.stringify({ token: 'member-token' })) };
     const service = new KbService(prisma as never, ingestion as never, vault as never);
 
-    const listed = await service.browseFolder('https://contoso.sharepoint.com/f', 'member-1', '', ORG);
-    expect(listed.map((e) => [e.id, e.alreadyIngested, e.inOrganisation])).toEqual([
-      ['item-1', false, true],
-      ['item-2', true, false],
-      ['folder-1', false, false],
+    const beside = { kind: 'organisation' as const, scopeKey: ORG };
+    const listed = await service.browseFolder('https://contoso.sharepoint.com/f', 'member-1', '', beside);
+    expect(listed.map((e) => [e.id, e.alreadyIngested, e.inOrganisation, e.inOwn])).toEqual([
+      ['item-1', false, true, false],
+      ['item-2', true, false, false],
+      ['folder-1', false, false, false],
     ]);
-    const below = await service.browseChildren('drive-1', 'folder-1', 'member-1', 'Sub', ORG);
+    const below = await service.browseChildren('drive-1', 'folder-1', 'member-1', 'Sub', beside);
     expect(below.find((e) => e.id === 'item-1')?.inOrganisation).toBe(true);
-    // Without the organisation (switched off, or the organisation's own tab), nothing is marked.
-    expect((await service.browseFolder('https://contoso.sharepoint.com/f', 'member-1', '')).every((e) => !e.inOrganisation)).toBe(true);
+    // Without the organisation (switched off), nothing is marked.
+    expect((await service.browseFolder('https://contoso.sharepoint.com/f', 'member-1', '')).every((e) => !e.inOrganisation && !e.inOwn)).toBe(true);
+
+    // On the organisation's tab: the acting administrator's own files are marked, so they know the organisation's copy will replace theirs.
+    const onOrganisation = await service.browseFolder('https://contoso.sharepoint.com/f', { scopeKey: ORG, actorId: 'member-1' }, '', {
+      kind: 'own',
+      scopeKey: 'member-1',
+    });
+    expect(onOrganisation.map((e) => [e.id, e.alreadyIngested, e.inOrganisation, e.inOwn])).toEqual([
+      ['item-1', true, false, false],
+      ['item-2', false, false, true],
+      ['folder-1', false, false, false],
+    ]);
   });
 });
 

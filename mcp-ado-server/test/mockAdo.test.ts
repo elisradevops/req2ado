@@ -47,6 +47,21 @@ describe('MockAdoBackend', () => {
     expect(await backend.queryIds({ 'System.Title': 'radar subsystem' })).toHaveLength(0);
   });
 
+  it('searchWorkItems mirrors realAdo: project, types, area subtree, every title word in any order, newest first, capped', async () => {
+    const decoys = [];
+    for (let i = 0; i < 30; i += 1) {
+      decoys.push(await backend.createWorkItem({ type: 'Requirement', fields: { 'System.Title': `Mechanical Requirements ${i}`, 'System.AreaPath': 'ProjectX\\TV', 'System.TeamProject': 'ProjectX' } }));
+    }
+    const elsewhere = await backend.createWorkItem({ type: 'Epic', fields: { 'System.Title': 'Mechanical Requirements', 'System.AreaPath': 'Other\\TV', 'System.TeamProject': 'Other' } });
+    const epic = await backend.createWorkItem({ type: 'Epic', fields: { 'System.Title': 'Mechanical  Requirements', 'System.AreaPath': 'ProjectX\\TV\\Sub', 'System.TeamProject': 'ProjectX' } });
+    const ids = await backend.searchWorkItems({ project: 'ProjectX', titleWords: ['requirements', 'MECHANICAL'], types: ['Epic'], areaPath: 'ProjectX\\TV', top: 25 });
+    expect(ids).toEqual([epic.id]);
+    expect(ids).not.toContain(elsewhere.id);
+    const capped = await backend.searchWorkItems({ project: 'ProjectX', titleWords: ['mechanical'], top: 5 });
+    expect(capped).toEqual([epic.id, decoys[29].id, decoys[28].id, decoys[27].id, decoys[26].id]);
+    expect(await backend.searchWorkItems({ project: 'ProjectX', titleEquals: 'mechanical requirements 3', top: 5 })).toEqual([decoys[3].id]);
+  });
+
   it('queryIds matches System.AreaPath as a subtree (UNDER), mirroring realAdo.ts -- includes nested sub-paths', async () => {
     // Regression for a confirmed contract divergence: realAdo.ts's
     // buildWiqlQuery uses UNDER (subtree match) for System.AreaPath, not

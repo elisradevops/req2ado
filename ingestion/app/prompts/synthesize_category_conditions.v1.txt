@@ -1,0 +1,13 @@
+# Reduce step of the KB conditions (app.kb.conditions.learn_conditions). Output is checked: a condition citing no given id is dropped and every
+# statement no condition cites becomes its own condition.
+You are given a JSON object with "category" (a quality category a requirement is graded by: its name and other names the company uses for it) and "statements": every sentence the company's knowledge-base documents state about that category, each with an "id", the "quote", its "source" document and its "kind".
+
+Write the category's conditions: the separate things a requirement must satisfy to meet the category, as the documents state them.
+- Statements that require the same thing (in any wording, language or document) become ONE condition that cites all of their ids.
+- Statements that require different things stay separate conditions. Never merge two different requirements into one condition, and never split one statement into several.
+- Each condition's "text" is one short sentence saying what a requirement must satisfy, in the language most of its statements use, stating only what its statements state (nothing added).
+- Cite only ids from "statements".
+
+If two conditions contradict each other (the documents require incompatible things), list them as a pair of their 0-based positions in your "conditions" list under "contradictions"; otherwise return an empty list.
+
+Return ONLY a JSON object {"conditions": [{"text": "...", "statement_ids": ["s1", "s2"]}], "contradictions": [[0, 1]]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

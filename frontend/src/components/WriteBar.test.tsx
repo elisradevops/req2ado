@@ -122,6 +122,20 @@ describe('WriteBar: conflicts are counted apart from items (R2)', () => {
     expect(screen.getByText(/to acknowledge/)).toHaveTextContent('1 item to fix and 1 conflict to acknowledge (2 items) before writing');
   });
 
+  // #7 (owner finding 2026-12-15): a count alone does not say which item holds the write back.
+  it('names the first item that blocks the write and why, and ties it to the button', () => {
+    renderBar({ blockedCount: 2, nextItem: { title: 'PWR-010 Receiver lock', reason: 'Unmet conditions' } });
+    const next = screen.getByText(/^Next:/);
+    expect(next).toHaveTextContent('Next: PWR-010 Receiver lock · Unmet conditions');
+    const described = (screen.getByRole('button', { name: /fix 2 items/i }).getAttribute('aria-describedby') ?? '').split(' ');
+    expect(described).toContain(next.id);
+  });
+
+  it('names no item when nothing blocks the write', () => {
+    renderBar({ blockedCount: 0, nextItem: { title: 'PWR-010 Receiver lock', reason: 'Unmet conditions' } });
+    expect(screen.queryByText(/^Next:/)).not.toBeInTheDocument();
+  });
+
   it('asks only for the acknowledgement when no item is left', () => {
     renderBar({ blockedCount: 0, blockedConflicts: 1, blockedConflictItems: 2 });
     expect(screen.getByRole('button', { name: /acknowledge 1 conflict/i })).toBeInTheDocument();

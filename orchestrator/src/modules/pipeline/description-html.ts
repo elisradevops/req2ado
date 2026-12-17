@@ -173,6 +173,35 @@ export function composeAdoDiscussionHtml(entries: DiscussionEntry[]): string {
 }
 
 /**
+ * The req2ado review note for an item graded by its knowledge-base conditions, for its ADO Discussion (System.History): one line per
+ * category with an unmet condition, its grade (met / judged, as a percentage) and each unmet condition with the documents it comes from,
+ * e.g. "req2ado review — Traceable? 67% (2 of 3): missing 'refers to its source' (from Traceability.pptx)". Null when nothing is unmet,
+ * when the item was not graded by checks, or when its grade judged an earlier text (stale). Text is escaped.
+ */
+export function composeAdoReviewNoteHtml(entry: {
+  qualityCategoryScores?: Record<string, number> | null;
+  qualityChecks?: { category: string; question: string; verdict: string; condition?: string; source?: string }[] | null;
+  qualityFailedCategories?: string[] | null;
+  qualityStale?: boolean;
+}): string | null {
+  if (entry.qualityStale || !entry.qualityChecks?.length || !entry.qualityFailedCategories?.length) return null;
+  const lines = entry.qualityFailedCategories.flatMap((category) => {
+    const rows = entry.qualityChecks!.filter((row) => row.category === category);
+    const met = rows.filter((row) => row.verdict === 'pass').length;
+    const unmet = rows.filter((row) => row.verdict === 'fail');
+    const judged = met + unmet.length;
+    if (unmet.length === 0) return [];
+    const stored = entry.qualityCategoryScores?.[category];
+    const percent = typeof stored === 'number' && Number.isFinite(stored) ? Math.round(stored) : Math.round((100 * met) / judged);
+    const missing = unmet
+      .map((row) => `missing '${(row.condition || row.question).trim()}'${row.source ? ` (from ${row.source})` : ''}`)
+      .join('; ');
+    return [`<p>${escapeHtml(`req2ado review — ${category} ${percent}% (${met} of ${judged}): ${missing}`)}</p>`];
+  });
+  return lines.length ? `<div>${lines.join('')}</div>` : null;
+}
+
+/**
  * Undoes ADO's own write-time HTML re-serialization, confirmed via a real
  * round-trip spike against a live work item (see
  * docs/superpowers/specs/2026-08-12-table-fidelity-design.md's Phase 0

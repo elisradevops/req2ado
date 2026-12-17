@@ -2268,7 +2268,15 @@ def test_extract_kb_document_profile_keeps_only_well_formed_entries() -> None:
     client._transport = _mock_transport({"content": json.dumps(answer)})
     result = client.extract_kb_document_profile("HowTo.pptx", "window text")
 
-    assert result["categories"] == [{"name": "Testable", "pass_condition": "Can be verified"}]
+    assert result["categories"] == [
+        {
+            "name": "Testable",
+            "pass_condition": "Can be verified",
+            "good_examples": [],
+            "bad_examples": [],
+            "weight": None,
+        }
+    ]
     assert result["type_definitions"] == [
         {"item_type": "requirement", "text": "A statement of need"}
     ]
@@ -3051,3 +3059,71 @@ def test_study_spreadsheet_reads_an_identical_sheet_once() -> None:
     second = client.study_spreadsheet({"sheet": "Reqs"}, user_id="u1")
 
     assert first == second and calls["n"] == 1
+
+
+def test_classify_kb_statements_sends_the_window_and_categories_and_returns_the_statements() -> None:
+    captured: dict = {}
+    answer = {"statements": [{"quote": "Q", "category": "Traceable", "kind": "condition", "reason": ""}, "junk"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"content": json.dumps(answer)})
+
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="test-bearer")
+    client._transport = httpx.MockTransport(handler)
+    found = client.classify_kb_statements("Std.pdf", "Q", [{"name": "Traceable", "also_called": [], "pass_condition": "p"}])
+
+    assert found == [answer["statements"][0]]
+    user = json.loads(block_text(captured["body"]["messages"][1]["content"]))
+    assert user["file_name"] == "Std.pdf" and user["categories"][0]["name"] == "Traceable"
+    assert captured["body"]["responseSchema"]["name"] == "kb_statements"
+
+
+def test_kb_condition_calls_reject_a_malformed_answer() -> None:
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="test-bearer")
+    client._transport = _mock_transport({"content": json.dumps({"nope": 1})})
+    with pytest.raises(ValueError):
+        client.classify_kb_statements("f", "t", [])
+    with pytest.raises(ValueError):
+        client.synthesize_category_conditions({"name": "A"}, [])
+    with pytest.raises(ValueError):
+        client.verify_category_conditions({"name": "A"}, [])
+
+
+def test_synthesize_category_conditions_returns_conditions_and_contradictions() -> None:
+    answer = {"conditions": [{"text": "T"}], "assignments": [{"id": "s1", "condition": 0, "rejected_because": ""}],
+              "contradictions": []}
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="test-bearer")
+    client._transport = _mock_transport({"content": json.dumps(answer)})
+    assert client.synthesize_category_conditions({"name": "A", "also_called": []}, [{"id": "s1", "quote": "q"}]) == answer
+
+
+def test_synthesize_category_conditions_sends_the_definition_and_the_current_conditions() -> None:
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        answer = {"conditions": [], "assignments": [{"id": "s1", "condition": -1, "rejected_because": "project_record"}],
+                  "contradictions": []}
+        return httpx.Response(200, json={"content": json.dumps(answer)})
+
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="test-bearer")
+    client._transport = httpx.MockTransport(handler)
+    out = client.synthesize_category_conditions(
+        {"name": "Necessary?", "also_called": [], "definition": "A valid source and rationale exist."},
+        [{"id": "s1", "quote": "rationale", "context": "Requirement ready for review"}],
+        [{"text": "Rationale and source are recorded."}],
+    )
+    user = json.loads(block_text(captured["body"]["messages"][1]["content"]))
+    assert user["category"]["definition"] == "A valid source and rationale exist."
+    assert user["current"] == [{"text": "Rationale and source are recorded."}]
+    assert out["assignments"] == [{"id": "s1", "condition": -1, "rejected_because": "project_record"}]
+    assert captured["body"]["responseSchema"]["name"] == "category_conditions"
+
+
+def test_verify_category_conditions_returns_the_verdicts() -> None:
+    answer = {"verdicts": [{"id": "c1", "supported": False, "unsupported_words": "customer"}, "junk"]}
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="test-bearer")
+    client._transport = _mock_transport({"content": json.dumps(answer)})
+    out = client.verify_category_conditions({"name": "A"}, [{"id": "c1", "text": "t", "quotes": ["q"]}])
+    assert out == {"verdicts": [answer["verdicts"][0]]}

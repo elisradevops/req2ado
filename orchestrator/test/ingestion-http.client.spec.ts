@@ -835,6 +835,18 @@ describe('IngestionHttpClient.compareRewrite', () => {
   beforeEach(() => {
     global.fetch = jest.fn();
   });
+
+  it('sends the item\'s parents and children with both texts', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({}) });
+    const relatives = { parents: [{ type: 'Feature', title: 'Receiver', text: 'x' }], children: [] };
+    await new IngestionHttpClient('http://ingestion.internal').compareRewrite(
+      { title: 'T', description: 'old' }, { title: null, description: 'new' }, null, 'u', 'm', { relatives },
+    );
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+    expect(body.parents).toEqual(relatives.parents);
+    expect(body.children).toEqual([]);
+  });
+
   const comparison = {
     before: { score: 64, issues: [], categoryScores: { Testable: 60 }, confidence: 'high' },
     after: { score: 71, issues: [], categoryScores: { Testable: 80 }, confidence: 'high' },
@@ -1010,6 +1022,29 @@ describe('IngestionHttpClient.level: which rubric the job was scored with', () =
       });
     });
 
+    it('sends the OCR languages it was configured with, so a scanned KB page reads Hebrew like a job does', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => body });
+      const client = new IngestionHttpClient('http://ingestion:8000').useOcrLanguages('heb+eng');
+
+      await client.ingestDriveItem('d', 'i', 'u', null);
+      await client.ingestUrl('https://x.sharepoint.com/f', 'u', null);
+      await client.ingestItem('a.pdf', 'i', 'https://dl', 'u', null);
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ files: [] }) });
+      await client.ingestFolderUrl('https://x.sharepoint.com/d', 'u', null, false);
+
+      for (const call of (global.fetch as jest.Mock).mock.calls) {
+        expect(JSON.parse(call[1].body).languages).toBe('heb+eng');
+      }
+    });
+
+    it('sends no OCR languages when none are configured, so ingestion reads English', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => body });
+
+      await new IngestionHttpClient('http://ingestion:8000').useOcrLanguages('').ingestDriveItem('d', 'i', 'u', null);
+
+      expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body)).not.toHaveProperty('languages');
+    });
+
     it('sends nulls for an absent token, mode and doc type', async () => {
       (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => body });
 
@@ -1145,5 +1180,43 @@ describe('IngestionHttpClient.structureStatus (SSE as the default engine)', () =
     await expect(client.structureStatus()).resolves.toEqual({ engine: 'sse', storageAuthorized: false, scope: [] });
     global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ engine: 'legacy' }) }) as any;
     expect((await client.structureStatus()).engine).toBe('legacy');
+  });
+});
+
+describe('IngestionHttpClient.scoreItem: grading by KB conditions', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  it('passes the failed categories through, and a null score stays null', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ quality_score: null, quality_issues: [], quality_category_scores: {}, quality_checks: [], quality_failed_categories: [] }),
+    }) as any;
+    const client = new IngestionHttpClient('http://ingestion.internal');
+    const result = await client.scoreItem('The PSU shall deliver 28 V.');
+    expect(result.qualityScore).toBeNull();
+    expect(result.qualityFailedCategories).toEqual([]);
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ quality_score: 75, quality_issues: [], quality_category_scores: { T: 50, C: 100 }, quality_failed_categories: ['T'] }),
+    }) as any;
+    expect((await client.scoreItem('x')).qualityFailedCategories).toEqual(['T']);
+  });
+
+  it('sends the item\'s parents and children with it, so the model grades it in context (owner rule, 2026-12-16)', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ quality_score: 50, quality_issues: [], quality_category_scores: { c: 50 } }) }) as any;
+    const relatives = { parents: [{ type: 'Feature', title: 'Power', text: 'x' }], children: [] };
+    await new IngestionHttpClient('http://ingestion.internal').scoreItem('x', ['c'], 'u', 'm', relatives);
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+    expect(body.parents).toEqual(relatives.parents);
+    expect(body.children).toEqual([]);
+  });
+
+  it('reads an older ingestion that sends no failed categories as null', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ quality_score: 50, quality_issues: [], quality_category_scores: { c: 50 } }) }) as any;
+    expect((await new IngestionHttpClient('http://ingestion.internal').scoreItem('x')).qualityFailedCategories).toBeNull();
   });
 });

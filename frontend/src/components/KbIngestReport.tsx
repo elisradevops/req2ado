@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Ban, CircleCheck, CircleX, Clock, Minus, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { KbIngestBatch, KbIngestItem, KbIngestItemState, KbProfileDocument } from '../api/kb';
 import type { KbProfileRead } from '../hooks/useKbProfile';
@@ -31,6 +32,8 @@ interface Props {
   rubric: KbProfileRead;
   // Opens the rubric for editing.
   onCustomizeRubric: () => void;
+  // Uses a file judged not relevant anyway (or takes that back); absent: no such choice is offered.
+  onUseAnyway?: (file: string, use: boolean) => Promise<void>;
 }
 
 function outcomeDetail(item: KbIngestItem): string | null {
@@ -49,6 +52,7 @@ function rubricNote(document: KbProfileDocument | undefined, shared: boolean, re
   if (!document) return 'Not in the rubric yet.';
   switch (document.status) {
     case 'contributed':
+      if (document.usedAnyway) return `Used because you chose to: ${document.categories} ${plural(document.categories, 'category', 'categories')}, ${document.rules} ${plural(document.rules, 'rule', 'rules')}.`;
       return `Shaped the rubric: ${document.categories} ${plural(document.categories, 'category', 'categories')}, ${document.rules} ${plural(document.rules, 'rule', 'rules')}.`;
     case 'not_relevant':
       return `Not used by the rubric${document.reason ? `: ${document.reason}` : '.'}`;
@@ -92,7 +96,17 @@ function RubricStatus({ rubric }: { rubric: KbProfileRead }): React.ReactElement
   );
 }
 
-export function KbIngestReport({ open, onOpenChange, batch, rubric, onCustomizeRubric }: Props): React.ReactElement {
+export function KbIngestReport({ open, onOpenChange, batch, rubric, onCustomizeRubric, onUseAnyway }: Props): React.ReactElement {
+  const [choosing, setChoosing] = useState<string | null>(null);
+  async function choose(file: string, use: boolean): Promise<void> {
+    if (!onUseAnyway) return;
+    setChoosing(file);
+    try {
+      await onUseAnyway(file, use);
+    } finally {
+      setChoosing(null);
+    }
+  }
   const items = batch.items ?? [];
   const documents = new Map((rubric.profile?.docs ?? []).map((document) => [document.file, document]));
   const nameCounts = new Map<string, number>();
@@ -125,7 +139,9 @@ export function KbIngestReport({ open, onOpenChange, batch, rubric, onCustomizeR
           const { word, Icon, className } = OUTCOME[item.state];
           const detail = outcomeDetail(item);
           const added = item.state === 'added' || item.state === 'unchanged';
-          const note = added ? rubricNote(documents.get(item.name), (nameCounts.get(item.name) ?? 0) > 1, rubricReady) : null;
+          const shared = (nameCounts.get(item.name) ?? 0) > 1;
+          const document = added && !shared ? documents.get(item.name) : undefined;
+          const note = added ? rubricNote(documents.get(item.name), shared, rubricReady) : null;
           const folder = item.relativePath.includes('/') ? item.relativePath.slice(0, item.relativePath.lastIndexOf('/')) : null;
           const warn = item.chunksInStore === 0;
           return (
@@ -149,6 +165,20 @@ export function KbIngestReport({ open, onOpenChange, batch, rubric, onCustomizeR
                 </span>
               </span>
               {note && <span className="pl-6 text-xs text-ink-2">{note}</span>}
+              {onUseAnyway && rubricReady && document?.status === 'not_relevant' && (
+                <span className="pl-6">
+                  <Button size="sm" variant="outline" loading={choosing === item.name} onClick={() => void choose(item.name, true)}>
+                    Use it anyway
+                  </Button>
+                </span>
+              )}
+              {onUseAnyway && rubricReady && document?.usedAnyway && (
+                <span className="pl-6">
+                  <Button size="sm" variant="ghost" loading={choosing === item.name} onClick={() => void choose(item.name, false)}>
+                    Stop using it
+                  </Button>
+                </span>
+              )}
             </li>
           );
         })}

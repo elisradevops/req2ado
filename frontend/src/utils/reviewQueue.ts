@@ -1,4 +1,4 @@
-import { flaggedDiffEntryReason, isFlaggedDiffEntry, isLowQualityEntry } from './diffFlagging';
+import { failedCategoriesOf, isCheckGraded, flaggedDiffEntryReason, isFlaggedDiffEntry, isLowQualityEntry } from './diffFlagging';
 import { orderLikeTree } from './diffTreeOrder';
 import { acknowledgementClears, kindProgress, type WarningGroup, type WarningKindGroup } from './warningKinds';
 
@@ -59,6 +59,8 @@ export interface ReviewQueueEntry {
   qualityScore?: number | null;
   groundingScore?: number | null;
   qualityConfidence?: string | null;
+  // Check-graded: the categories with an unmet condition (any puts the item in Check).
+  qualityFailedCategories?: string[] | null;
 }
 
 // A kind the reviewer has accepted (every record acknowledged) no longer ranks or blocks its items: the queue, the group chips, the
@@ -84,7 +86,7 @@ function tierOf(entry: ReviewQueueEntry, blockingIds: ReadonlySet<string>, revie
     // A parent keeps its review warnings only; a score or word overlap is never a reason for it (diffFlagging's one rule).
     return reviewIds.has(entry.localId) ? 'flagged' : 'structure';
   }
-  if (isLowQualityEntry(entry)) return 'low_score';
+  if (isLowQualityEntry(entry) || failedCategoriesOf(entry).length > 0) return 'low_score';
   if (isFlaggedDiffEntry(entry) || reviewIds.has(entry.localId)) return 'flagged';
   return 'clean';
 }
@@ -150,6 +152,10 @@ function buildTieredQueue<T extends ReviewQueueEntry>(entries: T[], kindGroups: 
     })
     .sort((a, b) => {
       if (a.rank !== b.rank) return a.rank - b.rank;
+      // Check-graded: the most failed categories first (no number decides it); legacy items have none and fall to their score.
+      const failedDiff = failedCategoriesOf(b.entry).length - failedCategoriesOf(a.entry).length;
+      if (failedDiff !== 0) return failedDiff;
+      if (isCheckGraded(a.entry) && isCheckGraded(b.entry)) return a.index - b.index;
       const aScore = a.entry.qualityScore ?? Number.POSITIVE_INFINITY;
       const bScore = b.entry.qualityScore ?? Number.POSITIVE_INFINITY;
       if (aScore !== bScore) return aScore - bScore;

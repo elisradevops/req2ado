@@ -256,6 +256,8 @@ def _score_all_requirements(
     # is the byte-identical previous behavior.
     chunk_concurrency: int = 1,
     user_id: str | None = None,
+    # Each node's parents and children (item_relatives over the whole tree), by local id; None: none sent.
+    relatives: dict[str, dict] | None = None,
 ) -> None:
     """Whole-document quality scoring (§2c redesign): replaces the old
     one-batched-call-per-branch design with one (or, for a very large
@@ -426,6 +428,7 @@ def _score_all_requirements(
                 category_checklist_definitions,
                 progress_callback=chunk_events.append,
                 user_id=user_id,
+                relatives=relatives,
             )
 
         try:
@@ -546,6 +549,56 @@ def _score_all_requirements(
         )
 
 
+class ScoredText(tuple):
+    """One text's scoring result: (score, issues, category_scores, confidence, category_status), unpacked as five values everywhere, plus
+    what grading by the rubric's checks adds (app.leveling.checks.grading): `checks`, one result per check, and `failed_categories`, the
+    categories with an unmet condition (a check-graded text's score is the plain average of its graded categories). Both None when the text was not graded by checks. `weights`:
+    legacy, never produced by check grading any more."""
+
+    checks: list[dict] | None
+    weights: dict[str, float] | None
+    failed_categories: list[str] | None
+
+    def __new__(  # noqa: ANN204
+        cls,
+        values: tuple,
+        checks: list[dict] | None = None,
+        weights: dict[str, float] | None = None,
+        failed_categories: list[str] | None = None,
+    ):
+        scored = super().__new__(cls, values)
+        scored.checks = checks
+        scored.weights = weights
+        scored.failed_categories = failed_categories
+        return scored
+
+
+def item_relatives(nodes: Sequence[WorkItemNode]) -> dict[str, dict[str, list[dict[str, str]]]]:
+    """Every node's place in the tree, as the checks call sends it with the node (owner rule, 2026-12-16: the model grades each item from
+    the item and its parents/children): {"parents": its ancestors, nearest first, "children": the nodes directly under it}, each as
+    {type, title, text} with the text the model reads (description_for_model)."""
+    by_id = {node.local_id: node for node in nodes}
+
+    def view(node: WorkItemNode) -> dict[str, str]:
+        return {"type": node.type.value, "title": node.title, "text": description_for_model(node.description)}
+
+    children: dict[str, list[dict[str, str]]] = {}
+    for node in nodes:
+        if node.parent_local_id:
+            children.setdefault(node.parent_local_id, []).append(view(node))
+    out: dict[str, dict[str, list[dict[str, str]]]] = {}
+    for node in nodes:
+        parents: list[dict[str, str]] = []
+        seen = {node.local_id}
+        parent = by_id.get(node.parent_local_id or "")
+        while parent is not None and parent.local_id not in seen:
+            seen.add(parent.local_id)
+            parents.append(view(parent))
+            parent = by_id.get(parent.parent_local_id or "")
+        out[node.local_id] = {"parents": parents, "children": children.get(node.local_id, [])}
+    return out
+
+
 def score_texts_together(
     texts: dict[str, str],
     scoring_client: BatchedScoringClient,
@@ -553,6 +606,7 @@ def score_texts_together(
     kb_context: str | None,
     category_checklist: list[str] | None,
     user_id: str | None = None,
+    relatives: dict | None = None,
 ) -> dict[
     str,
     tuple[
@@ -568,7 +622,8 @@ def score_texts_together(
     text the model gave no usable entry for). Used for a single rescore (one text) and for before/after of a rewrite (two): the
     scores of the two are then comparable, which two separate calls never were. The criteria context is retrieved for the FIRST
     text and shared by all of them. A fixed `category_checklist` is enforced on the answer like everywhere else: the score is
-    computed from the categories kept, and a required category the answer left out withholds it (there is no repair here)."""
+    computed from the categories kept, and a required category the answer left out withholds it (there is no repair here). `relatives`
+    (the item's parents and children, {"parents": [...], "children": [...]}) goes with every text: they are versions of one item."""
     # Several texts go to the model as text_1, text_2, ... and their answers are mapped back to the caller's ids. Seen live (2026-12-13): a
     # rewrite's original and proposal both start with the same customer ID, and under the ids "before"/"after" a local model answered once,
     # keyed by that customer ID, in 9 runs of 9 (also under "original_text"/"proposed_text" and "c_before"/"c_after"); under
@@ -587,6 +642,7 @@ def score_texts_together(
         category_checklist,
         user_id=user_id,
         together=True,  # the texts are compared: every vote reads all of them, so their scores stay comparable
+        **({"item_relatives": {model_ids[t]: relatives for t in texts}} if relatives else {}),
     )
     valid_issue_values = {i.value for i in RequirementQualityIssue}
     out: dict = {}
@@ -611,13 +667,23 @@ def score_texts_together(
             category_scores, category_status, left_out = _conform_assessment(
                 category_scores, category_status, category_checklist
             )
-        score = _score_from_breakdown(score, category_scores, left_out)
-        out[text_id] = (
-            score,
-            issues,
-            category_scores,
-            _reconcile_confidence(_parse_confidence(entry.get("confidence")), issues),
-            category_status,
+        # A check-graded text's overall is the client's plain average of its graded categories (never re-weighted here); a text that left
+        # out a required category has none on either path.
+        if entry.get("checks"):
+            score = None if left_out else score
+        else:
+            score = _score_from_breakdown(score, category_scores, left_out, entry.get("categoryWeights"))
+        out[text_id] = ScoredText(
+            (
+                score,
+                issues,
+                category_scores,
+                _reconcile_confidence(_parse_confidence(entry.get("confidence")), issues),
+                category_status,
+            ),
+            [c for c in entry.get("checks") or [] if isinstance(c, dict)] or None,
+            _parse_weights(entry.get("categoryWeights")),
+            _parse_failed_categories(entry),
         )
     return out
 
@@ -629,6 +695,7 @@ def score_single_requirement_text(
     kb_context: str | None,
     category_checklist: list[str] | None,
     user_id: str | None = None,
+    relatives: dict | None = None,
 ) -> tuple[
     int | None,
     list[str],
@@ -655,7 +722,8 @@ def score_single_requirement_text(
     is SWEEP.md section 7's abstain channel (see QualityConfidence,
     app.workitem.model), parsed with the same tolerance as everything else
     here: a missing/malformed value is None, never a crash. The 5th is the
-    categories assessed without a score (QualityCategoryStatus), or None."""
+    categories assessed without a score (QualityCategoryStatus), or None. `relatives`: the item's parents and children, sent with it
+    so the model judges it in context as the job did."""
     scored = score_texts_together(
         {"adhoc": description},
         scoring_client,
@@ -663,10 +731,19 @@ def score_single_requirement_text(
         kb_context,
         category_checklist,
         user_id=user_id,
+        relatives=relatives,
     )["adhoc"]
     if scored is None:
         return None, [], None, None, None
     return scored
+
+
+def _parse_failed_categories(entry: dict) -> list[str] | None:
+    """The categories with an unmet condition a check-graded entry names ("failedCategories"), or None when it was not graded by checks."""
+    if not entry.get("checks"):
+        return None
+    raw = entry.get("failedCategories")
+    return [name for name in raw if isinstance(name, str) and name.strip()] if isinstance(raw, list) else []
 
 
 def _parse_category_scores(raw: object) -> QualityCategoryScores | None:
@@ -709,7 +786,10 @@ def _parse_category_status(raw: object) -> QualityCategoryStatus | None:
 
 
 def _score_from_breakdown(
-    score: int | None, category_scores: QualityCategoryScores | None, left_out: list[str]
+    score: int | None,
+    category_scores: QualityCategoryScores | None,
+    left_out: list[str],
+    weights: object = None,
 ) -> int | None:
     """The score an item shows: computed from exactly the category scores its breakdown shows (app.leveling.score_levels.
     overall_from_scores), so it can always be recomputed from what is on screen. None while a required category is not assessed at
@@ -717,8 +797,16 @@ def _score_from_breakdown(
     if left_out:
         return None
     if category_scores:
-        return overall_from_scores(category_scores)
+        return overall_from_scores(category_scores, _parse_weights(weights))
     return score
+
+
+def _parse_weights(raw: object) -> dict[str, float] | None:
+    """The rubric's stated weights an entry carries ("categoryWeights", app.leveling.checks.grading.stated_weights), or None."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    weights = {k: float(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool) and v > 0}
+    return weights if len(weights) == len(raw) else None
 
 
 _COMPLETENESS_KEY = "completeness_as_requirement"
@@ -1010,6 +1098,7 @@ def _apply_quality_scores(
     category_checklist_definitions: dict[str, str] | None = None,
     progress_callback: ProgressCallback | None = None,
     user_id: str | None = None,
+    relatives: dict[str, dict] | None = None,
 ) -> None:
     """Judges every node's FINAL formalized description in ONE batched call
     (mutates `nodes` in place -- WorkItemNode is a plain, mutable pydantic
@@ -1077,6 +1166,17 @@ def _apply_quality_scores(
             "Scoring drift probe skipped: a real node already uses the reserved canary id %r.",
             _CANARY_NODE_ID,
         )
+    # Each item's parents and children (item_relatives), sent with it so the model grades it in context (owner rule, 2026-12-16); only a
+    # client grading by checks takes them, so every other client is called exactly as before. A proposal is the same item.
+    facts = (
+        {
+            key: (relatives or {}).get(node.local_id) or {"parents": [], "children": []}
+            for node in nodes
+            for key in (node.local_id, proposal_id(node.local_id))
+        }
+        if getattr(scoring_client, "category_checks", None)
+        else None
+    )
     scores_by_node_id, kb_left_out = without_kb_when_blocked(
         lambda kb: scoring_client.score_requirements_for_document(
             descriptions_by_node_id,
@@ -1084,6 +1184,7 @@ def _apply_quality_scores(
             kb,
             category_checklist,
             user_id=user_id,
+            **({"item_relatives": facts} if facts is not None else {}),
         ),
         kb_context,
         "score_requirements_for_document",
@@ -1103,11 +1204,14 @@ def _apply_quality_scores(
         if node.local_id in proposals and isinstance(proposal, dict):
             node.proposed_quality_category_scores = _parse_category_scores(proposal.get("categoryScores"))
             raw = proposal.get("score")
-            node.proposed_quality_score = _score_from_breakdown(
-                raw if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 100 else None,
-                node.proposed_quality_category_scores,
-                [],
+            raw = raw if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 100 else None
+            node.proposed_quality_score = (
+                raw  # check-graded: the client's plain average of the graded categories, as for the original statement
+                if proposal.get("checks")
+                else _score_from_breakdown(raw, node.proposed_quality_category_scores, [], proposal.get("categoryWeights"))
             )
+            node.proposed_quality_checks = [c for c in proposal.get("checks") or [] if isinstance(c, dict)] or None
+            node.proposed_quality_failed_categories = _parse_failed_categories(proposal)
 
     for node in nodes:
         entry = scores_by_node_id.get(node.local_id)
@@ -1129,6 +1233,10 @@ def _apply_quality_scores(
         )
         node.quality_category_scores = _parse_category_scores(entry.get("categoryScores"))
         node.quality_category_status = _parse_category_status(entry.get("categoryStatus"))
+        # Graded by the rubric's fixed checks (app.leveling.checks.grading): each check's result and the weights the total used.
+        node.quality_checks = [c for c in entry.get("checks") or [] if isinstance(c, dict)] or None
+        node.quality_failed_categories = _parse_failed_categories(entry)
+        node.quality_category_weights = _parse_weights(entry.get("categoryWeights"))
         if category_checklist:
             # A fixed list is enforced in code: the prompt asks for it and the schema only checks the shape.
             node.quality_category_scores, node.quality_category_status, left_out = _conform_assessment(
@@ -1136,9 +1244,12 @@ def _apply_quality_scores(
             )
             if left_out:
                 nodes_missing_categories[node.local_id] = left_out
-        if raw_score is not None:
-            # The score is the one its breakdown gives; one still missing a required category is settled after the repair below.
-            node.quality_score = _score_from_breakdown(raw_score, node.quality_category_scores, [])
+        if raw_score is not None and node.quality_checks is None:
+            # The score is the one its breakdown gives; one still missing a required category is settled after the repair below. A
+            # check-graded item keeps the client's plain average of its graded categories.
+            node.quality_score = _score_from_breakdown(
+                raw_score, node.quality_category_scores, [], entry.get("categoryWeights")
+            )
         node.quality_category_checklist = _match_category_checklist(
             node.quality_category_scores,
             category_checklist_definitions,
@@ -1175,7 +1286,8 @@ def _apply_quality_scores(
             )
         )
 
-    missing_nodes = [node for node in nodes if node.quality_score is None]
+    # A check-graded item with no graded category has no overall number (its categories carry statuses): it is graded, not missing.
+    missing_nodes = [node for node in nodes if node.quality_score is None and node.quality_checks is None]
     missing_or_invalid = [node.local_id for node in missing_nodes]
     if missing_or_invalid:
         preview = ", ".join(f'"{n.title}"' for n in missing_nodes[:5])
@@ -1225,11 +1337,12 @@ def _apply_quality_scores(
         )
         # The score is recomputed from the completed breakdown; an item still missing a required category has none (below).
         for node in nodes:
-            if node.local_id in repaired_ids and node.quality_score is not None:
+            if node.local_id in repaired_ids and node.quality_score is not None and node.quality_checks is None:
                 node.quality_score = _score_from_breakdown(
                     node.quality_score,
                     node.quality_category_scores,
                     nodes_missing_categories.get(node.local_id, []),
+                    node.quality_category_weights,
                 )
     if nodes_missing_categories:
         left_out_names = sorted(

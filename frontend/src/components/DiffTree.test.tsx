@@ -143,6 +143,8 @@ describe('DiffTree', () => {
     render(<DiffTree entries={entries} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
     expect(screen.getAllByText('criteria to review')).toHaveLength(1);
     expect(screen.getAllByText('criteria accepted')).toHaveLength(1);
+    expect(screen.getByText('criteria to review')).toHaveAttribute('data-tone', 'review');
+    expect(screen.getByText('criteria accepted')).toHaveAttribute('data-tone', 'done');
     expect(screen.queryAllByText(/criteria/i)).toHaveLength(2);
   });
 
@@ -157,6 +159,9 @@ describe('DiffTree', () => {
     render(<DiffTree entries={entries} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
     expect(screen.getAllByText('impact to review')).toHaveLength(1);
     expect(screen.getAllByText('impact accepted')).toHaveLength(1);
+    // Informative colour (owner, 2026-12-16): a decision still to make is amber, a decision made is green.
+    expect(screen.getByText('impact to review')).toHaveAttribute('data-tone', 'review');
+    expect(screen.getByText('impact accepted')).toHaveAttribute('data-tone', 'done');
   });
 
   it('renders customerId as a separate badge next to the title, distinct from the row index', () => {
@@ -768,7 +773,8 @@ describe('DiffTree signal counts', () => {
       { ...baseEntry, localId: 'c', parentLocalId: 'p', title: 'Child req' },
     ];
     render(<DiffTree entries={entries} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
-    expect(within(screen.getByText('Child req').closest('[data-testid="title-line"]') as HTMLElement).getByText('Nested Requirement')).toBeInTheDocument();
+    expect(within(screen.getByText('Child req').closest('[data-testid="title-line"]') as HTMLElement).getByText('Requirement under a Requirement')).toBeInTheDocument();
+    expect(screen.getByText('Requirement under a Requirement')).toHaveAttribute('data-tone', 'info');
   });
 
   it('marks a Feature generated for the hierarchy on its row, and only that one (P0: never taken for a section of the document)', () => {
@@ -781,6 +787,29 @@ describe('DiffTree signal counts', () => {
     expect(screen.getAllByTestId('row-generated')).toHaveLength(1);
     expect(within(screen.getByTestId('row-generated').closest('[role=treeitem]') as HTMLElement).getByText('Subsystem 1', { selector: 'p' })).toBeInTheDocument();
     expect(within(screen.getByText('Module group').closest('[role=treeitem]') as HTMLElement).queryByTestId('row-generated')).toBeNull();
+    // Said plainly, not the jargon "Generated" (#8).
+    expect(screen.getByTestId('row-generated')).toHaveTextContent('Not in the document');
+    // A structural note, not a decision: the info tone (owner, 2026-12-16).
+    expect(screen.getByTestId('row-generated')).toHaveAttribute('data-tone', 'info');
+  });
+
+  // #9 (owner finding 2026-12-15): the sticky write bar covered the last rows of the tree. WriteBar publishes its height as --dock-h.
+  it('keeps the tree above the sticky write bar: its height leaves the bar\'s room', () => {
+    render(<DiffTree entries={[{ ...baseEntry, localId: 'a', title: 'A' }]} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
+    expect(screen.getByRole('tree').getAttribute('style') ?? '').toContain('var(--dock-h, 0px)');
+  });
+
+  it('names each row\'s type in words beside its icon at desktop widths (#8: the crown and trophy alone said nothing)', () => {
+    const entries: DryRunDiffEntry[] = [
+      { ...baseEntry, localId: 'e', title: 'Power', type: 'Epic' },
+      { ...baseEntry, localId: 'f', parentLocalId: 'e', title: 'Supply', type: 'Feature' },
+      { ...baseEntry, localId: 'r', parentLocalId: 'f', title: 'Receiver lock', type: 'Requirement' },
+    ];
+    render(<DiffTree entries={entries} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
+    for (const [title, type] of [['Power', 'Epic'], ['Supply', 'Feature'], ['Receiver lock', 'Requirement']]) {
+      const line = screen.getByText(title, { selector: 'p' }).closest('[data-testid="title-line"]') as HTMLElement;
+      expect(within(line).getByTestId('row-type-word')).toHaveTextContent(type);
+    }
   });
 
   it('exposes the real depth to assistive technology on every row', () => {
@@ -829,7 +858,7 @@ describe('DiffTree signal counts', () => {
     const title = screen.getByText('Child req');
     // a minimum in rem, capped by the cell, so it scales with text size and never pushes past a narrow cell
     expect(title.className).toMatch(/min-w-\[min\(\d+rem,\d+%\)\]/);
-    const trailing = screen.getByText('Nested Requirement').closest('[data-testid="title-trailing"]') as HTMLElement;
+    const trailing = screen.getByText('Requirement under a Requirement').closest('[data-testid="title-trailing"]') as HTMLElement;
     expect(trailing).not.toBeNull();
     // whole marks wrap onto a line that is cut away (never half a chip), bounded in rem, not px
     expect(trailing).toHaveClass('flex-wrap', 'overflow-hidden', 'min-w-0');
@@ -933,7 +962,7 @@ describe('DiffTree signal counts', () => {
         { ...baseEntry, localId: 'c', parentLocalId: 'p', title: 'Child req' },
       ];
       render(<DiffTree entries={entries} {...props} />);
-      const chip = screen.getByText('Nested Requirement');
+      const chip = screen.getByText('Requirement under a Requirement');
       expect(chip.parentElement).toHaveClass('flex-wrap');
       expect(within(chip.parentElement as HTMLElement).getByText('New')).toBeInTheDocument();
       expect(screen.getByText('Child req')).not.toContainElement(chip);
@@ -1391,10 +1420,11 @@ describe('DiffTree drag-and-drop (reparent/reorder)', () => {
     const sameTier = [...MOVE_ENTRIES, { localId: 'e3', parentLocalId: 'e1', type: 'Epic', title: 'Epic 3', description: '', action: 'create' as const, customerId: null }];
     render(<DiffTree entries={sameTier} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
 
-    // Said as a plain fact, not as the jargon "same tier": a nested Epic under an Epic.
-    expect(screen.getByText('Nested Epic')).toBeInTheDocument();
+    // Said as a plain fact, not as the jargon "same tier" or "Nested" (#8): an Epic under an Epic.
+    expect(screen.getByText('Epic under an Epic')).toBeInTheDocument();
+    expect(screen.queryByText(/^Nested /)).not.toBeInTheDocument();
     // The tooltip reads as a sentence: "an Epic", no contraction, no slash.
-    const tip = screen.getByText('Nested Epic').closest('[title]')?.getAttribute('title') ?? '';
+    const tip = screen.getByText('Epic under an Epic').closest('[title]')?.getAttribute('title') ?? '';
     expect(tip).toMatch(/^Parent is also an Epic\./);
     expect(tip).not.toMatch(/can't|\/|a Epic/);
     expect(screen.queryByText(/same tier/i)).not.toBeInTheDocument();
@@ -1403,7 +1433,7 @@ describe('DiffTree drag-and-drop (reparent/reorder)', () => {
   it('does not show a "same tier" badge when the parent is a different category', () => {
     render(<DiffTree entries={MOVE_ENTRIES} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
 
-    expect(screen.queryByText(/^Nested /)).not.toBeInTheDocument();
+    expect(screen.queryByText(/ under an? /)).not.toBeInTheDocument();
   });
 
   it('warns when a non-excluded node has an excluded ancestor', () => {

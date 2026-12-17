@@ -1,5 +1,5 @@
+import { Building2 } from 'lucide-react';
 import { Chip } from '../ui/Chip';
-import { cn } from '../lib/cn';
 import type { FolderTreeEntry } from '../api/kb';
 
 // Shared status chip for the KB explorer's list and detail panes. An
@@ -21,19 +21,24 @@ export function KbIngestStatusChip({
   ingested,
   chunkCount,
   inOrganisation = false,
-  className,
+  inOwn = false,
 }: {
   ingested: boolean;
   chunkCount: number | null | undefined;
   // In the organisation's knowledge base and not the user's own (inOrganisationOnly): jobs already use it.
   inOrganisation?: boolean;
-  // Layout only, from where it sits (the detail pane lets it wrap).
-  className?: string;
+  // On the organisation's tab, not yet in it but in the administrator's own: said, so adding it is a known choice (their copy then stops
+  // being read).
+  inOwn?: boolean;
 }): React.ReactElement {
   if (inOrganisation && !ingested) {
     return (
-      <Chip bg="var(--color-ok-soft)" color="var(--color-ok-ink)" className={cn('text-xs font-normal', className)}>
-        In organisation's knowledge base
+      // Short and on one line (Carbon tag: under 20 characters, never wrapped); neutral `info`, since it is a fact about where the file is,
+      // not a success (DESIGN.md §2); the icon and the word carry it, not the colour (WCAG 1.4.1). The full phrase is in the title and is
+      // what a screen reader hears.
+      <Chip bg="var(--color-info-soft)" color="var(--color-info-ink)" className="text-xs font-normal" title="In the organisation's knowledge base">
+        <Building2 className="h-3 w-3" aria-hidden="true" />
+        Organisation's<span className="sr-only"> knowledge base</span>
       </Chip>
     );
   }
@@ -49,7 +54,9 @@ export function KbIngestStatusChip({
       ? `In knowledge base · ${chunkCount} ${chunkCount === 1 ? 'chunk' : 'chunks'}`
       : ingested
         ? 'In knowledge base'
-        : 'Not ingested';
+        : inOwn
+          ? 'Not ingested · in your own'
+          : 'Not ingested';
   return (
     <Chip
       bg={ingested ? 'var(--color-ok-soft)' : 'var(--color-surface-alt)'}

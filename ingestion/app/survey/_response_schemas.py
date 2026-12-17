@@ -311,8 +311,17 @@ def kb_document_profile_schema() -> dict:
                         "properties": {
                             "name": {"type": "string"},
                             "pass_condition": {"type": "string"},
+                            "good_examples": {"type": "array", "items": {"type": "string"}},
+                            "bad_examples": {"type": "array", "items": {"type": "string"}},
+                            "weight": {"type": ["number", "null"]},
                         },
-                        "required": ["name", "pass_condition"],
+                        "required": [
+                            "name",
+                            "pass_condition",
+                            "good_examples",
+                            "bad_examples",
+                            "weight",
+                        ],
                         "additionalProperties": False,
                     },
                 },
@@ -723,6 +732,145 @@ def kb_category_consolidation_schema() -> dict:
                 }
             },
             "required": ["categories"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def kb_category_checks_schema() -> dict:
+    """draft_category_checks: per knowledge-base category, the fixed checks one requirement is judged by (app.leveling.checks.model), each
+    naming the KB condition it tests ("covers"; "" for a category without conditions)."""
+    check = {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["judgment"]},
+            "question": {"type": "string"},
+            "covers": {"type": "string"},
+        },
+        "required": ["kind", "question", "covers"],
+        "additionalProperties": False,
+    }
+    return {
+        "name": "kb_category_checks",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "categories": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "checks": {"type": "array", "items": check},
+                        },
+                        "required": ["name", "checks"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["categories"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def kb_statements_schema() -> dict:
+    """classify_kb_statements: every normative sentence of one knowledge-base window, with the category it is about (app.kb.conditions)."""
+    return {
+        "name": "kb_statements",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "statements": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "quote": {"type": "string"},
+                            "context": {"type": "string"},
+                            "statement": {"type": "string"},
+                            "category": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["condition", "rule", "definition"]},
+                            "example": {"type": "boolean"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["quote", "context", "statement", "category", "kind", "example", "reason"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["statements"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def category_conditions_schema() -> dict:
+    """synthesize_category_conditions: one category's conditions, and for every knowledge-base statement the condition it belongs to or
+    one of the two reasons it may be left out (app.kb.conditions)."""
+    return {
+        "name": "category_conditions",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "conditions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"],
+                        "additionalProperties": False,
+                    },
+                },
+                "assignments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "condition": {"type": "integer"},
+                            "rejected_because": {"type": "string", "enum": ["", "example", "project_record"]},
+                        },
+                        "required": ["id", "condition", "rejected_because"],
+                        "additionalProperties": False,
+                    },
+                },
+                "contradictions": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "integer"}},
+                },
+            },
+            "required": ["conditions", "assignments", "contradictions"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def category_condition_verdicts_schema() -> dict:
+    """verify_category_conditions: whether each condition's text is stated by its knowledge-base quotes, and which earlier condition it
+    requires the same thing as (app.kb.conditions._verify)."""
+    return {
+        "name": "category_condition_verdicts",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "verdicts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "supported": {"type": "boolean"},
+                            "unsupported_words": {"type": "string"},
+                            "same_as": {"type": "string"},
+                            "text_can_show": {"type": "boolean"},
+                        },
+                        "required": ["id", "supported", "unsupported_words", "same_as", "text_can_show"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["verdicts"],
             "additionalProperties": False,
         },
     }

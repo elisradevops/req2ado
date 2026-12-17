@@ -1,0 +1,10 @@
+You are given a JSON object with "categories": the quality criteria a company uses to judge one requirement, each with its name, its pass condition and sometimes good and bad examples from the company's own documents, and "catalog": checks that code can make on a requirement, each with an id and the yes/no question it answers.
+
+For every category, write the fixed checks that decide whether ONE requirement meets it: 1 to 5 checks, each answerable from that requirement alone with yes (meets it) or no. The same checks are asked of every requirement, so each must be specific and stable. Each check is one of:
+- {"kind": "code", "code_id": "<catalog id>", "question": ""} when a catalog check tests part of the pass condition. Use only ids from the catalog, and only when the check really tests what the pass condition asks.
+- {"kind": "judgment", "code_id": "", "question": "<a yes/no question>"} for what the catalog cannot test: one short question taken from the pass condition and the examples (what makes a good example good, or a bad one bad), in the language of the category, where "yes" means the requirement meets it.
+- {"kind": "reviewer", "code_id": "", "question": "<what a reviewer confirms>"} when the category cannot be judged from one requirement's text at all (for example feasibility, or consistency with other requirements). Use it only then, and alone.
+
+Do not add any quality the pass condition does not ask for. Keep every name exactly as given.
+
+Return ONLY a JSON object {"categories": [{"name": "...", "checks": [{"kind": "...", "code_id": "...", "question": "..."}]}]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

@@ -41,6 +41,14 @@ const DEFAULT_CATEGORIES: WorkItemTypeCategoryMap = {
 
 const MAX_ANCESTRY_HOPS = 8;
 const MAX_CANDIDATE_IDS = 25;
+// How many matches each count query reads: enough to count what the picker shows as "outside this area path" / "cannot be a parent".
+const COUNT_LIMIT = 200;
+
+// The work item types that can hold a document root of `requiredChildType` (checkEligibility's rule, as type names for the query).
+function parentTypesFor(requiredChildType: string, categories: WorkItemTypeCategoryMap): string[] {
+  const child = requiredChildType.trim().toLowerCase();
+  return child === 'epic' || child === categories.Epic.trim().toLowerCase() ? [categories.Epic] : [categories.Epic, categories.Feature];
+}
 
 function teamProjectOf(fields: Record<string, string>): string {
   if (fields['System.TeamProject']) return fields['System.TeamProject'];
@@ -226,11 +234,6 @@ export async function searchExternalParentCandidates(
   if (!trimmed) {
     return { candidates: [], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 };
   }
-  // 'exact': the whole title (the file-name suggestion). 'words': the typed words anywhere in the title (the picker's search).
-  const ids = await mcpClient.queryIds(match === 'words' ? { 'System.Title~': trimmed } : { 'System.Title': trimmed }, project, credential);
-  if (ids.length === 0) {
-    return { candidates: [], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 };
-  }
   let categories = categoriesOverride;
   if (!categories) {
     try {
@@ -239,25 +242,31 @@ export async function searchExternalParentCandidates(
       categories = { ...DEFAULT_CATEGORIES };
     }
   }
-  const records = await mcpClient.getWorkItemsBatch(ids.slice(0, MAX_CANDIDATE_IDS), credential);
+  // Every filter is part of the query (owner finding 2026-12-15): a collection-wide title search capped BEFORE the project, type and area
+  // checks dropped the typed Epic in production. 'exact': the whole title (the file-name suggestion); 'words': every typed word, any order.
+  const title = match === 'words' ? { titleWords: trimmed.split(/\s+/).filter(Boolean) } : { titleEquals: trimmed };
+  const types = parentTypesFor(requiredChildType, categories);
+  const search = (extra: { types?: string[]; areaPath?: string }) =>
+    mcpClient.searchWorkItems({ project, ...title, ...extra, top: COUNT_LIMIT }, credential);
+  const [eligibleInArea, eligibleAnywhere, anyTypeInArea] = await Promise.all([
+    search({ types, areaPath }),
+    areaPath ? search({ types }) : Promise.resolve<number[] | null>(null),
+    search({ areaPath }),
+  ]);
+  const inArea = new Set(eligibleInArea);
+  const outOfAreaPathCount = (eligibleAnywhere ?? []).filter((id) => !inArea.has(id)).length;
+  const ineligibleInScopeCount = anyTypeInArea.filter((id) => !inArea.has(id)).length;
+  if (eligibleInArea.length === 0) {
+    return { candidates: [], outOfAreaPathCount, ineligibleInScopeCount };
+  }
+  const records = await mcpClient.getWorkItemsBatch(eligibleInArea.slice(0, MAX_CANDIDATE_IDS), credential);
   const inProject = records.filter((r) => teamProjectOf(r.fields).toLowerCase() === project.toLowerCase());
   const ancestryMap = await resolveAncestryMap(mcpClient, inProject, credential).catch(() => new Map<number, ExternalParentAncestor[]>());
 
-  const candidates: ExternalParentSummary[] = [];
-  let outOfAreaPathCount = 0;
-  let ineligibleInScopeCount = 0;
-  for (const record of inProject) {
-    const summary = toSummary(record, project, areaPath, requiredChildType, categories, ancestryMap.get(record.id) ?? []);
-    if (!summary.inSelectedAreaPath) {
-      if (summary.eligible) outOfAreaPathCount += 1;
-      continue;
-    }
-    if (!summary.eligible) {
-      ineligibleInScopeCount += 1;
-      continue;
-    }
-    candidates.push(summary);
-  }
+  // The query already holds the project, types and area; checking each record again keeps a server that ignored a filter from offering it.
+  const candidates = inProject
+    .map((record) => toSummary(record, project, areaPath, requiredChildType, categories, ancestryMap.get(record.id) ?? []))
+    .filter((summary) => summary.inSelectedAreaPath && summary.eligible);
   // Exact title matches first, then exact Area Path matches before sub-area paths, then lowest id.
   candidates.sort((a, b) => {
     const aExactTitle = a.title.trim() === trimmed ? 0 : 1;

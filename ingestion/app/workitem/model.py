@@ -372,6 +372,13 @@ class WorkItemNode(BaseModel):
     # The categories assessed without a score (see QualityCategoryStatus), shown beside the breakdown. None when there are none. A
     # category in neither map was not assessed at all: a required one then withholds quality_score.
     quality_category_status: QualityCategoryStatus | None = None
+    # Grading by the rubric's fixed checks (app.leveling.checks.grading): one result per check ({category, kind, question,
+    # conditionId, condition, source, verdict, evidence}), what the per-category grades and the assistant explain. A check-graded item
+    # has quality_score = the plain average of its graded categories (no weights; owner, 2026-12-16); quality_failed_categories names the categories with an
+    # unmet condition. None when the item was not graded by checks. quality_category_weights: legacy, on jobs graded before then only.
+    quality_checks: list[dict] | None = None
+    quality_failed_categories: list[str] | None = None
+    quality_category_weights: dict[str, float] | None = None
     # C10: on a node of the canonical reading whose description enrichment rewrote, the quality of that proposed rewrite, judged in the
     # same call as the original statement (so the two are comparable). quality_score always belongs to the original statement; these
     # never replace it. None when there is no rewrite (the description is still the statement) or on the legacy path.
@@ -383,6 +390,9 @@ class WorkItemNode(BaseModel):
     # On a node the projection moved under such an artifact: its parent in the canonical reading (the document's own hierarchy).
     canonical_parent_local_id: str | None = None
     proposed_quality_category_scores: QualityCategoryScores | None = None
+    # The proposed rewrite's check results and failed categories, shaped like quality_checks / quality_failed_categories.
+    proposed_quality_checks: list[dict] | None = None
+    proposed_quality_failed_categories: list[str] | None = None
     # Per-category CITATION text backing quality_category_scores' keys --
     # maps a subset of those SAME keys to the org's own ingested checklist
     # document's stated definition for that category, when one exists (see

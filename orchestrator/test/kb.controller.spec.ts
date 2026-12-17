@@ -288,6 +288,31 @@ describe('KbController', () => {
       expect(bound.some((b) => b.type === RouteParamtypes.QUERY)).toBe(false);
     });
 
+    it("marks the other knowledge base's files: the organisation's on the user's own tab, the administrator's own on the organisation's", async () => {
+      const kbService = { browseFolder: jest.fn().mockResolvedValue([]), browseChildren: jest.fn().mockResolvedValue([]) };
+      const scopes = {
+        owner: jest.fn(async (_user: unknown, scope?: string) => (scope === 'organisation' ? { scopeKey: 'org:abc', actorId: TEST_USER.userId } : TEST_USER.userId)),
+        organisationOf: jest.fn(async () => 'org:abc'),
+      };
+      const controller = new KbController(kbService as any, scopes as any);
+      const url = 'https://contoso.sharepoint.com/:f:/s/x/abc';
+
+      await controller.browseFolder(TEST_USER, url, undefined);
+      expect(kbService.browseFolder).toHaveBeenLastCalledWith(url, TEST_USER.userId, '', { kind: 'organisation', scopeKey: 'org:abc' });
+      await controller.browseFolder(TEST_USER, url, undefined, 'organisation');
+      expect(kbService.browseFolder).toHaveBeenLastCalledWith(url, { scopeKey: 'org:abc', actorId: TEST_USER.userId }, '', { kind: 'own', scopeKey: TEST_USER.userId });
+      await controller.browseChildren(TEST_USER, 'drive-1', 'item-1', 'Sub', 'organisation');
+      expect(kbService.browseChildren).toHaveBeenLastCalledWith('drive-1', 'item-1', { scopeKey: 'org:abc', actorId: TEST_USER.userId }, 'Sub', {
+        kind: 'own',
+        scopeKey: TEST_USER.userId,
+      });
+
+      // With the organisation knowledge base off, the own tab marks nothing.
+      scopes.organisationOf.mockResolvedValue(null as never);
+      await controller.browseFolder(TEST_USER, url, undefined);
+      expect(kbService.browseFolder).toHaveBeenLastCalledWith(url, TEST_USER.userId, '');
+    });
+
     it('delegates with the session userId, never one the client put in the body', async () => {
       const entries = [{ id: 'f1', name: 'a.docx' }];
       const kbService = { browseFolder: jest.fn().mockResolvedValue(entries) };
@@ -307,5 +332,31 @@ describe('KbController', () => {
       await expect(controller.browseFolder(TEST_USER, 'https://evil.com/x', undefined)).rejects.toThrow(/SharePoint/);
       expect(kbService.browseFolder).not.toHaveBeenCalled();
     });
+  });
+});
+
+// #10: the KB page's Rebuild button. The organisation's rebuild is an administrator's change of it (scope 'write'), built with their model.
+describe('KbController POST kb/profile/rebuild', () => {
+  it('is routed as POST profile/rebuild', () => {
+    expect(Reflect.getMetadata(PATH_METADATA, KbController.prototype.rebuildProfile)).toBe('profile/rebuild');
+    expect(Reflect.getMetadata(METHOD_METADATA, KbController.prototype.rebuildProfile)).toBe(RequestMethod.POST);
+  });
+
+  it('rebuilds the knowledge base the scope names, asking for write access (an administrator for the organisation)', async () => {
+    const owner = { scopeKey: 'org:abc', actorId: TEST_USER.userId };
+    const kbService = { rebuildProfile: jest.fn().mockResolvedValue({ requestedAt: 'now' }) };
+    const scopes = { owner: jest.fn().mockResolvedValue(owner) };
+    const controller = new KbController(kbService as any, scopes as any);
+    await expect(controller.rebuildProfile(TEST_USER, 'organisation')).resolves.toEqual({ requestedAt: 'now' });
+    expect(scopes.owner).toHaveBeenCalledWith(TEST_USER, 'organisation', 'write');
+    expect(kbService.rebuildProfile).toHaveBeenCalledWith(owner);
+  });
+
+  it('refuses a non-administrator on the organisation scope before anything is scheduled', async () => {
+    const kbService = { rebuildProfile: jest.fn() };
+    const scopes = { owner: jest.fn().mockRejectedValue(new HttpException({ code: 'kb_admin_required' }, 403)) };
+    const controller = new KbController(kbService as any, scopes as any);
+    await expect(controller.rebuildProfile(TEST_USER, 'organisation')).rejects.toMatchObject({ status: 403 });
+    expect(kbService.rebuildProfile).not.toHaveBeenCalled();
   });
 });

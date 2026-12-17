@@ -305,6 +305,8 @@ export function NodeDetailDialog({
   // The assistant is a drawer, closed to begin with. ChatPanel is mounted only while it is open, so stepping through items fetches no chat
   // history, and the one-mount rule of §11.4.0 holds. It stays open across J / K.
   const [assistantOpen, setAssistantOpen] = useState(false);
+  // The issue list's "Show" on the quality issue opens the quality details (a counter, so a second Show opens them again).
+  const [qualityOpenRequest, setQualityOpenRequest] = useState(0);
   // "Suggest from its items": the request the assistant sends when it opens; dropped once sent, or when the item changes.
   const [startPrompt, setStartPrompt] = useState<{ key: number; text: string } | null>(null);
   useEffect(() => setStartPrompt(null), [entry?.localId]);
@@ -552,7 +554,17 @@ export function NodeDetailDialog({
   const counts = descendantCountsByLocalId?.[entry.localId];
   const hasChildren = !!counts && counts.epics + counts.features + counts.requirements > 0;
   const evidenceStrip = (quality: React.ReactNode, actions: React.ReactNode) => (
-    <EvidenceStrip entry={entry} jobId={jobId} jobMode={jobMode} kbCitations={kbCitations} collapsible quality={quality} actions={actions} sourceInPane={useSourcePane} />
+    <EvidenceStrip
+      entry={entry}
+      jobId={jobId}
+      jobMode={jobMode}
+      kbCitations={kbCitations}
+      collapsible
+      quality={quality}
+      actions={actions}
+      sourceInPane={useSourcePane}
+      openQualityRequest={qualityOpenRequest}
+    />
   );
 
   const keyHints: Array<[string, string]> = [
@@ -687,6 +699,7 @@ export function NodeDetailDialog({
       hideSources
       hideEditButton
       onAskAssistant={() => setAssistantOpen(true)}
+      onShowQuality={() => setQualityOpenRequest((n) => n + 1)}
       onReviewSuggestion={() => {
         setReviewFromChat(false);
         setReviewMode(true);

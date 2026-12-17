@@ -115,6 +115,20 @@ export function computeWriteGate(
 }
 
 // "1 item to fix and 1 conflict to acknowledge": what Write waits for, in the gate's own counts.
+/**
+ * The item Write takes the reviewer to first (#7): the first item of the first blocker, by its title, with the blocker as the reason. Null
+ * without one (nothing blocks, the blocker has no items, or the item is not in the diff).
+ */
+export function firstBlockedItem(
+  gate: Pick<WriteGate, 'firstBlocker'>,
+  titleOf: (localId: string) => string | undefined,
+): { title: string; reason: string } | null {
+  const blocker = gate.firstBlocker;
+  const id = blocker?.nodeIds[0];
+  const title = id !== undefined ? titleOf(id)?.trim() : undefined;
+  return blocker && title ? { title, reason: blocker.title } : null;
+}
+
 export function blockedSummary(gate: Pick<WriteGate, 'openItems' | 'openConflicts'>): string {
   const parts: string[] = [];
   if (gate.openItems > 0) parts.push(`${gate.openItems.toLocaleString()} ${gate.openItems === 1 ? 'item' : 'items'} to fix`);

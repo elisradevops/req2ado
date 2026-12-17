@@ -22,7 +22,8 @@ describe('REST ADO router', () => {
     expect(names).toContain('ado_link_parent_child');
     expect(names).toContain('ado_discover_fields_detailed');
     expect(names).toContain('ado_discover_field_types');
-    expect(names.length).toBe(19);
+    expect(names).toContain('ado_search_work_items');
+    expect(names.length).toBe(20);
   });
 
   it('POST /:operation 404s for an unknown operation', async () => {

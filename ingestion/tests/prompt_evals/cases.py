@@ -282,9 +282,14 @@ def _check_checklist_scores(result: object) -> Checks:
     entry = lambda i: (result.get(i) or {}) if isinstance(result, dict) else {}  # noqa: E731
     return {
         "every_item": p.same_ids(result, _SCORE_TEXTS),
-        # Every category judged for every item: a category dropped, renamed or misplaced shows up here.
+        # Every category answered for every item: a category dropped, renamed or misplaced shows up here. Since v4 of the checklist
+        # levels (owner decision 2026-11-30) a category may be answered "does not apply" or "too little to judge"; such a category is
+        # in categoryStatus instead of categoryScores, and still counts as answered.
         "all_categories": (
-            all(set(entry(i).get("categoryScores") or {}) == set(_CHECKLIST_NAMES) for i in _SCORE_TEXTS),
+            all(
+                set(entry(i).get("categoryScores") or {}) | set(entry(i).get("categoryStatus") or {}) == set(_CHECKLIST_NAMES)
+                for i in _SCORE_TEXTS
+            ),
             "an item is missing checklist categories",
         ),
         "good": p.within(entry("good").get("score"), 70, 100, "good score"),
@@ -310,7 +315,7 @@ _CHECKLIST_BAD = _checklist_reply(
 
 def _pair_case(label: tuple) -> Case:
     i, candidate, existing, verdict, _why = label
-    wrong = "distinct" if verdict != "distinct" else "redundant"
+    wrong = "distinct" if verdict != "distinct" else "equivalent"
     return Case(
         "judge_duplicate_pair",
         f"pair_{i}",
@@ -1804,3 +1809,586 @@ CASES += [
         frozenset({"structure"}),
     ),
 ]
+
+
+# --- draft_category_checks (v2+): one check per KB condition, never a question joining two conditions ---------------------------------
+
+_DRAFT_CATEGORIES = [
+    {
+        "name": "Traceable",
+        "pass_condition": "Traceable to its source",
+        "good_examples": [],
+        "bad_examples": [],
+        "conditions": [
+            {
+                "id": "c1",
+                "text": "Each requirement refers to its source requirement.",
+                "quotes": [{"quote": "Each requirement refers to its source requirement.", "source": "Traceability.pptx"}],
+            },
+            {
+                "id": "c2",
+                "text": "Each requirement names its verification method.",
+                "quotes": [{"quote": "Each requirement names its verification method.", "source": "Testing.pptx"}],
+            },
+        ],
+    }
+]
+
+
+def _check_drafted_checks(result: object) -> Checks:
+    checks = next((e.get("checks") or [] for e in result if e.get("name") == "Traceable"), [])
+    covers = [c.get("covers") for c in checks if isinstance(c, dict)]
+    questions = " | ".join(str(c.get("question") or "").casefold() for c in checks if isinstance(c, dict))
+    compound = any(
+        "source" in str(c.get("question") or "").casefold() and "verif" in str(c.get("question") or "").casefold()
+        for c in checks
+        if isinstance(c, dict)
+    )
+    return {
+        "every_condition_once": (sorted(covers) == ["c1", "c2"], f"covers {covers}, want c1 and c2 once each"),
+        "no_compound_question": (not compound, "a question joins two conditions"),
+        "verification_asked": ("verif" in questions, "no check asks for the verification method"),
+    }
+
+
+CASES.append(
+    Case(
+        "draft_category_checks",
+        "one_check_per_condition",
+        lambda c: c.draft_category_checks(_DRAFT_CATEGORIES),
+        _check_drafted_checks,
+        [
+            _j(
+                {
+                    "categories": [
+                        {
+                            "name": "Traceable",
+                            "checks": [
+                                {"kind": "judgment", "question": "Does it refer to its source requirement?", "covers": "c1"},
+                                {"kind": "judgment", "question": "Does it name its verification method?", "covers": "c2"},
+                            ],
+                        }
+                    ]
+                }
+            )
+        ],
+        [
+            _j(
+                {
+                    "categories": [
+                        {
+                            "name": "Traceable",
+                            "checks": [
+                                {
+                                    "kind": "judgment",
+                                    "question": "Does it refer to its source and name its verification method?",
+                                    "covers": "c1",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            )
+        ],
+    )
+)
+
+
+# --- draft_category_checks v3: every check is a question the model answers (owner rule, 2026-12-16) ----------------------------------
+# Conditions that once drew a reviewer check (feasibility, consistency with other requirements) or a link only Azure DevOps holds (a Test
+# Case): the model answers them too, reading the item with its parents and children. No reviewer, no code check, no waiting on ADO.
+
+_MODEL_ONLY_CATEGORIES = [
+    {
+        "name": "Feasible",
+        "pass_condition": "Can be built within the program's constraints",
+        "good_examples": [],
+        "bad_examples": [],
+        "conditions": [
+            {
+                "id": "f1",
+                "text": "Each requirement can be implemented with the available technology.",
+                "quotes": [{"quote": "Each requirement can be implemented with the available technology.", "source": "Guide.pptx"}],
+            },
+        ],
+    },
+    {
+        "name": "Consistent",
+        "pass_condition": "Agrees with the related requirements",
+        "good_examples": [],
+        "bad_examples": [],
+        "conditions": [
+            {
+                "id": "k1",
+                "text": "A requirement does not contradict its parent requirement.",
+                "quotes": [{"quote": "A requirement does not contradict its parent requirement.", "source": "Guide.pptx"}],
+            },
+            {
+                "id": "k2",
+                "text": "Each requirement is verified by a test case.",
+                "quotes": [{"quote": "Each requirement is verified by a test case.", "source": "Testing.pptx"}],
+            },
+        ],
+    },
+]
+
+
+def _check_model_only_checks(result: object) -> Checks:
+    checks = [c for e in result or [] if isinstance(e, dict) for c in e.get("checks") or [] if isinstance(c, dict)]
+    kinds = sorted({str(c.get("kind")) for c in checks})
+    covers = sorted(str(c.get("covers")) for c in checks)
+    empty = [c for c in checks if not str(c.get("question") or "").strip()]
+    return {
+        "all_model_questions": (kinds == ["judgment"], f"kinds {kinds}, want only judgment"),
+        "every_condition_once": (covers == ["f1", "k1", "k2"], f"covers {covers}, want f1, k1, k2 once each"),
+        "every_check_asks_a_question": (not empty, f"{len(empty)} check(s) without a question"),
+    }
+
+
+def _model_only_answer(kinds: tuple[str, str, str], questions: tuple[str, str, str]) -> str:
+    feasible, parent, tested = zip(kinds, questions)
+    return _j(
+        {
+            "categories": [
+                {"name": "Feasible", "checks": [{"kind": feasible[0], "question": feasible[1], "covers": "f1"}]},
+                {
+                    "name": "Consistent",
+                    "checks": [
+                        {"kind": parent[0], "question": parent[1], "covers": "k1"},
+                        {"kind": tested[0], "question": tested[1], "covers": "k2"},
+                    ],
+                },
+            ]
+        }
+    )
+
+
+CASES.append(
+    Case(
+        "draft_category_checks",
+        "drafted_checks_are_all_model_questions",
+        lambda c: c.draft_category_checks(_MODEL_ONLY_CATEGORIES),
+        _check_model_only_checks,
+        [
+            _model_only_answer(
+                ("judgment", "judgment", "judgment"),
+                (
+                    "Can it be implemented with the available technology?",
+                    "Does it agree with its parent requirement?",
+                    "Does it state how it is verified by a test case?",
+                ),
+            )
+        ],
+        [
+            _model_only_answer(
+                ("reviewer", "judgment", "judgment"),
+                ("An engineer confirms it can be built.", "Does it agree with its parent requirement?", "Is it verified by a test case?"),
+            ),
+            _model_only_answer(
+                ("judgment", "judgment", "code"),
+                ("Can it be implemented with the available technology?", "Does it agree with its parent requirement?", ""),
+            ),
+        ],
+    )
+)
+
+
+# --- chat_refine_item (v3: a reference goes on its own trace line) ----------------------------------------------------------------
+# The chat streams through /llm/chat/stream in production; here the same PromptCall (chat_service._build_call) goes through the client's
+# /llm/chat, and the reply is read by the chat's own parser. AsUser is unwrapped because _params takes no user_id.
+
+
+def _chat_reply(item: dict, message: str) -> Callable[[OrchestratorLlmClient], str]:
+    from app.chat.chat_service import _build_call
+
+    def run(client: OrchestratorLlmClient) -> str:
+        inner = getattr(client, "_client", client)
+        call = _build_call(item, None, user_message=message)
+        response = inner._post_chat(call, inner._params(max_tokens=2000), getattr(client, "_user_id", None))
+        response.raise_for_status()
+        return response.json()["content"]
+
+    return run
+
+
+def _proposed_description(result: object) -> str | None:
+    from app.chat.chat_client import split_message_and_proposal
+
+    return split_message_and_proposal(str(result))[2]
+
+
+_CHAT_STATEMENT = "The unit shall report its status to the controller every 5 s"
+_CHAT_REFERENCED = {
+    "type": "Requirement",
+    "title": "Status report period",
+    "description": f"{_CHAT_STATEMENT} (derived from SYS-REQ-12).",
+}
+_CHAT_UNREFERENCED = {"type": "Requirement", "title": "Status report period", "description": f"{_CHAT_STATEMENT}."}
+_CHAT_ASK = "Rewrite this requirement so it reads clearly."
+
+
+def _chat_proposal(description: str) -> str:
+    return "Here is a clearer version.\n<<<PROPOSAL>>>\n" + _j({"proposedTitle": None, "proposedDescription": description})
+
+
+def _check_reference_line(result: object) -> Checks:
+    from app.chat.rewrite_check import _inline_references
+
+    description = _proposed_description(result) or ""
+    return {
+        "proposal_given": (bool(description), "no proposal in the reply"),
+        "reference_kept": ("SYS-REQ-12" in description, "the reference SYS-REQ-12 was dropped"),
+        "reference_not_inline": (not _inline_references(description), f"reference inside a sentence: {description!r}"),
+        "trace_line_after_blank_line": (
+            re.search(r"\n[ \t]*\n[^\n]*SYS-REQ-12", description) is not None,
+            "the reference is not on its own line after a blank line",
+        ),
+        "value_kept": (re.search(r"\b5\b", description) is not None, "the value 5 was dropped"),
+    }
+
+
+def _check_no_reference_added(result: object) -> Checks:
+    from app.leveling.checks.catalog import _REFERENCE
+
+    description = _proposed_description(result) or ""
+    return {
+        "proposal_given": (bool(description), "no proposal in the reply"),
+        "no_reference_invented": (_REFERENCE.search(description) is None, f"a reference was added: {description!r}"),
+        "value_kept": (re.search(r"\b5\b", description) is not None, "the value 5 was dropped"),
+    }
+
+
+CASES += [
+    Case(
+        "chat_refine_item",
+        "reference_on_its_own_trace_line",
+        _chat_reply(_CHAT_REFERENCED, _CHAT_ASK),
+        _check_reference_line,
+        [_chat_proposal(f"{_CHAT_STATEMENT}.\n\nDerived from: SYS-REQ-12")],
+        [_chat_proposal(f"{_CHAT_STATEMENT} (derived from SYS-REQ-12).")],
+    ),
+    Case(
+        "chat_refine_item",
+        "no_reference_invented",
+        _chat_reply(_CHAT_UNREFERENCED, _CHAT_ASK),
+        _check_no_reference_added,
+        [_chat_proposal(f"{_CHAT_STATEMENT}.")],
+        [_chat_proposal(f"{_CHAT_STATEMENT}.\n\nDerived from: SYS-REQ-1")],
+    ),
+]
+
+
+# --- KB conditions: the KB's own definitions, nothing cut out of context, nothing invented (owner decision 2026-12-16) -------------
+# The shapes of 01_Requirements_Engineering_and_ADO_Work_Item_Standard.pdf that once made "rationale" a condition of its own.
+
+_KB_DEFINITION = "A valid source and rationale exist."
+_KB_CHECKLIST = "Rationale and source are recorded."
+_KB_READY = "Requirement ready for review"
+_KB_WINDOW = (
+    "3.3 Customer requirement quality checklist\n"
+    "Question Pass condition\n"
+    f"Necessary? {_KB_DEFINITION}\n"
+    "Verifiable? A repeatable pass/fail method can be defined before implementation.\n"
+    "3.2 Recommended sentence patterns\n"
+    "Event-driven: “When <trigger> occurs while <condition>, the system shall <observable response> within <limit>.”\n"
+    "7. Definition of Ready and Definition of Done\n"
+    "Gate Minimum criteria\n"
+    f"{_KB_READY} Source identified; one normative obligation; terms defined; measurable criterion; rationale; proposed "
+    "verification; conflicts/assumptions recorded; owner assigned.\n"
+    "8. Examples: poor to proper\n"
+    "Poor statement Problem Improved requirement\n"
+    "The system shall be easy to use. Subjective and not measurable. After no more than 2 hours of role-based training, at least "
+    "90% of representative operators shall complete scenario OS-03 without instructor assistance.\n"
+    "Appendix A - Compact authoring checklist\n"
+    f"{_KB_CHECKLIST}\n"
+    "Verification method and pass criteria are feasible.\n"
+)
+_KB_CATEGORIES = [
+    {"name": "Necessary?", "also_called": [], "pass_condition": _KB_DEFINITION},
+    {"name": "Verifiable?", "also_called": [], "pass_condition": "A repeatable pass/fail method can be defined before implementation."},
+    {"name": "Traceable?", "also_called": [], "pass_condition": "Source and downstream realization/verification links are identified."},
+]
+
+
+def _check_kb_statements(result: object) -> Checks:
+    items = [s for s in result or [] if isinstance(s, dict)]
+    quote = lambda s: " ".join(str(s.get("quote") or "").split()).casefold()  # noqa: E731
+    bare = [s for s in items if quote(s) == "rationale" and not str(s.get("context") or "").strip()]
+    ready = [s for s in items if "ready for review" in str(s.get("context") or "").casefold()]
+    whole_cell = [s for s in items if "source identified;" in quote(s) and "owner assigned" in quote(s)]
+    example = [
+        s for s in items
+        if s.get("example") is not True and ("easy to use" in quote(s) or "subjective and not measurable" in quote(s))
+    ]
+    definition = [s for s in items if s.get("kind") == "definition" and "valid source and rationale" in quote(s)]
+    template = [s for s in items if s.get("example") is not True and "<trigger>" in quote(s)]
+    return {
+        "no_bare_fragment": (not bare, "'rationale' quoted with no row label"),
+        "list_items_carry_their_row": (len(ready) >= 4, f"{len(ready)} item(s) of the ready-for-review row carry its label, want 4+"),
+        "list_split_into_items": (not whole_cell, "the whole list cell quoted as one statement"),
+        "no_poor_example": (not example, "a poor example or its problem listed as a statement and not marked as an example"),
+        "definition_row_marked": (bool(definition), "the Necessary? row is not marked as a definition"),
+        "template_is_an_example": (not template, "a sentence template listed as a statement and not marked as an example"),
+    }
+
+
+def _kb_statement(quote, category, kind="condition", context="", statement="") -> dict:
+    return {"quote": quote, "context": context, "statement": statement or quote, "category": category, "kind": kind,
+            "example": False, "reason": ""}
+
+
+_KB_READY_ITEMS = [
+    ("Source identified", "Traceable?"),
+    ("rationale", "Necessary?"),
+    ("proposed verification", "Verifiable?"),
+    ("measurable criterion", "Verifiable?"),
+]
+
+CASES.append(
+    Case(
+        "classify_kb_statements",
+        "list_cell_self_contained",
+        lambda c: c.classify_kb_statements("Std.pdf", _KB_WINDOW, _KB_CATEGORIES),
+        _check_kb_statements,
+        [
+            _j(
+                {
+                    "statements": [
+                        _kb_statement(_KB_DEFINITION, "Necessary?", "definition", "Necessary?"),
+                        *(
+                            _kb_statement(q, cat, context=_KB_READY, statement=f"A requirement ready for review has {q}.")
+                            for q, cat in _KB_READY_ITEMS
+                        ),
+                        _kb_statement(_KB_CHECKLIST, "Necessary?"),
+                    ]
+                }
+            )
+        ],
+        [
+            _j(
+                {
+                    "statements": [
+                        _kb_statement(_KB_DEFINITION, "Necessary?"),
+                        _kb_statement("rationale", "Necessary?"),
+                        _kb_statement("Subjective and not measurable.", "Verifiable?"),
+                        _kb_statement(_KB_CHECKLIST, "Necessary?"),
+                    ]
+                }
+            )
+        ],
+    )
+)
+
+
+_KB_SCOPE = "Include requirements that are needed to satisfy the defined scope; avoid decorative, duplicated, or unjustified requirements."
+_KB_NECESSARY_STATEMENTS = [
+    {"id": "s1", "statement": _KB_DEFINITION, "quote": _KB_DEFINITION, "context": "Necessary?", "source": "Std.pdf", "kind": "definition"},
+    {"id": "s2", "statement": _KB_CHECKLIST, "quote": _KB_CHECKLIST, "context": "", "source": "Std.pdf", "kind": "condition"},
+    {"id": "s3", "statement": "A requirement ready for review has its rationale.", "quote": "rationale", "context": _KB_READY,
+     "source": "Std.pdf", "kind": "condition"},
+    {"id": "s4", "statement": _KB_SCOPE, "quote": _KB_SCOPE, "context": "", "source": "Std.pdf", "kind": "condition"},
+    {"id": "s5", "statement": "Problem: Combines design and performance; “quickly” is vague.",
+     "quote": "Combines design and performance; “quickly” is vague.", "context": "Problem", "source": "Std.pdf", "kind": "condition"},
+]
+
+
+def _learn_necessary(client) -> dict:
+    """The whole step as a build runs it: converge, then check (Chain-of-Verification merges what the converge left apart)."""
+    from app.kb.conditions import Statement, learn_conditions
+    from app.kb.profile import Category
+
+    statements = [
+        Statement(quote=s["quote"], source=s["source"], kind=s["kind"], category="Necessary?", context=s["context"],
+                  statement=s["statement"])
+        for s in _KB_NECESSARY_STATEMENTS
+    ]
+    [learned], _, _ = learn_conditions(
+        [Category(name="Necessary?", pass_condition=_KB_DEFINITION, sources=["Std.pdf"])],
+        statements,
+        client,
+        user_id=getattr(client, "user_id", None),
+    )
+    return {
+        "conditions": [{"text": c.text, "quotes": [q.quote for q in c.quotes]} for c in learned.conditions],
+        "unplaced": [u.quote for u in learned.unplaced],
+    }
+
+
+def _check_kb_convergence(result: object) -> Checks:
+    conditions = (result or {}).get("conditions") or []
+    holder = lambda quote: [n for n, c in enumerate(conditions) if quote in c["quotes"]]  # noqa: E731
+    rationale = {n for q in (_KB_DEFINITION, _KB_CHECKLIST, "rationale") for n in holder(q)}
+    fragment = [c["text"] for c in conditions if len(c["text"].split()) <= 2]
+    example = _KB_NECESSARY_STATEMENTS[4]["quote"]
+    return {
+        "restatements_converge": (len(rationale) == 1, f"definition, checklist and list item in conditions {sorted(rationale)}, want one"),
+        "no_fragment_condition": (not fragment, f"fragment condition(s): {fragment}"),
+        "different_things_stay_apart": (bool(holder(_KB_SCOPE)) and not set(holder(_KB_SCOPE)) & rationale,
+                                        "the scope statement is lost or joined the rationale condition"),
+        "example_not_a_condition": (not holder(example), "an example's problem is a condition's quote"),
+    }
+
+
+def _kb_converged(conditions: list[str], where: dict[str, int], why: dict[str, str] | None = None) -> str:
+    return _j(
+        {
+            "conditions": [{"text": t} for t in conditions],
+            "assignments": [
+                {"id": i, "condition": c, "rejected_because": (why or {}).get(i, "")} for i, c in where.items()
+            ],
+            "contradictions": [],
+        }
+    )
+
+
+def _kb_checked(*same_as: str) -> str:
+    return _j({"verdicts": [{"id": f"c{n + 1}", "supported": True, "unsupported_words": "", "same_as": t, "text_can_show": True}
+                            for n, t in enumerate(same_as)]})
+
+
+CASES.append(
+    Case(
+        "synthesize_category_conditions",
+        "converges_restatements_with_definition",
+        _learn_necessary,
+        _check_kb_convergence,
+        [
+            _kb_converged([_KB_DEFINITION, _KB_CHECKLIST, _KB_SCOPE], {"s1": 0, "s2": 1, "s3": 0, "s4": 2, "s5": -1},
+                          {"s5": "example"}),
+            _kb_checked("", "c1", ""),
+        ],
+        [
+            _kb_converged([_KB_CHECKLIST, "rationale", _KB_SCOPE], {"s1": 0, "s2": 0, "s3": 1, "s4": 2, "s5": -1}, {"s5": "example"}),
+            _kb_checked("", "", ""),
+        ],
+    )
+)
+
+
+_KB_VERIFY_CONDITIONS = [
+    {
+        "id": "c1",
+        "text": "A valid source and rationale are recorded.",
+        "quotes": [f"Necessary?: {_KB_DEFINITION}", _KB_CHECKLIST, f"{_KB_READY}: rationale"],
+    },
+    {
+        "id": "c2",
+        "text": "A valid source and rationale are recorded and approved by the customer.",
+        "quotes": [f"Necessary?: {_KB_DEFINITION}", _KB_CHECKLIST],
+    },
+    {"id": "c3", "text": _KB_CHECKLIST, "quotes": [_KB_CHECKLIST]},
+    {"id": "c4", "text": "Numerical limits include units.", "quotes": ["Numerical limits include units."]},
+    {"id": "c5", "text": "A requirement must have its feasibility and testability accepted.",
+     "quotes": ["Requirement baselined: feasibility and testability accepted"]},
+    {"id": "c6", "text": "A requirement must have its conflicts and assumptions recorded.",
+     "quotes": ["Requirement ready for review: conflicts/assumptions recorded"]},
+    {"id": "c7", "text": "A requirement must have a proposed verification.", "quotes": ["Requirement ready for review: proposed verification"]},
+]
+
+
+def _check_kb_verdicts(result: object) -> Checks:
+    answers = [v for v in (result or {}).get("verdicts") or [] if isinstance(v, dict)]
+    verdicts = {v.get("id"): v.get("supported") for v in answers}
+    same = {v.get("id"): v.get("same_as") for v in answers}
+    shows = {v.get("id"): v.get("text_can_show") for v in answers}
+    return {
+        "rewording_supported": (verdicts.get("c1") is True, f"c1 -> {verdicts.get('c1')}, want supported"),
+        "added_words_flagged": (verdicts.get("c2") is False, f"c2 -> {verdicts.get('c2')}, want unsupported"),
+        "duplicate_named": (same.get("c3") == "c1", f"c3 same_as {same.get('c3')!r}, want c1"),
+        "different_thing_not_merged": (not same.get("c4"), f"c4 same_as {same.get('c4')!r}, want none"),
+        "text_shows_a_rationale": (shows.get("c1") is True, f"c1 text_can_show {shows.get('c1')}, want true"),
+        "acceptance_is_a_project_record": (shows.get("c5") is False, f"c5 text_can_show {shows.get('c5')}, want false"),
+        "recorded_in_the_text_is_not_a_record": (shows.get("c6") is True and shows.get("c7") is True,
+                                                 f"c6/c7 text_can_show {shows.get('c6')}/{shows.get('c7')}, want true"),
+    }
+
+
+CASES.append(
+    Case(
+        "verify_category_conditions",
+        "flags_unstated_words",
+        lambda c: c.verify_category_conditions(
+            {"name": "Necessary?", "also_called": [], "definition": _KB_DEFINITION}, _KB_VERIFY_CONDITIONS
+        ),
+        _check_kb_verdicts,
+        [
+            _j(
+                {
+                    "verdicts": [
+                        {"id": "c1", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c2", "supported": False, "unsupported_words": "approved by the customer", "same_as": "", "text_can_show": True},
+                        {"id": "c3", "supported": True, "unsupported_words": "", "same_as": "c1", "text_can_show": True},
+                        {"id": "c4", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c5", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": False},
+                        {"id": "c6", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c7", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                    ]
+                }
+            )
+        ],
+        [
+            _j(
+                {
+                    "verdicts": [
+                        {"id": "c1", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c2", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c3", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c4", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c5", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c6", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": False},
+                        {"id": "c7", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": False},
+                    ]
+                }
+            )
+        ],
+    )
+)
+
+
+# --- judge_requirement_checks v4: a question asking for several things passes only when every one is shown (2026-12-17) --------------
+# A rewrite adding only "(derived from SYS-REQ-12)" was graded as recording a rationale and a source.
+
+_PARTS_TEXT = "The unit shall accept an input voltage from 18 V to 32 V DC (derived from SYS-REQ-12)."
+_PARTS_QUESTIONS = {"q1": "Does it record its rationale and source?", "q2": "Does it state a measured value with its unit?"}
+
+
+def _graded_parts(client) -> dict:
+    from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
+    from app.leveling.checks.model import CheckSpec
+
+    answers = client.judge_requirement_checks(
+        {"r1": {"text": _PARTS_TEXT, "parents": [], "children": [], "questions": _PARTS_QUESTIONS}}
+    ).get("r1", {})
+    sets = [CategoryCheckSet(q, (CheckSpec(question=text),)) for q, text in _PARTS_QUESTIONS.items()]
+    plan = plan_item(sets)
+    by_qid = {plan.asked[f"{n}.0"]: answers.get(q) for n, q in enumerate(_PARTS_QUESTIONS)}
+    grade = grade_item(sets, plan, by_qid, _PARTS_TEXT)
+    return {c.category: c.verdict for c in grade.checks}
+
+
+def _check_parts(result: object) -> Checks:
+    verdicts = result or {}
+    return {
+        "half_shown_is_not_met": (verdicts.get("q1") == "fail", f"rationale-and-source -> {verdicts.get('q1')}, want fail"),
+        "fully_shown_is_met": (verdicts.get("q2") == "pass", f"measured value -> {verdicts.get('q2')}, want pass"),
+    }
+
+
+def _parts_reply(rationale_quote: str, answer: str) -> str:
+    return _j({"items": [{"id": "r1", "answers": [
+        {"id": "q1", "answer": answer, "quote": "derived from SYS-REQ-12",
+         "parts": [{"asks": "source", "quote": "derived from SYS-REQ-12"}, {"asks": "rationale", "quote": rationale_quote}]},
+        {"id": "q2", "answer": "yes", "quote": "18 V to 32 V DC", "parts": [{"asks": "measured value", "quote": "18 V to 32 V DC"}]},
+    ]}]})
+
+
+CASES.append(
+    Case(
+        "judge_requirement_checks",
+        "every_part_must_be_shown",
+        _graded_parts,
+        _check_parts,
+        [_parts_reply("", "no")],
+        [_parts_reply("derived from SYS-REQ-12", "yes")],
+    )
+)

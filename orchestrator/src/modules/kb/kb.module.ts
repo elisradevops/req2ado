@@ -30,9 +30,10 @@ import { KB_PROFILE_QUEUE, KbProfileScheduler } from './kb-profile.scheduler';
       provide: IngestionHttpClient,
       inject: [ConfigService, AdoCredentialResolver],
       useFactory: (config: ConfigService, credentials: AdoCredentialResolver) =>
-        new IngestionHttpClient(config.get<string>('INGESTION_BASE_URL')!, config.get<number>('INGESTION_REQUEST_TIMEOUT_MS')!).useOrgScope(
-          orgScopeResolver(orgKbEnabled(config.get('ORG_KB_ENABLED')), credentials),
-        ),
+        new IngestionHttpClient(config.get<string>('INGESTION_BASE_URL')!, config.get<number>('INGESTION_REQUEST_TIMEOUT_MS')!)
+          .useOrgScope(orgScopeResolver(orgKbEnabled(config.get('ORG_KB_ENABLED')), credentials))
+          // The same OCR_LANGUAGES the pipeline worker parses a job's file with (pipeline.processor.ts), for the KB's documents.
+          .useOcrLanguages(config.get<string>('OCR_LANGUAGES')),
     },
     {
       // Builds the user's KB profile in the background after their knowledge base changes (managed BullMQ queue + worker).

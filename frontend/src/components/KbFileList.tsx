@@ -283,7 +283,7 @@ export function KbFileList({
                     <td className="hidden px-3.5 py-2 font-mono text-xs tabular-nums text-ink-3 md:table-cell">{entry.isFolder ? '—' : formatFileSize(entry.sizeBytes)}</td>
                     <td className="px-3.5 py-2">
                       {!entry.isFolder && (
-                        <KbIngestStatusChip ingested={ingested} chunkCount={chunkCountOf(entry)} inOrganisation={!!entry.inOrganisation} />
+                        <KbIngestStatusChip ingested={ingested} chunkCount={chunkCountOf(entry)} inOrganisation={!!entry.inOrganisation} inOwn={!!entry.inOwn} />
                       )}
                     </td>
                     <td className="px-3.5 py-2 text-right">

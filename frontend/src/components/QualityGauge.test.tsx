@@ -67,7 +67,7 @@ describe('QualityGauge', () => {
     // own ingested checklist key) rendered as the literal, underscore-
     // joined "Completeness_as_requirement".
     render(<QualityGauge score={72} categoryScores={{ completeness_as_requirement: 40 }} />);
-    expect(screen.getByText('Completeness As Requirement')).toBeInTheDocument();
+    expect(screen.getByText('Is a requirement?')).toBeInTheDocument();
     expect(screen.queryByText(/completeness_as_requirement/i)).not.toBeInTheDocument();
   });
 
@@ -158,9 +158,9 @@ describe('QualityGauge', () => {
       );
       await userEvent.click(screen.getByRole('button', { name: /necessary/i }));
       expect(
-        screen.getByText('Per your organization\'s document: "States something not already satisfied."'),
+        screen.getByText('Per your knowledge base: "States something not already satisfied."'),
       ).toBeInTheDocument();
-      expect(screen.queryByText("From your organization's own ingested quality-checklist standard.")).not.toBeInTheDocument();
+      expect(screen.queryByText("From your knowledge base's quality checklist.")).not.toBeInTheDocument();
     });
 
     it('shows a short/sparse matched definition verbatim, with the same citation framing -- no "too short to show" gate', () => {
@@ -174,7 +174,7 @@ describe('QualityGauge', () => {
           categoryChecklist={{ Necessary: 'Ok' }}
         />,
       );
-      expect(screen.getByText('Per your organization\'s document: "Ok"')).toBeInTheDocument();
+      expect(screen.getByText('Per your knowledge base: "Ok"')).toBeInTheDocument();
     });
 
     it('falls back to the generic placeholder for a category with no matched checklist entry, even when categoryChecklist has other keys', () => {
@@ -185,7 +185,7 @@ describe('QualityGauge', () => {
           categoryChecklist={{ Necessary: 'States something not already satisfied.' }}
         />,
       );
-      expect(screen.getByText("From your organization's own ingested quality-checklist standard.")).toBeInTheDocument();
+      expect(screen.getByText("From your knowledge base's quality checklist.")).toBeInTheDocument();
     });
 
     it('falls back to the KNOWN_CATEGORY_DESCRIPTIONS sentence for a fixed 5-dimension key even when categoryChecklist is supplied but has no entry for it', () => {
@@ -201,7 +201,7 @@ describe('QualityGauge', () => {
 
     it('renders every row with the generic placeholder when categoryChecklist is omitted entirely (pre-existing behavior, unchanged)', () => {
       render(<QualityGauge score={72} categoryScores={{ Necessary: 90 }} />);
-      expect(screen.getByText("From your organization's own ingested quality-checklist standard.")).toBeInTheDocument();
+      expect(screen.getByText("From your knowledge base's quality checklist.")).toBeInTheDocument();
     });
   });
 

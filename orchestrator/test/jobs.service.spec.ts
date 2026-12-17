@@ -3077,10 +3077,73 @@ describe('JobsService.rescoreDiffEntry', () => {
 
     const result = await service.rescoreDiffEntry('job-1', 'n0');
 
-    expect(scoreItem).toHaveBeenCalledWith('The system shall be fast.', ['clarity'], 'user-1', 'qwen3.6:35b');
+    expect(scoreItem).toHaveBeenCalledWith('The system shall be fast.', ['clarity'], 'user-1', 'qwen3.6:35b', { parents: [], children: [] });
     expect(result[0].qualityScore).toBe(80);
     expect(result[0].qualityCategoryScores).toEqual({ clarity: 80 });
     expect(result[0].qualityStale).toBe(false);
+  });
+
+  it('sends the entry\'s parents and children with it (owner rule, 2026-12-16)', async () => {
+    const parent = { ...staleEntry, localId: 'f0', parentLocalId: null, type: 'Feature', title: 'Speed', description: 'Speed feature.' };
+    const child = { ...staleEntry, localId: 'c0', parentLocalId: 'n0', title: 'Child', description: 'Child text.' };
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', userId: 'user-1', model: 'm', dryRunDiff: [parent, { ...staleEntry, parentLocalId: 'f0' }, child],
+        }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+    };
+    const scoreItem = jest.fn().mockResolvedValue({ qualityScore: 80, qualityIssues: [], qualityCategoryScores: { clarity: 80 } });
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+
+    await service.rescoreDiffEntry('job-1', 'n0');
+
+    expect(scoreItem.mock.calls[0][4]).toEqual({
+      parents: [{ type: 'Feature', title: 'Speed', text: 'Speed feature.' }],
+      children: [{ type: 'Requirement', title: 'Child', text: 'Child text.' }],
+    });
+  });
+
+  it('a rescore stores the fresh check results and weights, never the pre-edit text\'s (grading by checks, 2026-12-15)', async () => {
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', userId: 'user-1', model: 'm',
+          dryRunDiff: [{ ...staleEntry, qualityChecks: [{ category: 'clarity', kind: 'judgment', question: 'Old?', codeId: null, verdict: 'fail', evidence: '' }] }],
+        }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+    };
+    const fresh = [{ category: 'clarity', kind: 'judgment', question: 'One reading?', codeId: null, verdict: 'pass', evidence: 'shall' }];
+    const scoreItem = jest.fn().mockResolvedValue({
+      qualityScore: 80, qualityIssues: [], qualityCategoryScores: { clarity: 80 }, qualityChecks: fresh, qualityCategoryWeights: { clarity: 2 },
+    });
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+
+    const result = await service.rescoreDiffEntry('job-1', 'n0');
+
+    expect(result[0].qualityChecks).toEqual(fresh);
+    expect(result[0].qualityCategoryWeights).toEqual({ clarity: 2 });
+  });
+
+  it('a rescore not graded by checks clears the earlier check results', async () => {
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', userId: 'user-1', model: 'm',
+          dryRunDiff: [{ ...staleEntry, qualityChecks: [{ category: 'clarity', kind: 'judgment', question: 'Old?', codeId: null, verdict: 'fail', evidence: '' }] }],
+        }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+    };
+    const scoreItem = jest.fn().mockResolvedValue({ qualityScore: 80, qualityIssues: [], qualityCategoryScores: { clarity: 80 } });
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+    const result = await service.rescoreDiffEntry('job-1', 'n0');
+    expect(result[0].qualityChecks).toBeNull();
   });
 
   it('says there is no quality score, before any model call, when the job\'s checklist has no quality category (P0, 2026-12-14)', async () => {
@@ -3192,7 +3255,7 @@ describe('JobsService.rescoreDiffEntry', () => {
 
     await service.rescoreDiffEntry('job-1', 'n0');
 
-    expect(scoreItem).toHaveBeenCalledWith('The system shall be fast.', null, undefined, undefined);
+    expect(scoreItem).toHaveBeenCalledWith('The system shall be fast.', null, undefined, undefined, expect.anything());
   });
 
   // DESIGN.md §11.4.4 flags persisting the document-wide category_checklist
@@ -3216,7 +3279,7 @@ describe('JobsService.rescoreDiffEntry', () => {
 
     await service.rescoreDiffEntry('job-1', 'n0');
 
-    expect(scoreItem).toHaveBeenCalledWith('The system shall be fast.', ['Necessary', 'Verifiable'], 'user-1', undefined);
+    expect(scoreItem).toHaveBeenCalledWith('The system shall be fast.', ['Necessary', 'Verifiable'], 'user-1', undefined, expect.anything());
   });
 
   it('rejects rescoring a non-create entry', async () => {
@@ -6853,6 +6916,7 @@ describe('JobsService.checkRewrite', () => {
       ['Testable', 'Clear'],
       'user-1',
       'claude-opus-4-8',
+      { relatives: { parents: [], children: [] } },
     );
     expect(prisma.job.updateMany).not.toHaveBeenCalled();
     expect(prisma.job.update).not.toHaveBeenCalled();
@@ -6861,7 +6925,7 @@ describe('JobsService.checkRewrite', () => {
   it('passes warningsOnly on, so the cheap answer does not wait for the model', async () => {
     const compareRewrite = jest.fn().mockResolvedValue(comparison);
     await make(compareRewrite).service.checkRewrite('job-1', 'n0', { proposedDescription: 'x', warningsOnly: true });
-    expect(compareRewrite).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), 'user-1', 'claude-opus-4-8', { warningsOnly: true });
+    expect(compareRewrite).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), 'user-1', 'claude-opus-4-8', { warningsOnly: true, relatives: { parents: [], children: [] } });
   });
 
   it('refuses a missing entry, a non-Requirement, a job that is not reviewable and a blank proposal', async () => {
@@ -9138,5 +9202,109 @@ describe('queuePayloadOf: the business-impact framing', () => {
     expect(queuePayloadOf({ ...base, targetProfile: { businessImpact: { chosen } } }, Buffer.from('x')).impactFraming).toBe('justification');
     expect(queuePayloadOf({ ...base, mode: 'baseline', targetProfile: { businessImpact: { chosen } } }, Buffer.from('x'))).not.toHaveProperty('impactFraming');
     expect(queuePayloadOf({ ...base, targetProfile: null }, Buffer.from('x'))).not.toHaveProperty('impactFraming');
+  });
+});
+
+// Grading by KB conditions (plan step 4, 2026-12-16): a check-graded item's overall is the average of its graded categories, null when no
+// category is graded; its failed categories travel with it, and the write adds a review note to the ADO Discussion.
+describe('JobsService: check-graded items (KB conditions)', () => {
+  const traceRows = [
+    { category: 'Traceable?', kind: 'judgment', question: 'Refers to its source?', codeId: null, verdict: 'pass', evidence: 'SYS-1', conditionId: 'c1', condition: 'has an id', source: 'Traceability.pptx' },
+    { category: 'Traceable?', kind: 'judgment', question: 'Unique?', codeId: null, verdict: 'pass', evidence: 'x', conditionId: 'c2', condition: 'is unique', source: 'Traceability.pptx' },
+    { category: 'Traceable?', kind: 'judgment', question: 'Source?', codeId: null, verdict: 'fail', evidence: '', conditionId: 'c3', condition: 'refers to its source', source: 'Traceability.pptx' },
+  ];
+  const entry = {
+    localId: 'n0', parentLocalId: null, type: 'Requirement', title: 'T', description: 'D', action: 'create', existingAdoId: null,
+    sourceHash: 'h0', customerId: null, sourceRef: null, tags: [],
+  };
+
+  function diffJob(dryRunDiff: Record<string, unknown>[]) {
+    return {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', state: 'Proposed', userId: 'user-1', model: 'm', diffVersion: 0, areaPath: 'Project\\Area1', adoProject: 'Project', dryRunDiff }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      createdItemMapping: { findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+  }
+
+  it('a rescore that grades no category (null score, check results present) is stored, not refused, with its failed categories', async () => {
+    const prisma = diffJob([{ ...entry, qualityScore: 67, qualityCategoryScores: { 'Traceable?': 67 }, qualityStale: true }]);
+    const pending = [{ ...traceRows[0], verdict: 'not_applicable' }];
+    const scoreItem = jest.fn().mockResolvedValue({
+      qualityScore: null, qualityIssues: [], qualityCategoryScores: {}, qualityCategoryStatus: { 'Traceable?': 'not_applicable' },
+      qualityChecks: pending, qualityFailedCategories: [], qualityConfidence: 'high',
+    });
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+    const result = await service.rescoreDiffEntry('job-1', 'n0');
+    expect(result[0].qualityScore).toBeNull();
+    expect(result[0].qualityChecks).toEqual(pending);
+    expect(result[0].qualityFailedCategories).toEqual([]);
+    expect(result[0].qualityStale).toBe(false);
+  });
+
+  it('a rescore stores the fresh failed categories with the average', async () => {
+    const prisma = diffJob([{ ...entry, qualityScore: 100, qualityCategoryScores: { 'Traceable?': 100 }, qualityFailedCategories: [], qualityStale: true }]);
+    const scoreItem = jest.fn().mockResolvedValue({
+      qualityScore: 67, qualityIssues: [], qualityCategoryScores: { 'Traceable?': 67 }, qualityChecks: traceRows, qualityFailedCategories: ['Traceable?'],
+    });
+    const service = new JobsService(prisma as any, {} as any, {} as any, { scoreItem } as any, 'redis://unused');
+    const result = await service.rescoreDiffEntry('job-1', 'n0');
+    expect(result[0].qualityScore).toBe(67);
+    expect(result[0].qualityFailedCategories).toEqual(['Traceable?']);
+  });
+
+  it('a description edit marks a check-graded item stale even when it has no overall number', async () => {
+    const prisma = diffJob([{ ...entry, qualityScore: null, qualityChecks: [{ ...traceRows[0], verdict: 'not_applicable' }] }]);
+    const service = new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused');
+    const result = await service.editDiffEntry('job-1', 'n0', { description: 'New desc' });
+    expect(result[0].qualityStale).toBe(true);
+  });
+
+  function confirmService(dryRunDiff: Record<string, unknown>[], rejectHistory = false) {
+    let nextId = 100;
+    const createWorkItem = jest.fn(async (_type: string, fields: Record<string, string>) => {
+      if (rejectHistory && 'System.History' in fields) throw new Error('TF401320: Rule Error for field History. Error code: InvalidNotEmpty, ReadOnly');
+      return { id: nextId++ };
+    });
+    const prisma = diffJob(dryRunDiff);
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem, linkParentChild: jest.fn(), discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) } as any,
+      'redis://unused',
+    );
+    return { service, prisma, createWorkItem };
+  }
+  const failing = { qualityScore: 67, qualityCategoryScores: { 'Traceable?': 67 }, qualityChecks: traceRows, qualityFailedCategories: ['Traceable?'] };
+
+  it('writes the review note to the Discussion, after any "To be discussed" entries, and changes no other field', async () => {
+    const { service, createWorkItem } = confirmService([{ ...entry, ...failing, discussion: [{ id: 'a', proposedTitle: 'PT', proposedDescription: 'PD', createdAt: 'now' }] }]);
+    await service.confirm('job-1');
+    const fields = createWorkItem.mock.calls[0][1] as Record<string, string>;
+    expect(fields['System.History']).toContain('To be discussed');
+    expect(fields['System.History']).toContain("req2ado review — Traceable? 67% (2 of 3): missing 'refers to its source' (from Traceability.pptx)");
+    expect(fields['System.History'].indexOf('To be discussed')).toBeLessThan(fields['System.History'].indexOf('req2ado review'));
+    expect(fields['System.Description']).toBe(written('D'));
+    expect(fields['System.Tags']).toBeUndefined();
+  });
+
+  it('writes no note for an item that meets every condition', async () => {
+    const { service, createWorkItem } = confirmService([{ ...entry, qualityScore: 100, qualityCategoryScores: { 'Traceable?': 100 }, qualityChecks: traceRows.map((r) => ({ ...r, verdict: 'pass' })), qualityFailedCategories: [] }]);
+    await service.confirm('job-1');
+    expect('System.History' in (createWorkItem.mock.calls[0][1] as Record<string, string>)).toBe(false);
+  });
+
+  it('when ADO rejects the Discussion field, an item carrying only the review note is created without it and a warning says so', async () => {
+    const { service, prisma, createWorkItem } = confirmService([{ ...entry, ...failing }], true);
+    await service.confirm('job-1');
+    expect(createWorkItem).toHaveBeenCalledTimes(2);
+    expect('System.History' in (createWorkItem.mock.calls[1][1] as Record<string, string>)).toBe(false);
+    const updates = (prisma.job.update.mock.calls as { data?: { warnings?: { kind: string; nodeIds: string[] }[] } }[][]).map((c) => c[0]?.data?.warnings).filter(Boolean);
+    const warning = updates.flat().find((w) => w!.kind === 'review_note_not_written');
+    expect(warning).toMatchObject({ nodeIds: ['n0'] });
   });
 });

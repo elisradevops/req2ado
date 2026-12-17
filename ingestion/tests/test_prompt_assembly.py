@@ -319,3 +319,19 @@ def test_the_scoring_category_text_is_a_prompt_file_counted_in_the_identity() ->
     fixed, builtin = scoring(["Necessary"]), scoring(None)
     assert "EXACTLY 2 integers" in fixed.system and "EXACTLY 4" in builtin.system
     assert fixed.identity.sha256 != builtin.identity.sha256
+
+
+def test_the_chat_turn_loads_v3_which_puts_a_reference_on_its_own_trace_line() -> None:
+    # chat_refine_item.v3 (owner #6): a reference ("Derived from: ...") goes on its own trace line after a blank line, never inside a
+    # sentence as "(derived from ...)"; app.chat.rewrite_check flags a proposal that still does it.
+    call = chat_service._build_call(
+        {
+            "type": "Requirement",
+            "title": "Status report",
+            "description": "The unit shall report its status.",
+        },
+        None,
+    )
+    assert call.identity.name == "chat_refine_item" and call.identity.version == 3
+    assert "own trace line" in call.system and "blank line" in call.system
+    assert "never inside a sentence" in call.system

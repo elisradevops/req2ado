@@ -1774,14 +1774,15 @@ def test_kb_caption_is_the_description_plus_the_transcribed_text(monkeypatch) ->
 
     caption = main_module._describe_figure(b"slide-image", purpose="kb")
 
-    assert caption == "a slide of rules\nTRANSCRIBED שלום"
+    # The description is the model's words, marked so it is never quoted as the knowledge base's; the image's own text is not marked.
+    assert caption == "⟦a slide of rules⟧\nTRANSCRIBED שלום"
     assert vision.calls == [{"transcribe": True}]
 
 
 def test_kb_caption_is_just_the_description_when_the_image_has_no_text(monkeypatch) -> None:
     main_module = _kb_main(monkeypatch, _KbFakeVision(visible_text=None))
 
-    assert main_module._describe_figure(b"slide-image", purpose="kb") == "a slide of rules"
+    assert main_module._describe_figure(b"slide-image", purpose="kb") == "⟦a slide of rules⟧"
 
 
 def test_a_kb_caption_is_cached_including_its_transcription(monkeypatch) -> None:
@@ -1791,7 +1792,7 @@ def test_a_kb_caption_is_cached_including_its_transcription(monkeypatch) -> None
     first = main_module._describe_figure(b"slide-image", purpose="kb")
     second = main_module._describe_figure(b"slide-image", purpose="kb")
 
-    assert first == second == "a slide of rules\nTRANSCRIBED שלום"
+    assert first == second == "⟦a slide of rules⟧\nTRANSCRIBED שלום"
     assert len(vision.calls) == 1
 
 
@@ -1803,7 +1804,7 @@ def test_survey_and_kb_captions_of_the_same_image_do_not_share_a_cache_entry(mon
     kb = main_module._describe_figure(b"slide-image", purpose="kb")
 
     assert survey == "a slide of rules"  # no transcription in the survey caption
-    assert kb == "a slide of rules\nTRANSCRIBED שלום"
+    assert kb == "⟦a slide of rules⟧\nTRANSCRIBED שלום"
     # The survey call is exactly the pre-existing call: no extra keyword argument.
     assert vision.calls == [{}, {"transcribe": True}]
 

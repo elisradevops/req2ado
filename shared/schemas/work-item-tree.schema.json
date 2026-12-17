@@ -210,8 +210,38 @@
         },
         "quality_category_status": {
           "type": ["object", "null"],
-          "additionalProperties": { "type": "string", "enum": ["not_applicable", "insufficient_evidence"] },
-          "description": "The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item) or 'insufficient_evidence' (it does, but the text says too little to judge it). Never in quality_category_scores and never part of quality_score. Null when there are none."
+          "additionalProperties": { "type": "string", "enum": ["not_applicable", "insufficient_evidence", "reviewer_confirms", "pending_ado"] },
+          "description": "The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item), 'insufficient_evidence' (it does, but the text says too little to judge it), 'reviewer_confirms' (one item cannot show it; a person confirms it) or 'pending_ado' (its only judged checks are links the item can carry only once it is in Azure DevOps). Never in quality_category_scores and never part of quality_score. Null when there are none."
+        },
+        "quality_checks": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["category", "kind", "question", "codeId", "verdict", "evidence"],
+            "properties": {
+              "category": { "type": "string" },
+              "kind": { "type": "string", "enum": ["code", "judgment", "reviewer"] },
+              "question": { "type": "string" },
+              "codeId": { "type": ["string", "null"] },
+              "conditionId": { "type": ["string", "null"], "description": "The id of the knowledge-base condition this check tests; null without one." },
+              "condition": { "type": "string", "description": "That condition's text; empty without one." },
+              "source": { "type": "string", "description": "The knowledge-base documents that state the condition, comma-separated; empty without one." },
+              "verdict": { "type": "string", "enum": ["pass", "fail", "not_applicable", "uncertain", "reviewer", "unanswered", "pending_ado"] },
+              "evidence": { "type": "string" }
+            }
+          },
+          "description": "Grading by the rubric's fixed checks: one result per check (one per knowledge-base condition), with the words of the item it rests on. Each category's grade is conditions met / conditions judged (quality_category_scores); a check-graded item's quality_score is the plain average of its graded categories (no weights). Null when the item was not graded by checks."
+        },
+        "quality_failed_categories": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "description": "Check-graded items: the categories with at least one unmet condition, in the rubric's order (empty: every judged condition is met). Null when the item was not graded by checks."
+        },
+        "quality_category_weights": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "number" },
+          "description": "Legacy: the weights an overall score used, on jobs graded before 2026-12-15. No longer produced: a check-graded item has no weights."
         },
         "mapping_artifact": {
           "type": "boolean",
@@ -229,6 +259,16 @@
           "type": ["object", "null"],
           "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 100 },
           "description": "The proposed rewrite's per-category breakdown (see proposed_quality_score)."
+        },
+        "proposed_quality_checks": {
+          "type": ["array", "null"],
+          "items": { "type": "object" },
+          "description": "The proposed rewrite's check results, shaped like quality_checks (see proposed_quality_score). Null when it was not graded by checks."
+        },
+        "proposed_quality_failed_categories": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "description": "The proposed rewrite's categories with an unmet condition (see quality_failed_categories)."
         },
         "quality_category_checklist": {
           "type": ["object", "null"],

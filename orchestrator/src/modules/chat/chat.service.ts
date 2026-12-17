@@ -86,6 +86,11 @@ export class ChatService implements OnModuleDestroy {
         qualityIssues: entry.qualityIssues ?? [],
         // The item's score per quality category, so ingestion can aim a rewrite at the weakest one.
         qualityCategoryScores: entry.qualityCategoryScores ?? null,
+        // Grading by checks: what each check found and the facts it read, so the assistant explains a score from them and asks for a
+        // missing source instead of inventing it.
+        qualityChecks: entry.qualityChecks ?? null,
+        customerId: entry.customerId ?? null,
+        traceRefs: entry.traceRefs ?? [],
         // Where the item sits in the document (parents, neighbours, linked items, captions), from the job's own data.
         context: buildChatContext(diff, entry, job as never),
       },

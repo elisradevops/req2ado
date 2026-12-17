@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { flaggedDiffEntryReason, isFlaggedDiffEntry, isLowQualityEntry, isScoredType } from './diffFlagging';
+import { failedCategoriesOf, flaggedDiffEntryReason, isCheckGraded, isFlaggedDiffEntry, isLowQualityEntry, isScoredType } from './diffFlagging';
 
 describe('isFlaggedDiffEntry', () => {
   it('is false when both scores are null', () => {
@@ -80,5 +80,68 @@ describe('flaggedDiffEntryReason', () => {
     expect(reason).toMatch(/grounding/i);
     expect(reason).toMatch(/quality score/i);
     expect(reason).toMatch(/unsure/i);
+  });
+});
+
+// Owner decision 2026-12-15: any unmet KB condition puts the item in Check, whatever its average.
+describe('grading by KB conditions', () => {
+  it('flags an item with a failed category even at a high overall grade, and says which', () => {
+    const entry = { type: 'Requirement', qualityScore: 93, qualityFailedCategories: ['Traceable?'] };
+    expect(isFlaggedDiffEntry(entry)).toBe(true);
+    expect(flaggedDiffEntryReason(entry)).toBe('Unmet condition: Traceable?');
+    expect(flaggedDiffEntryReason({ ...entry, qualityFailedCategories: ['Traceable?', 'Measurable?'] })).toBe('Unmet conditions: Traceable?, Measurable?');
+  });
+
+  it('does not flag a check-graded item whose every judged condition is met, nor one with nothing graded', () => {
+    expect(isFlaggedDiffEntry({ type: 'Requirement', qualityScore: 100, qualityFailedCategories: [] })).toBe(false);
+    expect(isFlaggedDiffEntry({ type: 'Requirement', qualityScore: null, qualityFailedCategories: [] })).toBe(false);
+  });
+
+  it('keeps the legacy below-50 rule for items graded by a number only', () => {
+    expect(isLowQualityEntry({ type: 'Requirement', qualityScore: 40 })).toBe(true);
+    expect(isLowQualityEntry({ type: 'Requirement', qualityScore: 40, qualityFailedCategories: ['Traceable?'] })).toBe(false);
+  });
+
+  it('never flags an Epic or Feature by its conditions', () => {
+    expect(isFlaggedDiffEntry({ type: 'Feature', qualityScore: 50, qualityFailedCategories: ['Traceable?'] })).toBe(false);
+  });
+});
+
+// An item graded by conditions before its failed categories were stored (job c06e2753, PWR-010: Traceable? 0%, overall 86, no list) is still
+// in Check: the categories below 100% are its failed ones (a category grade is met ÷ judged, so below 100 means an unmet condition).
+describe('an item graded by conditions without a stored failed-category list', () => {
+  const stored = {
+    type: 'Requirement',
+    qualityScore: 86,
+    qualityChecks: [{ category: 'Traceable?', verdict: 'fail' }] as never[],
+    qualityCategoryScores: { 'Complete?': 100, 'Traceable?': 0, 'Singular?': 100, completeness_as_requirement: 60 },
+  };
+
+  it('fails the categories below 100%, never completeness', () => {
+    expect(failedCategoriesOf(stored)).toEqual(['Traceable?']);
+    expect(isCheckGraded(stored)).toBe(true);
+    expect(isFlaggedDiffEntry(stored)).toBe(true);
+    expect(flaggedDiffEntryReason(stored)).toContain('Unmet condition: Traceable?');
+  });
+
+  it('is not judged by the below-50 rule of number-only grading', () => {
+    const allMet = { ...stored, qualityScore: 40, qualityCategoryScores: { 'Complete?': 100 } };
+    expect(isLowQualityEntry(allMet)).toBe(false);
+    expect(isFlaggedDiffEntry(allMet)).toBe(false);
+  });
+
+  it('keeps a stored list as it is, even an empty one', () => {
+    expect(failedCategoriesOf({ ...stored, qualityFailedCategories: [] })).toEqual([]);
+    expect(failedCategoriesOf({ ...stored, qualityFailedCategories: ['Singular?'] })).toEqual(['Singular?']);
+  });
+
+  it('derives nothing for an item graded by a number only (no check results)', () => {
+    const legacy = { type: 'Requirement', qualityScore: 70, qualityCategoryScores: { 'Traceable?': 20 } };
+    expect(failedCategoriesOf(legacy)).toEqual([]);
+    expect(isCheckGraded(legacy)).toBe(false);
+  });
+
+  it('never fails an Epic or Feature', () => {
+    expect(failedCategoriesOf({ ...stored, type: 'Feature' })).toEqual([]);
   });
 });

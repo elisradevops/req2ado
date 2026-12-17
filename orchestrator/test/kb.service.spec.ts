@@ -162,6 +162,48 @@ describe('KbService', () => {
     expect(prisma.ingestedDocument.findMany).toHaveBeenCalledWith({ where: { scopeKey: 'Project\\Area1' }, orderBy: { ingestedAt: 'desc' } });
   });
 
+  describe('chunk counts come from the vector store as it is now', () => {
+    const rows = [
+      { id: 'r1', name: 'kept.pdf', driveItemId: 'item-kept', driveId: 'drive-1', chunkCount: 12 },
+      // Ingested before the embedding model became part of the collection name: its chunks are no longer reached.
+      { id: 'r2', name: 'orphaned.pdf', driveItemId: 'item-gone', driveId: null, chunkCount: null },
+    ];
+    const prismaWith = () => ({ ingestedDocument: { findMany: jest.fn().mockResolvedValue(rows) } });
+
+    it('listDocuments() shows the live count, and 0 for a file the store no longer holds', async () => {
+      const ingestion = { listKbSources: jest.fn().mockResolvedValue([{ source_id: 'item-kept', source_files: ['kept.pdf'], file_hashes: [], chunks: 9 }]) };
+      const service = new KbService(prismaWith() as any, ingestion as any, fakeCredentialVault as any);
+
+      const documents = await service.listDocuments('scope-1');
+
+      expect(ingestion.listKbSources).toHaveBeenCalledWith('scope-1');
+      expect(documents.map((d) => [d.name, d.chunkCount])).toEqual([['kept.pdf', 9], ['orphaned.pdf', 0]]);
+    });
+
+    it('listDocuments() shows the last ingest\'s counts when the store cannot be read', async () => {
+      const ingestion = { listKbSources: jest.fn().mockRejectedValue(new Error('ingestion down')) };
+      const service = new KbService(prismaWith() as any, ingestion as any, fakeCredentialVault as any);
+
+      const documents = await service.listDocuments('scope-1');
+
+      expect(documents.map((d) => d.chunkCount)).toEqual([12, null]);
+    });
+
+    it('the folder tree marks a file the store no longer holds as holding no chunks', async () => {
+      const ingestion = {
+        listKbSources: jest.fn().mockResolvedValue([]),
+        browseChildren: jest.fn().mockResolvedValue([{ id: 'item-gone', name: 'orphaned.pdf', isFolder: false }]),
+      };
+      const vault = { ...fakeCredentialVault, getSharePointToken: jest.fn().mockResolvedValue('token') };
+      const service = new KbService(prismaWith() as any, ingestion as any, vault as any);
+      jest.spyOn(service as any, 'requireGraphToken').mockResolvedValue('token');
+
+      const [entry] = await service.browseChildren('drive-1', 'folder-1', '', 'scope-1');
+
+      expect(entry).toMatchObject({ alreadyIngested: true, chunkCount: 0 });
+    });
+  });
+
   it('listDocuments() returns all documents ordered newest-first when userId is omitted', async () => {
     const prisma = { ingestedDocument: { findMany: jest.fn().mockResolvedValue([]) } };
     const service = new KbService(prisma as any, {} as any, fakeCredentialVault as any);
@@ -558,11 +600,15 @@ describe('KbService', () => {
         docsInKb: 3,
         docsContributing: 2,
         truncated: true,
+        outdated: false,
         docs: [
-          { file: 'a.pptx', status: 'contributed', reason: null, categories: 10, rules: 32, typeDefinitions: 0, glossary: 7 },
-          { file: 'b.pptx', status: 'not_relevant', reason: 'about recipes', categories: 0, rules: 0, typeDefinitions: 0, glossary: 0 },
+          { file: 'a.pptx', status: 'contributed', reason: null, categories: 10, rules: 32, typeDefinitions: 0, glossary: 7, usedAnyway: false },
+          { file: 'b.pptx', status: 'not_relevant', reason: 'about recipes', categories: 0, rules: 0, typeDefinitions: 0, glossary: 0, usedAnyway: false },
         ],
-        conflicts: [{ kind: 'type_definition', key: 'requirement', variantCount: 2 }],
+        conflicts: [
+          { kind: 'type_definition', key: 'requirement', variantCount: 2, variants: [{ text: 'x', sources: ['a'] }, { text: 'y', sources: ['b'] }] },
+        ],
+        ungraded: [],
       });
     });
 
@@ -590,6 +636,39 @@ describe('KbService', () => {
       const { service } = build({ stored: { version: 'v1', builtWith: 'm', docsInKb: 0, docsContributing: 0, profile: {} } });
 
       expect(await service.getProfile('u')).toMatchObject({ state: 'ready', docs: [], conflicts: [], builtAt: null, truncated: false });
+    });
+
+    it('passes through that the stored profile no longer matches the knowledge base', async () => {
+      expect((await build({ stored: { ...stored, outdated: true } }).service.getProfile('u')).outdated).toBe(true);
+      expect((await build({ stored: { ...stored, outdated: false } }).service.getProfile('u')).outdated).toBe(false);
+    });
+
+    it('passes through what each contradiction says and the statements the KB states but grades nothing by', async () => {
+      const view = await build({
+        stored: {
+          ...stored,
+          profile: {
+            ...stored.profile,
+            conflicts: [{ kind: 'contradiction', key: 'Singular?', variants: [{ text: 'One need.', sources: ['Style.docx'] }, { text: 'Need and limit.', sources: ['Training.pptx'] }] }],
+            ungraded: [{ quote: 'Prefer metric units.', source: 'Style.docx', reason: 'rule no category took' }],
+          },
+        },
+      }).service.getProfile('u');
+
+      expect(view.conflicts).toEqual([
+        {
+          kind: 'contradiction',
+          key: 'Singular?',
+          variantCount: 2,
+          variants: [{ text: 'One need.', sources: ['Style.docx'] }, { text: 'Need and limit.', sources: ['Training.pptx'] }],
+        },
+      ]);
+      expect(view.ungraded).toEqual([{ quote: 'Prefer metric units.', source: 'Style.docx', reason: 'rule no category took' }]);
+      expect((await build({ stored: null }).service.getProfile('u')).ungraded).toEqual([]);
+    });
+
+    it('with nothing stored, nothing is outdated', async () => {
+      expect((await build({ stored: null }).service.getProfile('u')).outdated).toBe(false);
     });
 
     it('works without a scheduler (no queue configured): ready if stored, none otherwise', async () => {
@@ -898,3 +977,20 @@ describe('KbService: a file whose chunks were stored but whose row could not be 
   });
 });
 
+
+describe('KbService.rebuildProfile', () => {
+  it('schedules a build of the organisation\'s profile with the administrator as the actor, and of a user\'s own with their id', async () => {
+    const schedule = jest.fn().mockResolvedValue(undefined);
+    const service = new KbService({} as any, {} as any, fakeCredentialVault as any, { schedule });
+    const result = await service.rebuildProfile({ scopeKey: 'org:abc', actorId: 'admin-1' });
+    expect(schedule).toHaveBeenLastCalledWith({ scopeKey: 'org:abc', actorId: 'admin-1' });
+    expect(typeof result.requestedAt).toBe('string');
+    await service.rebuildProfile('user-1');
+    expect(schedule).toHaveBeenLastCalledWith('user-1');
+  });
+
+  it('says so when no build can be scheduled (no scheduler)', async () => {
+    const service = new KbService({} as any, {} as any, fakeCredentialVault as any);
+    await expect(service.rebuildProfile('user-1')).rejects.toMatchObject({ status: 503 });
+  });
+});

@@ -33,6 +33,8 @@ from app.language_policy import (
     script_name,
     writes_in_script,
 )
+from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
+from app.leveling.checks.model import valid_weight
 from app.leveling.live_context import current_stage_counter, live_emitter_for, notice
 from app.leveling.live_stream import DraftingDisplay
 from app.leveling.llm_call_gate import gated
@@ -44,6 +46,7 @@ from app.leveling.score_levels import (
     entry_from_votes,
     findings_for,
     needs_second_vote,
+    overall_of_graded_categories,
 )
 from app.logging_context import current_job_id
 from app.otel import get_tracer
@@ -54,6 +57,8 @@ from app.survey._response_schemas import (
     CONFORMANCE_VERDICTS,
     acceptance_criteria_schema,
     business_impact_schema,
+    category_condition_verdicts_schema,
+    category_conditions_schema,
     checklist_definitions_schema,
     checklist_extraction_schema,
     document_orientation_schema,
@@ -61,9 +66,11 @@ from app.survey._response_schemas import (
     duplicate_pair_verdict_schema,
     file_rules_document_schema,
     file_rules_table_schema,
+    kb_category_checks_schema,
     kb_category_consolidation_schema,
     kb_document_profile_schema,
     kb_document_relevance_schema,
+    kb_statements_schema,
     obligation_forms_schema,
     root_group_names_schema,
     rule_conformance_schema,
@@ -87,6 +94,7 @@ from app.survey.keyed_calls import (
 )
 from app.survey.keyed_specs import (
     AUTHOR_CONTENT_SPEC,
+    CHECK_ANSWERS_SPEC,
     CHOOSE_PARENT_SPEC,
     HIERARCHY_FIX_SPEC,
     KB_RELEVANCE_SPEC,
@@ -610,6 +618,30 @@ def _ledger_stage() -> str:
     return "other"
 
 
+# What one relative of an item may carry to the checks call: the model reads it as context, so a long description is cut.
+_RELATIVE_TEXT_CHARS = 600
+_MAX_CHILDREN = 20
+
+
+def _relatives_of(raw: object) -> dict[str, list[dict[str, str]]]:
+    """An item's parents (nearest first) and children as the checks call sends them: {"parents": [{type, title, text}], "children": [...]},
+    each text cut to _RELATIVE_TEXT_CHARS and at most _MAX_CHILDREN children; empty lists when none are known."""
+    out: dict[str, list[dict[str, str]]] = {"parents": [], "children": []}
+    for side in out:
+        entries = raw.get(side) if isinstance(raw, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict):
+                out[side].append(
+                    {
+                        "type": str(entry.get("type") or ""),
+                        "title": str(entry.get("title") or ""),
+                        "text": " ".join(str(entry.get("text") or "").split())[:_RELATIVE_TEXT_CHARS],
+                    }
+                )
+    out["children"] = out["children"][:_MAX_CHILDREN]
+    return out
+
+
 class OrchestratorLlmClient:
     """SURVEY mode's real LLM client. Calls the orchestrator's POST
     /llm/chat proxy — NEVER calls Open WebUI/Ollama directly, per the
@@ -702,6 +734,10 @@ class OrchestratorLlmClient:
         # Set from the user's KB profile (app.kb.profile.standard_requires): what the organization's standard requires beyond the
         # built-in scoring categories. Empty: no standard, so neither the active voice nor a rationale is judged.
         self.standard_requires: frozenset[str] = frozenset()
+        # Set from the user's rubric (app.kb.profile.category_check_sets): each scored category's fixed checks and weight. When they cover
+        # the category list a scoring call is given, the categories are graded by those checks (app.leveling.checks.grading) and the
+        # levels call judges only whether the item is a requirement. Empty: the 0-4 levels, as before.
+        self.category_checks: list[CategoryCheckSet] = []
         self._cache = cache
         self._transport: httpx.BaseTransport | None = None  # test-only injection seam
         # How long one call waits for the orchestrator's answer. None: the configured LLM_REQUEST_TIMEOUT_SECONDS (a job's calls run
@@ -1161,6 +1197,7 @@ class OrchestratorLlmClient:
         user_id: str | None = None,
         standard_requires: frozenset[str] | None = None,
         together: bool = False,
+        item_relatives: dict[str, dict] | None = None,
     ) -> dict[str, dict]:
         """Batched quality scoring: every node's FINAL description judged in one call per vote. The model returns a level (0-4, anchored
         in the prompt) per category with the words that support it, and the problems it finds with the words they concern; code turns
@@ -1180,6 +1217,12 @@ class OrchestratorLlmClient:
         the cache, so a change to how code scores never serves an old result."""
         if standard_requires is None:
             standard_requires = self.standard_requires
+        # Graded by the rubric's fixed checks (grading redesign, owner request 2026-12-15): the levels below judge only "Is a requirement?";
+        # the categories come from the checks after them. `item_relatives`: each item's parents and children ({"parents": [{type, title,
+        # text}], "children": [...]}) by node id, sent with it so the model judges it in context (owner rule, 2026-12-16).
+        check_sets = self._check_sets_for(category_checklist)
+        if check_sets:
+            category_checklist = [COMPLETENESS]
         # A fixed category list (an organization's checklist, or the built-in categories): the model gives the levels by position, in the
         # order the prompt names them, and code maps them back. The same functions name them in the prompt, so the orders agree. Categories
         # derived from knowledge-base material are named by the model during the call: no order exists, so those stay named.
@@ -1403,7 +1446,143 @@ class OrchestratorLlmClient:
                     entry[SINGLE_VOTE_KEY] = LEFT_OUT_OF_VOTE
                 result[node_id] = entry
         _tag_prompt(result, identity, self._model)
+        if check_sets:
+            self._grade_by_checks(result, descriptions_by_node_id, check_sets, item_relatives or {}, kb_context, user_id)
         return result
+
+    def _check_sets_for(self, category_checklist: list[str] | None) -> list[CategoryCheckSet]:
+        """The rubric's check sets for exactly this category list, in its order; [] when they do not cover every category (then the
+        categories are judged by levels, as before)."""
+        if not category_checklist or not self.category_checks:
+            return []
+        by_name = {s.name.strip().casefold(): s for s in self.category_checks}
+        wanted = [n for n in category_checklist if n.strip().casefold() != COMPLETENESS]
+        sets = [by_name.get(n.strip().casefold()) for n in wanted]
+        if not wanted or any(s is None for s in sets):
+            return []
+        return [CategoryCheckSet(name, s.checks, s.conditions) for name, s in zip(wanted, sets)]  # type: ignore[union-attr]
+
+    def _grade_by_checks(
+        self,
+        result: dict[str, dict],
+        descriptions: dict[str, str],
+        sets: list[CategoryCheckSet],
+        item_relatives: dict[str, dict],
+        kb_context: str | None,
+        user_id: str | None,
+    ) -> None:
+        """Replaces each entry's categories by the check results (the completeness level stays) and adds the per-check results and the
+        categories with an unmet condition ("failedCategories"). Every check is a question the model answers about the item, sent with its
+        parents and children (owner rule, 2026-12-16). Its overall score is the plain average of its graded category percentages (owner,
+        2026-12-16; no weights: score_levels.overall_of_graded_categories), None when no category is graded. An item the checks call did
+        not answer keeps no category: it is not assessed."""
+        plan = plan_item(sets)
+        plans = {node_id: plan for node_id in result}
+        relatives = {node_id: _relatives_of(item_relatives.get(node_id)) for node_id in result}
+        asked = {
+            node_id: {"text": descriptions.get(node_id, ""), **relatives[node_id], "questions": plan.questions}
+            for node_id in result
+            if plan.questions
+        }
+        answers = self.judge_requirement_checks(asked, kb_context, user_id=user_id) if asked else {}
+        for node_id, entry in result.items():
+            if plans[node_id].questions and node_id not in answers:
+                answered = None
+            else:
+                answered = answers.get(node_id, {})
+            grade = grade_item(sets, plans[node_id], answered, descriptions.get(node_id, ""), relatives[node_id])
+            completeness = (entry.get("categoryScores") or {}).get(COMPLETENESS)
+            scores = {**grade.category_scores, **({COMPLETENESS: completeness} if completeness is not None else {})}
+            status = {
+                **{k: v for k, v in (entry.get("categoryStatus") or {}).items() if k == COMPLETENESS},
+                **grade.category_status,
+            }
+            entry["categoryScores"] = scores
+            if status:
+                entry["categoryStatus"] = status
+            else:
+                entry.pop("categoryStatus", None)
+            entry["issues"] = sorted(set(entry.get("issues") or []) | grade.issues)
+            entry["checks"] = [c.as_dict() for c in grade.checks]
+            entry["failedCategories"] = grade.failed_categories
+            entry.pop("categoryWeights", None)
+            entry["score"] = overall_of_graded_categories(scores)
+
+    # Questions per checks call: each answer is ~15 tokens, so a call stays well inside every output budget.
+    _CHECK_QUESTIONS_PER_CALL = 120
+    CHECKS_PASS_VERSION = 1
+
+    def judge_requirement_checks(
+        self, items: dict[str, dict], rubric: str | None = None, user_id: str | None = None
+    ) -> dict[str, dict[str, dict]]:
+        """Backs grading by checks (app.leveling.checks.grading): item id -> {question id: {"answer", "quote"}} for `items` (id ->
+        {"text", "questions": {qid: question}}). Malformed answers are dropped (the check is then unanswered). Each item's answer is cached
+        on its own text, parents, children, questions, model, prompt and pass version, for this user only, so a re-run asks only what it
+        has not seen. Items
+        are sent in calls of at most _CHECK_QUESTIONS_PER_CALL questions."""
+        spec = CHECK_ANSWERS_SPEC
+        prompt = load_prompt("judge_requirement_checks")
+
+        def key(item: dict) -> str:
+            return payload_key(
+                {"pass": spec.name, "version": self.CHECKS_PASS_VERSION, "prompt": prompt, "model": self._model, "item": item, "rubric": rubric},
+                user_id,
+            )
+
+        out: dict[str, dict[str, dict]] = {}
+        missing: dict[str, dict] = {}
+        for item_id, item in items.items():
+            hit = self._cache.get(key(item)) if self._cache is not None and user_id else None
+            if isinstance(hit, dict) and hit:
+                out[item_id] = hit
+            else:
+                missing[item_id] = item
+
+        def send(payload: dict, mode: KeyedMode) -> object:
+            call = build_call(
+                "judge_requirement_checks",
+                markers={"item_count": str(len(payload)), "output_format": describe_output(spec, mode)},
+                blocks=[
+                    *([DataBlock("rubric", rubric)] if isinstance(rubric, RubricText) else []),
+                    DataBlock("source", json.dumps(payload, ensure_ascii=False)),
+                ],
+            )
+            return self._chat_json(call, self._params(schema=schema_for(spec, mode)), user_id=user_id)
+
+        chunks: list[dict[str, dict]] = [{}]
+        count = 0
+        for item_id, item in missing.items():
+            size = len(item["questions"])
+            if chunks[-1] and count + size > self._CHECK_QUESTIONS_PER_CALL:
+                chunks.append({})
+                count = 0
+            chunks[-1][item_id] = item
+            count += size
+        for chunk in (c for c in chunks if c):
+            with model_call_pass("quality checks"):
+                entries = run_keyed(send, chunk, spec, model=self._model)
+            for item_id, entry in dict(entries).items():
+                if item_id not in chunk or not isinstance(entry, dict):
+                    continue
+                asked = chunk[item_id]["questions"]
+                answers = {
+                    a["id"]: {
+                        "answer": a["answer"],
+                        "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
+                        "parts": [
+                            {"asks": p["asks"], "quote": p["quote"]}
+                            for p in a.get("parts") or []
+                            if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
+                        ],
+                    }
+                    for a in entry.get("answers") or []
+                    if isinstance(a, dict) and a.get("id") in asked and a.get("answer") in ("yes", "no", "not_applicable", "uncertain")
+                }
+                out[item_id] = answers
+                # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run.
+                if self._cache is not None and user_id and len(answers) == len(asked):
+                    self._cache.set(key(chunk[item_id]), answers)
+        return out
 
     def extract_quality_checklist(
         self, document_text: str, user_id: str | None = None
@@ -2240,10 +2419,43 @@ class OrchestratorLlmClient:
                 if isinstance(item, dict) and all(isinstance(item.get(f), str) for f in fields)
             ]
 
+        flat_window = " ".join(window_text.split()).casefold()
+
+        def stated_examples(value: object) -> list[str]:
+            # Verbatim only: an example the window does not contain is the model's own and is dropped.
+            return [
+                " ".join(e.split())
+                for e in (value if isinstance(value, list) else [])
+                if isinstance(e, str) and e.strip() and " ".join(e.split()).casefold() in flat_window
+            ]
+
+        def stated_weight(value: object) -> float | None:
+            # Only a number the window itself contains (20 for "20%", or 0.2 written as 20%): a weight is never estimated.
+            weight = valid_weight(value)
+            if weight is None:
+                return None
+            forms = {f"{weight:g}"} | ({f"{weight * 100:g}"} if weight <= 1 else set())
+            return weight if any(re.search(rf"(?<![\d.]){re.escape(f)}(?!\d)", window_text) for f in forms) else None
+
+        categories = []
+        for item in parsed.get("categories") or []:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and item["name"].strip()
+                and isinstance(item.get("pass_condition"), str)
+            ):
+                categories.append(
+                    {
+                        "name": item["name"],
+                        "pass_condition": item["pass_condition"],
+                        "good_examples": stated_examples(item.get("good_examples")),
+                        "bad_examples": stated_examples(item.get("bad_examples")),
+                        "weight": stated_weight(item.get("weight")),
+                    }
+                )
         return {
-            "categories": [
-                c for c in objects("categories", "name", "pass_condition") if c["name"].strip()
-            ],
+            "categories": categories,
             "type_definitions": [
                 d
                 for d in objects("type_definitions", "item_type", "text")
@@ -2322,6 +2534,73 @@ class OrchestratorLlmClient:
                 if isinstance(quote, str) and quote.strip():
                     found[name] = " ".join(quote.split())
         return found
+
+    def draft_category_checks(self, categories: list[dict], user_id: str | None = None) -> list[dict]:
+        """Backs the KB profile's check drafting (app.kb.profile.draft_category_checks): per category, the fixed checks one requirement is
+        judged by. Returns [{name, checks}] with the checks as the model gave them (the caller validates them); an answer without a
+        category list raises ValueError."""
+        source = json.dumps({"categories": categories}, ensure_ascii=False)
+        call = build_call("draft_category_checks", blocks=[DataBlock("source", source)])
+        parsed = self._chat_json(
+            call, self._params(schema=kb_category_checks_schema(), max_tokens=4000), user_id=user_id
+        )
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("categories"), list):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return [
+            {"name": entry["name"], "checks": entry.get("checks") or []}
+            for entry in parsed["categories"]
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip()
+        ]
+
+    def classify_kb_statements(
+        self, name: str, window_text: str, categories: list[dict], user_id: str | None = None
+    ) -> list[dict]:
+        """Backs the KB conditions' map step (app.kb.conditions.find_statements): every normative sentence of one window, with the
+        category it is about. Returns the statements as the model gave them (the caller keeps only verbatim quotes and known names); an
+        answer without a statement list raises ValueError."""
+        source = json.dumps(
+            {"file_name": name, "text": window_text, "categories": categories}, ensure_ascii=False
+        )
+        call = build_call("classify_kb_statements", blocks=[DataBlock("source", source)])
+        parsed = self._chat_json(
+            call, self._params(schema=kb_statements_schema(), max_tokens=6000), user_id=user_id
+        )
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("statements"), list):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return [s for s in parsed["statements"] if isinstance(s, dict)]
+
+    def synthesize_category_conditions(
+        self, category: dict, statements: list[dict], current: list[dict] | None = None, user_id: str | None = None
+    ) -> dict:
+        """Backs the KB conditions' converge step (app.kb.conditions.learn_conditions): one category's conditions, given its definition
+        and the rubric's `current` conditions, each citing the statements that state it, and the statements it placed under none.
+        Returned as given (the caller drops what cites no real statement); a malformed answer raises ValueError."""
+        source = json.dumps(
+            {"category": category, "current": current or [], "statements": statements}, ensure_ascii=False
+        )
+        call = build_call("synthesize_category_conditions", blocks=[DataBlock("source", source)])
+        parsed = self._chat_json(
+            call, self._params(schema=category_conditions_schema(), max_tokens=4000), user_id=user_id
+        )
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("conditions"), list):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return {
+            "conditions": parsed["conditions"],
+            "assignments": parsed.get("assignments") or [],
+            "contradictions": parsed.get("contradictions") or [],
+        }
+
+    def verify_category_conditions(self, category: dict, conditions: list[dict], user_id: str | None = None) -> dict:
+        """Backs the KB conditions' grounding check (app.kb.conditions._verify): per condition, whether its quotes state it. A
+        malformed answer raises ValueError (the caller then uses the knowledge base's own words)."""
+        source = json.dumps({"category": category, "conditions": conditions}, ensure_ascii=False)
+        call = build_call("verify_category_conditions", blocks=[DataBlock("source", source)])
+        parsed = self._chat_json(
+            call, self._params(schema=category_condition_verdicts_schema(), max_tokens=2000), user_id=user_id
+        )
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("verdicts"), list):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return {"verdicts": [v for v in parsed["verdicts"] if isinstance(v, dict)]}
 
     def explain_category_scores(
         self,

@@ -116,6 +116,37 @@ def weakest_category_note(scores: dict | None, profile) -> str | None:
     return "\n".join(parts)
 
 
+_VERDICT_WORDS = {
+    "pass": "yes",
+    "fail": "no",
+    "not_applicable": "not applicable",
+    "uncertain": "uncertain",
+    "unanswered": "not answered",
+}
+
+
+def quality_checks_note(item: dict) -> str | None:
+    """The item's stored check results (grading by checks, app.leveling.checks.grading), each with the words it rests on, and the facts the
+    checks read besides the text (its identifier and the source references the document states), so the assistant explains a score from
+    what was found and asks for a missing fact instead of inventing it. Data for the <quality_checks> block. None when the item was not
+    graded by checks."""
+    checks = [c for c in item.get("qualityChecks") or [] if isinstance(c, dict) and c.get("question")]
+    if not checks:
+        return None
+    lines = ["Check results (category: question -> answer):"]
+    for check in checks:
+        answer = _VERDICT_WORDS.get(str(check.get("verdict")), str(check.get("verdict")))
+        evidence = f' (rests on: "{check["evidence"]}")' if check.get("evidence") else ""
+        lines.append(f"- {check.get('category')}: {check['question']} -> {answer}{evidence}")
+    customer_id = item.get("customerId")
+    refs = [r for r in item.get("traceRefs") or [] if isinstance(r, str) and r.strip()]
+    lines.append(f"Identifier: {customer_id}" if customer_id else "Identifier: none")
+    lines.append(
+        "Source references the document states for it: " + ", ".join(refs) if refs else "Source references the document states for it: none"
+    )
+    return "\n".join(lines)
+
+
 def _build_call(
     item: dict,
     kb_context: str | None,
@@ -126,6 +157,7 @@ def _build_call(
     history: list[dict] | None = None,
     user_message: str | None = None,
     obligation_forms: list[str] | None = None,
+    checks_note: str | None = None,
 ) -> PromptCall:
     """The chat turn's call: the instructions in the system prompt; the organization's standard (what an Epic, Feature and Requirement are,
     its rules, terms and every category's pass condition), the knowledge-base chunks, where the item sits in the document, the item
@@ -165,6 +197,7 @@ def _build_call(
         DataBlock("source", item_text, tag="item"),
         *([DataBlock("source", table_context(tables), tag="item_tables")] if tables else []),
         *([DataBlock("reference", weakest_note, tag="weakest_categories")] if weakest_note else []),
+        *([DataBlock("source", checks_note, tag="quality_checks")] if checks_note else []),
     ]
     return build_call(
         "chat_refine_item",
@@ -174,6 +207,7 @@ def _build_call(
             if issues
             else "",
             "weakest_note": Fragment("fragment_chat_weakest_categories") if weakest_note else "",
+            "checks_note": Fragment("fragment_chat_quality_checks") if checks_note else "",
             "table_note": Fragment("fragment_chat_table_note") if tables else "",
             "rewrite_rules": Fragment("fragment_chat_rewrite_rules", {"shape": shape}),
             "proposal_sentinel": PROPOSAL_SENTINEL,
@@ -235,10 +269,13 @@ async def run_chat_turn(
             ", ".join(f"{name}={value:g}" for name, value in weakest) or "none",
             "yes" if profile is not None else "no",
         )
+        # Graded by checks: the assistant explains from those results; the weakest-category note (a guess from the numbers) is not added.
+        checks_note = quality_checks_note(item)
         call = _build_call(
             item,
             kb_context,
-            weakest_category_note(item.get("qualityCategoryScores"), profile),
+            None if checks_note else weakest_category_note(item.get("qualityCategoryScores"), profile),
+            checks_note=checks_note,
             context=item.get("context"),
             standard=render_authoring_standard(profile),
             tables=tables,

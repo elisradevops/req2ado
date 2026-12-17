@@ -2,12 +2,14 @@
 
 Each warning is {"code", "severity", "detail"}. `high` means content was probably lost or the item became several items
 (numbers or identifiers dropped, far longer, more statements); `notice` means something changed that the user may not have
-asked for (the title). The caller shows them and asks for confirmation when any is `high`."""
+asked for (the title) or is placed where it does not belong (a reference inside a sentence, chat_refine_item.v3). The caller shows them and asks for confirmation when any is `high`."""
 
 from __future__ import annotations
 
 import html
 import re
+
+from app.leveling.checks.catalog import _REFERENCE
 
 _MAX_GROWTH = 2.5  # a rewrite longer than this many times the original ...
 _MIN_GROWTH_CHARS = (
@@ -30,6 +32,23 @@ def _norm(text: str | None) -> str:
     content; entities are decoded and thousands separators removed so 1,000 and 1000 are the same number."""
     plain = html.unescape(_TAG.sub(" ", text or ""))
     return _THOUSANDS.sub("", " ".join(plain.split()))
+
+
+# Tags that end a line of a description written as HTML (ADO's rich text): a trace line there is its own <div> or <p>.
+_LINE_BREAK_TAG = re.compile(r"<br\s*/?>|</(?:div|p|li|tr|h[1-6])\s*>", re.IGNORECASE)
+_WORD = re.compile(r"\w")
+
+
+def _inline_references(text: str | None) -> list[str]:
+    """References (the grading's own `has_source_reference` pattern) written inside a sentence: a line holding one is a trace line
+    only when nothing but references and punctuation is left on it once they are taken out."""
+    plain = html.unescape(_TAG.sub(" ", _LINE_BREAK_TAG.sub("\n", text or "")))
+    found: list[str] = []
+    for line in plain.split("\n"):
+        matches = [m.group(0).strip() for m in _REFERENCE.finditer(line)]
+        if matches and _WORD.search(_REFERENCE.sub(" ", line)):
+            found += matches
+    return list(dict.fromkeys(found))
 
 
 def _numbers(text: str) -> list[str]:
@@ -103,6 +122,11 @@ def check_rewrite(
         if lost_ids:
             warnings.append(
                 {"code": "dropped_identifiers", "severity": "high", "detail": ", ".join(lost_ids)}
+            )
+        inline = _inline_references(proposed_description)
+        if inline:
+            warnings.append(
+                {"code": "reference_inline", "severity": "notice", "detail": ", ".join(inline)}
             )
         return warnings
     except Exception:  # noqa: BLE001 -- a check must never break a chat turn

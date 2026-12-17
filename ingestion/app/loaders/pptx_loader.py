@@ -28,7 +28,15 @@ from app.canonical.model import (
     TableCell,
 )
 from app.leveling.numbering import numbering_depth, parse_numbering
+from app.loaders import slide_render
+from app.loaders.diagram_utils import (
+    connector_lines,
+    diagram_lines,
+    needs_render,
+    smartart_data_rid,
+)
 from app.loaders.figure_utils import append_figure
+from app.loaders.reading_order import in_reading_order, is_rtl
 
 logger = logging.getLogger(__name__)
 
@@ -83,23 +91,22 @@ def _usable_alt_text(shape) -> str | None:
     return descr if descr and not _AUTO_ALT_TEXT.search(descr) else None
 
 
-def _smartart_node_texts(shape, slide_part) -> list[str]:
+def _smartart_node_texts(shape, slide_part, structured: bool = False) -> list[str]:
     """Text of the authored nodes of a SmartArt graphic frame, one string per paragraph, in
     document order; [] when the shape is not SmartArt. Read from the diagram's DATA part
     (`dgm:pt` of type `node`: the `doc`, `pres`, `parTrans` and `sibTrans` points carry no
-    authored text). A part that cannot be read or parsed is skipped, never fatal."""
+    authored text). `structured` (knowledge-base reading): the lines of app.loaders.diagram_utils
+    (order, cycle, hierarchy) instead. A part that cannot be read or parsed is skipped, never fatal."""
     try:
         graphic_data = shape._element.xpath("./a:graphic/a:graphicData")
-        if not graphic_data or not (graphic_data[0].get("uri") or "").endswith("/diagram"):
-            return []
-        rel_ids = next(
-            (child for child in graphic_data[0] if etree.QName(child).localname == "relIds"), None
-        )
-        data_rid = None if rel_ids is None else rel_ids.get(f"{{{_R_NS}}}dm")
+        data_rid = smartart_data_rid(graphic_data[0] if graphic_data else None)
         if data_rid is None:
             return []
+        blob = slide_part.related_part(data_rid).blob
+        if structured:
+            return diagram_lines(blob)
         parser = etree.XMLParser(resolve_entities=False, no_network=True)
-        root = etree.fromstring(slide_part.related_part(data_rid).blob, parser)
+        root = etree.fromstring(blob, parser)
     except Exception:  # noqa: BLE001 -- a malformed diagram part must not abort the deck
         logger.warning("could not read SmartArt text", exc_info=True)
         return []
@@ -385,12 +392,26 @@ def _extract_pptx_table_cells(pptx_table: PptxTable) -> list[list[TableCell | No
     return grid
 
 
+def _shape_box(shape) -> tuple[int, int, int, int] | None:
+    """A shape's (left, top, width, height) in EMU, None when it has no position of its own (or inherits none)."""
+    try:
+        box = (shape.left, shape.top, shape.width, shape.height)
+    except Exception:  # noqa: BLE001 -- a shape python-pptx cannot place is read after the placed ones
+        return None
+    return None if any(value is None for value in box) else box
+
+
 def load_pptx(
     path: str,
     describe_figure: Callable[[bytes], str | None] | None = None,
     on_figure_bytes: Callable[[bytes], None] | None = None,
+    for_kb: bool = False,
 ) -> CanonicalDoc:
-    """One slide -> one HEADING block (its title placeholder, if present) +
+    """`for_kb` (knowledge-base reading): SmartArt keeps its structure, and connectors joining two boxes are read
+    (app.loaders.diagram_utils), and a slide whose diagram is only drawn is rendered and described (app.loaders.slide_render);
+    shapes are read in reading order, right to left on a Hebrew slide (app.loaders.reading_order).
+
+    One slide -> one HEADING block (its title placeholder, if present) +
     one PARAGRAPH block per other text-frame paragraph (bullets), in slide
     order, then one NOTE block for the slide's speaker notes (if any), one
     FIGURE block per embedded picture, and one `Table` per table shape --
@@ -425,6 +446,17 @@ def load_pptx(
     # human would refer to "slide 1"), and page_provenance's docstring in
     # model.py already treats a pptx slide index as a real, ground-truth
     # pagination source -- not an approximation needing a provenance tag.
+    # For the KB, a slide whose diagram is only drawn is rendered (one conversion for the whole deck) and described below.
+    drawn_slides: dict[int, bytes] = {}
+    if for_kb and describe_figure is not None:
+        slides = list(presentation.slides)
+        drawn = {
+            index
+            for index, slide in enumerate(slides, start=1)
+            if (_INCLUDE_HIDDEN_SLIDES or slide._element.get("show") != "0") and needs_render(slide.shapes._spTree)
+        }
+        drawn_slides = slide_render.render_slides(path, drawn, len(slides))
+
     for slide_index, slide in enumerate(presentation.slides, start=1):
         if not _INCLUDE_HIDDEN_SLIDES and slide._element.get("show") == "0":
             continue
@@ -576,7 +608,7 @@ def load_pptx(
                 table_index += 1
                 return
 
-            smartart_texts = _smartart_node_texts(shape, slide.part)
+            smartart_texts = _smartart_node_texts(shape, slide.part, structured=for_kb)
             if smartart_texts:
                 for text in smartart_texts:
                     _append_text_block(text, is_title=False)
@@ -589,7 +621,7 @@ def load_pptx(
                 # inside a group (or a group nested inside a group) is
                 # reached the same way a top-level one is, instead of
                 # vanishing with zero trace.
-                for child_shape in shape.shapes:
+                for child_shape in _in_order(shape.shapes):
                     _process_shape(child_shape)
                 return
 
@@ -609,8 +641,44 @@ def load_pptx(
                     )
                 _append_text_block(content, is_title=is_title)
 
-        for shape in slide.shapes:
+        # For the KB, shapes are read as a person reads the slide (app.loaders.reading_order), title first; requirement-file parsing
+        # keeps the drawing order.
+        rtl = for_kb and is_rtl(slide.shapes._spTree)
+
+        def _in_order(shapes) -> list:
+            if not for_kb:
+                return list(shapes)
+            ordered = in_reading_order(list(shapes), _shape_box, rtl)
+            titles = [s for s in ordered if title_shape is not None and s.shape_id == title_shape.shape_id]
+            return titles + [s for s in ordered if s not in titles]
+
+        for shape in _in_order(slide.shapes):
             _process_shape(shape)
+        if for_kb:
+            # Arrows and lines that join two boxes say how the boxes relate (a flow, an approval path): read for the KB.
+            for line in connector_lines(slide.shapes._spTree):
+                _append_text_block(line, is_title=False)
+        if slide_index in drawn_slides and describe_figure is not None:
+            try:
+                slide_caption = describe_figure(drawn_slides[slide_index])
+            except Exception:  # noqa: BLE001 -- a vision failure must not abort the whole deck
+                slide_caption = None
+            # None: judged insignificant, or not described; the slide's text is already read.
+            if slide_caption is not None:
+                append_figure(
+                    figures,
+                    blocks,
+                    figure_id=f"f{figure_index}",
+                    block_id=f"b{block_id}",
+                    caption=slide_caption,
+                    document_path=path,
+                    start_offset=offset,
+                    end_offset=offset + 1,
+                    page=slide_index,
+                )
+                offset += 1
+                block_id += 1
+                figure_index += 1
 
         if slide.has_notes_slide:
             notes = slide.notes_slide.notes_text_frame.text.strip()

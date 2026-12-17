@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildKindGroups } from './warningKinds';
-import { blockedSummary, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from './writeGate';
+import { blockedSummary, firstBlockedItem, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from './writeGate';
 import type { WarningRecord } from './warnings';
 
 function warning(overrides: Partial<WarningRecord> & Pick<WarningRecord, 'kind' | 'severity' | 'raw'>): WarningRecord {
@@ -209,5 +209,21 @@ describe('computeWriteGate: one counting rule for the footer, its button and the
     expect(blockedSummary(computeWriteGate(buildKindGroups(open), new Set(['a', 'b'])))).toBe('1 conflict to acknowledge'); // reviewed is not acknowledged
     const acknowledged = computeWriteGate(buildKindGroups([{ ...open[0], acknowledged: true }]), none);
     expect([acknowledged.blocked, acknowledged.openItems, acknowledged.openConflicts]).toEqual([false, 0, 0]);
+  });
+});
+
+describe('firstBlockedItem (#7)', () => {
+  const gate = (firstBlocker: unknown) => ({ firstBlocker }) as Parameters<typeof firstBlockedItem>[0];
+  it('names the first blocked item of the first blocker by its title, with the blocker as the reason', () => {
+    const titles: Record<string, string> = { n2: 'PWR-010 Receiver lock' };
+    expect(firstBlockedItem(gate({ kind: 'k', title: 'Unmet conditions', ackPolicy: 'per_item', nodeIds: ['n2', 'n3'], remaining: 2, total: 2 }), (id) => titles[id])).toEqual({
+      title: 'PWR-010 Receiver lock',
+      reason: 'Unmet conditions',
+    });
+  });
+  it('is null without a blocker, for a blocker without items, or when the item is unknown', () => {
+    expect(firstBlockedItem(gate(null), () => 'x')).toBeNull();
+    expect(firstBlockedItem(gate({ kind: 'k', title: 'T', ackPolicy: 'kind_counted', nodeIds: [], remaining: 3, total: 3 }), () => 'x')).toBeNull();
+    expect(firstBlockedItem(gate({ kind: 'k', title: 'T', ackPolicy: 'per_item', nodeIds: ['gone'], remaining: 1, total: 1 }), () => undefined)).toBeNull();
   });
 });

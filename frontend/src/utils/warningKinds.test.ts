@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { WarningRecord } from './warnings';
-import { warningRecordText, KIND_META, RETRY_ENHANCEMENT_BATCH_SIZE, acknowledgementClears, buildKindGroups, isActionableWarning, kindGroupCount, kindMeta, kindProgress, retryableEnhancementBatches, warningGroup } from './warningKinds';
+import { warningRecordText, kbConflictLines, KIND_META, RETRY_ENHANCEMENT_BATCH_SIZE, acknowledgementClears, buildKindGroups, isActionableWarning, kindGroupCount, kindMeta, kindProgress, retryableEnhancementBatches, warningGroup } from './warningKinds';
 
 function warning(kind: string, severity: WarningRecord['severity'], nodeIds: string[] = []): WarningRecord {
   return { kind, severity, nodeIds, detail: {}, raw: `${kind} raw` };
@@ -67,6 +67,14 @@ describe('warningKinds', () => {
       expect(meta.todo, kind).not.toBe('');
       expect(meta.chip, kind).not.toBe('');
     }
+  });
+
+  it('explains an item created without its review note, as a review item with its own copy', () => {
+    const meta = kindMeta('review_note_not_written', 'needs_review');
+    expect(meta.group).toBe('review');
+    expect(meta.title).toBe('Review note not written');
+    expect(meta.means).toMatch(/Discussion/);
+    expect(meta.short).not.toBe('See the details for this notice.');
   });
 
   it('explains a step that ran without the knowledge base, instead of the generic fallback copy', () => {
@@ -379,14 +387,30 @@ describe("the organisation knowledge base's conflicts on a job", () => {
         }),
       ),
     ).toBe(
-      "2 of your knowledge-base entries were overridden by the organisation's. “Testable”: yours “Has a test”, the organisation's “Measurable”; “Short”: yours (removed), the organisation's “Under 40 words”.",
+      "2 of your knowledge-base entries were overridden by the organisation's. Category “Testable”: the organisation's “Measurable” was used, not yours (“Has a test”); Your removal of “Short”: the organisation's “Under 40 words” was used, not yours (“Removed”).",
     );
   });
 
   it('says a file in both was read from the organisation’s copy', () => {
     expect(
       warningRecordText(record({ conflicts: [{ kind: 'document', name: 'Standard.pdf', personal: 'your copy', organisation: "the organisation's copy" }] })),
-    ).toBe("2 of your knowledge-base entries were overridden by the organisation's. “Standard.pdf”: in both, the organisation's copy was used.");
+    ).toBe("2 of your knowledge-base entries were overridden by the organisation's. File “Standard.pdf”: the organisation's copy was used, not yours.");
+  });
+
+  it('counts the overridden entries, not the one record that carries them', () => {
+    const conflicts = [
+      { kind: 'type_definition', name: 'epic', personal: 'a', organisation: 'b' },
+      { kind: 'type_definition', name: 'feature', personal: 'c', organisation: 'd' },
+      { kind: 'obligation_form', name: 'must', personal: 'must', organisation: 'shall' },
+    ];
+    const [group] = buildKindGroups([record({ conflicts })]);
+    expect(kindGroupCount(group)).toEqual({ count: 3, label: 'entries' });
+    expect(kbConflictLines(record({ conflicts }))).toEqual([
+      "Definition of “epic”: the organisation's “b” was used, not yours (“a”)",
+      "Definition of “feature”: the organisation's “d” was used, not yours (“c”)",
+      "Obligation wording: the organisation's “shall” was used, not yours (“must”)",
+    ]);
+    expect(kindGroupCount(buildKindGroups([record({})])[0])).toEqual({ count: 1, label: 'entry' });
   });
 
   it('says only the count when the details are missing', () => {

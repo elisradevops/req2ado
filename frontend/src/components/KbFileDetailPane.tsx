@@ -80,8 +80,8 @@ export function KbFileDetailPane({
         </div>
         <div className="flex items-center justify-between gap-2">
           <dt className="text-ink-3">Knowledge base</dt>
-          <dd className="min-w-0 text-right">
-            <KbIngestStatusChip ingested={ingested} chunkCount={chunkCount} inOrganisation={!!entry.inOrganisation} className="whitespace-normal" />
+          <dd>
+            <KbIngestStatusChip ingested={ingested} chunkCount={chunkCount} inOrganisation={!!entry.inOrganisation} inOwn={!!entry.inOwn} />
           </dd>
         </div>
       </dl>

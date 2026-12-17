@@ -1,0 +1,22 @@
+# Check step of the KB conditions (app.kb.conditions._verify; Chain-of-Verification). A condition not answered "supported": true is replaced by
+# the knowledge base's own words; a condition naming an earlier one in "same_as" is merged into it; a condition answered "text_can_show":
+# false is not graded (never the category's definition).
+You are given a JSON object with "category" (a quality category a requirement is graded by: its "name", other names, and its "definition" from the company's knowledge base) and "conditions": each with an "id", its "text", and the "quotes" from the knowledge base it was written from (a quote may start with the row label it belongs to, then ":").
+
+Answer three questions for each condition, judging only by the texts, quotes and definition given, not by what you know:
+
+1. Is its text stated by its quotes?
+- "supported": true when everything the text requires is stated by its quotes or the definition (rewording, joining them and translating are fine).
+- "supported": false when the text requires anything they do not state: a word, number, actor, criterion, scope or strength (for example "must" where the quotes say "should") that is not in them.
+- "unsupported_words": when false, the words of the text that are not stated; otherwise "".
+
+2. Does it require the same thing as an EARLIER condition in the list?
+- "same_as": the id of the earlier condition when the two would grade the same thing twice; otherwise "". Judge as the grader uses them: each condition is checked by reading a requirement's text (with its parent and child items), so two conditions the grader would check by looking for the same thing in that text are the same, even when one says it "exists", "is present", "is stated" or "is recorded" and the other says it differently (for example "Units are stated." and "Every quantity has its units."). Two conditions about the same topic that look for different things in the text (for example units, and tolerances) are not the same.
+
+3. Could a grader find it in a requirement's own text?
+- "text_can_show": true when the requirement itself (its text, its fields, its links to parent and child items) can contain what the condition asks for. Anything a requirement can state, record, identify, propose, define or link to counts: assumptions recorded, a verification method proposed, a source identified, trace links present, criteria that are feasible.
+- "text_can_show": false ONLY for an event that happens TO the requirement outside its own content: it was approved or accepted, a review of it was held or passed, an owner was assigned to it, it was baselined. When unsure, answer true.
+
+Answer every condition, by its id.
+
+Return ONLY a JSON object {"verdicts": [{"id": "c1", "supported": true, "unsupported_words": "", "same_as": "", "text_can_show": true}]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

@@ -224,6 +224,53 @@ describe('EvidenceStrip', () => {
       expect(row).not.toHaveTextContent(/Weakest/);
     });
 
+    describe('graded by KB conditions', () => {
+      const check = (category: string, verdict: string) => ({ category, kind: 'judgment' as const, question: 'Q?', verdict: verdict as 'pass', evidence: '' });
+      const graded = {
+        ...scored,
+        qualityScore: 83,
+        qualityCategoryScores: { 'Traceable?': 67, 'Clear?': 100 },
+        qualityChecks: [check('Traceable?', 'pass'), check('Traceable?', 'pass'), check('Traceable?', 'fail'), check('Clear?', 'pass')],
+        qualityFailedCategories: ['Traceable?'],
+      };
+
+      it('says the overall in percent, coloured by grade, and how many categories need work without listing them (owner, 2026-12-16)', () => {
+        render(<EvidenceStrip entry={graded} jobMode="survey" collapsible quality={<div>panel</div>} />);
+        const row = screen.getByTestId('quality-row');
+        expect(screen.getByText('83%')).toHaveClass('text-warning-ink');
+        expect(screen.getByText('1 of 2 categories needs work')).toHaveClass('text-ink-2');
+        expect(row).not.toHaveTextContent(/Fails|Traceable\?/);
+        expect(row).not.toHaveTextContent(/\/100|of 100|Weakest/);
+      });
+
+      it('never says every condition is met for an item graded before its failed categories were stored (job c06e2753, PWR-010)', () => {
+        const { qualityFailedCategories: _stored, ...older } = graded;
+        render(<EvidenceStrip entry={older} jobMode="survey" collapsible quality={<div>panel</div>} />);
+        const row = screen.getByTestId('quality-row');
+        expect(row).toHaveTextContent('1 of 2 categories needs work');
+        expect(row).not.toHaveTextContent('Meets every condition');
+      });
+
+      it('says every condition is met when no category fails', () => {
+        render(
+          <EvidenceStrip
+            entry={{ ...graded, qualityScore: 100, qualityCategoryScores: { 'Traceable?': 100, 'Clear?': 100 }, qualityFailedCategories: [], qualityChecks: [check('Traceable?', 'pass')] }}
+            jobMode="survey"
+            collapsible
+            quality={<div>panel</div>}
+          />,
+        );
+        const row = screen.getByTestId('quality-row');
+        expect(row).toHaveTextContent('100%');
+        expect(row).toHaveTextContent('Meets every condition');
+      });
+
+      it('names no weakest area outside the dialog either', () => {
+        render(<EvidenceStrip entry={graded} jobMode="survey" />);
+        expect(screen.queryByText(/Weakest area/)).not.toBeInTheDocument();
+      });
+    });
+
     it('draws the caller\'s actions on the same row', () => {
       render(<EvidenceStrip entry={{ ...BASE, sourceRef: REF }} jobMode="baseline" collapsible actions={<button type="button">Score this item</button>} />);
       expect(screen.getByTestId('quality-row')).toContainElement(screen.getByRole('button', { name: 'Score this item' }));
