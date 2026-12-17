@@ -17,7 +17,7 @@ Conditions:
 
 Assignments (one for every statement id, in any order):
 - "condition": the 0-based position in "conditions" of the condition the statement states, fully or in part. A statement that repeats, restates or is redundant with a condition is assigned to THAT condition: "interfaces listed" (listed under a gate such as "Design complete") is assigned to the condition requiring "interfaces and dependencies are known". Where a statement is listed (a gate, a checklist, a table) does not matter, only what it requires. The definition statement ("kind": "definition") is always assigned to a condition.
-- Use "condition": -1 only for a statement that comes from an example ("rejected_because": "example": its "context" is a poor requirement, the problem found in one, or an improved version) or that only the project's records could show, never the requirement's text ("rejected_because": "project_record": an owner assigned, an approval given, a review held, a baseline recorded). Otherwise "rejected_because" is "".
+- Use "condition": -1 only for a statement that comes from an example ("rejected_because": "example": its "context" is a poor requirement, the problem found in one, or an improved version) or that only the project's records could show, never the requirement's text ("rejected_because": "project_record": an owner assigned, an approval or acceptance given, a review held or passed, a baseline recorded). Otherwise "rejected_because" is "".
 
 If two conditions contradict each other (the documents require incompatible things), list them as a pair of their 0-based positions under "contradictions"; otherwise return an empty list.
 

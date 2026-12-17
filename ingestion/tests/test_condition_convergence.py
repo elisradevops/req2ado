@@ -131,8 +131,10 @@ def _assigned(answer: dict) -> dict:
 class ConvergeClient:
     """synthesize_category_conditions answers `answer(category, statements, current)`; verify answers `verdicts` (text -> supported)."""
 
-    def __init__(self, answer, verdicts: dict | None = None, fail_verify: bool = False, same: dict | None = None) -> None:
+    def __init__(self, answer, verdicts: dict | None = None, fail_verify: bool = False, same: dict | None = None,
+                 records_only: tuple = ()) -> None:
         self.answer, self.verdicts, self.fail_verify = answer, verdicts or {}, fail_verify
+        self.records_only = set(records_only)  # condition texts only the project's records could show
         self.same = same or {}  # condition text -> the text of the earlier condition it requires the same as
         self.synthesis: list[tuple[dict, list[dict], list[dict]]] = []
         self.verified: list[list[dict]] = []
@@ -149,7 +151,7 @@ class ConvergeClient:
         return {
             "verdicts": [
                 {"id": c["id"], "supported": self.verdicts.get(c["text"], True), "unsupported_words": "",
-                 "same_as": id_of.get(self.same.get(c["text"], ""), "")}
+                 "same_as": id_of.get(self.same.get(c["text"], ""), ""), "text_can_show": c["text"] not in self.records_only}
                 for c in conditions
             ]
         }
@@ -327,10 +329,10 @@ def test_a_supported_condition_is_kept() -> None:
     )
 
 
-def test_a_condition_that_is_one_of_its_statements_word_for_word_is_not_sent_to_verify() -> None:
-    client = ConvergeClient(_converge_to(CHECKLIST))
-    learn_conditions([_necessary()], _necessary_statements(), client)
-    assert client.verified == []
+def test_a_condition_that_is_one_of_its_statements_word_for_word_keeps_its_words_whatever_the_check_says() -> None:
+    client = ConvergeClient(_converge_to(CHECKLIST), verdicts={CHECKLIST: False})
+    [learned], _, _ = learn_conditions([_necessary()], _necessary_statements(), client)
+    assert [c.text for c in learned.conditions] == [CHECKLIST]  # asked only whether a requirement's text can show it
 
 
 def test_a_failed_verification_uses_the_kbs_own_words_and_reports_it() -> None:
@@ -455,3 +457,75 @@ def test_a_restatement_may_use_a_generic_verb_to_say_the_requirement_has_its_row
         model="m",
     )
     assert found[0].own_words.startswith("A requirement must specify its operational context")
+
+
+# --- one sentence, one category (2026-12-17) --------------------------------------------------------------------------------------
+
+VOCAB = "Use controlled vocabulary, defined actors, units, states, and operational conditions."
+DEFINED = [
+    {"name": "Consistent?", "also_called": [], "pass_condition": "It does not conflict with approved requirements, interfaces, or terminology."},
+    {"name": "Unambiguous?", "also_called": [],
+     "pass_condition": "Actors, terms, states, units, and references have one intended interpretation."},
+]
+
+
+def test_the_same_sentence_stated_twice_is_graded_under_one_category_the_one_its_kb_definition_matches() -> None:
+    window = f"Consistent terminology {VOCAB}\nPrinciple Application {VOCAB}"
+    found, ok = find_statements(
+        {"Std.pdf": window},
+        DEFINED,
+        MapClient([_item(VOCAB, category="Consistent?", context="Consistent terminology"),
+                   _item(VOCAB, category="Unambiguous?", context="Principle Application")]),
+        model="m",
+    )
+    assert ok and {s.category for s in found} == {"Unambiguous?"}
+    assert sorted(s.context for s in found) == ["Consistent terminology", "Principle Application"]  # both places stay quoted
+
+
+def test_different_sentences_keep_their_own_categories() -> None:
+    window = f"Consistent terminology {VOCAB}\n{CHECKLIST}"
+    found, _ = find_statements(
+        {"Std.pdf": window},
+        DEFINED,
+        MapClient([_item(VOCAB, category="Consistent?", context="Consistent terminology"),
+                   _item(CHECKLIST, category="Unambiguous?")]),
+        model="m",
+    )
+    assert {s.quote: s.category for s in found} == {VOCAB: "Consistent?", CHECKLIST: "Unambiguous?"}
+
+
+ACCEPTED = Statement(quote="feasibility and testability accepted", source="Std.pdf", category="Necessary?",
+                     context="Requirement baselined", statement="A requirement baselined has its feasibility and testability accepted.")
+
+
+def _with_accepted(category, statements, current):
+    return {"conditions": [{"text": DEFINITION, "statement_ids": _ids(statements, DEFINITION, CHECKLIST)},
+                           {"text": ACCEPTED.statement, "statement_ids": _ids(statements, ACCEPTED.quote)}],
+            "contradictions": [], "rejected": []}
+
+
+def test_a_condition_only_the_projects_records_could_show_is_not_graded_with_that_reason() -> None:
+    client = ConvergeClient(_with_accepted, records_only=(ACCEPTED.statement,))
+    [learned], _, ok = learn_conditions([_necessary()], [*_necessary_statements()[:2], ACCEPTED], client)
+    assert ok and [c.text for c in learned.conditions] == [DEFINITION]
+    [left] = learned.unplaced
+    assert left.quote == "Requirement baselined: feasibility and testability accepted"
+    assert left.reason == "Necessary?: only the project's records can show it, not the requirement's text"
+
+
+def test_the_definition_is_kept_even_if_the_check_says_the_text_cannot_show_it() -> None:
+    client = ConvergeClient(_with_accepted, records_only=(DEFINITION, ACCEPTED.statement))
+    [learned], _, _ = learn_conditions([_necessary()], [*_necessary_statements()[:2], ACCEPTED], client)
+    assert [c.text for c in learned.conditions] == [DEFINITION]
+
+
+def test_a_single_condition_is_asked_whether_the_text_can_show_it() -> None:
+    def answer(category, statements, current):
+        return {"conditions": [{"text": ACCEPTED.statement, "statement_ids": _ids(statements, ACCEPTED.quote)}],
+                "contradictions": [], "rejected": []}
+
+    client = ConvergeClient(answer, records_only=(ACCEPTED.statement,))
+    extra = Statement(quote="feasibility and testability are accepted", source="B.pdf", category="Necessary?",
+                      statement="feasibility and testability are accepted")
+    [learned], _, _ = learn_conditions([_necessary()], [ACCEPTED, extra], client)
+    assert learned.conditions == [] and len(learned.unplaced) == 2

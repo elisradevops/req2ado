@@ -232,12 +232,25 @@ CHECK_ANSWERS_SPEC = KeyedSpec(
                     "id": {"type": "string"},
                     "answer": {"type": "string", "enum": list(CHECK_ANSWERS)},
                     "quote": {"type": "string"},
+                    # Each thing the question asks for, with the words that show it ("" when none do).
+                    "parts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"asks": {"type": "string"}, "quote": {"type": "string"}},
+                            "required": ["asks", "quote"],
+                            "additionalProperties": False,
+                        },
+                    },
                 },
-                "required": ["id", "answer", "quote"],
+                "required": ["id", "answer", "quote", "parts"],
                 "additionalProperties": False,
             },
         }
     },
-    field_prompts={"answers": "'answers' (a list of {\"id\", \"answer\", \"quote\"} objects, one for every question of that item)"},
+    field_prompts={
+        "answers": "'answers' (a list of {\"id\", \"answer\", \"quote\", \"parts\"} objects, one for every question of that item; "
+        "'parts' is a list of {\"asks\", \"quote\"}, one for each thing the question asks for)"
+    },
     id_noun="item id",
 )

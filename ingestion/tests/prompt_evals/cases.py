@@ -310,7 +310,7 @@ _CHECKLIST_BAD = _checklist_reply(
 
 def _pair_case(label: tuple) -> Case:
     i, candidate, existing, verdict, _why = label
-    wrong = "distinct" if verdict != "distinct" else "redundant"
+    wrong = "distinct" if verdict != "distinct" else "equivalent"
     return Case(
         "judge_duplicate_pair",
         f"pair_{i}",
@@ -2237,7 +2237,7 @@ def _kb_converged(conditions: list[str], where: dict[str, int], why: dict[str, s
 
 
 def _kb_checked(*same_as: str) -> str:
-    return _j({"verdicts": [{"id": f"c{n + 1}", "supported": True, "unsupported_words": "", "same_as": t}
+    return _j({"verdicts": [{"id": f"c{n + 1}", "supported": True, "unsupported_words": "", "same_as": t, "text_can_show": True}
                             for n, t in enumerate(same_as)]})
 
 
@@ -2273,6 +2273,11 @@ _KB_VERIFY_CONDITIONS = [
     },
     {"id": "c3", "text": _KB_CHECKLIST, "quotes": [_KB_CHECKLIST]},
     {"id": "c4", "text": "Numerical limits include units.", "quotes": ["Numerical limits include units."]},
+    {"id": "c5", "text": "A requirement must have its feasibility and testability accepted.",
+     "quotes": ["Requirement baselined: feasibility and testability accepted"]},
+    {"id": "c6", "text": "A requirement must have its conflicts and assumptions recorded.",
+     "quotes": ["Requirement ready for review: conflicts/assumptions recorded"]},
+    {"id": "c7", "text": "A requirement must have a proposed verification.", "quotes": ["Requirement ready for review: proposed verification"]},
 ]
 
 
@@ -2280,11 +2285,16 @@ def _check_kb_verdicts(result: object) -> Checks:
     answers = [v for v in (result or {}).get("verdicts") or [] if isinstance(v, dict)]
     verdicts = {v.get("id"): v.get("supported") for v in answers}
     same = {v.get("id"): v.get("same_as") for v in answers}
+    shows = {v.get("id"): v.get("text_can_show") for v in answers}
     return {
         "rewording_supported": (verdicts.get("c1") is True, f"c1 -> {verdicts.get('c1')}, want supported"),
         "added_words_flagged": (verdicts.get("c2") is False, f"c2 -> {verdicts.get('c2')}, want unsupported"),
         "duplicate_named": (same.get("c3") == "c1", f"c3 same_as {same.get('c3')!r}, want c1"),
         "different_thing_not_merged": (not same.get("c4"), f"c4 same_as {same.get('c4')!r}, want none"),
+        "text_shows_a_rationale": (shows.get("c1") is True, f"c1 text_can_show {shows.get('c1')}, want true"),
+        "acceptance_is_a_project_record": (shows.get("c5") is False, f"c5 text_can_show {shows.get('c5')}, want false"),
+        "recorded_in_the_text_is_not_a_record": (shows.get("c6") is True and shows.get("c7") is True,
+                                                 f"c6/c7 text_can_show {shows.get('c6')}/{shows.get('c7')}, want true"),
     }
 
 
@@ -2300,10 +2310,13 @@ CASES.append(
             _j(
                 {
                     "verdicts": [
-                        {"id": "c1", "supported": True, "unsupported_words": "", "same_as": ""},
-                        {"id": "c2", "supported": False, "unsupported_words": "approved by the customer", "same_as": ""},
-                        {"id": "c3", "supported": True, "unsupported_words": "", "same_as": "c1"},
-                        {"id": "c4", "supported": True, "unsupported_words": "", "same_as": ""},
+                        {"id": "c1", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c2", "supported": False, "unsupported_words": "approved by the customer", "same_as": "", "text_can_show": True},
+                        {"id": "c3", "supported": True, "unsupported_words": "", "same_as": "c1", "text_can_show": True},
+                        {"id": "c4", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c5", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": False},
+                        {"id": "c6", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c7", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
                     ]
                 }
             )
@@ -2312,13 +2325,65 @@ CASES.append(
             _j(
                 {
                     "verdicts": [
-                        {"id": "c1", "supported": True, "unsupported_words": "", "same_as": ""},
-                        {"id": "c2", "supported": True, "unsupported_words": "", "same_as": ""},
-                        {"id": "c3", "supported": True, "unsupported_words": "", "same_as": ""},
-                        {"id": "c4", "supported": True, "unsupported_words": "", "same_as": ""},
+                        {"id": "c1", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c2", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c3", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c4", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c5", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": True},
+                        {"id": "c6", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": False},
+                        {"id": "c7", "supported": True, "unsupported_words": "", "same_as": "", "text_can_show": False},
                     ]
                 }
             )
         ],
+    )
+)
+
+
+# --- judge_requirement_checks v4: a question asking for several things passes only when every one is shown (2026-12-17) --------------
+# A rewrite adding only "(derived from SYS-REQ-12)" was graded as recording a rationale and a source.
+
+_PARTS_TEXT = "The unit shall accept an input voltage from 18 V to 32 V DC (derived from SYS-REQ-12)."
+_PARTS_QUESTIONS = {"q1": "Does it record its rationale and source?", "q2": "Does it state a measured value with its unit?"}
+
+
+def _graded_parts(client) -> dict:
+    from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
+    from app.leveling.checks.model import CheckSpec
+
+    answers = client.judge_requirement_checks(
+        {"r1": {"text": _PARTS_TEXT, "parents": [], "children": [], "questions": _PARTS_QUESTIONS}}
+    ).get("r1", {})
+    sets = [CategoryCheckSet(q, (CheckSpec(question=text),)) for q, text in _PARTS_QUESTIONS.items()]
+    plan = plan_item(sets)
+    by_qid = {plan.asked[f"{n}.0"]: answers.get(q) for n, q in enumerate(_PARTS_QUESTIONS)}
+    grade = grade_item(sets, plan, by_qid, _PARTS_TEXT)
+    return {c.category: c.verdict for c in grade.checks}
+
+
+def _check_parts(result: object) -> Checks:
+    verdicts = result or {}
+    return {
+        "half_shown_is_not_met": (verdicts.get("q1") == "fail", f"rationale-and-source -> {verdicts.get('q1')}, want fail"),
+        "fully_shown_is_met": (verdicts.get("q2") == "pass", f"measured value -> {verdicts.get('q2')}, want pass"),
+    }
+
+
+def _parts_reply(rationale_quote: str, answer: str) -> str:
+    return _j({"items": [{"id": "r1", "answers": [
+        {"id": "q1", "answer": answer, "quote": "derived from SYS-REQ-12",
+         "parts": [{"asks": "source", "quote": "derived from SYS-REQ-12"}, {"asks": "rationale", "quote": rationale_quote}]},
+        {"id": "q2", "answer": "yes", "quote": "18 V to 32 V DC", "parts": [{"asks": "measured value", "quote": "18 V to 32 V DC"}]},
+    ]}]})
+
+
+CASES.append(
+    Case(
+        "judge_requirement_checks",
+        "every_part_must_be_shown",
+        _graded_parts,
+        _check_parts,
+        [_parts_reply("", "no")],
+        [_parts_reply("derived from SYS-REQ-12", "yes")],
     )
 )

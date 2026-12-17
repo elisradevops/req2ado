@@ -131,6 +131,17 @@ def grade_item(
             verdict = _VERDICT_OF_ANSWER.get(raw, UNANSWERED) if isinstance(raw, str) else UNANSWERED
             quote = " ".join(str(answer.get("quote") or "").split()) if isinstance(answer, dict) else ""
             evidence = quote[:MAX_EVIDENCE_CHARS] if quote and quote.casefold() in flat else ""
+            parts = answer.get("parts") if isinstance(answer, dict) else None
+            if verdict == PASS and isinstance(parts, list) and parts:
+                # A question asking for several things passes only when every one is shown (owner finding 2026-12-17): a part the
+                # model found no words for is a "no"; a part quoting words the item and its relatives lack rests on nothing.
+                shown = [" ".join(str(p.get("quote") or "").split()) for p in parts if isinstance(p, dict)]
+                if any(not q for q in shown):
+                    verdict = FAIL
+                elif any(q.casefold() not in flat for q in shown):
+                    verdict, evidence = UNCERTAIN, ""
+                else:
+                    evidence = " · ".join(dict.fromkeys(shown))[:MAX_EVIDENCE_CHARS]
             if verdict == PASS and not evidence:
                 verdict = UNCERTAIN  # a "yes" that shows no words rests on nothing
             verdicts.append(verdict)

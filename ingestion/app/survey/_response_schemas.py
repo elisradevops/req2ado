@@ -863,8 +863,9 @@ def category_condition_verdicts_schema() -> dict:
                             "supported": {"type": "boolean"},
                             "unsupported_words": {"type": "string"},
                             "same_as": {"type": "string"},
+                            "text_can_show": {"type": "boolean"},
                         },
-                        "required": ["id", "supported", "unsupported_words", "same_as"],
+                        "required": ["id", "supported", "unsupported_words", "same_as", "text_can_show"],
                         "additionalProperties": False,
                     },
                 }

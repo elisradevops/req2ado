@@ -82,20 +82,21 @@ SCORE_LABELS: list[tuple[str, str, int, int, frozenset[str], frozenset[str], str
     ),
 ]
 
-# (id, candidate, existing, expected verdict, why)
+# (id, candidate, existing, expected verdict, why). Verdicts are judge_duplicate_pair v2's (equivalent / related / contradictory / distinct);
+# the v1 word "redundant" is not in v2's schema, so a label using it could never pass.
 PAIR_LABELS: list[tuple[str, str, str, str, str]] = [
     (
         "same_fact",
         "The unit shall start within 2 seconds of power-on.",
         "Start-up time after power is applied shall not exceed 2 s.",
-        "redundant",
+        "equivalent",
         "same fact, different words",
     ),
     (
         "unit_notation",
         "The output voltage shall be 5 V.",
         "The output shall provide 5.0 VDC.",
-        "redundant",
+        "equivalent",
         "same value in another notation",
     ),
     (
@@ -109,8 +110,8 @@ PAIR_LABELS: list[tuple[str, str, str, str, str]] = [
         "same_topic",
         "Connector J1 shall have 9 pins.",
         "Connector J1 shall carry RS-422 at 115200 baud.",
-        "distinct",
-        "same connector, different requirement",
+        "related",
+        "same connector, different obligations that can both hold",
     ),
 ]
 

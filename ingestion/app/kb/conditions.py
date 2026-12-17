@@ -258,7 +258,28 @@ def find_statements(
             ok = False
         elif cache is not None:
             _cache_put(cache, statements_cache_file(name), fingerprint, {"statements": [s.model_dump() for s in statements]})
-    return found, ok
+    return _one_category_per_sentence(found, categories), ok
+
+
+def _one_category_per_sentence(statements: list[Statement], categories: list[dict]) -> list[Statement]:
+    """The same sentence stated in two places (two rows, two documents) and put under two categories would be graded twice: every copy
+    goes to the one category whose own definition in the KB shares most words with it (ties: the category given first)."""
+    definition = {c["name"]: c.get("pass_condition") or "" for c in categories}
+    by_sentence: dict[str, list[Statement]] = {}
+    for s in statements:
+        if s.category is not None:
+            by_sentence.setdefault(_key(s.quote), []).append(s)
+    out = list(statements)
+    for copies in by_sentence.values():
+        given = list(dict.fromkeys(s.category for s in copies))
+        if len(given) < 2:
+            continue
+        words = set(_words(copies[0].quote)) - _JOINING_WORDS
+        chosen = max(given, key=lambda name: (len(words & set(_words(definition.get(name, "")))), -given.index(name)))
+        for s in copies:
+            if s.category != chosen:
+                out[out.index(s)] = s.model_copy(update={"category": chosen})
+    return out
 
 
 def _condition_id(text: str) -> str:
@@ -308,20 +329,22 @@ def _merged(entries: list[tuple[Condition, list[Statement]]]) -> list[tuple[Cond
 
 def _verify(
     category: dict, entries: list[tuple[Condition, list[Statement]]], client: object, user_id: str | None
-) -> tuple[list[tuple[Condition, list[Statement]]], bool]:
-    """The converged conditions checked in a separate call (decomposed, as Chain-of-Verification does): a condition the model worded
-    itself must be stated by its quotes, else it gets the KB's own words; a condition requiring the same thing as an earlier one is
-    merged into it (one thing is never graded twice). A condition worded as one of its statements needs no grounding check (_grounded
-    checked those words); one condition alone needs no duplicate check."""
+) -> tuple[list[tuple[Condition, list[Statement]]], bool, list[Statement]]:
+    """The conditions checked in a separate call (decomposed, as Chain-of-Verification does): a condition the model worded itself must
+    be stated by its quotes, else it gets the KB's own words (one worded as one of its statements keeps them: _grounded checked those
+    words); a condition requiring the same thing as an earlier one is merged into it (one thing is never graded twice); a condition only
+    the project's records could show is returned as dropped statements (never the category's definition). Returns (entries, ok,
+    dropped)."""
     asked = {
         i
         for i, (c, members) in enumerate(entries)
         if _key(c.text) not in {_key(m.own_words) for m in members} | {_key(m.quote) for m in members}
     }
-    if not asked and len(entries) < 2:
-        return entries, True
+    if not entries:
+        return entries, True, []
     supported: set[int] = set()
     same_as: dict[int, int] = {}
+    records_only: set[int] = set()
     ok = True
     verify = getattr(client, "verify_category_conditions", None)
     if verify is not None:
@@ -343,6 +366,8 @@ def _verify(
             n = ids[verdict["id"]]
             if verdict.get("supported") is True:
                 supported.add(n)
+            if verdict.get("text_can_show") is False:
+                records_only.add(n)
             target = verdict.get("same_as")
             if target in ids and ids[target] < n:
                 same_as[n] = ids[target]
@@ -356,6 +381,10 @@ def _verify(
     for n, (_, members) in enumerate(entries):
         group = groups.setdefault(root(n), [])
         group.extend(m for m in members if m not in group)
+    # A condition only the project's records could show (an approval, an acceptance) is not graded; the category's definition always is.
+    dropped: list[Statement] = []
+    for n in [n for n in groups if n in records_only and not any(m.kind == "definition" for m in groups[n])]:
+        dropped.extend(groups.pop(n))
     out = []
     for n, members in groups.items():
         condition = entries[n][0]
@@ -364,7 +393,7 @@ def _verify(
         else:
             text = condition.text
         out.append((_condition(text, members), members))
-    return _merged(out), ok
+    return _merged(out), ok, dropped
 
 
 # The only reasons the converge step may leave a statement out of every condition (anything else it says is restated by a condition).
@@ -387,14 +416,15 @@ def _unplaced(category: str, statement: Statement, reason: str) -> UngradedState
 def _synthesise(category: Category, members: list[Statement], client: object, user_id: str | None, current: list[Condition]):
     """(conditions, contradicting condition pairs, unplaced statements, ok) for one category."""
     synthesise = getattr(client, "synthesize_category_conditions", None)
-    if len(members) <= 1 or synthesise is None:
-        return [_condition(s.own_words, [s]) for s in members], [], [], True
-    ids = {f"s{i + 1}": s for i, s in enumerate(members)}
     payload = {
         "name": category.name,
         "also_called": [m for m in category.merged_from if _key(m) != _key(category.name)],
         "definition": category.pass_condition or "",
     }
+    if len(members) <= 1 or synthesise is None:
+        alone, ok, dropped = _verify(payload, _merged([(_condition(s.own_words, [s]), [s]) for s in members]), client, user_id)
+        return [c for c, _ in alone], [], [_unplaced(category.name, s, _REJECTED_BECAUSE["project_record"]) for s in dropped], ok
+    ids = {f"s{i + 1}": s for i, s in enumerate(members)}
     try:
         answer = synthesise(
             payload,
@@ -438,7 +468,7 @@ def _synthesise(category: Category, members: list[Statement], client: object, us
         if s.kind == "definition" and i not in covered:
             covered.add(i)
             placed.append((_condition(s.own_words, [s]), [s]))
-    verified, ok = _verify(payload, _merged(placed), client, user_id)
+    verified, ok, dropped = _verify(payload, _merged(placed), client, user_id)
     final: dict[int, Condition | None] = {}
     for condition, members in placed:  # which final condition each of the model's conditions became (for contradictions)
         cited = set(map(id, members))
@@ -461,6 +491,7 @@ def _synthesise(category: Category, members: list[Statement], client: object, us
         for i, s in ids.items()
         if i not in covered
     ]
+    unplaced += [_unplaced(category.name, s, _REJECTED_BECAUSE["project_record"]) for s in dropped]
     return [c for c, _ in verified], pairs, unplaced, ok
 
 

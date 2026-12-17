@@ -1566,7 +1566,15 @@ class OrchestratorLlmClient:
                     continue
                 asked = chunk[item_id]["questions"]
                 answers = {
-                    a["id"]: {"answer": a["answer"], "quote": a.get("quote") if isinstance(a.get("quote"), str) else ""}
+                    a["id"]: {
+                        "answer": a["answer"],
+                        "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
+                        "parts": [
+                            {"asks": p["asks"], "quote": p["quote"]}
+                            for p in a.get("parts") or []
+                            if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
+                        ],
+                    }
                     for a in entry.get("answers") or []
                     if isinstance(a, dict) and a.get("id") in asked and a.get("answer") in ("yes", "no", "not_applicable", "uncertain")
                 }

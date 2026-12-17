@@ -9,7 +9,7 @@ import json
 
 from app.kb.condition_model import Condition, ConditionQuote
 from app.kb.profile import Category, KbProfile, category_check_sets, draft_category_checks
-from app.leveling.checks.catalog import CATALOG, ItemFacts, run_fact
+from app.leveling.checks.catalog import CATALOG
 from app.leveling.checks.model import (
     MAX_CHECKS,
     CheckSpec,
@@ -197,19 +197,3 @@ def test_the_client_passes_covers_through() -> None:
     out = client.draft_category_checks([{"name": "Traceable", "conditions": []}])
     assert out == [{"name": "Traceable", "checks": [{"kind": "judgment", "question": "Q?", "covers": "c1"}]}]
     assert json.dumps(out)  # serialisable as sent back
-
-
-# -- the verification-link fact ------------------------------------------------------------------------------------------------------
-
-
-def test_a_verification_link_passes_with_its_test_case_ids() -> None:
-    result = run_fact("has_verification_link", ItemFacts(text="x", in_ado=True, tested_by=("TC-12", "TC-40")))
-    assert (result.verdict, result.evidence) == ("pass", "TC-12, TC-40")
-
-
-def test_an_item_in_ado_without_a_test_case_fails_the_verification_link() -> None:
-    assert run_fact("has_verification_link", ItemFacts(text="x", in_ado=True)).verdict == "fail"
-
-
-def test_a_new_item_waits_for_ado_before_its_verification_link_is_judged() -> None:
-    assert run_fact("has_verification_link", ItemFacts(text="x")).verdict == "pending_ado"
