@@ -55,7 +55,7 @@ describe('ParentWorkItemPicker', () => {
 
     const suggestion = await screen.findByTestId('parent-suggestion-single');
     expect(suggestion).toHaveTextContent('#4210');
-    expect(suggestion).toHaveTextContent('Suggested, not locked');
+    expect(suggestion).toHaveTextContent('Suggested from the file name');
     expect(suggestion).toHaveTextContent('Currently set to write top-level');
     expect(suggestion).toHaveTextContent('System Requirements - SysRS (#10) › TECHNICAL DESCRIPTION (#11)');
     expect(onChange).not.toHaveBeenCalled();
@@ -128,13 +128,56 @@ describe('ParentWorkItemPicker: find by ID or title', () => {
     );
     render(<ParentWorkItemPicker project="P" areaPath="P\A" fileName="Radar spec.docx" mode="attach" onModeChange={vi.fn()} value={null} onChange={vi.fn()} />);
     await userEvent.type(screen.getByLabelText('Find parent'), '#4210{Enter}');
-    expect(lookup).toHaveBeenCalledWith({ project: 'P', areaPath: 'P\\A', id: 4210 });
+    expect(lookup).toHaveBeenCalledWith({ project: 'P', areaPath: 'P\\A', id: 4210 }, expect.any(AbortSignal));
     await userEvent.clear(screen.getByLabelText('Find parent'));
     await userEvent.type(screen.getByLabelText('Find parent'), 'Nothing like it{Enter}');
     // Typed words match anywhere in a title; the file-name chip (below) stays an exact title search.
-    expect(lookup).toHaveBeenCalledWith({ project: 'P', areaPath: 'P\\A', title: 'Nothing like it', match: 'words' });
-    expect(await screen.findByText('No work item matching “Nothing like it” was found in this area path.')).toBeInTheDocument();
+    expect(lookup).toHaveBeenCalledWith({ project: 'P', areaPath: 'P\\A', title: 'Nothing like it', match: 'words' }, expect.any(AbortSignal));
+    // An empty result is a plain answer naming the rule, not an error (owner finding 2026-12-15).
+    const none = await screen.findByTestId('parent-title-none');
+    expect(none).toHaveTextContent('No Epic in this area path has every word of “Nothing like it” in its title.');
+    expect(screen.queryByTestId('parent-lookup-error')).not.toBeInTheDocument();
     await userEvent.click(screen.getByTestId('parent-filename-chip'));
     expect(await screen.findByTestId('parent-title-matches')).toHaveTextContent('One match for “Radar spec” in this area path');
+  });
+});
+
+describe('ParentWorkItemPicker: typed search answers', () => {
+  it('shows the newest search only, when an older one answers late', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    const userEvent = (await import('@testing-library/user-event')).default;
+    const ado = await import('../api/ado');
+    const { ParentWorkItemPicker } = await import('./ParentWorkItemPicker');
+    const epic = (id: number, title: string) => ({ id, title, type: 'Epic', areaPath: 'P\\A', state: 'New', eligible: true, ancestry: [] });
+    let releaseSlow: () => void = () => {};
+    vi.spyOn(ado, 'lookupParentWorkItems').mockImplementation(async (params: any) => {
+      if (params.title === 'slow') {
+        await new Promise<void>((resolve) => { releaseSlow = resolve; });
+        return { candidates: [epic(1, 'Slow answer')], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 } as any;
+      }
+      return { candidates: [epic(2, 'Fast answer')], outOfAreaPathCount: 0, ineligibleInScopeCount: 0 } as any;
+    });
+    render(<ParentWorkItemPicker project="P" areaPath="P\A" fileName={null} mode="attach" onModeChange={vi.fn()} value={null} onChange={vi.fn()} />);
+    const field = screen.getByLabelText('Find parent');
+    await userEvent.type(field, 'slow{Enter}');
+    await userEvent.clear(field);
+    await userEvent.type(field, 'fast{Enter}');
+    expect(await screen.findByText('Fast answer')).toBeInTheDocument();
+    releaseSlow();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText('Slow answer')).not.toBeInTheDocument();
+  });
+
+  it('says why matching items are not offered: other area paths, or not an Epic', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    const userEvent = (await import('@testing-library/user-event')).default;
+    const ado = await import('../api/ado');
+    const { ParentWorkItemPicker } = await import('./ParentWorkItemPicker');
+    vi.spyOn(ado, 'lookupParentWorkItems').mockResolvedValue({ mode: 'title', candidates: [], outOfAreaPathCount: 2, ineligibleInScopeCount: 30 } as any);
+    render(<ParentWorkItemPicker project="P" areaPath="P\A" fileName={null} mode="attach" onModeChange={vi.fn()} value={null} onChange={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText('Find parent'), 'power{Enter}');
+    const none = await screen.findByTestId('parent-title-none');
+    expect(none).toHaveTextContent('2 Epics with these words are in other area paths');
+    expect(none).toHaveTextContent('30 items with these words are not Epics, so they cannot hold this document');
   });
 });

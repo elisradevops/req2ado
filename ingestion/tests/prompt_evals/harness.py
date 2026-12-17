@@ -95,6 +95,11 @@ class AsUser:
     def model(self) -> str | None:
         return self._client.model
 
+    @property
+    def user_id(self) -> str:
+        # For a case that runs a pipeline step: the step passes `user_id` itself, which would override the one bound below.
+        return self._user_id
+
     def __getattr__(self, name: str):
         method = getattr(self._client, name)
         return functools.partial(method, user_id=self._user_id) if callable(method) else method

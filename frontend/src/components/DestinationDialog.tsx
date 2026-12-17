@@ -63,6 +63,7 @@ export function DestinationDialog(props: DestinationDialogProps): React.ReactEle
       open={open}
       onOpenChange={onOpenChange}
       title="Where the items land"
+      maxWidthClassName="max-w-[600px]"
       description={
         status === 'diff_ready'
           ? 'A new parent keeps your review decisions. Approve the write again after the change.'

@@ -1,5 +1,6 @@
 import { categoryLabel, weakestCategory } from './qualityCategories';
-import { isLowQualityEntry, isScoredType, LOW_GROUNDING_THRESHOLD } from './diffFlagging';
+import { failedCategoriesOf, isCheckGraded, isLowQualityEntry, isScoredType, LOW_GROUNDING_THRESHOLD } from './diffFlagging';
+import { COMPLETENESS, type QualityCheckResult } from '../components/ConditionMeter';
 import { missingValuesOf } from './proposal';
 import { kindProgress, type WarningKindGroup } from './warningKinds';
 
@@ -16,6 +17,8 @@ export interface ItemIssue {
   askable?: boolean;
   // The issue is a suggestion waiting for a decision: the list offers "Review change" when the caller can open it.
   reviewable?: boolean;
+  // The issue is the item's quality: the list offers "Show", which opens the quality details where its categories are listed.
+  showsQuality?: boolean;
 }
 
 export interface IssueEntry {
@@ -27,6 +30,9 @@ export interface IssueEntry {
   qualityStale?: boolean;
   groundingScore?: number | null;
   qualityCategoryScores?: Record<string, number> | null;
+  // Check-graded: one result per KB condition, and the categories with an unmet one.
+  qualityChecks?: QualityCheckResult[] | null;
+  qualityFailedCategories?: string[] | null;
   proposal?: { kind: string; html: string } | null;
   duplicateOf?: { existingAdoId?: number | null } | null;
   // The assistant's suggestion kept with the item: one nobody decided on is an issue until it is accepted, rejected or parked.
@@ -99,6 +105,25 @@ export function itemIssues(entry: IssueEntry): ItemIssue[] {
   if (isScoredType(entry.type)) {
     if (entry.qualityStale) {
       issues.push({ id: 'stale', severity: 'review', text: 'Edited since it was scored. The score may be out of date.' });
+    } else if (isCheckGraded(entry)) {
+      // Graded by KB conditions: ONE line for the item's quality (owner, 2026-12-16: "too cluttered"). The categories and their unmet
+      // conditions are listed once, in the quality details, which this line opens.
+      const failed = failedCategoriesOf(entry);
+      if (failed.length > 0) {
+        const graded = Math.max(failed.length, Object.keys(entry.qualityCategoryScores ?? {}).filter((key) => key !== COMPLETENESS).length);
+        const overall = entry.qualityScore != null ? `Quality ${Math.round(entry.qualityScore)}% · ` : '';
+        const needs = `${graded === 1 ? 'category' : 'categories'} ${failed.length === 1 ? 'needs' : 'need'} work`;
+        issues.push({
+          id: 'quality-conditions',
+          severity: 'review',
+          askable: true,
+          showsQuality: true,
+          text: `${overall}${failed.length} of ${graded} ${needs}.`,
+        });
+      }
+      if (entry.qualityConfidence === 'low') {
+        issues.push({ id: 'unsure', severity: 'review', text: 'The scorer was unsure about this score.' });
+      }
     } else if (entry.qualityScore != null) {
       if (isLowQualityEntry(entry)) {
         const weakest = weakestCategory(entry.qualityCategoryScores);

@@ -44,7 +44,7 @@ describe('weakestCategory', () => {
 
 describe('categoryLabel', () => {
   it('capitalizes every word of a snake_case or kebab-case key', () => {
-    expect(categoryLabel('completeness_as_requirement')).toBe('Completeness As Requirement');
+    expect(categoryLabel('completeness_as_requirement')).toBe('Is a requirement?');
     expect(categoryLabel('well-formed')).toBe('Well Formed');
     expect(categoryLabel('clarity')).toBe('Clarity');
   });

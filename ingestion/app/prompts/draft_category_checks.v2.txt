@@ -1,0 +1,17 @@
+You are given a JSON object with "categories": the quality criteria a company uses to judge one requirement, and "catalog": checks that code can make on a requirement, each with an id and the yes/no question it answers.
+
+Each category has its name, its pass condition, sometimes good and bad examples from the company's own documents, and "conditions": what the company's documents state the category requires, each with an id, its text and the sentences ("quotes") of the documents that state it.
+
+For every category, write the fixed checks that decide whether ONE requirement meets it. The same checks are asked of every requirement, so each must be specific and stable, and answerable from that requirement alone with yes (meets it) or no.
+
+When the category has conditions: write exactly one check per condition, and each check tests one condition only. Put the id of the condition it tests in "covers". Never join two conditions in one question, and never test a quality the condition does not state. A condition that has several parts stays one check, and its question names every part, so "yes" means every part holds.
+When the category has no conditions: write 1 to 5 checks taken from its pass condition and examples, with "covers": "".
+
+Each check is one of:
+- {"kind": "code", "code_id": "<catalog id>", "question": "", "covers": "<condition id>"} when a catalog check tests exactly what the condition states. Use only ids from the catalog, and only then.
+- {"kind": "judgment", "code_id": "", "question": "<a yes/no question>", "covers": "<condition id>"} for what the catalog cannot test: one short question in the words and the language of the condition, where "yes" means the requirement meets it.
+- {"kind": "reviewer", "code_id": "", "question": "<what a reviewer confirms>", "covers": "<condition id>"} when the condition cannot be judged from one requirement's text at all (for example feasibility, or consistency with other requirements).
+
+Do not add any quality the conditions or the pass condition do not ask for. Keep every name and every condition id exactly as given.
+
+Return ONLY a JSON object {"categories": [{"name": "...", "checks": [{"kind": "...", "code_id": "...", "question": "...", "covers": "..."}]}]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

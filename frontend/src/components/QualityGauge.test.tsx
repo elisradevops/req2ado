@@ -67,7 +67,7 @@ describe('QualityGauge', () => {
     // own ingested checklist key) rendered as the literal, underscore-
     // joined "Completeness_as_requirement".
     render(<QualityGauge score={72} categoryScores={{ completeness_as_requirement: 40 }} />);
-    expect(screen.getByText('Completeness As Requirement')).toBeInTheDocument();
+    expect(screen.getByText('Is a requirement?')).toBeInTheDocument();
     expect(screen.queryByText(/completeness_as_requirement/i)).not.toBeInTheDocument();
   });
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { FolderTree, Search, CheckCircle2, X } from 'lucide-react';
 import {
   lookupParentWorkItems,
@@ -23,15 +23,37 @@ function formatAncestry(ancestry: { id: number; title: string; type: string }[])
   return ancestry.map((a) => `${a.title} (#${a.id})`).join(' › ');
 }
 
+// An area path breaks only after a backslash, never inside a node name.
+function AreaPathText({ path }: { path: string }): React.ReactElement {
+  const parts = path.split('\\');
+  return (
+    <>
+      {parts.map((part, index) => (
+        <Fragment key={index}>
+          {index > 0 && (
+            <>
+              \<wbr />
+            </>
+          )}
+          {part}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
 function CandidateCard({
   candidate,
   selectedAreaPath,
   isLocked,
+  suggested = false,
   onSelect,
 }: {
   candidate: ExternalParentCandidate;
   selectedAreaPath: string;
   isLocked: boolean;
+  // Offered from the file name, not from something the person typed.
+  suggested?: boolean;
   onSelect: (candidate: ExternalParentCandidate) => void;
 }): React.ReactElement {
   const outsideArea =
@@ -54,12 +76,9 @@ function CandidateCard({
             <span className="rounded-sm border border-hairline px-1.5 py-0.5 text-meta text-ink-2">
               {candidate.type}
             </span>
-            {!isLocked && (
-              <span
-                data-testid={`parent-suggested-badge-${candidate.id}`}
-                className="rounded-sm bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-ink"
-              >
-                Suggested, not locked
+            {suggested && !isLocked && (
+              <span data-testid={`parent-suggested-badge-${candidate.id}`} className="rounded-sm bg-surface px-1.5 py-0.5 text-xs text-ink-3">
+                Suggested from the file name
               </span>
             )}
           </div>
@@ -69,9 +88,9 @@ function CandidateCard({
               {formatAncestry(candidate.ancestry)}
             </p>
           )}
-          <p className="mt-0.5 font-mono text-ink-2">
-            <span className="font-sans text-ink-3">Area path: </span>
-            {candidate.areaPath || 'Project root'}
+          <p className="mt-0.5 text-ink-2">
+            <span className="text-ink-3">Area path: </span>
+            {candidate.areaPath ? <AreaPathText path={candidate.areaPath} /> : 'Project root'}
           </p>
         </div>
         {candidate.eligible && !isLocked && (
@@ -143,6 +162,9 @@ export function ParentWorkItemPicker({
   }>({ loading: false, error: null, item: null });
 
   const stem = fileName ? filenameStem(fileName) : '';
+  // Only the newest search may show its answer: an older one that answers late is dropped (and aborted).
+  const searchRef = useRef<AbortController | null>(null);
+  useEffect(() => () => searchRef.current?.abort(), []);
 
   useEffect(() => {
     if (!project || !areaPath || !stem) {
@@ -174,15 +196,21 @@ export function ParentWorkItemPicker({
   async function handleLookupById(text: string = idInput): Promise<void> {
     const trimmed = text.trim().replace(/^#/, '');
     if (!trimmed) return;
+    searchRef.current?.abort();
+    const controller = new AbortController();
+    searchRef.current = controller;
+    const current = () => searchRef.current === controller && !controller.signal.aborted;
     if (!/^\d+$/.test(trimmed)) {
       setIdLookup({ loading: true, error: null, item: null, query: text.trim() });
       try {
         // Typed title words match anywhere in the title; the file-name suggestion above stays an exact title match.
-        const res = await lookupParentWorkItems({ project, areaPath: areaPath || undefined, title: text.trim(), match: 'words' });
+        const res = await lookupParentWorkItems({ project, areaPath: areaPath || undefined, title: text.trim(), match: 'words' }, controller.signal);
+        if (!current()) return;
         const matches = (res.candidates ?? []).slice(0, 10);
         setIdLookup({
           loading: false,
-          error: matches.length === 0 && !(res.outOfAreaPathCount || res.ineligibleInScopeCount) ? `No work item matching “${text.trim()}” was found in this area path.` : null,
+          // No match is an answer, not an error: the result block below says so and names the rule.
+          error: null,
           item: null,
           matches,
           outOfArea: res.outOfAreaPathCount ?? 0,
@@ -190,6 +218,7 @@ export function ParentWorkItemPicker({
           query: text.trim(),
         });
       } catch (err: unknown) {
+        if (!current()) return;
         setIdLookup({ loading: false, error: plainErrorMessage(err, 'Could not search for that title.'), item: null });
       }
       return;
@@ -200,9 +229,11 @@ export function ParentWorkItemPicker({
     }
     setIdLookup({ loading: true, error: null, item: null });
     try {
-      const res = await lookupParentWorkItems({ project, areaPath: areaPath || undefined, id: Number(trimmed) });
+      const res = await lookupParentWorkItems({ project, areaPath: areaPath || undefined, id: Number(trimmed) }, controller.signal);
+      if (!current()) return;
       setIdLookup({ loading: false, error: res.error ?? (res.item ? null : `No work item #${trimmed} was found.`), item: res.item ?? null });
     } catch (err: unknown) {
+      if (!current()) return;
       setIdLookup({
         loading: false,
         error: plainErrorMessage(err, 'Could not look up that work item ID.'),
@@ -294,7 +325,7 @@ export function ParentWorkItemPicker({
                   ? ` Currently set to write top-level: click "Use parent #${candidates[0].id}" to attach under it.`
                   : ' Lock it only if you intend to attach this document under it:'}
               </p>
-              <CandidateCard candidate={candidates[0]} selectedAreaPath={areaPath} isLocked={false} onSelect={lockParent} />
+              <CandidateCard candidate={candidates[0]} selectedAreaPath={areaPath} isLocked={false} suggested onSelect={lockParent} />
             </div>
           )}
 
@@ -304,7 +335,7 @@ export function ParentWorkItemPicker({
                 Found {candidates.length} eligible parents matching “{stem}” in this area path. Check hierarchy and area path below and select the exact ID.
               </Alert>
               {candidates.map((c) => (
-                <CandidateCard key={c.id} candidate={c} selectedAreaPath={areaPath} isLocked={false} onSelect={lockParent} />
+                <CandidateCard key={c.id} candidate={c} selectedAreaPath={areaPath} isLocked={false} suggested onSelect={lockParent} />
               ))}
             </div>
           )}
@@ -324,7 +355,7 @@ export function ParentWorkItemPicker({
           {mode === 'attach' && (
             <div className="flex flex-col gap-2 border-t border-hairline pt-3">
               <div className="flex flex-wrap items-end gap-2">
-                <div className="min-w-44 flex-1 sm:w-48 sm:flex-none">
+                <div className="min-w-44 flex-1">
                   <TextField
                     label="Find parent"
                     placeholder="Work item ID or title words"
@@ -338,13 +369,12 @@ export function ParentWorkItemPicker({
                       // Escape clears the results, never the field the person typed in.
                       if (e.key === 'Escape') setIdLookup({ loading: false, error: null, item: null });
                     }}
-                    className="font-mono text-sm max-md:min-h-11"
+                    className="text-sm max-md:min-h-11"
                     fullWidth
                   />
                 </div>
                 <Button
                   type="button"
-                  size="sm"
                   variant="outline"
                   onClick={() => void handleLookupById()}
                   disabled={idLookup.loading || !idInput.trim()}
@@ -376,20 +406,30 @@ export function ParentWorkItemPicker({
                   <p className="text-xs text-ink-2" role="status">
                     {idLookup.matches.length === 1 ? 'One match' : `${idLookup.matches.length} matches`} for “{idLookup.query}” in this area path
                     {idLookup.outOfArea ? `, plus ${idLookup.outOfArea} outside this area path` : ''}
-                    {idLookup.ineligible ? `; ${idLookup.ineligible} cannot be a parent here` : ''}. Choose one with Use.
+                    {idLookup.ineligible ? `; ${idLookup.ineligible} with these words ${idLookup.ineligible === 1 ? 'is' : 'are'} not Epics` : ''}. Choose one with Use.
                   </p>
                   {idLookup.matches.map((c) => (
                     <CandidateCard key={c.id} candidate={c} selectedAreaPath={areaPath} isLocked={false} onSelect={lockParent} />
                   ))}
                 </div>
               )}
-              {idLookup.matches && idLookup.matches.length === 0 && (idLookup.outOfArea || idLookup.ineligible) ? (
-                <p className="text-xs text-ink-2" role="status" data-testid="parent-title-none-in-scope">
-                  No parent matching “{idLookup.query}” can be used in this area path
-                  {idLookup.outOfArea ? ` (${idLookup.outOfArea} outside it)` : ''}
-                  {idLookup.ineligible ? ` (${idLookup.ineligible} of a type that cannot be a parent)` : ''}.
-                </p>
-              ) : null}
+              {idLookup.matches && idLookup.matches.length === 0 && (
+                <div className="flex flex-col gap-1 text-xs text-ink-2" role="status" data-testid="parent-title-none">
+                  <p>No Epic in this area path has every word of “{idLookup.query}” in its title.</p>
+                  {idLookup.outOfArea ? (
+                    <p>
+                      {idLookup.outOfArea} {idLookup.outOfArea === 1 ? 'Epic with these words is in another area path' : 'Epics with these words are in other area paths'}.
+                    </p>
+                  ) : null}
+                  {idLookup.ineligible ? (
+                    <p>
+                      {idLookup.ineligible} {idLookup.ineligible === 1 ? 'item with these words is not an Epic' : 'items with these words are not Epics'}, so{' '}
+                      {idLookup.ineligible === 1 ? 'it cannot' : 'they cannot'} hold this document.
+                    </p>
+                  ) : null}
+                  <p className="text-ink-3">Only an Epic can hold this document's Epics. Search by its ID for an exact match.</p>
+                </div>
+              )}
               {idLookup.error && (
                 <Alert severity="error" data-testid="parent-lookup-error">
                   {idLookup.error}

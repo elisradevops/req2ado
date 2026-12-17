@@ -649,3 +649,24 @@ describe('countStillToCheck: what is left to check once a kind is accepted', () 
     expect(countStillToCheck([entry('a')], NO_WARNINGS, 'missing_customer_id')).toBe(0);
   });
 });
+
+// Owner decision 2026-12-15: an unmet KB condition puts the item in Check; the queue takes the most failed categories first, then tree order.
+describe('review queue of check-graded items', () => {
+  it('puts an item with a failed category in Check, whatever its overall grade', () => {
+    const tier = riskTier(entry('a', { qualityScore: 93, qualityFailedCategories: ['Traceable?'] }), []);
+    expect(reviewGroupOf(tier)).toBe('check');
+    expect(reviewGroupOf(riskTier(entry('b', { qualityScore: 100, qualityFailedCategories: [] }), []))).toBe('clean');
+  });
+
+  it('orders by the number of failed categories, then by tree order', () => {
+    const queue = buildReviewQueue(
+      [
+        entry('one', { qualityScore: 50, qualityFailedCategories: ['Traceable?'] }),
+        entry('two', { qualityScore: 90, qualityFailedCategories: ['Traceable?', 'Measurable?'] }),
+        entry('one-b', { qualityScore: 20, qualityFailedCategories: ['Measurable?'] }),
+      ],
+      [],
+    );
+    expect(queue.map((e) => e.localId)).toEqual(['two', 'one', 'one-b']);
+  });
+});

@@ -195,10 +195,45 @@ export interface WorkItemNode {
     [k: string]: number;
   } | null;
   /**
-   * The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item) or 'insufficient_evidence' (it does, but the text says too little to judge it). Never in quality_category_scores and never part of quality_score. Null when there are none.
+   * The categories of the fixed list assessed without a score: 'not_applicable' (the category does not concern the item), 'insufficient_evidence' (it does, but the text says too little to judge it), 'reviewer_confirms' (one item cannot show it; a person confirms it) or 'pending_ado' (its only judged checks are links the item can carry only once it is in Azure DevOps). Never in quality_category_scores and never part of quality_score. Null when there are none.
    */
   quality_category_status?: {
-    [k: string]: 'not_applicable' | 'insufficient_evidence';
+    [k: string]: 'not_applicable' | 'insufficient_evidence' | 'reviewer_confirms' | 'pending_ado';
+  } | null;
+  /**
+   * Grading by the rubric's fixed checks: one result per check (one per knowledge-base condition), with the words of the item it rests on. Each category's grade is conditions met / conditions judged (quality_category_scores); a check-graded item's quality_score is the plain average of its graded categories (no weights). Null when the item was not graded by checks.
+   */
+  quality_checks?:
+    | {
+        category: string;
+        kind: 'code' | 'judgment' | 'reviewer';
+        question: string;
+        codeId: string | null;
+        /**
+         * The id of the knowledge-base condition this check tests; null without one.
+         */
+        conditionId?: string | null;
+        /**
+         * That condition's text; empty without one.
+         */
+        condition?: string;
+        /**
+         * The knowledge-base documents that state the condition, comma-separated; empty without one.
+         */
+        source?: string;
+        verdict: 'pass' | 'fail' | 'not_applicable' | 'uncertain' | 'reviewer' | 'unanswered' | 'pending_ado';
+        evidence: string;
+      }[]
+    | null;
+  /**
+   * Check-graded items: the categories with at least one unmet condition, in the rubric's order (empty: every judged condition is met). Null when the item was not graded by checks.
+   */
+  quality_failed_categories?: string[] | null;
+  /**
+   * Legacy: the weights an overall score used, on jobs graded before 2026-12-15. No longer produced: a check-graded item has no weights.
+   */
+  quality_category_weights?: {
+    [k: string]: number;
   } | null;
   /**
    * The Azure DevOps projection of a canonical reading added this node because the configured hierarchy needed it (a bridge Feature); it is not a section of the document. False everywhere else.
@@ -218,6 +253,14 @@ export interface WorkItemNode {
   proposed_quality_category_scores?: {
     [k: string]: number;
   } | null;
+  /**
+   * The proposed rewrite's check results, shaped like quality_checks (see proposed_quality_score). Null when it was not graded by checks.
+   */
+  proposed_quality_checks?: {}[] | null;
+  /**
+   * The proposed rewrite's categories with an unmet condition (see quality_failed_categories).
+   */
+  proposed_quality_failed_categories?: string[] | null;
   /**
    * Per-category citation text backing a subset of quality_category_scores' keys -- maps a category key to the org's own ingested quality-checklist document's stated definition for it, when one was found (see KbVectorStore.get_quality_checklist_definitions). Not all-or-nothing like quality_category_scores: a category absent from this map is a real, expected case (no KB standard at all, or the org's document states no separate definition for that one category), not a parse failure. Null when nothing matched.
    */

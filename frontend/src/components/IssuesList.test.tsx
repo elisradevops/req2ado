@@ -38,6 +38,24 @@ describe('IssuesList', () => {
   });
 });
 
+// Owner, 2026-12-16 ("too cluttered, eye strain"): colour on the icon only, the sentence in normal ink; the quality issue opens the details.
+describe('IssuesList: calm sentences and Show', () => {
+  it('keeps the sentence in normal ink and gives the severity to the icon', () => {
+    render(<IssuesList issues={[{ id: 'q', severity: 'review', text: 'Quality 55% · 6 of 9 categories need work.' }]} />);
+    const text = screen.getByText('Quality 55% · 6 of 9 categories need work.');
+    expect(text).toHaveClass('text-ink-1');
+    expect(screen.getByTestId('issue-q')).not.toHaveClass('text-warning-ink');
+  });
+
+  it('offers Show on the quality issue, which opens the quality details', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const onShowQuality = vi.fn();
+    render(<IssuesList issues={[{ id: 'quality-conditions', severity: 'review', text: 'Quality 55%.', showsQuality: true }]} onShowQuality={onShowQuality} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Show' }));
+    expect(onShowQuality).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('IssuesList for a clean item', () => {
   it('says so when asked, so the text under it keeps its place, and says nothing by default', () => {
     const { rerender, container } = render(<IssuesList issues={[]} showWhenClean />);

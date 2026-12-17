@@ -442,6 +442,15 @@ export const KIND_META: Record<string, KindMeta> = {
     chip: 'Impact not written',
     unit: ['requirement', 'requirements'],
   },
+  review_note_not_written: {
+    title: 'Review note not written',
+    group: 'review',
+    short: 'Azure DevOps refused the review note when the item was created.',
+    means: "The item was created without req2ado's review note in its Discussion. Its unmet conditions are still shown in this review.",
+    todo: 'Add the note to the Discussion in Azure DevOps by hand if the team needs it there.',
+    chip: 'Note not written',
+    unit: ['item', 'items'],
+  },
   other: {
     title: 'Other analysis notices',
     group: 'review',

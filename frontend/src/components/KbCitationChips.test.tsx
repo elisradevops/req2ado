@@ -80,6 +80,22 @@ describe('KbCitationChips', () => {
 });
 
 describe('KbCitationChips: one chip per file (F9)', () => {
+  // #5 (owner finding 2026-12-15): a file in every job in full is not a mistake to flag, whatever one section's relevance verdict says.
+  it('draws no danger colours for a file judged not relevant that is always included anyway', () => {
+    render(
+      <KbCitationChips
+        citations={[
+          { sourceFile: 'rules.md', similarity: 1, relevance: 'unknown', inclusion: 'always' },
+          { sourceFile: 'rules.md', similarity: 0.3, relevance: 'not_relevant', inclusion: 'retrieved' },
+          { sourceFile: 'style.md', similarity: 1, relevance: 'not_relevant', inclusion: 'always' },
+        ]}
+      />,
+    );
+    const both = screen.getByText(/Not relevant, always included · rules\.md/).closest('span');
+    expect(both).toHaveStyle({ backgroundColor: 'var(--color-surface-alt)', color: 'var(--color-ink-2)' });
+    const always = screen.getByText('Always included · style.md').closest('span');
+    expect(always).toHaveStyle({ backgroundColor: 'var(--color-surface-alt)', color: 'var(--color-ink-2)' });
+  });
   it('shows a file that is both always included and retrieved once, keeping both reasons', () => {
     render(
       <KbCitationChips

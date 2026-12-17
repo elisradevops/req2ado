@@ -23,10 +23,39 @@ export function isScoredType(type?: string): boolean {
   return type !== 'Epic' && type !== 'Feature';
 }
 
+// Graded by the knowledge base's conditions (owner decision 2026-12-15): such an item carries its failed categories (empty: every judged
+// condition met). Any unmet condition flags it, whatever its average; the below-50 rule is for items graded by a number only.
+// The completeness gate (ingestion's completeness_as_requirement): part of the overall, never a category with conditions of its own.
+const COMPLETENESS = 'completeness_as_requirement';
+
+type ConditionGraded = {
+  type?: string;
+  qualityFailedCategories?: string[] | null;
+  qualityChecks?: readonly unknown[] | null;
+  qualityCategoryScores?: Record<string, number> | null;
+};
+
+// Graded by KB conditions: the item carries its failed categories, or (graded before that list was stored) its check results.
+export function isCheckGraded(entry: ConditionGraded): boolean {
+  return entry.qualityFailedCategories != null || (entry.qualityChecks?.length ?? 0) > 0;
+}
+
+// The stored list when there is one (empty: every judged condition met). An item graded by conditions before the list was stored fails the
+// categories below 100%: a category grade is met ÷ judged, so anything below 100 has an unmet condition (owner rule, 2026-12-16).
+export function failedCategoriesOf(entry: ConditionGraded): string[] {
+  if (!isScoredType(entry.type)) return [];
+  if (entry.qualityFailedCategories != null) return entry.qualityFailedCategories;
+  if (!isCheckGraded(entry)) return [];
+  return Object.entries(entry.qualityCategoryScores ?? {})
+    .filter(([name, score]) => name !== COMPLETENESS && score < 100)
+    .map(([name]) => name);
+}
+
 // The "low score" half of isFlaggedDiffEntry on its own, for callers that
-// rank a low quality score above the other flags (the risk-ordered review queue).
-export function isLowQualityEntry(entry: { type?: string; qualityScore?: number | null }): boolean {
-  return isScoredType(entry.type) && entry.qualityScore != null && entry.qualityScore < LOW_QUALITY_THRESHOLD;
+// rank a low quality score above the other flags (the risk-ordered review queue). Legacy items only: a check-graded item is ranked by its
+// failed categories instead.
+export function isLowQualityEntry(entry: ConditionGraded & { qualityScore?: number | null }): boolean {
+  return isScoredType(entry.type) && !isCheckGraded(entry) && entry.qualityScore != null && entry.qualityScore < LOW_QUALITY_THRESHOLD;
 }
 
 export function isFlaggedDiffEntry(entry: {
@@ -34,12 +63,16 @@ export function isFlaggedDiffEntry(entry: {
   groundingScore?: number | null;
   qualityScore?: number | null;
   qualityConfidence?: string | null;
+  qualityFailedCategories?: string[] | null;
+  qualityChecks?: readonly unknown[] | null;
+  qualityCategoryScores?: Record<string, number> | null;
 }): boolean {
   if (!isScoredType(entry.type)) return false;
   return (
     (entry.groundingScore != null && entry.groundingScore < LOW_GROUNDING_THRESHOLD) ||
     isLowQualityEntry(entry) ||
-    entry.qualityConfidence === LOW_CONFIDENCE
+    entry.qualityConfidence === LOW_CONFIDENCE ||
+    failedCategoriesOf(entry).length > 0
   );
 }
 
@@ -55,13 +88,20 @@ export function flaggedDiffEntryReason(entry: {
   groundingScore?: number | null;
   qualityScore?: number | null;
   qualityConfidence?: string | null;
+  qualityFailedCategories?: string[] | null;
+  qualityChecks?: readonly unknown[] | null;
+  qualityCategoryScores?: Record<string, number> | null;
 }): string | null {
   if (!isScoredType(entry.type)) return null;
   const reasons: string[] = [];
+  const failed = failedCategoriesOf(entry);
+  if (failed.length > 0) {
+    reasons.push(`Unmet condition${failed.length > 1 ? 's' : ''}: ${failed.join(', ')}`);
+  }
   if (entry.groundingScore != null && entry.groundingScore < LOW_GROUNDING_THRESHOLD) {
     reasons.push('Low grounding: little overlap with the source text');
   }
-  if (entry.qualityScore != null && entry.qualityScore < LOW_QUALITY_THRESHOLD) {
+  if (isLowQualityEntry(entry)) {
     reasons.push('Low quality score');
   }
   if (entry.qualityConfidence === LOW_CONFIDENCE) {

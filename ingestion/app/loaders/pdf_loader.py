@@ -32,7 +32,9 @@ from app.canonical.model import (
 from app.leveling.code_shape import CodeShape, learn_code_shape
 from app.leveling.customer_id import opens_a_requirement
 from app.leveling.numbering import numbering_depth, parse_numbering
+from app.loaders.bidi_text import logical_order, logical_order_text
 from app.loaders.figure_utils import append_figure, caption_label_text, extract_figure_title
+from app.loaders.pdf_drawings import drawing_regions, render_region
 from app.loaders.plain_headings import promote_numbered_headings
 
 logger = logging.getLogger(__name__)
@@ -791,7 +793,8 @@ def _build_pdf_table_grid(
                 continue
 
             text = extracted[row_index][col_index]
-            text = text if text is not None else ""
+            # Hebrew/Arabic in reading order (app.loaders.bidi_text); OCR-recovered text below already is.
+            text = logical_order_text(text) if text is not None else ""
 
             ocr_recovered = False
             if not text.strip():
@@ -905,13 +908,51 @@ def _tables_continue(
     )
 
 
+def _row_texts(row: list[TableCell | None]) -> list[str]:
+    return [" ".join(cell.text.split()) if cell is not None else "" for cell in row]
+
+
+def _kb_continuation_rows(
+    prev_rows: list[list[TableCell | None]], continuation: list[list[TableCell | None]]
+) -> tuple[list[list[TableCell | None]], list[list[TableCell | None]]]:
+    """A table continued on the next page, read whole for the knowledge base: rows repeating the table's header row are dropped,
+    and a first row whose first cell is empty is the rest of the row the page break split, so its cells are joined onto that row's.
+    Returns (previous rows, continuation rows) to append."""
+    header = _row_texts(prev_rows[0]) if prev_rows else None
+    rows = list(continuation)
+    while rows and header is not None and _row_texts(rows[0]) == header:
+        rows.pop(0)
+    if not rows or not prev_rows or len(rows[0]) != len(prev_rows[-1]):
+        return prev_rows, rows
+    first = _row_texts(rows[0])
+    if first[0] or not any(first[1:]):
+        return prev_rows, rows
+    # An empty first cell is also how a vertically merged first column looks (one label over several rows): then it is a row of
+    # its own. Joined only when no other row of the table leaves the first cell empty, and the cut cell does not end a sentence.
+    if any(not _row_texts(row)[0] for row in prev_rows[1:]):
+        return prev_rows, rows
+    cut = next((text for text, extra in zip(reversed(_row_texts(prev_rows[-1])), reversed(first)) if text and extra), "")
+    if not cut or cut.endswith((".", ";", ":", "?", "!")):
+        return prev_rows, rows
+    joined = [
+        (cell.model_copy(update={"text": f"{cell.text}\n{extra}" if cell.text and extra else cell.text or extra})
+         if cell is not None else (TableCell(text=extra) if extra else None))
+        for cell, extra in zip(prev_rows[-1], first)
+    ]
+    return prev_rows[:-1] + [joined], rows[1:]
+
+
 def _merge_continued_tables(
     tables: list[Table],
     table_xs_by_id: dict[str, list[float]],
     table_bbox_by_id: dict[str, tuple[float, float, float, float]],
     page_height: float,
+    for_kb: bool = False,
 ) -> list[Table]:
-    """Post-pass merging cross-page table continuations -- must run AFTER
+    """`for_kb` (knowledge-base reading, see _kb_continuation_rows): a header row the continuation repeats is dropped, and a
+    row the page break split is joined back into one.
+
+    Post-pass merging cross-page table continuations -- must run AFTER
     every table on every page has been built (needs real page numbers to
     know which tables are on ADJACENT pages at all). Merges row-wise: the
     continuation's cells become additional rows appended to the prior
@@ -966,7 +1007,10 @@ def _merge_continued_tables(
                 ]
                 for row in table.cells
             ]
-            merged[-1] = prev.model_copy(update={"cells": prev.cells + continuation_cells})
+            prev_cells = prev.cells
+            if for_kb:
+                prev_cells, continuation_cells = _kb_continuation_rows(prev.cells, continuation_cells)
+            merged[-1] = prev.model_copy(update={"cells": prev_cells + continuation_cells})
             tail_page[prev.id] = this_page
             table_bbox_by_id[prev.id] = table_bbox_by_id.get(
                 table.id, table_bbox_by_id.get(prev.id, (0, 0, 0, 0))
@@ -1061,6 +1105,32 @@ def _table_has_chopped_word(rows: list[list[str]]) -> bool:
     for row in rows:
         for i in range(1, len(row)):
             if _is_chopped_word_boundary(row[i - 1] or "", row[i] or ""):
+                return True
+    return False
+
+
+# Two letters closer than this (points) are one word: no space separates them on the page.
+_TOUCHING_LETTERS_GAP = 1.0
+
+
+def _column_edge_cuts_a_word(chars: list[dict], table) -> bool:
+    """True when a column edge of a text-strategy candidate -- an inner one or its own left/right side -- passes between two touching
+    letters of one line: the "table" cuts a word, so it is prose or a list, not a table. Read from the page's own geometry, so it holds for any script --
+    _table_has_chopped_word needs a lower-case letter after the cut, and Hebrew has none (a right-aligned Hebrew page was read as a
+    two-column table with words cut in half)."""
+    x0, top, x1, bottom = table.bbox
+    edges = sorted({round(edge, 2) for cell in table.cells for edge in (cell[0], cell[2])} | {x0, x1})
+    rows: dict[int, list[dict]] = {}
+    for char in chars:
+        if top - 1 <= char["top"] and char["bottom"] <= bottom + 1:
+            rows.setdefault(round(char["top"]), []).append(char)
+    for row in rows.values():
+        row.sort(key=lambda c: c["x0"])
+        for a, b in zip(row, row[1:]):
+            if not (a["text"].isalpha() and b["text"].isalpha()) or b["x0"] - a["x1"] >= _TOUCHING_LETTERS_GAP:
+                continue
+            middle_a, middle_b = (a["x0"] + a["x1"]) / 2, (b["x0"] + b["x1"]) / 2
+            if any(middle_a < edge < middle_b for edge in edges):
                 return True
     return False
 
@@ -1736,6 +1806,39 @@ def _without_tilted_text(page):
     return page.filter(lambda obj: not _is_tilted(obj))
 
 
+def _covered_spaces(chars: list[dict]) -> set[tuple]:
+    """The space characters drawn mostly inside a letter's box on the same line (key: x0, x1, top). Word writes a doubled space in
+    right-to-left text this way: ordered by position, the second space lands inside the next word ("נתוני ם"). A space covered by a
+    letter separates nothing on the page."""
+    letters_by_row: dict[int, list[dict]] = {}
+    for char in chars:
+        if char["text"].strip():
+            letters_by_row.setdefault(round(char["top"]), []).append(char)
+    covered: set[tuple] = set()
+    for char in chars:
+        width = char["x1"] - char["x0"]
+        if char["text"].strip() or width <= 0:
+            continue
+        row = round(char["top"])
+        for letter in (c for key in (row - 1, row, row + 1) for c in letters_by_row.get(key, [])):
+            if abs(letter["top"] - char["top"]) < 1.0:
+                overlap = min(char["x1"], letter["x1"]) - max(char["x0"], letter["x0"])
+                if overlap * 2 >= width:
+                    covered.add((char["x0"], char["x1"], char["top"]))
+                    break
+    return covered
+
+
+def _without_covered_spaces(page):
+    """The page without spaces drawn inside a letter (_covered_spaces), so they do not split a word in its lines and table cells."""
+    covered = _covered_spaces(page.chars)
+    if not covered:
+        return page
+    return page.filter(
+        lambda obj: not (obj.get("object_type") == "char" and (obj.get("x0"), obj.get("x1"), obj.get("top")) in covered)
+    )
+
+
 def _detect_boilerplate_images(
     all_pages_images: list[list[tuple[dict, object]]],
 ) -> set[str]:
@@ -1863,8 +1966,12 @@ def load_pdf(
     text_only: bool = False,
     languages: str = "eng",
     on_figure_bytes: Callable[[bytes], None] | None = None,
+    for_kb: bool = False,
 ) -> CanonicalDoc:
-    """`on_figure_bytes`, when provided, receives each emitted figure's raw
+    """`for_kb` (knowledge-base reading, with `describe_figure`): a diagram drawn with vector shapes is rendered and described
+    like a picture (app.loaders.pdf_drawings); requirement-file parsing does not do this.
+
+    `on_figure_bytes`, when provided, receives each emitted figure's raw
     bytes (same point/order as describe_figure, after the dedupe gates) and
     changes nothing else -- unlike describe_figure it does NOT switch the
     caption-less block text off its author-caption fallback.
@@ -1937,8 +2044,11 @@ def load_pdf(
         # recurs ACROSS pages -- no single page's content can prove that).
         rotated_furniture = _recurring_rotated_text_pages(pdf.pages)
         pages = [_without_rotated_text(p) if i in rotated_furniture else p for i, p in enumerate(pdf.pages)]
-        pages = [_without_tilted_text(p) for p in pages]
-        all_pages_lines: list[list[dict]] = [page.extract_text_lines() for page in pages]
+        pages = [_without_covered_spaces(_without_tilted_text(p)) for p in pages]
+        # Every line's text in reading order: pdfplumber returns Hebrew/Arabic in visual order (app.loaders.bidi_text).
+        all_pages_lines: list[list[dict]] = [
+            [{**line, "text": logical_order(line["text"])} for line in page.extract_text_lines()] for page in pages
+        ]
         positional_furniture = _detect_positional_furniture(
             [(lines, page.height) for page, lines in zip(pages, all_pages_lines)]
         )
@@ -2070,6 +2180,8 @@ def load_pdf(
                         continue
                     if _table_has_chopped_word(candidate.extract()):
                         continue
+                    if _column_edge_cuts_a_word(page.chars, candidate):
+                        continue
                     found_tables.append(candidate)
             page_lines = all_pages_lines[page_number - 1]
             # A table detected over the running header's grid is page furniture too: most of its lines are printed at the same place on
@@ -2168,7 +2280,7 @@ def load_pdf(
                     )
                 except Exception:  # noqa: BLE001 -- a structural extraction failure degrades to Phase-1-shaped bare cells, never aborts the document
                     cells = [
-                        [TableCell(text=cell or "") for cell in row]
+                        [TableCell(text=logical_order_text(cell or "")) for cell in row]
                         for row in found_table.extract()
                     ]
                     column_widths = None
@@ -2277,7 +2389,15 @@ def load_pdf(
                     for text, top, size, is_bold in paragraphs_with_meta
                 ]
                 + [("table", bbox[1], table) for bbox, table in zip(table_bboxes, page_tables)]
-                + [("image", top, (bbox, pypdf_image)) for top, bbox, pypdf_image in page_images],
+                + [("image", top, (bbox, pypdf_image)) for top, bbox, pypdf_image in page_images]
+                + [
+                    ("drawing", region[1], region)
+                    for region in (
+                        drawing_regions(page, table_bboxes, _HEADER_FOOTER_MARGIN_POINTS)
+                        if for_kb and describe_figure is not None and not text_only
+                        else []
+                    )
+                ],
                 key=lambda entry: entry[1],
             )
             offset = 0
@@ -2497,6 +2617,33 @@ def load_pdf(
                             ),
                         )
                     )
+                elif kind == "drawing":
+                    image_bytes = render_region(path, page_number, item)
+                    caption = None
+                    if image_bytes is not None and describe_figure is not None:
+                        try:
+                            caption = describe_figure(image_bytes)
+                        except Exception:  # noqa: BLE001 -- a vision failure must not abort the whole document
+                            caption = None
+                    if caption is None:
+                        # Not rendered, judged insignificant or not described: the drawing's words are already read as text.
+                        continue
+                    start = offset
+                    end = start + 1
+                    offset = end
+                    append_figure(
+                        figures,
+                        blocks,
+                        figure_id=f"f{figure_id}",
+                        block_id=f"b{block_id}",
+                        caption=caption,
+                        document_path=path,
+                        start_offset=start,
+                        end_offset=end,
+                        page=page_number,
+                    )
+                    block_id += 1
+                    figure_id += 1
                 else:
                     bbox, pypdf_image = item
                     if _is_degenerate_pdf_image(pypdf_image):
@@ -2614,7 +2761,7 @@ def load_pdf(
     # degrade to the unmerged per-page tables, never abort the whole
     # document load.
     try:
-        tables = _merge_continued_tables(tables, table_xs_by_id, table_bbox_by_id, page_height)
+        tables = _merge_continued_tables(tables, table_xs_by_id, table_bbox_by_id, page_height, for_kb=for_kb)
     except Exception:  # noqa: BLE001 -- a continuation-merge failure degrades to unmerged per-page tables, never aborts the document
         pass
 

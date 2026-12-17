@@ -97,6 +97,7 @@ from app.leveling.rule_builder import (
 from app.leveling.scoring import (
     BatchedScoringClient,
     _score_all_requirements,
+    item_relatives,
 )
 from app.leveling.sheet_study import SheetMapping, SheetStudyClient, describe_plan, study_sheet
 from app.leveling.study import Study, as_document_study, orientation_text, study_of
@@ -1415,6 +1416,7 @@ def _build_survey_tree(
                 category_checklist_definitions,
                 chunk_concurrency=chunk_concurrency,
                 user_id=user_id,
+                relatives=item_relatives(all_nodes),
             )
 
     _detect_conflicting_duplicates(

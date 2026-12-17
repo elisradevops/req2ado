@@ -17,7 +17,7 @@ import {
   verifyExistingAdoIdsStillExist,
   type WarningRecord,
 } from '../writeback/dry-run.service';
-import type { DryRunService, DryRunTreeNode } from '../writeback/dry-run.service';
+import type { DryRunService, DryRunTreeNode, QualityCheckResult } from '../writeback/dry-run.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
 import type { BackfillService } from '../writeback/backfill.service';
 import { recordDecisions, selectRowsToLog, type DedupCheckObservation } from './dedup-decision-log';
@@ -466,6 +466,9 @@ interface LeveledNode {
   // C10: the proposed rewrite's own score, beside the original statement's quality_score (never replacing it).
   proposed_quality_score?: number | null;
   proposed_quality_category_scores?: Record<string, number> | null;
+  // Grading by KB conditions: the proposal's check results and its categories with an unmet condition. Optional: older ingestion.
+  proposed_quality_checks?: QualityCheckResult[] | null;
+  proposed_quality_failed_categories?: string[] | null;
   // The Azure DevOps projection of a canonical reading: a node the hierarchy needed that the document does not have, and a moved node's
   // canonical parent.
   mapping_artifact?: boolean;
@@ -502,6 +505,11 @@ interface LeveledNode {
   quality_category_checklist?: Record<string, string> | null;
   // The categories assessed without a score -- see ingestion's QualityCategoryStatus (app.workitem.model). Optional: older ingestion.
   quality_category_status?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
+  // Grading by the rubric's checks (ingestion app.leveling.checks.grading). Optional: older ingestion, or not graded by checks.
+  quality_checks?: QualityCheckResult[] | null;
+  quality_category_weights?: Record<string, number> | null;
+  // The categories with an unmet knowledge-base condition. Optional: older ingestion, or not graded by checks.
+  quality_failed_categories?: string[] | null;
   // SWEEP.md section 7's abstain channel -- see ingestion's
   // QualityConfidence docstring (app.workitem.model). Optional for the same
   // backward-compat reason as the other scoring fields.
@@ -1290,8 +1298,15 @@ export async function runPipelineJob(
         ...(node.statement ? { statement: node.statement, statementNotes: node.statement_notes ?? [], traceRefs: node.trace_refs ?? [] } : {}),
         ...(node.mapping_artifact ? { mappingArtifact: true } : {}),
         ...(node.canonical_parent_local_id ? { canonicalParentLocalId: node.canonical_parent_local_id } : {}),
-        ...(node.proposed_quality_score != null
-          ? { proposedQualityScore: node.proposed_quality_score, proposedQualityCategoryScores: node.proposed_quality_category_scores ?? null }
+        // A check-graded proposal with no graded category has no overall number, but its grades still travel.
+        ...(node.proposed_quality_score != null || node.proposed_quality_checks
+          ? {
+              proposedQualityScore: node.proposed_quality_score ?? null,
+              proposedQualityCategoryScores: node.proposed_quality_category_scores ?? null,
+              ...(node.proposed_quality_checks
+                ? { proposedQualityChecks: node.proposed_quality_checks, proposedQualityFailedCategories: node.proposed_quality_failed_categories ?? null }
+                : {}),
+            }
           : {}),
         // Always null coming out of ingestion (see WorkItemNode.
         // se_coverage_ref's own docstring) -- carried through purely so a
@@ -1308,6 +1323,9 @@ export async function runPipelineJob(
         qualityCategoryChecklist: node.quality_category_checklist,
         // Only when some category was assessed without a score (not applicable, insufficient evidence).
         ...(node.quality_category_status ? { qualityCategoryStatus: node.quality_category_status } : {}),
+        ...(node.quality_checks ? { qualityChecks: node.quality_checks } : {}),
+        ...(node.quality_failed_categories ? { qualityFailedCategories: node.quality_failed_categories } : {}),
+        ...(node.quality_category_weights ? { qualityCategoryWeights: node.quality_category_weights } : {}),
         // node.quality_confidence is typed as the literal union on LeveledNode
         // above, but that interface is only a compile-time label on parsed
         // ingestion JSON -- nothing narrows it at runtime. An unexpected

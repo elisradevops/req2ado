@@ -334,3 +334,29 @@ describe('KbController', () => {
     });
   });
 });
+
+// #10: the KB page's Rebuild button. The organisation's rebuild is an administrator's change of it (scope 'write'), built with their model.
+describe('KbController POST kb/profile/rebuild', () => {
+  it('is routed as POST profile/rebuild', () => {
+    expect(Reflect.getMetadata(PATH_METADATA, KbController.prototype.rebuildProfile)).toBe('profile/rebuild');
+    expect(Reflect.getMetadata(METHOD_METADATA, KbController.prototype.rebuildProfile)).toBe(RequestMethod.POST);
+  });
+
+  it('rebuilds the knowledge base the scope names, asking for write access (an administrator for the organisation)', async () => {
+    const owner = { scopeKey: 'org:abc', actorId: TEST_USER.userId };
+    const kbService = { rebuildProfile: jest.fn().mockResolvedValue({ requestedAt: 'now' }) };
+    const scopes = { owner: jest.fn().mockResolvedValue(owner) };
+    const controller = new KbController(kbService as any, scopes as any);
+    await expect(controller.rebuildProfile(TEST_USER, 'organisation')).resolves.toEqual({ requestedAt: 'now' });
+    expect(scopes.owner).toHaveBeenCalledWith(TEST_USER, 'organisation', 'write');
+    expect(kbService.rebuildProfile).toHaveBeenCalledWith(owner);
+  });
+
+  it('refuses a non-administrator on the organisation scope before anything is scheduled', async () => {
+    const kbService = { rebuildProfile: jest.fn() };
+    const scopes = { owner: jest.fn().mockRejectedValue(new HttpException({ code: 'kb_admin_required' }, 403)) };
+    const controller = new KbController(kbService as any, scopes as any);
+    await expect(controller.rebuildProfile(TEST_USER, 'organisation')).rejects.toMatchObject({ status: 403 });
+    expect(kbService.rebuildProfile).not.toHaveBeenCalled();
+  });
+});

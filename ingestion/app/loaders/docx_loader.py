@@ -31,6 +31,7 @@ from app.canonical.model import (
     TableCell,
 )
 from app.leveling.numbering import parse_numbering
+from app.loaders.diagram_utils import diagram_lines, smartart_data_rid
 from app.loaders.figure_utils import append_figure, caption_label_text, extract_figure_title
 
 logger = logging.getLogger(__name__)
@@ -888,8 +889,12 @@ def load_docx(
     path: str,
     describe_figure: Callable[[bytes], str | None] | None = None,
     on_figure_bytes: Callable[[bytes], None] | None = None,
+    for_kb: bool = False,
 ) -> CanonicalDoc:
-    """`describe_figure`, when provided, is called with each embedded
+    """`for_kb` (knowledge-base reading): a text box's text and a SmartArt graphic (with its structure, app.loaders.diagram_utils) are
+    read in place, instead of an "[UNSUPPORTED: text box ...]" note.
+
+    `describe_figure`, when provided, is called with each embedded
     image's raw bytes and must return a short text description -- used to
     replace the `[FIGURE: none]` placeholder with real content (see
     app/vision/orchestrator_vision_client.py). None (the default) preserves
@@ -990,6 +995,7 @@ def load_docx(
         # search that already reaches into text boxes). Without this pass
         # the text box's text is dropped with zero trace.
         textbox_texts = []
+        textbox_paragraphs: list[str] = []  # for_kb: each text box paragraph, read in place
         for txbx_content in child.findall(f".//{qn('w:txbxContent')}"):
             # A shape wrapped in mc:AlternateContent duplicates its text box
             # content across mc:Choice (modern DrawingML) and mc:Fallback
@@ -1001,8 +1007,26 @@ def load_docx(
             combined = "".join(run_texts).strip()
             if combined:
                 textbox_texts.append(combined)
+                textbox_paragraphs.extend(
+                    text
+                    for p in txbx_content.findall(f".//{qn('w:p')}")
+                    if (text := "".join(t.text or "" for t in p.findall(f".//{qn('w:t')}")).strip())
+                )
+        # for_kb: a SmartArt graphic in this paragraph, read with its structure (app.loaders.diagram_utils).
+        diagram_texts: list[str] = []
+        if for_kb:
+            for graphic_data in child.findall(f".//{qn('a:graphicData')}"):
+                if any(a.tag == _MC_FALLBACK_TAG for a in graphic_data.iterancestors()):
+                    continue
+                rid = smartart_data_rid(graphic_data)
+                if rid is None:
+                    continue
+                try:
+                    diagram_texts.extend(diagram_lines(docx_doc.part.related_parts[rid].blob))
+                except Exception:  # noqa: BLE001 -- a broken diagram reference must not abort the document
+                    logger.warning("could not read a SmartArt graphic", exc_info=True)
 
-        if not content and not embed_ids and not ole_objects and not textbox_texts:
+        if not content and not embed_ids and not ole_objects and not textbox_texts and not diagram_texts:
             return
 
         if content:
@@ -1185,6 +1209,22 @@ def load_docx(
             )
             block_id += 1
 
+        if for_kb:
+            # The knowledge base reads a text box's and a diagram's text as the document's own paragraphs.
+            for text in [*textbox_paragraphs, *diagram_texts]:
+                start = offset
+                end = start + len(text)
+                offset = end + 1
+                blocks.append(
+                    Block(
+                        id=f"b{block_id}",
+                        kind=BlockKind.PARAGRAPH,
+                        text=text,
+                        source_ref=SourceRef(document_path=path, start_offset=start, end_offset=end),
+                    )
+                )
+                block_id += 1
+            textbox_texts = []
         for textbox_text in textbox_texts:
             start = offset
             end = start + 1

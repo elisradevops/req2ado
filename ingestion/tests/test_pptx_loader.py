@@ -622,7 +622,9 @@ def _png_buffer(color: str = "red", size: tuple[int, int] = (10, 10)):
     return buffer
 
 
-def _add_smartart(slide, node_texts: list[list[str]], *, extra_points: str = "") -> None:
+def _add_smartart(
+    slide, node_texts: list[list[str]], *, extra_points: str = "", layout: str | None = None, ordered: bool = False
+) -> None:
     """Adds a minimal SmartArt graphic frame (data model part only, as much as the loader
     needs). Each entry of `node_texts` is one node point holding one paragraph per string."""
     from lxml import etree
@@ -640,11 +642,18 @@ def _add_smartart(slide, node_texts: list[list[str]], *, extra_points: str = "")
             f'<dgm:pt modelId="{{0000000{index}-0000-0000-0000-000000000000}}"><dgm:prSet/><dgm:spPr/>'
             f"<dgm:t><a:bodyPr/><a:lstStyle/>{body}</dgm:t></dgm:pt>"
         )
+    lo = f' loTypeId="urn:microsoft.com/office/officeart/2005/8/layout/{layout}"' if layout else ""
+    # `ordered`: each node is a child of the document point in REVERSE storage order (the order is the links', not the storage's).
+    links = "".join(
+        f'<dgm:cxn modelId="{{c{i}}}" srcId="{{00000000-0000-0000-0000-000000000000}}" '
+        f'destId="{{0000000{i}-0000-0000-0000-000000000000}}" srcOrd="{len(node_texts) - i}" destOrd="0"/>'
+        for i in range(1, len(node_texts) + 1)
+    ) if ordered else ""
     data_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<dgm:dataModel xmlns:dgm="{dgm_ns}" xmlns:a="{a_ns}"><dgm:ptLst>'
-        '<dgm:pt modelId="{00000000-0000-0000-0000-000000000000}" type="doc"><dgm:prSet/><dgm:spPr/></dgm:pt>'
-        f"{points}{extra_points}</dgm:ptLst><dgm:cxnLst/></dgm:dataModel>"
+        f'<dgm:pt modelId="{{00000000-0000-0000-0000-000000000000}}" type="doc"><dgm:prSet{lo}/><dgm:spPr/></dgm:pt>'
+        f"{points}{extra_points}</dgm:ptLst><dgm:cxnLst>{links}</dgm:cxnLst></dgm:dataModel>"
     ).encode()
     data_part = Part(
         PackURI("/ppt/diagrams/data1.xml"),
@@ -948,3 +957,191 @@ def test_load_pptx_soft_break_paragraph_leaves_out_field_text_like_its_siblings(
 
     assert "Page\nConfidential" in texts
     assert not any("7" in t for t in texts)
+
+
+def test_load_pptx_for_the_knowledge_base_reads_smartart_with_its_order(tmp_path: Path) -> None:
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+    slide.shapes.title.text = "תהליך"
+    _add_smartart(slide, [["קישור לבדיקה"], ["כתיבת דרישה"], ["איסוף דרישות"]], layout="process1", ordered=True)
+    path = tmp_path / "smartart_process.pptx"
+    presentation.save(str(path))
+
+    kb = [b.text for b in load_pptx(str(path), for_kb=True).blocks]
+    plain = [b.text for b in load_pptx(str(path)).blocks]
+
+    assert kb == ["תהליך", "[DIAGRAM: process]", "1. איסוף דרישות", "2. כתיבת דרישה", "3. קישור לבדיקה"]
+    # Requirement-file parsing is unchanged.
+    assert plain == ["תהליך", "קישור לבדיקה", "כתיבת דרישה", "איסוף דרישות"]
+
+
+def _deck_with_connectors(tmp_path: Path, arrows: list[tuple[int, int, str | None]], texts: list[str]) -> str:
+    """One slide with a box per text and a connector per (from box, to box, arrowhead end: "tail", "head", "both" or None)."""
+    from lxml import etree
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    boxes = []
+    for index, text in enumerate(texts):
+        box = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1 + 2 * index), Inches(2), Inches(1.5), Inches(1))
+        box.text_frame.text = text
+        boxes.append(box)
+    for start, end, arrow in arrows:
+        connector = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, 0, 0, 0, 0)
+        connector.begin_connect(boxes[start], 3)
+        connector.end_connect(boxes[end], 1)
+        ln = connector.line._get_or_add_ln()
+        for end_name in {"tail": ["tailEnd"], "head": ["headEnd"], "both": ["headEnd", "tailEnd"]}.get(arrow or "", []):
+            etree.SubElement(ln, "{http://schemas.openxmlformats.org/drawingml/2006/main}" + end_name, type="triangle")
+    path = tmp_path / "connectors.pptx"
+    presentation.save(str(path))
+    return str(path)
+
+
+def test_load_pptx_for_the_knowledge_base_reads_an_arrow_between_two_boxes(tmp_path: Path) -> None:
+    path = _deck_with_connectors(tmp_path, [(0, 1, "tail")], ["כתיבת דרישה", "סקירת עמיתים"])
+
+    kb = [b.text for b in load_pptx(path, for_kb=True).blocks]
+    plain = [b.text for b in load_pptx(path).blocks]
+
+    assert kb[-2:] == ["[DIAGRAM: connections]", "[FROM] כתיבת דרישה [TO] סקירת עמיתים"]
+    # Requirement-file parsing is unchanged.
+    assert plain == ["כתיבת דרישה", "סקירת עמיתים"]
+
+
+def test_load_pptx_for_the_knowledge_base_follows_an_arrow_drawn_backwards(tmp_path: Path) -> None:
+    path = _deck_with_connectors(tmp_path, [(0, 1, "head")], ["Approval", "Draft"])
+
+    assert load_pptx(path, for_kb=True).blocks[-1].text == "[FROM] Draft [TO] Approval"
+
+
+@pytest.mark.parametrize("arrow", [None, "both"])
+def test_load_pptx_for_the_knowledge_base_reads_an_undirected_link_both_ways(tmp_path: Path, arrow) -> None:
+    path = _deck_with_connectors(tmp_path, [(0, 1, arrow)], ["Design", "Test"])
+
+    assert load_pptx(path, for_kb=True).blocks[-1].text == "[BETWEEN] Design [AND] Test"
+
+
+def test_load_pptx_for_the_knowledge_base_skips_a_connector_to_a_box_without_text(tmp_path: Path) -> None:
+    path = _deck_with_connectors(tmp_path, [(0, 1, "tail")], ["Design", ""])
+
+    assert not any(b.text.startswith("[") for b in load_pptx(path, for_kb=True).blocks)
+
+
+def _deck_with_boxes(tmp_path: Path, boxes: list[tuple[str, float, float]], title: str | None = None) -> str:
+    """One slide with a text box per (text, left inches, top inches), added in the given order; a title placeholder when given."""
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5 if title else 6])
+    for text, left, top in boxes:
+        slide.shapes.add_textbox(Inches(left), Inches(top), Inches(2), Inches(0.5)).text_frame.text = text
+    if title:
+        slide.shapes.title.text = title
+        slide.shapes.title.top = Inches(6)  # drawn low on the slide: still read first
+    path = tmp_path / "boxes.pptx"
+    presentation.save(str(path))
+    return str(path)
+
+
+def test_load_pptx_for_the_knowledge_base_reads_boxes_in_reading_order(tmp_path: Path) -> None:
+    path = _deck_with_boxes(tmp_path, [("Third", 1, 4), ("Second", 5, 1), ("First", 1, 1)], title="Process")
+
+    kb = [b.text for b in load_pptx(path, for_kb=True).blocks]
+    plain = [b.text for b in load_pptx(path).blocks]
+
+    assert kb == ["Process", "First", "Second", "Third"]
+    # Requirement-file parsing keeps the drawing order.
+    assert plain == ["Process", "Third", "Second", "First"]
+
+
+def test_load_pptx_for_the_knowledge_base_reads_a_hebrew_slide_right_to_left(tmp_path: Path) -> None:
+    path = _deck_with_boxes(tmp_path, [("שלב שני", 1, 1), ("שלב ראשון", 5, 1), ("שלב שלישי", 1, 3)])
+
+    assert [b.text for b in load_pptx(path, for_kb=True).blocks] == ["שלב ראשון", "שלב שני", "שלב שלישי"]
+
+
+def _deck_with_drawing(tmp_path: Path, kind: str) -> str:
+    """Slide 1 is text only; slide 2 holds `kind`: "free_arrow", "arrow_shape", "shapes" (three text-free boxes), "bound"
+    (a connector joining two labelled boxes) or "text"."""
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+
+    presentation = Presentation()
+    first = presentation.slides.add_slide(presentation.slide_layouts[6])
+    first.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text_frame.text = "מבוא"
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(0.5), Inches(4), Inches(1)).text_frame.text = "זרימת אישור"
+    if kind == "free_arrow":
+        slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(1), Inches(3), Inches(5), Inches(3))
+    elif kind == "arrow_shape":
+        slide.shapes.add_shape(MSO_SHAPE.RIGHT_ARROW, Inches(1), Inches(3), Inches(2), Inches(1))
+    elif kind == "shapes":
+        for index in range(3):
+            slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(1 + 2 * index), Inches(3), Inches(1), Inches(1))
+    elif kind == "bound":
+        a = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1), Inches(3), Inches(2), Inches(1))
+        b = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(5), Inches(3), Inches(2), Inches(1))
+        a.text_frame.text, b.text_frame.text = "טיוטה", "אישור"
+        connector = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, 0, 0, 0, 0)
+        connector.begin_connect(a, 3)
+        connector.end_connect(b, 1)
+    path = tmp_path / f"{kind}.pptx"
+    presentation.save(str(path))
+    return str(path)
+
+
+@pytest.mark.parametrize(("kind", "drawn"), [("free_arrow", True), ("arrow_shape", True), ("shapes", True), ("bound", False), ("text", False)])
+def test_needs_render_finds_a_slide_whose_diagram_is_only_drawn(tmp_path: Path, kind: str, drawn: bool) -> None:
+    from app.loaders.diagram_utils import needs_render
+
+    slides = list(Presentation(_deck_with_drawing(tmp_path, kind)).slides)
+
+    assert needs_render(slides[1].shapes._spTree) is drawn
+    assert needs_render(slides[0].shapes._spTree) is False
+
+
+def test_load_pptx_for_the_knowledge_base_describes_a_drawn_slide_after_its_text(tmp_path: Path, monkeypatch) -> None:
+    path = _deck_with_drawing(tmp_path, "free_arrow")
+    calls = []
+
+    def fake_render(pptx_path, numbers, count):
+        calls.append((set(numbers), count))
+        return {n: b"\x89PNG slide %d" % n for n in numbers}
+
+    monkeypatch.setattr("app.loaders.slide_render.render_slides", fake_render)
+    described = []
+
+    def describe(image: bytes) -> str:
+        described.append(image)
+        return "An arrow leads from the draft to approval."
+
+    kb = load_pptx(path, describe_figure=describe, for_kb=True)
+    plain = load_pptx(path, describe_figure=describe)
+
+    assert calls == [({2}, 2)]
+    assert described == [b"\x89PNG slide 2"]
+    slide_two = [(b.kind, b.text) for b in kb.blocks if b.source_ref.page == 2]
+    assert slide_two[0] == (BlockKind.PARAGRAPH, "זרימת אישור")
+    assert slide_two[-1][0] == BlockKind.FIGURE and "arrow leads" in slide_two[-1][1]
+    # Requirement-file parsing neither renders nor describes the slide.
+    assert len(calls) == 1
+    assert not any(b.kind == BlockKind.FIGURE for b in plain.blocks)
+
+
+def test_load_pptx_for_the_knowledge_base_keeps_the_text_when_the_render_fails(tmp_path: Path, monkeypatch) -> None:
+    path = _deck_with_drawing(tmp_path, "shapes")
+    monkeypatch.setattr("app.loaders.slide_render.render_slides", lambda *args: {})
+
+    kb = load_pptx(path, describe_figure=lambda image: "never called", for_kb=True)
+
+    assert [b.text for b in kb.blocks] == ["מבוא", "זרימת אישור"]
+
+
+@pytest.mark.skipif(__import__("shutil").which("soffice") is None, reason="needs LibreOffice Impress (in the ingestion image)")
+def test_render_slides_renders_the_requested_slides_of_a_real_deck(tmp_path: Path) -> None:
+    from app.loaders.slide_render import render_slides
+
+    path = _deck_with_drawing(tmp_path, "free_arrow")
+
+    rendered = render_slides(path, {2}, 2)
+
+    assert list(rendered) == [2] and rendered[2].startswith(b"\x89PNG")

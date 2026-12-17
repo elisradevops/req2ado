@@ -38,9 +38,8 @@ def chunk_canonical_doc(doc: CanonicalDoc) -> list[KbChunk]:
     after the last slide.
 
     Pictures with no caption ("[FIGURE: none]") are dropped for EVERY format, as empty noise.
-    Only a PPTX carries a parse version (ingest_service.parse_version_for), so an unchanged
-    DOCX/PDF that was ingested before this keeps its old chunks, placeholders included, until
-    its bytes change."""
+    Formats without a parse version (ingest_service.parse_version_for: txt, md, csv, ...) that were
+    ingested before this keep their old chunks until their bytes change."""
     blocks = [
         block
         for block in doc.blocks
@@ -61,7 +60,7 @@ def _blocks_with_inline_tables(blocks: list[Block], tables: list[Table]) -> list
     block order, as the pptx loader emits it. A table that renders to nothing is skipped."""
     result = list(blocks)
     for table in tables:
-        markdown = _table_to_markdown(table)
+        markdown = _table_to_markdown(_one_line_cells(table))
         if markdown is None:
             continue
         page = table.source_ref.page or 0
@@ -82,6 +81,16 @@ def _blocks_with_inline_tables(blocks: list[Block], tables: list[Table]) -> list
     return result
 
 
+def _one_line_cells(table: Table) -> Table:
+    """`table` with each cell's text on one line: a line break inside a cell (a PDF's wrapped line, a cell's second paragraph)
+    would end the Markdown row, so the rest of the cell would read as text outside the table. Words are kept as they are."""
+    cells = [
+        [cell.model_copy(update={"text": " ".join(cell.text.split())}) if cell is not None else None for cell in row]
+        for row in table.cells
+    ]
+    return table.model_copy(update={"cells": cells})
+
+
 def _table_chunks(tables: list[Table], start_index: int) -> list[KbChunk]:
     """One chunk per table, rendered via the SAME _table_to_markdown helper
     render_section (SURVEY analysis) already uses for prompt text -- a
@@ -92,7 +101,7 @@ def _table_chunks(tables: list[Table], start_index: int) -> list[KbChunk]:
     identifies which table it came from."""
     chunks: list[KbChunk] = []
     for table in tables:
-        markdown = _table_to_markdown(table)
+        markdown = _table_to_markdown(_one_line_cells(table))
         if markdown is None:
             continue
         text = f"{table.caption}\n\n{markdown}" if table.caption else markdown

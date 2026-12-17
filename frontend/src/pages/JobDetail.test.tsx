@@ -51,7 +51,8 @@ async function openNodeDetails(
 ): Promise<void> {
   await waitFor(
     async () => {
-      if (!screen.queryByRole('dialog')) await userEvent.click(screen.getByText(label));
+      // The tree row comes first; the write bar may name the same item as the next to fix (#7).
+      if (!screen.queryByRole('dialog')) await userEvent.click(screen.getAllByText(label)[0]);
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     },
     { timeout: 8000 },
@@ -1130,7 +1131,7 @@ describe('JobDetail', () => {
     vi.mocked(chatApi.listModels).mockResolvedValue([]);
 
     renderAt('job-20');
-    await waitFor(() => expect(screen.getByText('Root')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText('Root')[0]).toBeInTheDocument());
     // The stale warning (Finding 1) is present before the retry -- a
     // pipeline_issue warning auto-expands by default now, so no clicks are
     // needed to reveal it.
@@ -5825,7 +5826,9 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       const write = await mount({ id: 'bar-2', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
       const bar = screen.getByRole('region', { name: 'Review decision' });
       const reason = within(bar).getByText(fullText('2 items to fix before writing'));
-      expect(write.getAttribute('aria-describedby')).toBe(reason.id);
+      // The reason, then the item Write goes to first (#7).
+      expect((write.getAttribute('aria-describedby') ?? '').split(' ')).toEqual([reason.id, 'write-next-item']);
+      expect(within(bar).getByText(/^Next:/)).toBeInTheDocument();
       expect(write).toHaveAccessibleName(/^Fix \d+ items?$/);
       await userEvent.click(write);
       expect(await screen.findByRole('checkbox', { name: /hide reviewed/i })).toBeInTheDocument();

@@ -229,3 +229,51 @@ def test_score_item_client_gets_the_survey_sampling_constants_and_a_resolved_num
     assert real_call["min_p"] == main_module._SURVEY_MIN_P
     assert real_call["model"] == "some-unknown-model"
     assert isinstance(real_call["num_ctx"], int) and real_call["num_ctx"] > 0
+
+
+def test_score_item_sends_the_items_parents_and_children_with_it(monkeypatch) -> None:
+    # Owner rule (2026-12-16): the model grades each item from the item and its parents/children, on a rescore as in the job.
+    seen: dict = {}
+
+    def fake_score(description, scoring_client, retriever, kb, checklist, user_id=None, relatives=None):
+        seen["relatives"] = relatives
+        return (50, [], {"clarity": 50}, None, None)
+
+    _patch_llm(monkeypatch, lambda request: httpx.Response(500))
+    monkeypatch.setattr("app.main.score_single_requirement_text", fake_score)
+    parents = [{"type": "Feature", "title": "Power", "text": "The power feature."}]
+    children = [{"type": "Requirement", "title": "Ripple", "text": "Ripple below 50 mV."}]
+
+    response = client.post(
+        "/score-item", json={"description": "The PSU shall deliver 28 V.", "parents": parents, "children": children}
+    )
+
+    assert response.status_code == 200
+    assert seen["relatives"] == {"parents": parents, "children": children}
+
+
+def test_score_item_without_relatives_sends_none(monkeypatch) -> None:
+    seen: dict = {}
+
+    def fake_score(description, scoring_client, retriever, kb, checklist, user_id=None, relatives=None):
+        seen["relatives"] = relatives
+        return (50, [], {"clarity": 50}, None, None)
+
+    _patch_llm(monkeypatch, lambda request: httpx.Response(500))
+    monkeypatch.setattr("app.main.score_single_requirement_text", fake_score)
+    assert client.post("/score-item", json={"description": "The PSU shall deliver 28 V."}).status_code == 200
+    assert seen["relatives"] is None
+
+
+def test_score_item_reads_the_relatives_html_as_the_text_the_model_reads(monkeypatch) -> None:
+    seen: dict = {}
+
+    def fake_score(description, scoring_client, retriever, kb, checklist, user_id=None, relatives=None):
+        seen["relatives"] = relatives
+        return (50, [], {"clarity": 50}, None, None)
+
+    _patch_llm(monkeypatch, lambda request: httpx.Response(500))
+    monkeypatch.setattr("app.main.score_single_requirement_text", fake_score)
+    parents = [{"type": "Feature", "title": "Power", "text": "<p>The power <b>feature</b>.</p>"}]
+    assert client.post("/score-item", json={"description": "x", "parents": parents}).status_code == 200
+    assert seen["relatives"]["parents"][0]["text"] == "The power feature."

@@ -159,6 +159,13 @@ describe('the rubric', () => {
       expect(await getKbProfile()).toEqual(view);
       expect(httpClient.get).toHaveBeenCalledWith('/kb/profile');
     });
+
+    it('rebuildProfile POSTs kb/profile/rebuild and answers when the rebuild was asked for (#10)', async () => {
+      (httpClient.post as any).mockResolvedValue({ data: { requestedAt: '2026-12-16T10:00:00Z' } });
+
+      expect(await kbApiScope.rebuildProfile()).toEqual({ requestedAt: '2026-12-16T10:00:00Z' });
+      expect(httpClient.post).toHaveBeenLastCalledWith('/kb/profile/rebuild');
+    });
   });
 });
 
@@ -239,6 +246,8 @@ describe('the knowledge base a request goes to', () => {
     expect(post).toHaveBeenCalledWith('/kb/ingest-batches/b1/cancel', undefined, { params: { scope: 'organisation' } });
     // The sharing link and the scope travel in the body: this route takes nothing from the query string.
     expect(post).toHaveBeenLastCalledWith('/kb/browse-folder', { url: 'https://contoso.sharepoint.com/x', scope: 'organisation' });
+    await kbApiScope.rebuildProfile();
+    expect(post).toHaveBeenLastCalledWith('/kb/profile/rebuild', undefined, { params: { scope: 'organisation' } });
   });
 
   it("never sends the organisation's scope with the user's own library switch", async () => {

@@ -487,7 +487,7 @@ export function QualityGauge({
           {statusEntries.map(([key, status]) => (
             <li key={key} className="flex flex-col text-xs">
               <span className="font-medium text-ink-1">{categoryLabel(key)}</span>
-              <span className="text-ink-2">{STATUS_TEXT[status]}</span>
+              <span className="text-ink-2">{STATUS_TEXT[status] ?? 'Not judged, so not part of the score'}</span>
             </li>
           ))}
         </ul>

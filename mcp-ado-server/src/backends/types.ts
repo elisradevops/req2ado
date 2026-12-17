@@ -136,6 +136,12 @@ export interface AdoBackend {
    */
   queryIds(fieldMatch: Record<string, string>, project?: string): Promise<number[]>;
   /**
+   * A bounded work-item search inside one project (the parent picker, 2026-12-15): every given filter is part of the query, so the cap
+   * applies to items that already match all of them. `titleWords`: each word must appear in the title (any order); `titleEquals`: the
+   * whole title. Newest change first, at most `top` ids.
+   */
+  searchWorkItems(query: SearchWorkItemsQuery): Promise<number[]>;
+  /**
    * Returns the field reference names available on a given work-item type —
    * real backing for docs/architecture.md's "Customer ID Field Resolution"
    * candidate-list algorithm (Phase 4/7). The priority-list matching logic
@@ -237,4 +243,13 @@ export interface AdoBackend {
   // previously missing here, so an attachment could be created into the
   // wrong project's attachment store on a job outside the server's default.
   uploadAttachment(workItemId: number, fileName: string, dataBase64: string, mimeType: string, project?: string): Promise<void>;
+}
+
+export interface SearchWorkItemsQuery {
+  project: string;
+  titleWords?: string[];
+  titleEquals?: string;
+  types?: string[];
+  areaPath?: string;
+  top: number;
 }

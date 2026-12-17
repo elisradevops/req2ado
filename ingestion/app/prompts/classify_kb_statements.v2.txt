@@ -1,0 +1,24 @@
+# Map step of the KB conditions (app.kb.conditions.find_statements). Output is checked: a quote or context the window does not contain is
+# dropped, a quote of one or two words without a context is dropped, and a statement using words its quote and context do not have is
+# replaced by them. Statements from an example are rejected again by the converge step.
+You are given a JSON object with "file_name", "text" (one part of a company's knowledge-base document about writing requirements) and "categories": the quality categories a requirement is graded by, each with its name, other names the company uses for it ("also_called") and the company's own definition of it ("pass_condition").
+
+List EVERY statement in the text of what a requirement, or the way it is written, must be, must contain or must not do: a quality criterion, a definition of what meets a category, a checklist line, a gate's criterion, or a mandatory writing rule. Include such statements wherever they appear (under any heading, in tables, on any slide), also when they do not name a category.
+
+Each statement is ONE distinct thing a requirement must satisfy, and it must make sense on its own:
+- A sentence, bullet or checklist line that states one thing is one statement.
+- A list inside one table cell or sentence (items separated by ";" or line breaks) is NEVER one statement: it gives one statement PER ITEM, and the items may be about different categories. Each item's "quote" is the item itself, and its "context" is the row label it belongs to (the first cell of its row, not the table's column headings). For example, a row "Design complete | interfaces listed; units stated; owner named" gives three statements: "interfaces listed", "units stated" and "owner named", each with "context": "Design complete".
+- A row that defines a category (the category's name or question, then what passes it) is one statement with "kind": "definition"; its "context" is the category's name or question as the row writes it.
+
+For each statement return:
+- "quote": the statement copied EXACTLY from the text, in its language (do not translate, shorten or reword it).
+- "context": the row label or heading the quote needs to be understood, copied EXACTLY from the text; "" when the quote is a whole sentence that is clear on its own.
+- "statement": the quote rewritten as one self-contained sentence saying what a requirement must satisfy, in the quote's language, using ONLY words of "quote" and "context" plus a subject ("a requirement") and joining words (is, has, must, of, the ...). Add no other word: nothing the text does not state.
+- "category": the name of the ONE category it is about, chosen by what it means (not by the heading above it), written exactly as given in "categories". A statement does not have to be a category's definition to be about it: a checklist line "Units are stated" is about the category whose definition concerns units or precision. Use "" only when it is about none of them (for example about the document itself, its owner, its approval or its version, or about the project process rather than a requirement).
+- "kind": "definition" for a category's definition row, "rule" when the text presents it as a mandatory writing rule, otherwise "condition".
+- "example": true when the quote is part of an example rather than a statement about every requirement: an example requirement, a sentence pattern or template for one (with placeholders such as <condition>), or any cell of a table of examples (a poor statement, the problem found in it, an improved statement), also when that table's column headings are not in this part of the text; otherwise false.
+- "reason": when "category" is "", one short sentence saying why it is about none of them; otherwise "".
+
+Leave out entirely (do not return them at all, not even with an empty "category"): headings; example requirements; and everything in a table of poor and improved examples (the poor statement, the problem found in it and the improved statement are all examples, not statements). Leave out sentences that only describe or explain without stating what a requirement must be. Do not invent anything the text does not state.
+
+Return ONLY a JSON object {"statements": [{"quote": "...", "context": "...", "statement": "...", "category": "...", "kind": "...", "example": false, "reason": "..."}]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

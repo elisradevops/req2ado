@@ -30,7 +30,9 @@ describe('NodeDetailPanel business impact card', () => {
     renderPanel(base, { onSetImpact });
     expect(screen.getByText(/business impact · justification/i)).toBeInTheDocument();
     expect(screen.getByTestId('impact-origin')).toHaveTextContent('AI-drafted');
-    expect(screen.getByRole('textbox', { name: /business impact text/i })).toHaveValue('Lets the operator isolate a failed channel.');
+    // Shown like the Proposed text (owner finding 2026-12-15): read as text, edited only after Edit.
+    expect(screen.getByTestId('impact-text')).toHaveTextContent('Lets the operator isolate a failed channel.');
+    expect(screen.queryByRole('textbox', { name: /business impact text/i })).not.toBeInTheDocument();
     expect(screen.getByText(/not written to justification unless you accept/i)).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole('button', { name: /accept impact/i }));
     expect(onSetImpact).toHaveBeenCalledWith('e1', { accepted: true });
@@ -40,12 +42,25 @@ describe('NodeDetailPanel business impact card', () => {
     const onSetImpact = vi.fn().mockResolvedValue(undefined);
     renderPanel(base, { onSetImpact });
     const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /edit business impact/i }));
     const box = screen.getByRole('textbox', { name: /business impact text/i });
+    expect(box).toHaveValue('Lets the operator isolate a failed channel.');
     await user.clear(box);
     expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument();
     await user.type(box, 'Keeps the bus up.');
     await user.click(screen.getByRole('button', { name: /save edit/i }));
     expect(onSetImpact).toHaveBeenCalledWith('e1', { text: 'Keeps the bus up.' });
+  });
+
+  it('Cancel leaves the edit without saving', async () => {
+    const onSetImpact = vi.fn().mockResolvedValue(undefined);
+    renderPanel(base, { onSetImpact });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /edit business impact/i }));
+    await user.type(screen.getByRole('textbox', { name: /business impact text/i }), ' More.');
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onSetImpact).not.toHaveBeenCalled();
+    expect(screen.getByTestId('impact-text')).toHaveTextContent('Lets the operator isolate a failed channel.');
   });
 
   it('says an accepted, edited impact is written, and Undo withdraws it', async () => {
@@ -61,7 +76,7 @@ describe('NodeDetailPanel business impact card', () => {
     const onSetImpact = vi.fn();
     const { unmount } = renderPanel(base, { onSetImpact, impactFieldName: null });
     expect(screen.getByText(/has no field for the business impact/i)).toBeInTheDocument();
-    expect(screen.queryByRole('textbox', { name: /business impact text/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /edit business impact/i })).not.toBeInTheDocument();
     unmount();
     renderPanel(base, { onSetImpact, jobStatus: 'succeeded' });
     expect(screen.queryByRole('button', { name: /accept impact/i })).not.toBeInTheDocument();

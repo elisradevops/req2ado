@@ -1,10 +1,12 @@
 import { KB_ORG_SCOPE_HEADER } from '../kb/kb-scope';
+import type { QualityCheckResult } from '../writeback/dry-run.service';
 import { Injectable } from '@nestjs/common';
 import type { StructureStatus } from './structure-engine';
 import { Agent } from 'undici';
 import type { CanonicalDoc, WorkItemTree } from '@req2ado/shared-ts';
 import type { FolderIngestFile } from '../kb/kb.service';
 import type { IngestionSourceExcerpt, SourceExcerptRequest } from './source-excerpt';
+import type { ItemRelatives } from './diff-summary';
 
 // undici's default headersTimeout (300s) is shorter than a real local LLM
 // can take for SURVEY mode's two sequential calls (infer_hierarchy +
@@ -47,10 +49,14 @@ export interface PrestudyResult {
 const PRESTUDY_TIMEOUT_MS = 15 * 60_000;
 
 export interface RewriteScore {
+  /** Check-graded: the plain average of the graded categories (null when none is graded). */
   score: number | null;
   issues: string[];
   categoryScores: Record<string, number> | null;
   confidence: string | null;
+  /** Grading by KB conditions: each check's result and the categories with an unmet condition. Absent when not graded by checks. */
+  checks?: QualityCheckResult[] | null;
+  failedCategories?: string[] | null;
 }
 
 /** What POST /rewrite/compare answers: the original and the proposal scored together, and what can be seen in the two texts. */
@@ -71,6 +77,27 @@ export interface RubricCategory {
   origin: 'kb' | 'default' | 'custom';
   sources: string[];
   mergedFrom: string[];
+  // What the knowledge base shows as meeting / missing it (verbatim), its stated weight, and the fixed checks it is judged by.
+  goodExamples?: string[];
+  badExamples?: string[];
+  weight?: number | null;
+  checks?: RubricCheck[];
+  // False when none were drafted: the single check is then its pass condition.
+  checksDrafted?: boolean;
+}
+
+/** One fixed check of a rubric category: a yes/no question the model answers (owner rule, 2026-12-16). */
+export interface RubricCheck {
+  kind: 'judgment';
+  question: string;
+}
+
+/** A pinned category as the user sends it: name and pass condition, optionally the checks a KB admin set and its weight. */
+export interface RubricPinInput {
+  name: string;
+  passCondition: string;
+  checks?: { kind: string; question: string }[];
+  weight?: number;
 }
 
 /** The rubric a user's jobs are graded against (the knowledge base's, or the built-in one), with the user's pins and removals applied. */
@@ -95,11 +122,16 @@ export interface StoredKbProfile {
   builtWith: string;
   docsInKb: number;
   docsContributing: number;
+  // The stored profile no longer matches the KB (a document added, changed or removed, or a use-anyway choice made since it was
+  // built). Absent from an older ingestion service.
+  outdated?: boolean;
   profile: {
     built_at?: string | null;
     truncated?: boolean;
-    docs?: { file: string; status: string; reason: string | null; categories: number; rules: number; type_definitions: number; glossary: number }[];
-    conflicts?: { kind: string; key: string; variants: unknown[] }[];
+    docs?: { file: string; status: string; reason: string | null; categories: number; rules: number; type_definitions: number; glossary: number; used_anyway?: boolean }[];
+    conflicts?: { kind: string; key: string; variants: { text?: string; sources?: string[] }[] }[];
+    // Normative statements of the KB about no graded category, with the reason (shown on the KB page, never graded).
+    ungraded?: { quote: string; source: string; reason?: string }[];
   };
 }
 
@@ -278,6 +310,8 @@ export class IngestionHttpClient {
   private readonly maxDurationMs: number;
   // The caller's organisation knowledge base (kb-scope.ts), sent beside the user on every call that reads a knowledge base or a rubric.
   private orgScopeFor?: (userId: string) => Promise<string | null>;
+  // OCR_LANGUAGES (e.g. 'heb+eng'): what a knowledge-base document's scanned pages are read with, the same as a job's file.
+  private kbOcrLanguages?: string;
 
   constructor(
     private readonly baseUrl: string,
@@ -295,6 +329,16 @@ export class IngestionHttpClient {
   useOrgScope(resolver: (userId: string) => Promise<string | null>): this {
     this.orgScopeFor = resolver;
     return this;
+  }
+
+  /** Reads knowledge-base documents' scanned pages and images with these OCR languages (OCR_LANGUAGES); unset reads English. */
+  useOcrLanguages(languages: string | undefined): this {
+    this.kbOcrLanguages = languages || undefined;
+    return this;
+  }
+
+  private kbOcrLanguagesField(): { languages?: string } {
+    return this.kbOcrLanguages ? { languages: this.kbOcrLanguages } : {};
   }
 
   /** The user's organisation knowledge base scope (kb-scope.ts), or null: unset, unknown or unreadable. */
@@ -565,12 +609,18 @@ export class IngestionHttpClient {
     categoryChecklist?: string[] | null,
     userId?: string | null,
     model?: string | null,
+    // The item's parents and children: the model grades it with them, as the job did (owner rule, 2026-12-16).
+    relatives?: ItemRelatives | null,
   ): Promise<{
     qualityScore: number | null;
     qualityIssues: string[];
     qualityCategoryScores: Record<string, number> | null;
     qualityCategoryStatus: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
     qualityConfidence: string | null;
+    qualityChecks: QualityCheckResult[] | null;
+    qualityCategoryWeights: Record<string, number> | null;
+    // The categories with an unmet knowledge-base condition; null when not graded by checks (or an older ingestion).
+    qualityFailedCategories: string[] | null;
   }> {
     const response = await fetch(`${this.baseUrl}/score-item`, {
       method: 'POST',
@@ -582,6 +632,7 @@ export class IngestionHttpClient {
         category_checklist: categoryChecklist ?? null,
         user_id: userId ?? null,
         model: model ?? null,
+        ...(relatives ? { parents: relatives.parents, children: relatives.children } : {}),
       }),
     });
     if (!response.ok) {
@@ -593,6 +644,10 @@ export class IngestionHttpClient {
       quality_category_scores: Record<string, number> | null;
       // Optional: an ingestion deployed before it existed sends none.
       quality_category_status?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
+      // Grading by the rubric's checks; optional: an older ingestion, or not graded by checks.
+      quality_checks?: QualityCheckResult[] | null;
+      quality_category_weights?: Record<string, number> | null;
+      quality_failed_categories?: string[] | null;
       // SWEEP.md section 7's abstain channel. Optional in the parse (not
       // `string | null`) so an ingestion deployed before this field existed
       // still parses -- it reads as undefined, mapped to null below.
@@ -604,6 +659,9 @@ export class IngestionHttpClient {
       qualityCategoryScores: body.quality_category_scores,
       qualityCategoryStatus: body.quality_category_status ?? null,
       qualityConfidence: body.quality_confidence ?? null,
+      qualityChecks: body.quality_checks ?? null,
+      qualityCategoryWeights: body.quality_category_weights ?? null,
+      qualityFailedCategories: body.quality_failed_categories ?? null,
     };
   }
 
@@ -616,7 +674,7 @@ export class IngestionHttpClient {
 
   // Stores the user's pins (a category fixed, or one of their own) and removals, and returns the rubric that results. Empty lists return to
   // the derived rubric. Ingestion refuses a list that makes no sense with a 400 and a reason.
-  async putRubric(userId: string, input: { pinned: { name: string; passCondition: string }[]; removed: string[] }): Promise<Rubric> {
+  async putRubric(userId: string, input: { pinned: RubricPinInput[]; removed: string[] }): Promise<Rubric> {
     const response = await fetch(`${this.baseUrl}/kb/rubric`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...(await this.orgScopeHeader(userId)) },
@@ -624,6 +682,17 @@ export class IngestionHttpClient {
     });
     if (!response.ok) throw await _ingestionError(response, `Ingestion /kb/rubric update failed: `);
     return (await response.json()) as Rubric;
+  }
+
+  /** Stores a choice to use a knowledge-base file judged not relevant ("Use it anyway"), or takes it back; every file used anyway. */
+  async putRelevanceOverride(scopeKey: string, file: string, use: boolean): Promise<{ useAnyway: string[] }> {
+    const response = await fetch(`${this.baseUrl}/kb/relevance-override`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: scopeKey, file, use }),
+    });
+    if (!response.ok) throw await _ingestionError(response, `Ingestion /kb/relevance-override failed: `);
+    return (await response.json()) as { useAnyway: string[] };
   }
 
   async explainScores(input: {
@@ -813,7 +882,8 @@ export class IngestionHttpClient {
     userId?: string | null,
     model?: string | null,
     // warningsOnly: only the checks that need no model, answered at once (the prediction can take as long as a model call).
-    options?: { warningsOnly?: boolean },
+    // relatives: the item's parents and children, both texts are judged with them (owner rule, 2026-12-16).
+    options?: { warningsOnly?: boolean; relatives?: ItemRelatives },
   ): Promise<RewriteComparison> {
     const response = await fetch(`${this.baseUrl}/rewrite/compare`, {
       method: 'POST',
@@ -829,6 +899,7 @@ export class IngestionHttpClient {
         user_id: userId ?? null,
         model: model ?? null,
         ...(options?.warningsOnly ? { warnings_only: true } : {}),
+        ...(options?.relatives ? { parents: options.relatives.parents, children: options.relatives.children } : {}),
       }),
     });
     if (!response.ok) {
@@ -1234,6 +1305,7 @@ export class IngestionHttpClient {
         graph_token: graphToken ?? null,
         ...(kbScope ? { kb_scope: kbScope } : {}),
         retrieval_mode: retrievalMode ?? null,
+        ...this.kbOcrLanguagesField(),
       }),
       dispatcher: this.longRunningAgent,
     });
@@ -1274,7 +1346,7 @@ export class IngestionHttpClient {
     const response = await fetch(`${this.baseUrl}/kb/ingest-folder-url`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, user_id: userId, doc_type: docType, recursive, graph_token: graphToken ?? null, ...(kbScope ? { kb_scope: kbScope } : {}) }),
+      body: JSON.stringify({ url, user_id: userId, doc_type: docType, recursive, graph_token: graphToken ?? null, ...(kbScope ? { kb_scope: kbScope } : {}), ...this.kbOcrLanguagesField() }),
       dispatcher: this.longRunningAgent,
     });
     if (!response.ok) {
@@ -1347,6 +1419,7 @@ export class IngestionHttpClient {
         graph_token: graphToken ?? null,
         ...(kbScope ? { kb_scope: kbScope } : {}),
         retrieval_mode: retrievalMode ?? null,
+        ...this.kbOcrLanguagesField(),
       }),
       dispatcher: this.longRunningAgent,
     });
@@ -1447,6 +1520,7 @@ export class IngestionHttpClient {
         graph_token: graphToken ?? null,
         ...(kbScope ? { kb_scope: kbScope } : {}),
         retrieval_mode: retrievalMode ?? null,
+        ...this.kbOcrLanguagesField(),
       }),
       dispatcher: this.longRunningAgent,
       ...(signal ? { signal } : {}),

@@ -93,6 +93,7 @@ import { getServerMessage } from '../lib/errorDetails';
 import {
   blockedSummary,
   computeWriteGate,
+  firstBlockedItem,
   openReviewRecordCount,
   UNAPPROVED_DUPLICATE_SKIP,
   UNRESOLVED_ASSET,
@@ -3987,6 +3988,7 @@ export function JobDetail(): React.ReactElement {
         blockedCount={writeGate.blocked ? writeGate.openItems : 0}
         blockedConflicts={writeGate.blocked ? writeGate.openConflicts : 0}
         blockedConflictItems={writeGate.blocked ? writeGate.openConflictItems : 0}
+        nextItem={firstBlockedItem(writeGate, (id) => diffByLocalId[id]?.title)}
         onWrite={handleWriteClick}
         onReject={() => setRejectDialogOpen(true)}
         busy={isMutating}

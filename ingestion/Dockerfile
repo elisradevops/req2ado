@@ -13,6 +13,9 @@ WORKDIR /app
 # against the PDF's own real per-page text. libreoffice-draw alone does NOT include
 # the Writer application layer needed for this -- confirmed via a real conversion,
 # `soffice --headless --convert-to pdf` fails on a .docx without it.
+# libreoffice-impress: .pptx->PDF, so a knowledge-base slide whose diagram is only drawn (free arrows, shapes without text)
+# is rendered and described (see app/loaders/slide_render.py). Neither Draw nor Writer opens a .pptx ("source file could not
+# be loaded" without it, verified in this image).
 # fonts-liberation/fonts-crosextra-carlito/fonts-crosextra-caladea: metric-compatible
 # substitutes for Arial/Times/Courier, Calibri, and Cambria respectively -- without
 # them LibreOffice re-flows a document using its own fallback fonts, and page breaks
@@ -20,7 +23,7 @@ WORKDIR /app
 # long document using any of these common Office defaults.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       tesseract-ocr tesseract-ocr-heb poppler-utils libreoffice-draw libreoffice-writer \
+       tesseract-ocr tesseract-ocr-heb poppler-utils libreoffice-draw libreoffice-writer libreoffice-impress \
        fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml ./

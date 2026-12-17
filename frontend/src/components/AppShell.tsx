@@ -327,7 +327,7 @@ export function AppShell({ children }: { children: ReactNode }): React.ReactElem
             </DropdownMenu>
           </div>
         </header>
-        <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-y-auto p-3 focus:outline-none md:p-5">{children}</main>
+        <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-y-auto scroll-pb-[calc(var(--dock-h,0px)+0.5rem)] p-3 focus:outline-none md:p-5">{children}</main>
       </div>
     </div>
   );

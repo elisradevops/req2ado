@@ -50,6 +50,42 @@ export function buildExclusionChecker<T extends DiffEntryForExclusion>(diff: T[]
   };
 }
 
+/** A parent or child of a diff entry, as the model reads it beside the entry when it grades it. */
+export interface RelativeItem {
+  type: string;
+  title: string;
+  text: string;
+}
+
+export interface ItemRelatives {
+  parents: RelativeItem[];
+  children: RelativeItem[];
+}
+
+interface DiffEntryForRelatives {
+  localId: string;
+  parentLocalId: string | null;
+  type: string;
+  title: string;
+  description: string;
+}
+
+// The entry's place in the tree, sent with it to grading (owner rule, 2026-12-16: the model grades each item from the item and its
+// parents/children): its ancestors nearest first, and the entries directly under it. Ingestion reads the HTML as text and cuts long ones.
+export function itemRelatives<T extends DiffEntryForRelatives>(diff: T[], localId: string): ItemRelatives {
+  const byId = new Map(diff.map((entry) => [entry.localId, entry] as const));
+  const view = (entry: T): RelativeItem => ({ type: entry.type, title: entry.title, text: entry.description });
+  const parents: RelativeItem[] = [];
+  const visited = new Set<string>([localId]);
+  let parent = byId.get(byId.get(localId)?.parentLocalId ?? '');
+  while (parent && !visited.has(parent.localId)) {
+    visited.add(parent.localId);
+    parents.push(view(parent));
+    parent = parent.parentLocalId ? byId.get(parent.parentLocalId) : undefined;
+  }
+  return { parents, children: diff.filter((entry) => entry.parentLocalId === localId).map(view) };
+}
+
 // Excludes both directly-excluded entries and any entry whose ancestor is
 // excluded (see buildExclusionChecker) -- summarizeDiffEntries alone has
 // no exclusion awareness at all, so a caller that needs its counts to
@@ -60,23 +96,56 @@ export function filterExcludedDiffEntries<T extends DiffEntryForExclusion>(diff:
   return diff.filter((entry) => !isExcluded(entry));
 }
 
-export function isFlaggedDiffEntry(entry: {
+// The completeness gate (ingestion's completeness_as_requirement): part of the overall, never a category with conditions of its own.
+const COMPLETENESS = 'completeness_as_requirement';
+
+type FlagInput = {
   type?: string;
   groundingScore?: number | null;
   qualityScore?: number | null;
   qualityConfidence?: string | null;
-}): boolean {
+  // Grading by KB conditions: any category with an unmet condition flags the item, whatever its average.
+  qualityFailedCategories?: string[] | null;
+  // An item graded by conditions before its failed categories were stored carries only its check results and category grades.
+  qualityChecks?: readonly unknown[] | null;
+  qualityCategoryScores?: Record<string, number> | null;
+};
+
+// Mirrors the frontend's isCheckGraded / failedCategoriesOf (frontend/src/utils/diffFlagging.ts): the stored list when there is one; without
+// it, a check-graded item fails every category below 100% (a category grade is met ÷ judged), completeness aside.
+function isCheckGraded(entry: FlagInput): boolean {
+  return entry.qualityFailedCategories != null || (entry.qualityChecks?.length ?? 0) > 0;
+}
+
+function failedCategoryCount(entry: FlagInput): number {
+  if (entry.qualityFailedCategories != null) return entry.qualityFailedCategories.length;
+  if (!isCheckGraded(entry)) return 0;
+  return Object.entries(entry.qualityCategoryScores ?? {}).filter(([name, score]) => name !== COMPLETENESS && score < 100).length;
+}
+
+export function isFlaggedDiffEntry(entry: FlagInput): boolean {
   // Only Requirements are scored; an Epic or Feature is never flagged by a score or by overlap with the source (mirrors the frontend's isScoredType).
   if (entry.type === 'Epic' || entry.type === 'Feature') return false;
   return (
     (entry.groundingScore != null && entry.groundingScore < LOW_GROUNDING_THRESHOLD) ||
-    (entry.qualityScore != null && entry.qualityScore < LOW_QUALITY_THRESHOLD) ||
-    entry.qualityConfidence === LOW_CONFIDENCE
+    // The below-50 rule is for items graded by a number only (as the frontend's isLowQualityEntry).
+    (!isCheckGraded(entry) && entry.qualityScore != null && entry.qualityScore < LOW_QUALITY_THRESHOLD) ||
+    entry.qualityConfidence === LOW_CONFIDENCE ||
+    failedCategoryCount(entry) > 0
   );
 }
 
 export function summarizeDiffEntries(
-  diff: { action: string; type: string; groundingScore?: number | null; qualityScore?: number | null; qualityConfidence?: string | null }[],
+  diff: {
+    action: string;
+    type: string;
+    groundingScore?: number | null;
+    qualityScore?: number | null;
+    qualityConfidence?: string | null;
+    qualityFailedCategories?: string[] | null;
+    qualityChecks?: readonly unknown[] | null;
+    qualityCategoryScores?: Record<string, number> | null;
+  }[],
 ): DiffSummary {
   return {
     created: diff.filter((e) => e.action === 'create').length,

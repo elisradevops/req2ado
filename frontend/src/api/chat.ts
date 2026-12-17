@@ -1,4 +1,5 @@
 import { httpClient } from './httpClient';
+import type { QualityCheckResult } from '../components/ConditionMeter';
 
 export interface ChatMessage {
   id: string;
@@ -52,6 +53,11 @@ export interface RewriteScore {
   issues?: string[];
   categoryScores?: Record<string, number> | null;
   confidence?: 'high' | 'medium' | 'low' | null;
+  // Graded by KB conditions: each condition's result, each category assessed without a grade, and the categories with an unmet condition.
+  // Absent or null when the text was graded the older way.
+  categoryStatus?: Record<string, string> | null;
+  checks?: QualityCheckResult[] | null;
+  failedCategories?: string[] | null;
 }
 
 // Read-only: nothing in the job changes. Throws on failure; the caller treats that as "not checked", never as "fine".

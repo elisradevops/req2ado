@@ -43,6 +43,20 @@ export type QualityCategoryScores = Record<string, number>;
 // applicable to the item, or not judgeable from its text. Never in QualityCategoryScores and never part of qualityScore; shown beside the
 // breakdown so a reviewer sees what the score covers.
 export type QualityCategoryStatus = Record<string, 'not_applicable' | 'insufficient_evidence'>;
+/** One result of grading by the rubric's fixed checks (ingestion app.leveling.checks.grading), with the words it rests on. Every check is
+ * a question the model answers (owner rule, 2026-12-16). */
+export interface QualityCheckResult {
+  category: string;
+  kind: 'judgment';
+  question: string;
+  verdict: 'pass' | 'fail' | 'not_applicable' | 'uncertain' | 'unanswered';
+  evidence: string;
+  // The knowledge-base condition the check tests, its words, and the documents it comes from (comma-joined). Absent on older jobs and on
+  // checks a person wrote without one.
+  conditionId?: string | null;
+  condition?: string;
+  source?: string;
+}
 
 // Mirrors ingestion's quality_category_checklist (app.workitem.model) --
 // per-category CITATION text backing a SUBSET of QualityCategoryScores'
@@ -70,7 +84,15 @@ function canonicalFieldsOf(
   node: DryRunTreeNode,
 ): Pick<
   DryRunTreeNode,
-  'statement' | 'statementNotes' | 'traceRefs' | 'proposedQualityScore' | 'proposedQualityCategoryScores' | 'mappingArtifact' | 'canonicalParentLocalId'
+  | 'statement'
+  | 'statementNotes'
+  | 'traceRefs'
+  | 'proposedQualityScore'
+  | 'proposedQualityCategoryScores'
+  | 'proposedQualityChecks'
+  | 'proposedQualityFailedCategories'
+  | 'mappingArtifact'
+  | 'canonicalParentLocalId'
 > {
   const mapping = {
     ...(node.mappingArtifact ? { mappingArtifact: true } : {}),
@@ -82,8 +104,15 @@ function canonicalFieldsOf(
     statement: node.statement,
     statementNotes: node.statementNotes ?? [],
     traceRefs: node.traceRefs ?? [],
-    ...(node.proposedQualityScore != null
-      ? { proposedQualityScore: node.proposedQualityScore, proposedQualityCategoryScores: node.proposedQualityCategoryScores ?? null }
+    // A check-graded proposal with no graded category has no overall number, but its grades still travel.
+    ...(node.proposedQualityScore != null || node.proposedQualityChecks
+      ? {
+          proposedQualityScore: node.proposedQualityScore ?? null,
+          proposedQualityCategoryScores: node.proposedQualityCategoryScores ?? null,
+          ...(node.proposedQualityChecks
+            ? { proposedQualityChecks: node.proposedQualityChecks, proposedQualityFailedCategories: node.proposedQualityFailedCategories ?? null }
+            : {}),
+        }
       : {}),
   };
 }
@@ -144,6 +173,9 @@ export interface DryRunTreeNode {
   // C10: the proposed rewrite's score (its description), beside qualityScore, which always belongs to the original statement.
   proposedQualityScore?: number | null;
   proposedQualityCategoryScores?: QualityCategoryScores | null;
+  // The proposal's check results and the categories with an unmet condition (grading by KB conditions), like the original's below.
+  proposedQualityChecks?: QualityCheckResult[] | null;
+  proposedQualityFailedCategories?: string[] | null;
   // A node the Azure DevOps projection added for the configured hierarchy (a bridge Feature): generated, not a section of the document.
   mappingArtifact?: boolean;
   // On a node the projection moved under such an artifact: its parent in the document's own reading.
@@ -178,6 +210,11 @@ export interface DryRunTreeNode {
   qualityCategoryScores?: QualityCategoryScores | null;
   qualityCategoryChecklist?: QualityCategoryChecklist | null;
   qualityCategoryStatus?: QualityCategoryStatus | null;
+  // Grading by checks: one result per check, and the weights the total used (null: equal). Absent when not graded by checks.
+  qualityChecks?: QualityCheckResult[] | null;
+  qualityCategoryWeights?: Record<string, number> | null;
+  // The categories with an unmet knowledge-base condition (grading by KB conditions); any one flags the item. Null when not graded by checks.
+  qualityFailedCategories?: string[] | null;
   // SWEEP.md section 7: the scoring model's own abstain channel (see
   // ingestion's QualityConfidence docstring). Same nullability convention as
   // qualityScore -- absent for BASELINE, for a manually-added entry, and
@@ -269,6 +306,11 @@ export type DiffRevision = {
   qualityCategoryScores?: QualityCategoryScores | null;
   qualityCategoryChecklist?: QualityCategoryChecklist | null;
   qualityCategoryStatus?: QualityCategoryStatus | null;
+  // Grading by checks: one result per check, and the weights the total used (null: equal). Absent when not graded by checks.
+  qualityChecks?: QualityCheckResult[] | null;
+  qualityCategoryWeights?: Record<string, number> | null;
+  // The categories with an unmet knowledge-base condition (grading by KB conditions); any one flags the item. Null when not graded by checks.
+  qualityFailedCategories?: string[] | null;
   qualityConfidence?: 'high' | 'medium' | 'low' | null;
   qualityStale?: boolean;
   afterHash: string;
@@ -339,6 +381,9 @@ export interface DryRunDiffEntry {
   // C10: the proposed rewrite's score (its description), beside qualityScore, which always belongs to the original statement.
   proposedQualityScore?: number | null;
   proposedQualityCategoryScores?: QualityCategoryScores | null;
+  // The proposal's check results and the categories with an unmet condition (grading by KB conditions), like the original's below.
+  proposedQualityChecks?: QualityCheckResult[] | null;
+  proposedQualityFailedCategories?: string[] | null;
   // A node the Azure DevOps projection added for the configured hierarchy (a bridge Feature): generated, not a section of the document.
   mappingArtifact?: boolean;
   // On a node the projection moved under such an artifact: its parent in the document's own reading.
@@ -369,6 +414,11 @@ export interface DryRunDiffEntry {
   qualityCategoryScores?: QualityCategoryScores | null;
   qualityCategoryChecklist?: QualityCategoryChecklist | null;
   qualityCategoryStatus?: QualityCategoryStatus | null;
+  // Grading by checks: one result per check, and the weights the total used (null: equal). Absent when not graded by checks.
+  qualityChecks?: QualityCheckResult[] | null;
+  qualityCategoryWeights?: Record<string, number> | null;
+  // The categories with an unmet knowledge-base condition (grading by KB conditions); any one flags the item. Null when not graded by checks.
+  qualityFailedCategories?: string[] | null;
   // Carried from DryRunTreeNode at all THREE diffOneNode return branches --
   // see figureIds' own doc comment for the confirmed, shipped bug caused by
   // updating fewer than all three.
@@ -896,6 +946,7 @@ export class DryRunService {
           tags: node.tags, groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore,
           qualityIssues: node.qualityIssues, qualityCategoryScores: node.qualityCategoryScores,
           qualityCategoryChecklist: node.qualityCategoryChecklist, qualityCategoryStatus: node.qualityCategoryStatus,
+          qualityChecks: node.qualityChecks, qualityCategoryWeights: node.qualityCategoryWeights, qualityFailedCategories: node.qualityFailedCategories,
           qualityConfidence: node.qualityConfidence,
           sourceRef: node.sourceRef, childType: node.childType,
           traceLinks: node.traceLinks, figureIds: node.figureIds,
@@ -954,6 +1005,7 @@ export class DryRunService {
               groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore, qualityIssues: node.qualityIssues,
               qualityCategoryScores: node.qualityCategoryScores, qualityCategoryChecklist: node.qualityCategoryChecklist,
               qualityCategoryStatus: node.qualityCategoryStatus,
+              qualityChecks: node.qualityChecks, qualityCategoryWeights: node.qualityCategoryWeights, qualityFailedCategories: node.qualityFailedCategories,
               qualityConfidence: node.qualityConfidence,
               sourceRef: node.sourceRef, childType: node.childType, traceLinks: node.traceLinks,
               figureIds: node.figureIds,
@@ -975,6 +1027,7 @@ export class DryRunService {
         tags: node.tags, groundingScore: node.groundingScore, prompts: node.prompts, qualityScore: node.qualityScore,
         qualityIssues: node.qualityIssues, qualityCategoryScores: node.qualityCategoryScores,
         qualityCategoryChecklist: node.qualityCategoryChecklist, qualityCategoryStatus: node.qualityCategoryStatus,
+          qualityChecks: node.qualityChecks, qualityCategoryWeights: node.qualityCategoryWeights, qualityFailedCategories: node.qualityFailedCategories,
         qualityConfidence: node.qualityConfidence,
         sourceRef: node.sourceRef, childType: node.childType,
         traceLinks: node.traceLinks, figureIds: node.figureIds,

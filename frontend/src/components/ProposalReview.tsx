@@ -8,6 +8,7 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { DropdownMenu, DropdownMenuItem } from '../ui/DropdownMenu';
 import { DescriptionMarkdown } from '../ui/Markdown';
 import { ProposalChanges } from './ProposalChanges';
+import { categoryGrades, type CategoryGrade, type QualityCheckResult } from './ConditionMeter';
 import { diffDescriptions } from '../utils/textDiff';
 import { isScoredType } from '../utils/diffFlagging';
 import { LABEL_MICRO } from '../utils/labelMicro';
@@ -24,6 +25,7 @@ const WARNING_LABEL: Record<string, string> = {
   more_statements: 'More statements',
   dropped_numbers: 'Numbers dropped',
   dropped_identifiers: 'Identifiers dropped',
+  reference_inline: 'Reference inside a sentence',
 };
 
 export function warningText(warning: RewriteWarning): string {
@@ -77,8 +79,10 @@ export function gradeLine(
   if (prediction.status === 'unavailable' || !data || data.delta === null || data.before.score === null || data.after.score === null) {
     return 'No predicted score: the scorer did not answer. The warnings below still apply.';
   }
-  const before = Math.round(data.before.score);
-  const after = Math.round(data.after.score);
+  // Graded by conditions, the overall is a percentage (the plain average of the graded categories).
+  const unit = gradedByConditions(data) ? '%' : '';
+  const before = `${Math.round(data.before.score)}${unit}`;
+  const after = `${Math.round(data.after.score)}${unit}`;
   const low = data.before.confidence === 'low' || data.after.confidence === 'low' ? ' · low confidence in the scorer' : '';
   if (Math.abs(data.delta) <= NOISE_BAND) return `Predicted ${before} → ${after}: about the same (differences of ${NOISE_BAND} or less are noise).${low}`;
   return `Predicted ${before} → ${after}, ${data.delta > 0 ? 'up' : 'down'} ${Math.abs(Math.round(data.delta))}.${low}`;
@@ -90,6 +94,50 @@ export function storedScoreNote(item: ReviewedItem, data: RewriteComparison | nu
   if (!item.qualityStale && Math.abs(item.qualityScore - data.before.score) <= NOISE_BAND) return null;
   return `The current text was re-scored with the suggestion (${Math.round(data.before.score)}); its stored score is ${Math.round(item.qualityScore)}.`;
 }
+
+/** Whether both texts were graded by KB conditions (each category in percent of its conditions met). */
+export function gradedByConditions(data: RewriteComparison | null): boolean {
+  return !!data?.before.checks?.length && !!data.after.checks?.length;
+}
+
+export interface ConditionChange {
+  category: string;
+  condition: string;
+  source: string | null;
+  label: 'Now met' | 'No longer met' | 'Not met' | 'Not judged';
+  evidence: string;
+}
+
+const conditionKey = (c: QualityCheckResult): string => `${c.category}\u0000${c.conditionId ?? c.question}`;
+
+/**
+ * Graded by conditions (#2): every category before → after (the unchanged ones too), and each condition whose verdict the suggestion changed
+ * between met and not met, with the sentence's document and, when now met, the words of the item that meet it. Null otherwise.
+ */
+export function conditionComparison(
+  data: RewriteComparison | null,
+): { categories: { name: string; before: CategoryGrade | null; after: CategoryGrade | null }[]; changed: ConditionChange[] } | null {
+  if (!data || !gradedByConditions(data)) return null;
+  const before = categoryGrades(data.before.checks ?? [], data.before.categoryScores, data.before.categoryStatus);
+  const after = categoryGrades(data.after.checks ?? [], data.after.categoryScores, data.after.categoryStatus);
+  const names = [...new Set([...before.map((g) => g.name), ...after.map((g) => g.name)])];
+  const categories = names.map((name) => ({ name, before: before.find((g) => g.name === name) ?? null, after: after.find((g) => g.name === name) ?? null }));
+  const earlier = new Map((data.before.checks ?? []).map((c) => [conditionKey(c), c]));
+  const changed: ConditionChange[] = [];
+  for (const now of data.after.checks ?? []) {
+    const was = earlier.get(conditionKey(now));
+    if (!was || was.verdict === now.verdict) continue;
+    const decided = (v: string) => v === 'pass' || v === 'fail';
+    if (!decided(was.verdict) && !decided(now.verdict)) continue;
+    const label: ConditionChange['label'] =
+      now.verdict === 'pass' ? 'Now met' : now.verdict === 'fail' ? (was.verdict === 'pass' ? 'No longer met' : 'Not met') : 'Not judged';
+    changed.push({ category: now.category, condition: now.condition || now.question, source: now.source ?? null, label, evidence: now.verdict === 'pass' ? now.evidence : '' });
+  }
+  return { categories, changed };
+}
+
+const percentText = (g: CategoryGrade | null): string => (g?.percent != null ? `${g.percent}%` : '—');
+const metText = (g: CategoryGrade | null): string => (g ? `${g.met} of ${g.judged}` : 'none');
 
 /** The categories the suggestion moved by more than the noise, biggest first, at most four. */
 export function categoryMoves(data: RewriteComparison | null): { key: string; before: number; after: number; delta: number }[] {
@@ -146,7 +194,8 @@ export function ProposalReview({
   const hasDescription = !!proposal?.proposedDescription;
   const strip = proposal ? gradeLine(item, review) : null;
   const note = storedScoreNote(item, review.comparison);
-  const moves = categoryMoves(review.comparison);
+  const byConditions = conditionComparison(review.comparison);
+  const moves = byConditions ? [] : categoryMoves(review.comparison);
   const unchangedCount = review.comparison?.categoryDeltas ? Object.keys(review.comparison.categoryDeltas).length - moves.length : 0;
   const disabled = review.loading || discussing;
 
@@ -195,7 +244,7 @@ export function ProposalReview({
   const comparison = review.comparison;
   const announcement =
     review.check?.prediction.status === 'ready' && comparison && comparison.before.score !== null && comparison.after.score !== null
-      ? `Predicted score ready: ${Math.round(comparison.before.score)} to ${Math.round(comparison.after.score)}.`
+      ? `Predicted ${byConditions ? 'grade' : 'score'} ready: ${Math.round(comparison.before.score)}${byConditions ? '%' : ''} to ${Math.round(comparison.after.score)}${byConditions ? '%' : ''}.`
       : review.check?.prediction.status === 'unavailable'
         ? 'No predicted score.'
         : '';
@@ -294,6 +343,39 @@ export function ProposalReview({
             </li>
           ))}
           {unchangedCount > 0 && <li className="text-xs text-ink-3">{`${unchangedCount} unchanged`}</li>}
+        </ul>
+      )}
+
+      {byConditions && byConditions.categories.length > 0 && (
+        <ul aria-label="Categories before and after" className="flex flex-col gap-0.5 text-sm text-ink-1">
+          {byConditions.categories.map(({ name, before, after }) => {
+            const same = percentText(before) === percentText(after) && metText(before) === metText(after);
+            return (
+              <li key={name} dir="auto" className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-medium">{`${categoryLabel(name)} ${percentText(before)} → ${percentText(after)}`}</span>
+                <span className="text-xs text-ink-3">{same ? 'unchanged' : `${metText(before)} → ${metText(after)} conditions met`}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {byConditions && byConditions.changed.length > 0 && (
+        <ul aria-label="Conditions that changed" className="flex flex-col gap-1 text-sm">
+          {byConditions.changed.map((change) => (
+            <li key={`${change.category}-${change.condition}`} className="flex flex-col gap-0.5 rounded-sm border border-hairline bg-surface-alt px-2.5 py-1.5">
+              <span className="flex flex-wrap items-baseline gap-x-2">
+                <Chip className={change.label === 'Now met' ? 'bg-ok-soft text-ok-ink' : change.label === 'Not judged' ? 'bg-canvas text-ink-2' : 'bg-danger-soft text-danger-ink'}>
+                  {change.label}
+                </Chip>
+                <span dir="auto" className="text-ink-1">{`${categoryLabel(change.category)}: ${change.condition}`}</span>
+              </span>
+              {(change.source || change.evidence) && (
+                <span dir="auto" className="text-xs text-ink-3 [overflow-wrap:anywhere]">
+                  {[change.source ? `from ${change.source}` : null, change.evidence ? `“${change.evidence}”` : null].filter(Boolean).join(' · ')}
+                </span>
+              )}
+            </li>
+          ))}
         </ul>
       )}
 

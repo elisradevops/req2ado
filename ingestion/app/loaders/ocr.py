@@ -219,8 +219,11 @@ def load_pdf_with_ocr_fallback(
     describe_figure: Callable[[bytes], str | None] | None = None,
     on_figure_bytes: Callable[[bytes], None] | None = None,
     on_ocr_page: Callable[[int, int, int, int, str], None] | None = None,
+    for_kb: bool = False,
 ) -> CanonicalDoc:
-    """`on_ocr_page(done, total, page_number, page_count, text)` is optional
+    """`for_kb`: forwarded to load_pdf (drawn diagrams described for the knowledge base).
+
+    `on_ocr_page(done, total, page_number, page_count, text)` is optional
     and display-only (job transparency, B10): called after each scanned page is
     recognised, with how many scanned pages are done of how many there are, the
     PDF page just read, the PDF's page count and the recognised text. It never
@@ -228,6 +231,8 @@ def load_pdf_with_ocr_fallback(
     # Forwarded only when set, so a caller without the hook sees load_pdf
     # called exactly as before.
     byte_hook = {"on_figure_bytes": on_figure_bytes} if on_figure_bytes is not None else {}
+    if for_kb:
+        byte_hook["for_kb"] = True
     reader = PdfReader(path)
     num_pages = len(reader.pages)
 

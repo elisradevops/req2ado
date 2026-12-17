@@ -1,0 +1,24 @@
+# Converge step of the KB conditions (app.kb.conditions.learn_conditions). Output is checked: a condition no statement is assigned to is
+# dropped, a statement assigned to no condition without one of the two reasons is listed as not graded (never a condition by itself), the
+# category's definition is always kept as a condition, and a condition worded otherwise than one of its statements is checked against its
+# quotes in a separate call.
+You are given a JSON object with:
+- "category": a quality category a requirement is graded by: its "name", other names the company uses for it ("also_called") and its "definition": the company's own definition of it, from its knowledge base.
+- "current": the conditions the company's rubric holds for this category now (may be empty, and may hold duplicates or fragments).
+- "statements": every statement the company's knowledge-base documents make about this category, each with an "id", the self-contained "statement", the exact "quote", the row label or heading it belongs to ("context"), its "source" document and its "kind" ("definition" marks the category's definition row).
+
+Converge them into the category's conditions: the separate things a requirement must satisfy to meet the category, as the knowledge base states them and within the category's definition. Then assign EVERY statement.
+
+Conditions:
+- Each condition is one separate thing to satisfy. Two conditions never require the same thing, and no condition requires only a part of another one: such a condition is the same thing graded twice. Judge "the same" as the grader uses the conditions: each is checked by reading a requirement's text (with its parent and child items), so statements the grader would check by looking for the same thing in that text are one condition, whether they say it "exists", "is present", "is stated" or "is recorded".
+- When a condition means the same as one of "current", write that current condition's text EXACTLY, so the rubric stays stable.
+- A condition's "text" is one short sentence saying what a requirement must satisfy, in the language most of its statements use, stating ONLY what its statements and the definition state. Add nothing: no word, number, actor or criterion that is not in them.
+- A condition's "text" also states EVERYTHING its assigned statements require. A statement requiring something no condition's text states (for example that units are stated, where the only condition is about tolerances) gets a condition of its own; never assign it where its meaning would be lost.
+
+Assignments (one for every statement id, in any order):
+- "condition": the 0-based position in "conditions" of the condition the statement states, fully or in part. A statement that repeats, restates or is redundant with a condition is assigned to THAT condition: "interfaces listed" (listed under a gate such as "Design complete") is assigned to the condition requiring "interfaces and dependencies are known". Where a statement is listed (a gate, a checklist, a table) does not matter, only what it requires. The definition statement ("kind": "definition") is always assigned to a condition.
+- Use "condition": -1 only for a statement that comes from an example ("rejected_because": "example": its "context" is a poor requirement, the problem found in one, or an improved version) or that only the project's records could show, never the requirement's text ("rejected_because": "project_record": an owner assigned, an approval given, a review held, a baseline recorded). Otherwise "rejected_because" is "".
+
+If two conditions contradict each other (the documents require incompatible things), list them as a pair of their 0-based positions under "contradictions"; otherwise return an empty list.
+
+Return ONLY a JSON object {"conditions": [{"text": "..."}], "assignments": [{"id": "s1", "condition": 0, "rejected_because": ""}], "contradictions": []}. No prose, no markdown fences -- the response body must be valid JSON on its own.

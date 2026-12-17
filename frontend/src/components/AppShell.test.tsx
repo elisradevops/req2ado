@@ -87,6 +87,18 @@ describe('AppShell breadcrumbs', () => {
     vi.spyOn(llmApi, 'getLlmStatus').mockResolvedValue({ status: 'reachable', latencyMs: 42 });
   });
 
+  // #9: whatever the page scrolls into view (a focused row, a jump to the first blocker) lands above the sticky write bar.
+  it('pads the page scroller by the sticky write bar\'s height', async () => {
+    render(
+      <MemoryRouter initialEntries={['/jobs']}>
+        <AppShell>
+          <div />
+        </AppShell>
+      </MemoryRouter>,
+    );
+    expect(document.getElementById('main-content')?.className.split(/\s+/)).toContain('scroll-pb-[calc(var(--dock-h,0px)+0.5rem)]');
+  });
+
   it('renders "Jobs / <id>" for a job detail route, with Jobs linking back to the list', async () => {
     render(
       <MemoryRouter initialEntries={['/jobs/87fdf5b1-01a0-441d-a519-741598d7c0b0']}>

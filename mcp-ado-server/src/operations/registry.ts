@@ -1,5 +1,5 @@
 import { z, type ZodRawShape } from 'zod';
-import type { AdoBackend } from '../backends/types.js';
+import type { AdoBackend, SearchWorkItemsQuery } from '../backends/types.js';
 import { adoErrorMessage } from '../backends/adoErrorMessage.js';
 
 /**
@@ -89,6 +89,21 @@ export const adoOperations: AdoOperation[] = [
     inputSchema: { fieldMatch: z.record(z.string()), project: z.string().optional() },
     handler: (backend, { fieldMatch, project }: { fieldMatch: Record<string, string>; project?: string }) =>
       callBackend(() => backend.queryIds(fieldMatch, project)),
+  },
+  {
+    name: 'ado_search_work_items',
+    title: 'Search work items in one project',
+    description:
+      'Returns ids of work items in `project` whose title holds every word of `titleWords` (any order) or equals `titleEquals`, optionally of one of `types` and under `areaPath`; newest change first, at most `top`. Every filter is in the query itself, so the cap applies after them.',
+    inputSchema: {
+      project: z.string(),
+      titleWords: z.array(z.string()).optional(),
+      titleEquals: z.string().optional(),
+      types: z.array(z.string()).optional(),
+      areaPath: z.string().optional(),
+      top: z.number().int().positive().max(1000),
+    },
+    handler: (backend, query: SearchWorkItemsQuery) => callBackend(() => backend.searchWorkItems(query)),
   },
   {
     name: 'ado_get_work_items_batch',

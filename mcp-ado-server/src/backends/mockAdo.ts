@@ -10,6 +10,7 @@ import type {
   WorkItemRecord,
   WorkItemTypeCategoryMap,
   WorkItemTypeDefinition,
+  SearchWorkItemsQuery,
 } from './types.js';
 import { SEED_LINK_TYPES, type AdoLinkType } from '../domain/adoLinkTypes.js';
 
@@ -110,6 +111,29 @@ export class MockAdoBackend implements AdoBackend {
           return fields[key] === value;
         });
       })
+      .map((row) => row.id);
+  }
+
+  async searchWorkItems(query: SearchWorkItemsQuery): Promise<number[]> {
+    // Mirrors realAdo.ts buildSearchQuery: project, types (any of), area subtree, every title word (case-insensitive), or the exact
+    // title; the newest item first (the mock has no change date: the highest id stands in for it), at most `top`.
+    const lower = (v: string | undefined) => (v ?? '').toLowerCase();
+    const types = new Set((query.types ?? []).map(lower));
+    const area = lower(query.areaPath);
+    const rows = this.db.prepare('SELECT id, type, fields FROM work_items ORDER BY id DESC').all() as { id: number; type: string; fields: string }[];
+    return rows
+      .filter((row) => {
+        const fields = JSON.parse(row.fields) as Record<string, string>;
+        const itemProject = fields['System.TeamProject'] ?? (fields['System.AreaPath'] ?? '').split('\\')[0];
+        if (lower(itemProject) !== lower(query.project)) return false;
+        if (types.size && !types.has(lower(row.type))) return false;
+        const itemArea = lower(fields['System.AreaPath']);
+        if (area && itemArea !== area && !itemArea.startsWith(`${area}\\`)) return false;
+        const title = lower(fields['System.Title']);
+        if (query.titleEquals !== undefined && title !== lower(query.titleEquals)) return false;
+        return (query.titleWords ?? []).every((word) => title.includes(lower(word)));
+      })
+      .slice(0, query.top)
       .map((row) => row.id);
   }
 

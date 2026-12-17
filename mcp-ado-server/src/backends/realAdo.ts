@@ -15,6 +15,7 @@ import type {
   WorkItemRecord,
   WorkItemTypeCategoryMap,
   WorkItemTypeDefinition,
+  SearchWorkItemsQuery,
 } from './types.js';
 import type { AdoMcpConfig } from '../config/env.js';
 import { retryWithBackoff } from './retryWithBackoff.js';
@@ -138,6 +139,15 @@ function buildWiqlWhere(fieldMatch: Record<string, string>): string {
       return `[${field}] ${op} '${escapeWiqlValue(value)}'`;
     })
     .join(' AND ');
+}
+
+function buildSearchQuery(query: SearchWorkItemsQuery): string {
+  const clauses = [`[System.TeamProject] = '${escapeWiqlValue(query.project)}'`];
+  if (query.types?.length) clauses.push(`[System.WorkItemType] IN (${query.types.map((t) => `'${escapeWiqlValue(t)}'`).join(', ')})`);
+  if (query.areaPath) clauses.push(`[System.AreaPath] UNDER '${escapeWiqlValue(query.areaPath)}'`);
+  if (query.titleEquals !== undefined) clauses.push(`[System.Title] = '${escapeWiqlValue(query.titleEquals)}'`);
+  for (const word of query.titleWords ?? []) clauses.push(`[System.Title] CONTAINS '${escapeWiqlValue(word)}'`);
+  return `SELECT [System.Id] FROM WorkItems WHERE ${clauses.join(' AND ')} ORDER BY [System.ChangedDate] DESC`;
 }
 
 function buildWiqlQuery(fieldMatch: Record<string, string>): string {
@@ -409,6 +419,20 @@ export class RealAdoBackend implements AdoBackend {
       }
       return allIds;
     }
+  }
+
+  async searchWorkItems(query: SearchWorkItemsQuery): Promise<number[]> {
+    const proj = this.resolveProject(query.project);
+    const version = await this.getApiVersion();
+    const top = Math.max(1, Math.min(Math.floor(query.top), 1000));
+    const base = `${this.credential.orgUrl.replace(/\/$/, '')}/${proj}/_apis/wit/wiql${versionQueryParam(version)}`;
+    const url = `${base}${version === 'none' ? '?' : '&'}$top=${top}`;
+    const response = await retryWithBackoff(() =>
+      this.httpClient.post(url, { query: buildSearchQuery({ ...query, project: proj }) }, {
+        headers: { Authorization: this.authHeader(), 'Content-Type': 'application/json' },
+      }),
+    );
+    return (response.data.workItems as { id: number }[]).map((item) => item.id).slice(0, top);
   }
 
   async setFields(id: number, fields: Record<string, string>): Promise<void> {

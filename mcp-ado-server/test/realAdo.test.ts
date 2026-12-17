@@ -553,6 +553,51 @@ describe('RealAdoBackend.queryIds', () => {
     expect(query).toContain(' AND ');
   });
 
+  it('searchWorkItems scopes to the project, the types and the area path, matches each title word, newest first, capped (2026-12-15)', async () => {
+    // Owner finding 2026-12-15: a collection-wide title search capped at 25 BEFORE filtering dropped the right Epic in production.
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const postSpy = vi.spyOn(httpClient, 'post').mockResolvedValueOnce({ status: 200, data: { workItems: [{ id: 9 }, { id: 4 }] } });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const ids = await backend.searchWorkItems({
+      project: "Proj's",
+      titleWords: ['Mechanical', "Radar's"],
+      types: ['Epic', 'Capability'],
+      areaPath: 'Proj\\Area',
+      top: 25,
+    });
+
+    expect(ids).toEqual([9, 4]);
+    const [url, body] = postSpy.mock.calls[0];
+    expect(url).toContain('$top=25');
+    const query = body.query;
+    expect(query).toContain("[System.TeamProject] = 'Proj''s'");
+    expect(query).toContain("[System.WorkItemType] IN ('Epic', 'Capability')");
+    expect(query).toContain("[System.AreaPath] UNDER 'Proj\\Area'");
+    expect(query).toContain("[System.Title] CONTAINS 'Mechanical'");
+    expect(query).toContain("[System.Title] CONTAINS 'Radar''s'");
+    expect(query).toContain('ORDER BY [System.ChangedDate] DESC');
+  });
+
+  it('searchWorkItems with titleEquals asks for the exact title, and leaves out the filters it was not given', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const postSpy = vi.spyOn(httpClient, 'post').mockResolvedValueOnce({ status: 200, data: { workItems: [] } });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    await backend.searchWorkItems({ project: 'Proj', titleEquals: 'Power', top: 5 });
+
+    const query = postSpy.mock.calls[0][1].query;
+    expect(query).toContain("[System.Title] = 'Power'");
+    expect(query).not.toContain('WorkItemType');
+    expect(query).not.toContain('AreaPath');
+  });
+
   it('a key ending in "~" asks for the words anywhere in the field (CONTAINS), escaped like every value (2026-12-14)', async () => {
     const backend = new RealAdoBackend(testConfig, credential);
     const httpClient = axios.create();

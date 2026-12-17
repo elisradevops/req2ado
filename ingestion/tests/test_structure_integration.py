@@ -206,6 +206,35 @@ def test_a_rewrite_is_a_suggestion_and_the_original_statement_is_what_is_written
     assert requirement.description_suggestion == "An AI-improved wording."
 
 
+_IMPACT = '<div data-r2a="impact"><p>Keeps the unit running on every valid input.</p></div>'
+_CRITERIA = '<div data-r2a="criteria"><p><b>Proposed acceptance criteria</b></p><ul><li>Given 18 V, the unit runs.</li></ul></div>'
+
+
+def test_generated_sections_stay_on_the_written_description_not_in_a_rewrite_suggestion(engine_on) -> None:  # noqa: ANN001
+    # Owner finding 2026-12-15: the business impact (and the proposed criteria) are drafted after enrichment and appended as their own
+    # sections; restoring the document's own text must keep them where the orchestrator lifts them off, never offer them as a rewrite.
+    doc, contract = _doc_and_contract("d5_multi")
+    tree = I.canonical_tree(_with_reading(doc, contract), mode=build_baseline_tree.__globals__["WorkItemMode"].SURVEY)
+    requirement = next(n for n in tree.nodes if n.type == WorkItemType.REQUIREMENT)
+    own = requirement.description
+    requirement.description = f"{own}\n{_CRITERIA}\n{_IMPACT}"
+    I.finalize_canonical(tree, doc)
+    assert requirement.description == f"{own}\n{_CRITERIA}\n{_IMPACT}"
+    assert not requirement.description_suggestion
+
+
+def test_a_rewrite_with_generated_sections_suggests_the_wording_only(engine_on) -> None:  # noqa: ANN001
+    doc, contract = _doc_and_contract("d5_multi")
+    tree = I.canonical_tree(_with_reading(doc, contract), mode=build_baseline_tree.__globals__["WorkItemMode"].SURVEY)
+    requirement = next(n for n in tree.nodes if n.type == WorkItemType.REQUIREMENT)
+    own = requirement.description
+    requirement.description = f"An AI-improved wording.\n{_IMPACT}"
+    I.finalize_canonical(tree, doc)
+    assert requirement.description == f"{own}\n{_IMPACT}"
+    assert "data-r2a" not in (requirement.description_suggestion or "")
+    assert requirement.description_suggestion.startswith("An AI-improved wording.")
+
+
 def test_enrichment_cannot_change_the_canonical_reading(engine_on) -> None:  # noqa: ANN001
     doc, contract = _doc_and_contract("d5_multi")
     tree = I.canonical_tree(_with_reading(doc, contract), mode=build_baseline_tree.__globals__["WorkItemMode"].SURVEY)

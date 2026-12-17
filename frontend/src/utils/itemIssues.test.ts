@@ -126,3 +126,37 @@ describe('structureFindingsFor: a decided finding is shown as resolved, never as
     expect(findings.get('a')!.find((f) => f.kind === 'near_duplicate_conflict')?.resolved).toBe(true);
   });
 });
+
+// Owner, 2026-12-16 ("too cluttered"): ONE askable review issue for the item's quality, its overall % and how many graded categories need
+// work; the categories and their conditions are listed once, in the quality details, which the issue opens (showsQuality).
+describe('itemIssues of a check-graded item', () => {
+  const checks = [
+    { category: 'Traceable?', kind: 'judgment' as const, question: 'Id?', condition: 'Has its own identifier.', source: 'Traceability.pptx', verdict: 'pass' as const, evidence: 'PWR-010' },
+    { category: 'Traceable?', kind: 'judgment' as const, question: 'Source?', condition: 'Refers to its source requirement.', source: 'Traceability.pptx', verdict: 'fail' as const, evidence: '' },
+    { category: 'Traceable?', kind: 'judgment' as const, question: 'Unit?', condition: 'States a value with its unit.', source: 'Style.docx', verdict: 'pass' as const, evidence: '28 V' },
+    { category: 'Measurable?', kind: 'judgment' as const, question: 'Tolerance?', condition: '', verdict: 'fail' as const, evidence: '' },
+  ];
+
+  it('raises one askable issue with the overall % and how many graded categories need work, opening the details instead of a Why', () => {
+    const issues = itemIssues({
+      type: 'Requirement',
+      qualityScore: 33,
+      qualityCategoryScores: { 'Traceable?': 67, 'Measurable?': 0, 'Clear?': 100, completeness_as_requirement: 100 },
+      qualityFailedCategories: ['Traceable?', 'Measurable?'],
+      qualityChecks: checks,
+    });
+    const quality = issues.filter((issue) => issue.id.startsWith('condition') || issue.id.startsWith('quality'));
+    expect(quality).toHaveLength(1);
+    expect(quality[0]).toMatchObject({ id: 'quality-conditions', severity: 'review', askable: true, showsQuality: true, text: 'Quality 33% · 2 of 3 categories need work.' });
+    expect(quality[0].why).toBeUndefined();
+  });
+
+  it('says one category in the singular', () => {
+    const [issue] = itemIssues({ type: 'Requirement', qualityScore: 67, qualityCategoryScores: { 'Traceable?': 67 }, qualityFailedCategories: ['Traceable?'], qualityChecks: checks.slice(0, 3) });
+    expect(issue.text).toBe('Quality 67% · 1 of 1 category needs work.');
+  });
+
+  it('raises nothing about quality when every judged condition is met', () => {
+    expect(itemIssues({ type: 'Requirement', qualityScore: 100, qualityCategoryScores: { 'Traceable?': 100 }, qualityFailedCategories: [], qualityChecks: [checks[0]] })).toEqual([]);
+  });
+});

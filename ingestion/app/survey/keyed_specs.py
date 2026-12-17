@@ -216,3 +216,28 @@ HIERARCHY_FIX_SPEC = KeyedSpec(
     },
     id_noun="item id",
 )
+
+# Grading by the rubric's fixed checks (app.leveling.checks.grading): per item, one answer per question it was asked, by question id, with
+# the words of the item it rests on. The answer is a closed set; code turns it into the category results and the total.
+CHECK_ANSWERS = ("yes", "no", "not_applicable", "uncertain")
+CHECK_ANSWERS_SPEC = KeyedSpec(
+    name="requirement_checks",
+    schema_name="check_answers_by_item",
+    fields={
+        "answers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "answer": {"type": "string", "enum": list(CHECK_ANSWERS)},
+                    "quote": {"type": "string"},
+                },
+                "required": ["id", "answer", "quote"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    field_prompts={"answers": "'answers' (a list of {\"id\", \"answer\", \"quote\"} objects, one for every question of that item)"},
+    id_noun="item id",
+)

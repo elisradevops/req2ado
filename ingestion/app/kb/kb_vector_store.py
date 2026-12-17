@@ -166,6 +166,7 @@ class KbVectorStore:
         quality_checklist_definitions: dict[str, str] | None = None,
         retrieval_mode: str | None = None,
         parse_version: int | None = None,
+        ocr_languages: str | None = None,
     ) -> None:
         collection = self._get_collection(user_id)
         metadata = {
@@ -195,6 +196,10 @@ class KbVectorStore:
         # existed -- which is how a re-ingest tells that a parser fix has not reached them yet.
         if parse_version is not None:
             metadata["parse_version"] = parse_version
+        # The OCR languages a scanned page or image was read with (ingest_service.ocr_languages_for); absent for file types
+        # read without OCR. Same role as parse_version: a document read with other languages is read again.
+        if ocr_languages is not None:
+            metadata["ocr_languages"] = ocr_languages
         # Confirmed real determinism gap (user-reported): asking the scoring
         # LLM to "derive" quality-checklist category names live, per scoring
         # call, is not a hard cross-run guarantee even at temperature=0 --
@@ -284,6 +289,18 @@ class KbVectorStore:
         if not metadatas:
             return None
         return metadatas[0].get("parse_version")
+
+    def existing_ocr_languages(self, user_id: str, source_id: str) -> str | None:
+        """The ocr_languages stored on any existing chunk of this source_id, or None (never ingested, a file type read
+        without OCR, or chunks stored before it existed). Matches by source_id alone, like existing_parse_version."""
+        collection = self._existing_collection(user_id)
+        if collection is None:
+            return None
+        result = collection.get(where={"source_id": source_id}, limit=1)
+        metadatas = result.get("metadatas") or []
+        if not metadatas:
+            return None
+        return metadatas[0].get("ocr_languages")
 
     def delete_file_chunks(self, user_id: str, source_file: str, source_id: str) -> None:
         """Deletes all previously-stored chunks for this source_id before

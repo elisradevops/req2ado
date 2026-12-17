@@ -1978,3 +1978,107 @@ def test_load_pdf_does_not_use_the_harvested_title_as_block_text_when_vision_ran
     assert doc.figures[0].name == "Panel Layout Diagram"
     figure_block = next(b for b in doc.blocks if b.kind == BlockKind.FIGURE)
     assert figure_block.text == "[FIGURE: none]"
+
+
+# ---- Knowledge-base reading: a table continued on the next page is read whole ----
+
+
+def _row(*texts: str | None):
+    from app.canonical.model import TableCell
+
+    return [TableCell(text=t) if t is not None else None for t in texts]
+
+
+def _texts(rows) -> list[list[str]]:
+    return [[cell.text if cell is not None else "" for cell in row] for row in rows]
+
+
+def test_kb_continuation_joins_a_row_the_page_break_split() -> None:
+    from app.loaders.pdf_loader import _kb_continuation_rows
+
+    prev = [_row("Question", "Pass condition"), _row("Verifiable?", "A repeatable method can be defined before")]
+    continuation = [_row("Question", "Pass condition"), _row(None, "implementation."), _row("Traceable?", "Links exist.")]
+
+    prev_rows, rows = _kb_continuation_rows(prev, continuation)
+
+    assert _texts(prev_rows + rows) == [
+        ["Question", "Pass condition"],
+        ["Verifiable?", "A repeatable method can be defined before\nimplementation."],
+        ["Traceable?", "Links exist."],
+    ]
+
+
+def test_kb_continuation_keeps_a_row_under_a_merged_first_column() -> None:
+    from app.loaders.pdf_loader import _kb_continuation_rows
+
+    prev = [_row("Area", "Rule"), _row("Safety", "Hazards are listed"), _row(None, "Each hazard has an owner")]
+    continuation = [_row(None, "Mitigations are verified")]
+
+    prev_rows, rows = _kb_continuation_rows(prev, continuation)
+
+    assert len(prev_rows + rows) == 4
+
+
+def test_kb_continuation_keeps_a_row_when_the_cut_cell_ends_a_sentence() -> None:
+    from app.loaders.pdf_loader import _kb_continuation_rows
+
+    prev = [_row("Term", "Meaning"), _row("Baseline", "An approved version.")]
+    continuation = [_row("", "See the glossary.")]
+
+    prev_rows, rows = _kb_continuation_rows(prev, continuation)
+
+    assert len(prev_rows + rows) == 3
+
+
+# ---- Hebrew word splits seen on a real Word-exported spec (character boxes measured there) ----
+
+
+def _char(text: str, x0: float, x1: float, top: float = 185.34) -> dict:
+    return {"text": text, "x0": x0, "x1": x1, "top": top, "bottom": top + 11, "object_type": "char"}
+
+
+def test_a_doubled_space_drawn_inside_a_letter_is_dropped_and_the_real_gap_kept() -> None:
+    from app.loaders.pdf_loader import _covered_spaces
+
+    chars = [
+        _char("מ", 339.14, 345.78),
+        _char(" ", 345.79, 348.86),  # the gap between the two words
+        _char("ם", 348.79, 355.40),
+        _char(" ", 348.91, 351.98),  # Word's second space, drawn inside "ם": it split "נתוני ם"
+        _char("י", 355.40, 358.13),
+    ]
+
+    assert _covered_spaces(chars) == {(348.91, 351.98, 185.34)}
+
+
+class _Candidate:
+    def __init__(self, bbox, cells):
+        self.bbox, self.cells = bbox, cells
+
+
+def test_a_guessed_column_edge_through_a_hebrew_word_rejects_the_table() -> None:
+    from app.loaders.pdf_loader import _column_edge_cuts_a_word
+
+    # "בקרה" drawn right to left as touching letters; the text strategy put a column edge between "ב" and "ק".
+    chars = [_char("ה", 300.0, 305.0), _char("ר", 305.0, 310.0), _char("ק", 310.0, 315.0), _char("ב", 315.0, 320.0)]
+    candidate = _Candidate((280.0, 180.0, 340.0, 200.0), [(280.0, 180.0, 315.0, 200.0), (315.0, 180.0, 340.0, 200.0)])
+
+    assert _column_edge_cuts_a_word(chars, candidate) is True
+
+
+def test_a_list_cut_at_the_guessed_tables_own_side_is_rejected() -> None:
+    from app.loaders.pdf_loader import _column_edge_cuts_a_word
+
+    chars = [_char("ה", 300.0, 305.0), _char("ק", 305.0, 310.0), _char("•", 330.0, 333.0)]
+    candidate = _Candidate((305.0, 180.0, 340.0, 200.0), [(305.0, 180.0, 325.0, 200.0), (325.0, 180.0, 340.0, 200.0)])
+
+    assert _column_edge_cuts_a_word(chars, candidate) is True
+
+
+def test_a_real_table_whose_edges_fall_between_words_is_kept() -> None:
+    from app.loaders.pdf_loader import _column_edge_cuts_a_word
+
+    chars = [_char("A", 285.0, 290.0), _char("B", 290.0, 295.0), _char("C", 320.0, 325.0), _char("D", 325.0, 330.0)]
+    candidate = _Candidate((280.0, 180.0, 340.0, 200.0), [(280.0, 180.0, 310.0, 200.0), (310.0, 180.0, 340.0, 200.0)])
+
+    assert _column_edge_cuts_a_word(chars, candidate) is False

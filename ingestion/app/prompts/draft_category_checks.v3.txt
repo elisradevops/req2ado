@@ -1,0 +1,14 @@
+You are given a JSON object with "categories": the quality criteria a company uses to judge one requirement.
+
+Each category has its name, its pass condition, sometimes good and bad examples from the company's own documents, and "conditions": what the company's documents state the category requires, each with an id, its text and the sentences ("quotes") of the documents that state it.
+
+For every category, write the fixed yes/no questions that decide whether ONE requirement meets it. An AI model answers every question about each requirement, reading the requirement together with its parent and child items, so each question must be specific and stable, and answerable from them with yes (meets it) or no.
+
+When the category has conditions: write exactly one question per condition, and each question tests one condition only. Put the id of the condition it tests in "covers". Never join two conditions in one question, and never test a quality the condition does not state. A condition that has several parts stays one question, and the question names every part, so "yes" means every part holds.
+When the category has no conditions: write 1 to 5 questions taken from its pass condition and examples, with "covers": "".
+
+Each check is {"kind": "judgment", "question": "<a yes/no question>", "covers": "<condition id>"}: one short question in the words and the language of the condition, where "yes" means the requirement meets it.
+
+Do not add any quality the conditions or the pass condition do not ask for. Keep every name and every condition id exactly as given.
+
+Return ONLY a JSON object {"categories": [{"name": "...", "checks": [{"kind": "judgment", "question": "...", "covers": "..."}]}]}. No prose, no markdown fences -- the response body must be valid JSON on its own.

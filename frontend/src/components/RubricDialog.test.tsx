@@ -32,6 +32,16 @@ describe('RubricDialog', () => {
     expect(await within(dialog).findByLabelText('Pass condition of Testable')).toHaveValue('Can be verified');
   });
 
+  // The dialog body scrolls (ui/Dialog's overflow-y-auto flex column); a flex child shrinks by default, so the panel's card clipped itself to
+  // the body's height (overflow-hidden) and nothing scrolled: the owner could not reach the lower categories (2026-12-16). jsdom has no
+  // layout, so the guard is the class that keeps the panel at its natural height.
+  it('keeps the panel at its natural height so the dialog body scrolls', async () => {
+    renderDialog();
+
+    const dialog = await screen.findByRole('dialog', { name: /grading rubric/i });
+    expect(within(dialog).getByTestId('rubric-dialog-panel')).toHaveClass('shrink-0');
+  });
+
   it('does not read the rubric until it is opened', () => {
     renderDialog(false);
 

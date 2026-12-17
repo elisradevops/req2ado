@@ -126,3 +126,45 @@ def test_entities_are_read_as_text_and_thousands_separators_do_not_count_as_a_ch
         )
         == []
     )
+
+
+# A reference goes on its own trace line after the statement (chat_refine_item.v3); one written inside a sentence is a notice.
+STATUS = "The unit shall report its status every 5 s."
+
+
+def test_a_reference_inside_a_sentence_is_a_notice_naming_it() -> None:
+    proposal = "The unit shall report its status every 5 s (derived from SYS-REQ-12)."
+    found = {w["code"]: w for w in check_rewrite(TITLE, proposal, None, proposal)}
+    assert found["reference_inline"]["severity"] == "notice"
+    assert "SYS-REQ-12" in found["reference_inline"]["detail"]
+
+
+def test_a_reference_on_its_own_trace_line_raises_nothing() -> None:
+    proposal = f"{STATUS}\n\nDerived from: SYS-REQ-12"
+    assert "reference_inline" not in codes(check_rewrite(TITLE, proposal, None, proposal))
+
+
+def test_several_references_on_one_trace_line_are_still_a_trace_line() -> None:
+    proposal = f"{STATUS}\n\nDerived from: SYS-REQ-12; Satisfies: SRS-4.2"
+    assert "reference_inline" not in codes(check_rewrite(TITLE, proposal, None, proposal))
+
+
+def test_a_reference_leading_a_line_that_goes_on_as_a_sentence_is_inline() -> None:
+    proposal = "Derived from SYS-REQ-12, the unit shall report its status every 5 s."
+    assert "reference_inline" in codes(check_rewrite(TITLE, proposal, None, proposal))
+
+
+def test_a_reference_in_a_hebrew_sentence_is_a_notice() -> None:
+    proposal = "היחידה תדווח על מצבה כל 5 שניות, נגזר מ SYS-REQ-12 בהתאם לתכנון."
+    assert "reference_inline" in codes(check_rewrite(TITLE, proposal, None, proposal))
+
+
+def test_a_reference_line_inside_an_html_description_is_read_by_its_lines() -> None:
+    proposal = "<div>The unit shall report its status every 5 s.</div><div><br></div><div>Derived from: SYS-REQ-12</div>"
+    assert "reference_inline" not in codes(check_rewrite(TITLE, proposal, None, proposal))
+    inline = "<div>The unit shall report its status every 5 s (derived from SYS-REQ-12).</div>"
+    assert "reference_inline" in codes(check_rewrite(TITLE, inline, None, inline))
+
+
+def test_a_proposal_without_a_reference_raises_no_reference_notice() -> None:
+    assert "reference_inline" not in codes(check_rewrite(TITLE, STATUS, None, STATUS))

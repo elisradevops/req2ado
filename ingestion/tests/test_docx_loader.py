@@ -1969,3 +1969,79 @@ def test_load_docx_with_no_footnotes_endnotes_or_comments_emits_no_note_blocks_f
         and any(kind in b.text.lower() for kind in ("footnote", "endnote", "comment"))
         for b in result.blocks
     )
+
+
+def _docx_with(xml_paragraphs: list[str], tmp_dir: str, *, smartart: bytes | None = None) -> str:
+    from docx import Document as DocxDocument
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from docx.oxml import parse_xml
+
+    doc = DocxDocument()
+    doc.add_paragraph("לפני")
+    rid = ""
+    if smartart is not None:
+        part = Part(
+            PackURI("/word/diagrams/data1.xml"),
+            "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+            smartart,
+            doc.part.package,
+        )
+        rid = doc.part.relate_to(part, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData")
+    for xml in xml_paragraphs:
+        doc.element.body.append(parse_xml(xml.replace("__RID__", rid)))
+    out = Path(tmp_dir) / "kb.docx"
+    doc.save(str(out))
+    return str(out)
+
+
+def test_load_docx_for_the_knowledge_base_reads_a_text_box_once_in_place() -> None:
+    from docx.oxml.ns import nsdecls
+
+    xml = (
+        f"<w:p {nsdecls('w')} "
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+        'xmlns:v="urn:schemas-microsoft-com:vml">'
+        '<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>'
+        "<w:p><w:r><w:t>כל דרישה חייבת להיות ניתנת לבדיקה</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Each requirement shall be traceable.</w:t></w:r></w:p>"
+        "</w:txbxContent></wps:txbx></w:drawing></mc:Choice>"
+        "<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>"
+        "<w:p><w:r><w:t>כל דרישה חייבת להיות ניתנת לבדיקה</w:t></w:r></w:p>"
+        "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"
+        "</mc:AlternateContent></w:r></w:p>"
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        path = _docx_with([xml], tmp_dir)
+        kb = load_docx(path, for_kb=True)
+        plain = load_docx(path)
+
+    assert [b.text for b in kb.blocks] == ["לפני", "כל דרישה חייבת להיות ניתנת לבדיקה", "Each requirement shall be traceable."]
+    assert not [b for b in kb.blocks if b.kind == BlockKind.NOTE]
+    # Requirement-file parsing is unchanged: the note, not the text.
+    assert [b.kind for b in plain.blocks if b.kind == BlockKind.NOTE] == [BlockKind.NOTE]
+
+
+def test_load_docx_for_the_knowledge_base_reads_smartart_with_its_structure() -> None:
+    from docx.oxml.ns import nsdecls
+
+    from tests.test_diagram_utils import DOC, _data
+
+    data = _data(
+        {"n1": ["דרישת מערכת"], "n2": ["דרישת תוכנה"]}, [(DOC, "n1", 0), ("n1", "n2", 0)], "hierarchy1"
+    )
+    dgm = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+    xml = (
+        f"<w:p {nsdecls('w', 'a', 'r', 'wp')}><w:r><w:drawing><wp:inline><wp:extent cx='1' cy='1'/>"
+        "<wp:docPr id='1' name='Diagram 1'/><a:graphic>"
+        f"<a:graphicData uri='{dgm}'><dgm:relIds xmlns:dgm='{dgm}' r:dm='__RID__' r:lo='__RID__' r:qs='__RID__' r:cs='__RID__'/>"
+        "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        path = _docx_with([xml], tmp_dir, smartart=data)
+        kb = load_docx(path, for_kb=True)
+        plain = load_docx(path)
+
+    assert [b.text for b in kb.blocks] == ["לפני", "[DIAGRAM: hierarchy]", "- דרישת מערכת", "  - דרישת תוכנה"]
+    assert [b.text for b in plain.blocks] == ["לפני"]

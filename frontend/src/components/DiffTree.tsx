@@ -1,4 +1,6 @@
 import { plural } from '../utils/plural';
+import type { QualityCategoryStatus, QualityCheckResult } from './ConditionMeter';
+import { TreeQualityCell } from './TreeQualityCell';
 import { forwardRef, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 import {
@@ -195,9 +197,15 @@ export interface DryRunDiffEntry {
   // or the org's document states no separate definition for that one
   // category), not a parse failure -- see QualityGauge.categoryDescription.
   qualityCategoryChecklist?: Record<string, string> | null;
-  // Categories assessed without a score: 'not_applicable' or 'insufficient_evidence' (ingestion's QualityCategoryStatus). Never part of
-  // qualityScore; QualityGauge shows them, and marks the score partial when evidence was insufficient.
-  qualityCategoryStatus?: Record<string, 'not_applicable' | 'insufficient_evidence'> | null;
+  // Categories assessed without a score (ingestion's QualityCategoryStatus): never part of qualityScore; shown in words.
+  qualityCategoryStatus?: Record<string, QualityCategoryStatus> | null;
+  // Graded by the knowledge base's conditions: one result per check (one per condition, with its words). Each category's grade is
+  // conditions met ÷ judged (qualityCategoryScores); qualityScore is the plain average of the graded categories (no weights).
+  qualityChecks?: QualityCheckResult[] | null;
+  // Check-graded items: the categories with an unmet condition (empty: every judged condition met). Any puts the item in Check.
+  qualityFailedCategories?: string[] | null;
+  // Legacy: weights of jobs graded before 2026-12-15. Never shown.
+  qualityCategoryWeights?: Record<string, number> | null;
   // The canonical reading (structure engine, inactive by default): the original statement, verbatim, its notes and trace references.
   // qualityScore always scores the statement; proposedQualityScore scores the rewrite enrichment proposed (the description), apart.
   statement?: string | null;
@@ -205,6 +213,9 @@ export interface DryRunDiffEntry {
   traceRefs?: string[];
   proposedQualityScore?: number | null;
   proposedQualityCategoryScores?: Record<string, number> | null;
+  // The proposed rewrite's check results and failed categories, shaped like qualityChecks / qualityFailedCategories.
+  proposedQualityChecks?: QualityCheckResult[] | null;
+  proposedQualityFailedCategories?: string[] | null;
   // Added by the Azure DevOps projection because the configured hierarchy needs it (a bridge Feature): generated, not a section of the
   // document. On a node moved under one: its parent in the document's own reading.
   mappingArtifact?: boolean;
@@ -458,7 +469,7 @@ const GRID_TEMPLATE_COLUMNS = 'var(--diff-cols)';
 // Below md a row is two lines in a 3-track grid: checkbox | item (type glyph, then title above and the status/flags line beneath) | details. The drag grip
 // (pointer-only), Index and Flags columns are dropped outright; the details dialog still carries their facts. The wrapper's tailwind class
 // picks which template `--diff-cols` holds.
-const WIDE_COLUMNS = '[--diff-cols:var(--grip-w,20px)_32px_var(--index-w,44px)_minmax(0,1fr)_var(--status-w,108px)_100px_36px]';
+const WIDE_COLUMNS = '[--diff-cols:var(--grip-w,20px)_32px_var(--index-w,44px)_minmax(0,1fr)_var(--status-w,108px)_56px_100px_36px]';
 const NARROW_TEMPLATE = '[--diff-cols:32px_minmax(0,1fr)_44px]';
 const NARROW_COLUMNS = `max-md:${NARROW_TEMPLATE}`;
 const WIDE_ONLY = 'max-md:hidden';
@@ -982,6 +993,10 @@ export function DiffTree({
           {statusColumnWidth > 0 && <>Status
           <InfoTip content="What will happen to this item when you write to Azure DevOps. No pill means New (written to Azure DevOps for the first time). A pill means: Links to an existing WI-#### (reused, nothing new written, and it keeps its existing Azure DevOps parent regardless of where you place it in this tree), or Near-duplicate of an existing item (skipped, same parent-keeping rule). On a new item, 'criteria to review' or 'criteria accepted' says whether its proposed acceptance criteria will be written with it." /></>}
         </span>
+        <span className={cn('flex items-center justify-center gap-1', wideOnly(narrow))}>
+          Quality
+          <InfoTip content="The item's overall grade: the plain average of its category grades, each conditions met ÷ conditions judged. A red border means a condition is not met (the item is in Check); a dash means nothing could be graded yet. Open the item for each category." />
+        </span>
         <span className={cn('flex items-center justify-end gap-1', wideOnly(narrow))}>
           Flags
           <InfoTip content="Quick counts for this item: a flag means the item needs your review (hover for why), a triangle shows how many quality issues were found (open the item for details), a link icon shows how many trace links it has, a table icon shows how many tables fed it, and an image icon shows how many figures fed it (amber when one or more of those figures got no description)." />
@@ -1016,7 +1031,8 @@ export function DiffTree({
           aria-label="Proposed work items"
           aria-activedescendant={selectedId && rows.some((row) => row.entry.localId === selectedId) ? rowDomId(treeDomId, selectedId) : undefined}
           // As tall as the job's rows (at least 3, so a near-empty tree is still a card), up to the viewport-based cap that used to be the fixed height. Counted from ALL entries, not the visible rows, so filtering or collapsing a branch never makes the card jump.
-          style={{ height: `min(max(calc(100vh - 160px), 280px), ${Math.max(entries.length, 3) * rowHeight}px)` }}
+          // The sticky write bar's height (--dock-h, WriteBar) is left free, so it never covers the tree's last rows (#9).
+          style={{ height: `min(max(calc(100vh - 160px - var(--dock-h, 0px)), 280px), ${Math.max(entries.length, 3) * rowHeight}px)` }}
           // The universal focus ring (index.css), inset so the list's own overflow does not clip it; focus:outline-none would remove it.
           className="focus-visible:outline-offset-[-2px]"
         >
@@ -1094,6 +1110,14 @@ function DiffTreeListRow({ index, style, data }: ListChildComponentProps<DiffTre
   const row = rows[index];
   return <DiffTreeRow {...rowProps} row={row} reason={reasonByLocalId?.[row.entry.localId]} style={style} />;
 }
+
+// Row chips by meaning (owner, 2026-12-16: informative colour): a decision still to make is amber (review), a decision made is green (done),
+// a structural note about where the item sits is blue (info). The words carry the meaning too; colour is never the only cue.
+const CHIP_TONE: Record<'review' | 'done' | 'info', { bg: string; color: string; border: string }> = {
+  review: { bg: 'var(--color-warning-soft)', color: 'var(--color-warning-ink)', border: 'border-warning-border' },
+  done: { bg: 'var(--color-ok-soft)', color: 'var(--color-ok-ink)', border: 'border-ok-border' },
+  info: { bg: 'var(--color-info-soft)', color: 'var(--color-info-ink)', border: 'border-info-border' },
+};
 
 const REASON_CHIP_COLORS: Record<ReasonTone, { bg: string; color: string; borderClass: string }> = {
   fix: { bg: 'var(--color-danger-soft)', color: 'var(--color-danger-ink)', borderClass: 'border-danger-border' },
@@ -1302,9 +1326,9 @@ function DiffTreeRow({
   const isTabStop = entry.localId === selectedId;
   const controlTab = isTabStop ? 0 : -1;
   const chipTab = isTabStop && !narrow ? 0 : -1;
-  // A plain fact, not the jargon "same tier": it reads the same on a phone, where there is no hover to show the tooltip.
-  const sameTierLabel = `Nested ${realTypeName(entry.type)}`;
+  // A plain fact, not the jargon "same tier" or "Nested" (#8): it reads the same on a phone, where there is no hover to show the tooltip.
   const typeName = realTypeName(entry.type);
+  const sameTierLabel = `${typeName} under ${/^[aeiou]/i.test(typeName) ? 'an' : 'a'} ${typeName}`;
   const sameTierTitle = `Parent is also ${/^[aeiou]/i.test(typeName) ? 'an' : 'a'} ${typeName}. This writes fine to Azure DevOps, but its native Backlogs hub cannot reorder links between items of the same category, and sprint backlogs and taskboards show only the lowest item.`;
   // Nesting an item under one of its own type is valid, so this is a quiet fact, not an alarm (DESIGN.md §11.3.5). On the phone line the
   // pill is too wide to leave room for the status beside it, so it is plain text there.
@@ -1317,9 +1341,10 @@ function DiffTreeRow({
     <>
     {isSameTierParent && (
       <Chip
-        bg="var(--color-surface-alt)"
-        color="var(--color-ink-2)"
-        className="flex-none border border-hairline-strong"
+        bg={CHIP_TONE.info.bg}
+        color={CHIP_TONE.info.color}
+        className={cn('flex-none border', CHIP_TONE.info.border)}
+        data-tone="info"
         title={sameTierTitle}
       >
         {sameTierLabel}
@@ -1333,12 +1358,13 @@ function DiffTreeRow({
     <Tooltip content="Not a section of the document: added because Requirements need a Feature above them. It is written to Azure DevOps as a Feature; rename or exclude it like any item.">
       <Chip
         tabIndex={chipTab}
-        bg="var(--color-surface-alt)"
-        color="var(--color-ink-2)"
-        className="flex-none border border-hairline-strong focus-visible:outline-offset-[-2px]"
+        bg={CHIP_TONE.info.bg}
+        color={CHIP_TONE.info.color}
+        className={cn('flex-none border focus-visible:outline-offset-[-2px]', CHIP_TONE.info.border)}
+        data-tone="info"
         data-testid="row-generated"
       >
-        Generated
+        Not in the document
       </Chip>
     </Tooltip>
   ) : null;
@@ -1348,9 +1374,10 @@ function DiffTreeRow({
     >
       <Chip
         tabIndex={chipTab}
-        bg={entry.impactAccepted ? 'var(--color-accent-soft)' : 'var(--color-surface-alt)'}
-        color={entry.impactAccepted ? 'var(--color-accent)' : 'var(--color-ink-2)'}
-        className="flex-none border border-hairline focus-visible:outline-offset-[-2px]"
+        bg={CHIP_TONE[entry.impactAccepted ? 'done' : 'review'].bg}
+        color={CHIP_TONE[entry.impactAccepted ? 'done' : 'review'].color}
+        className={cn('flex-none border focus-visible:outline-offset-[-2px]', CHIP_TONE[entry.impactAccepted ? 'done' : 'review'].border)}
+        data-tone={entry.impactAccepted ? 'done' : 'review'}
         data-testid="row-impact"
       >
         {impactChipLabel(entry)}
@@ -1366,10 +1393,11 @@ function DiffTreeRow({
         <Chip
           // a chip that may sit on the hidden wrapped line of a phone row is not a tab stop there (the Details dialog has it)
           tabIndex={chipTab}
-          bg={entry.proposalAccepted ? 'var(--color-accent-soft)' : 'var(--color-surface-alt)'}
-          color={entry.proposalAccepted ? 'var(--color-accent)' : 'var(--color-ink-2)'}
+          bg={CHIP_TONE[entry.proposalAccepted ? 'done' : 'review'].bg}
+          color={CHIP_TONE[entry.proposalAccepted ? 'done' : 'review'].color}
           // inset focus ring: the Status cell and the title's trailing group clip their overflow, which would cut an outer ring
-          className="flex-none border border-hairline focus-visible:outline-offset-[-2px]"
+          className={cn('flex-none border focus-visible:outline-offset-[-2px]', CHIP_TONE[entry.proposalAccepted ? 'done' : 'review'].border)}
+          data-tone={entry.proposalAccepted ? 'done' : 'review'}
         >
           {criteriaChipLabel(entry)}
         </Chip>
@@ -1612,8 +1640,13 @@ function DiffTreeRow({
               on any non-CMMI project this lookup missed silently and every
               badge fell back to hardcoded colors/icons. realTypeName()
               resolves the real name first. */}
-          {/* Icon only, as in the narrow row (the approved mockup, 2026-11-25): the type's glyph and colour say it, the row's description names it. */}
-          <WorkItemTypeBadge type={entry.type} catalogEntry={typeCatalog?.[realTypeName(entry.type)]} iconOnly />
+          {/* The type's glyph, and its name in words beside it (#8, owner finding 2026-12-15: the crown and trophy alone said nothing). */}
+          <span className="flex flex-none items-center gap-1">
+            <WorkItemTypeBadge type={entry.type} catalogEntry={typeCatalog?.[realTypeName(entry.type)]} iconOnly />
+            <span data-testid="row-type-word" aria-hidden="true" className="text-xs text-ink-3">
+              {typeName}
+            </span>
+          </span>
           {/* The Customer ID leads the title, like a clause number: at the end of a long title it was the first mark to be cut away. */}
           {customerIdEl}
           {/* R7: the title keeps a minimum (rem, so it grows with text size; capped by the cell so it never paints past it) and takes the
@@ -1689,6 +1722,9 @@ function DiffTreeRow({
           forced useStatusColumnWidth to reserve icon width GLOBALLY for
           every row, even unflagged ones with a short "New" label -- a
           visible gap before the action chip on every row. Confirmed live. */}
+      <span data-col="quality" className={cn('flex flex-none items-center justify-center', wideOnly(narrow))}>
+        <TreeQualityCell entry={entry} />
+      </span>
       <span className={cn('flex flex-none items-center justify-end gap-2 text-xs', wideOnly(narrow))}>
         {isFlaggedDiffEntry(entry) && (
           // A flag, not the issue triangle: two different signals no longer share one glyph. Named for assistive tech; the reason is the tooltip.

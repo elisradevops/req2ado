@@ -122,3 +122,42 @@ def test_ingest_drive_item_route_refuses_a_request_without_a_users_token_even_wi
     assert response.status_code == 424
     assert "not connected" in response.json()["detail"]
     assert not called
+
+
+def test_ingest_drive_item_route_forwards_the_ocr_languages(monkeypatch) -> None:
+    seen = {}
+
+    def fake_ingest_drive_item(*args, **kwargs):
+        seen["languages"] = kwargs.get("languages")
+        return _result()
+
+    monkeypatch.setattr("app.main.ingest_drive_item", fake_ingest_drive_item)
+
+    response = client.post("/kb/ingest-drive-item", json={**BODY, "languages": "heb+eng"})
+
+    assert response.status_code == 200
+    assert seen["languages"] == "heb+eng"
+
+
+def test_ingest_drive_item_route_refuses_ocr_languages_that_are_not_language_codes(monkeypatch) -> None:
+    monkeypatch.setattr("app.main.ingest_drive_item", lambda *a, **k: _result())
+
+    response = client.post("/kb/ingest-drive-item", json={**BODY, "languages": "eng --psm 0"})
+
+    assert response.status_code == 422
+
+
+def test_ingest_drive_item_route_reads_comma_separated_ocr_languages_as_tesseract_does(monkeypatch) -> None:
+    # The Helm values write OCR_LANGUAGES as "eng,heb"; Tesseract only loads "eng+heb".
+    seen = {}
+
+    def fake_ingest_drive_item(*args, **kwargs):
+        seen["languages"] = kwargs.get("languages")
+        return _result()
+
+    monkeypatch.setattr("app.main.ingest_drive_item", fake_ingest_drive_item)
+
+    response = client.post("/kb/ingest-drive-item", json={**BODY, "languages": "eng,heb"})
+
+    assert response.status_code == 200
+    assert seen["languages"] == "eng+heb"

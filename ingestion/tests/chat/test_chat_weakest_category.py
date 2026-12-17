@@ -107,3 +107,50 @@ async def test_a_chat_turn_without_weak_categories_says_so(caplog) -> None:
         )
     line = next(r.getMessage() for r in caplog.records if "chat turn" in r.getMessage())
     assert "weakest=none" in line and "profile=no" in line
+
+
+CHECKED = {
+    **ITEM,
+    "qualityCategoryScores": {"Traceable": 0, "Clear and unambiguous": 42},
+    "qualityChecks": [
+        {"category": "Traceable", "kind": "code", "question": "Does it refer to where it comes from?", "codeId": "has_source_reference", "verdict": "fail", "evidence": ""},
+        {"category": "Clear and unambiguous", "kind": "judgment", "question": "Can it be read only one way?", "codeId": None, "verdict": "fail", "evidence": "quickly"},
+    ],
+    "customerId": "SRS-7",
+    "traceRefs": [],
+}
+
+
+def test_an_item_graded_by_checks_gives_the_assistant_every_result_its_words_and_its_facts() -> None:
+    from app.chat.chat_service import quality_checks_note
+
+    note = quality_checks_note(CHECKED)
+    assert note is not None
+    assert "- Traceable: Does it refer to where it comes from? -> no" in note
+    assert '-> no (rests on: "quickly")' in note
+    assert "Identifier: SRS-7" in note
+    assert "Source references the document states for it: none" in note
+    assert quality_checks_note(ITEM) is None
+
+
+def test_the_check_results_are_a_data_block_and_the_instruction_says_to_ask_not_invent() -> None:
+    from app.chat.chat_service import quality_checks_note
+
+    call = _build_call(CHECKED, None, checks_note=quality_checks_note(CHECKED))
+    assert "Identifier: SRS-7" in block_text(call.user, "quality_checks")
+    assert "never invent a source" in call.system
+    assert "Identifier: SRS-7" not in call.system
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_on_an_item_graded_by_checks_sends_the_results_not_the_weakest_guess() -> None:
+    sent: list = []
+
+    class _Recording(_FakeChatClient):
+        def stream_reply(self, messages, model, user_id=None):  # noqa: ANN001, ANN202
+            sent.append(messages)
+            return super().stream_reply(messages, model, user_id)
+
+    await run_chat_turn("j", "n", CHECKED, [], "Why 21?", None, None, None, None, _Recording(["ok"]), _FakePublisher(), profile=PROFILE)
+    user = sent[0].user
+    assert "<quality_checks>" in user and "<weakest_categories>" not in user

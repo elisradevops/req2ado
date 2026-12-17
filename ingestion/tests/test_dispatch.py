@@ -133,3 +133,40 @@ def test_open_tbd_marker_is_not_triggered_by_the_ordinary_word_open(text, is_mar
     assert bool(dispatch_pattern.search(text)) is is_marker
     assert bool(ocr_pattern.search(text)) is is_marker
     assert BlockKind.OPEN_TBD  # the kind both patterns decide on
+
+
+def test_a_comma_separated_ocr_language_list_reaches_the_loader_in_tesseract_form(tmp_path, monkeypatch) -> None:
+    # The Helm values write OCR_LANGUAGES as "eng,heb"; Tesseract only loads "eng+heb".
+    seen = {}
+
+    def fake_pdf(path, languages="eng", **kwargs):
+        seen["languages"] = languages
+        from app.canonical.model import CanonicalDoc, Document, DocumentFormat
+
+        return CanonicalDoc(document=Document(path=path, format=DocumentFormat.PDF, sha256="0"), blocks=[])
+
+    monkeypatch.setattr("app.dispatch.load_pdf_with_ocr_fallback", fake_pdf)
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.7\n")
+
+    dispatch_by_extension("scan.pdf", str(pdf), languages="eng,heb")
+
+    assert seen["languages"] == "eng+heb"
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="needs the tesseract binary")
+def test_an_image_is_ocrd_with_a_comma_separated_language_list(tmp_path) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    # A page's worth of words (image_loader.MIN_SCAN_WORDS), so the image reads as a scan, not a figure.
+    lines = ["The system shall record every requirement approved by the review board"] * 8
+    image = Image.new("RGB", (1700, 80 * len(lines) + 40), "white")
+    draw = ImageDraw.Draw(image)
+    for row, line in enumerate(lines):
+        draw.text((20, 20 + 80 * row), line, fill="black", font=ImageFont.load_default(size=40))
+    path = tmp_path / "scan.png"
+    image.save(path)
+
+    doc = dispatch_by_extension("scan.png", str(path), languages="eng,eng")
+
+    assert "approved by the review board" in " ".join(block.text for block in doc.blocks)

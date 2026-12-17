@@ -11,8 +11,10 @@ text below changes DEFAULT_RUBRIC_VERSION: the version is part of the job result
 from __future__ import annotations
 
 from app.kb.profile import Category, KbProfile, TypeDefinition
+from app.leveling.checks.catalog import CATALOG
+from app.leveling.checks.model import CheckSpec
 
-DEFAULT_RUBRIC_VERSION = "default-rubric-1"
+DEFAULT_RUBRIC_VERSION = "default-rubric-2"
 
 DESIGN_PHILOSOPHY = """Work items form a hierarchy, and each level answers a different question.
 - An Epic states an outcome or capability area and why it matters to the stakeholders. It is larger than one piece of work and is made concrete by its Features.
@@ -83,6 +85,47 @@ _TYPES = [
 ]
 
 
+def _code(code_id: str) -> CheckSpec:
+    """A catalog check's question, asked of the model like every other check."""
+    return CheckSpec(question=CATALOG[code_id].question)
+
+
+def _ask(question: str) -> CheckSpec:
+    return CheckSpec(question=question)
+
+
+# The fixed checks of each built-in category (app.leveling.checks.model), written by hand from the pass conditions above. The model answers
+# every one of them, reading the item with its parents and children (owner rule, 2026-12-16).
+_CHECKS: dict[str, list[CheckSpec]] = {
+    "Necessary": [_ask("Does the text say why it is needed, or is the reason obvious from it?")],
+    "Unambiguous": [
+        _code("no_vague_terms"),
+        _code("no_escape_clauses"),
+        _code("no_unclear_pronouns"),
+        _ask("Can the text be read only one way?"),
+    ],
+    "Singular": [
+        _code("no_combined_needs"),
+        _ask("Does it state exactly one need: one actor, one action and one condition?"),
+    ],
+    "Verifiable": [
+        _code("no_open_ended_lists"),
+        _ask("Does it state a measurable or observable criterion that a test, inspection, analysis or demonstration can prove?"),
+    ],
+    "Complete": [
+        _code("no_placeholder"),
+        _ask("Does it name the subject, the action, the conditions, and every value with its unit?"),
+    ],
+    "Implementation-free": [
+        _ask("Does it state what is needed rather than how to build it (unless that design choice is itself the constraint)?")
+    ],
+    "Consistent": [
+        _ask("Does it agree with its parent and child items and use the same names for the same things as they do?")
+    ],
+    "Traceable": [_code("has_source_reference"), _code("has_identifier")],
+}
+
+
 def default_profile() -> KbProfile:
     """A fresh object each call (callers may adjust a copy)."""
     return KbProfile(
@@ -96,6 +139,7 @@ def default_profile() -> KbProfile:
                 guidance=guidance,
                 sources=["built-in"],
                 merged_from=[name],
+                checks=[c.model_copy() for c in _CHECKS[name]],
             )
             for name, condition, guidance in _RUBRIC
         ],

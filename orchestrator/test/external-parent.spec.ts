@@ -3,16 +3,30 @@ import { resolveExternalParentById, searchExternalParentCandidates } from '../sr
 describe('external-parent resolver', () => {
   const categories = { Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' };
 
-  function makeClient(records: Record<number, { id: number; type: string; fields: Record<string, string>; parentId: number | null }>) {
+  type Rec = { id: number; type: string; fields: Record<string, string>; parentId: number | null };
+  type Search = { project: string; titleWords?: string[]; titleEquals?: string; types?: string[]; areaPath?: string; top: number };
+
+  // Mirrors mcp-ado-server's searchWorkItems (mockAdo.ts): every filter is applied before the cap, newest (highest id) first.
+  function searchOver(records: Record<number, Rec>) {
+    return (q: Search) => {
+      const low = (v: string | undefined) => (v ?? '').toLowerCase();
+      return Object.values(records)
+        .filter((r) => low(r.fields['System.TeamProject']) === low(q.project))
+        .filter((r) => !q.types?.length || q.types.map(low).includes(low(r.type)))
+        .filter((r) => !q.areaPath || low(r.fields['System.AreaPath']) === low(q.areaPath) || low(r.fields['System.AreaPath']).startsWith(`${low(q.areaPath)}\\`))
+        .filter((r) => q.titleEquals === undefined || low(r.fields['System.Title']) === low(q.titleEquals))
+        .filter((r) => (q.titleWords ?? []).every((w) => low(r.fields['System.Title']).includes(low(w))))
+        .sort((a, b) => b.id - a.id)
+        .slice(0, q.top)
+        .map((r) => r.id);
+    };
+  }
+
+  function makeClient(records: Record<number, Rec>) {
     return {
       discoverWorkItemTypeCategories: jest.fn().mockResolvedValue(categories),
       getWorkItemsBatch: jest.fn(async (ids: number[]) => ids.map((id) => records[id]).filter(Boolean)),
-      queryIds: jest.fn(async (match: Record<string, string>) => {
-        const title = (match['System.Title'] ?? '').toLowerCase();
-        return Object.values(records)
-          .filter((r) => (r.fields['System.Title'] ?? '').toLowerCase() === title)
-          .map((r) => r.id);
-      }),
+      searchWorkItems: jest.fn(async (q: Search) => searchOver(records)(q)),
     };
   }
 
@@ -80,25 +94,36 @@ describe('external-parent resolver', () => {
     expect(search.ineligibleInScopeCount).toBe(1);
   });
 
-  it('title words (the picker\'s typed search) find the words anywhere in a title; the file-name suggestion stays exact (2026-12-14)', async () => {
-    const records = {
-      5: { id: 5, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar Subsystem', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+  it('title words (the picker\'s typed search) match each word in any order; the file-name suggestion stays exact (2026-12-14)', async () => {
+    const client = makeClient({
+      5: { id: 5, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar  Subsystem', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
       6: { id: 6, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM] Radar Subsystem', 'System.AreaPath': 'Proj\\Other', 'System.TeamProject': 'Proj' }, parentId: null },
-    };
-    const client = {
-      ...makeClient(records as any),
-      queryIds: jest.fn(async (match: Record<string, string>) =>
-        Object.values(records)
-          .filter((r) => (match['System.Title~'] ? r.fields['System.Title'].toLowerCase().includes(match['System.Title~'].toLowerCase()) : r.fields['System.Title'] === match['System.Title']))
-          .map((r) => r.id),
-      ),
-    };
-    const words = await searchExternalParentCandidates(client as any, 'Radar Subsystem', 'Proj', 'Proj\\Tech', undefined, 'Epic', undefined, 'words');
-    expect(client.queryIds).toHaveBeenLastCalledWith({ 'System.Title~': 'Radar Subsystem' }, 'Proj', undefined);
-    expect(words.candidates.map((c) => c.id)).toEqual([5]); // the same title in another area path is counted, not offered
-    expect(words.outOfAreaPathCount).toBe(1);
+    });
+    for (const typed of ['Radar Subsystem', 'subsystem   RADAR']) {
+      const words = await searchExternalParentCandidates(client as any, typed, 'Proj', 'Proj\\Tech', undefined, 'Epic', undefined, 'words');
+      expect(words.candidates.map((c) => c.id)).toEqual([5]); // the same title in another area path is counted, not offered
+      expect(words.outOfAreaPathCount).toBe(1);
+    }
     const exact = await searchExternalParentCandidates(client as any, 'Radar Subsystem', 'Proj', 'Proj\\Tech');
-    expect(client.queryIds).toHaveBeenLastCalledWith({ 'System.Title': 'Radar Subsystem' }, 'Proj', undefined);
     expect(exact.candidates).toEqual([]);
+  });
+
+  it('asks Azure DevOps for the project, the parent types and the area path, so the cap never drops the right Epic (2026-12-15)', async () => {
+    // Owner finding 2026-12-15: a collection-wide title search capped at 25 before filtering lost the typed Epic in production.
+    const records: Record<number, Rec> = {
+      1: { id: 1, type: 'Epic', fields: { 'System.Title': 'Mechanical Requirements', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+    };
+    for (let id = 100; id < 160; id += 1) {
+      records[id] = { id, type: id % 2 ? 'Requirement' : 'Epic', fields: { 'System.Title': `Mechanical Requirements ${id}`, 'System.AreaPath': id % 2 ? 'Proj\\Tech' : 'Other\\X', 'System.TeamProject': id % 2 ? 'Proj' : 'Other' }, parentId: null };
+    }
+    const client = makeClient(records);
+    const res = await searchExternalParentCandidates(client as any, 'mechanical requirements', 'Proj', 'Proj\\Tech', undefined, 'Epic', undefined, 'words');
+    expect(res.candidates.map((c) => c.id)).toEqual([1]);
+    expect(res.ineligibleInScopeCount).toBe(30); // the Requirements with those words, never offered
+    expect(res.outOfAreaPathCount).toBe(0); // the other project's Epics are not this project's
+    expect(client.searchWorkItems).toHaveBeenCalledWith(
+      expect.objectContaining({ project: 'Proj', titleWords: ['mechanical', 'requirements'], types: ['Epic'], areaPath: 'Proj\\Tech' }),
+      undefined,
+    );
   });
 });

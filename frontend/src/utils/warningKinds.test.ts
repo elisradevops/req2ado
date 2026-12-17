@@ -69,6 +69,14 @@ describe('warningKinds', () => {
     }
   });
 
+  it('explains an item created without its review note, as a review item with its own copy', () => {
+    const meta = kindMeta('review_note_not_written', 'needs_review');
+    expect(meta.group).toBe('review');
+    expect(meta.title).toBe('Review note not written');
+    expect(meta.means).toMatch(/Discussion/);
+    expect(meta.short).not.toBe('See the details for this notice.');
+  });
+
   it('explains a step that ran without the knowledge base, instead of the generic fallback copy', () => {
     const meta = KIND_META.kb_context_blocked;
     expect(meta.group).toBe('info');

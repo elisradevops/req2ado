@@ -90,6 +90,20 @@ describe('ChatService.sendTurn: what ingestion is told about the item', () => {
     post.mockRestore();
   });
 
+  it('sends the check results, the identifier and the trace references so the assistant explains from them', async () => {
+    const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: {} } as never);
+    const checks = [{ category: 'Traceable', kind: 'code', question: 'Has a source?', codeId: 'has_source_reference', verdict: 'fail', evidence: '' }];
+    const prisma = {
+      job: { findUnique: jest.fn().mockResolvedValue({ ...makeDiffJob({ entryOverrides: { qualityChecks: checks, customerId: 'SRS-7', traceRefs: ['SYS-12'] } }), userId: 'user-1' }) },
+      chatMessage: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+    };
+    await new ChatService(prisma as any, 'http://ingestion:8000', { set: jest.fn() } as any).sendTurn('job-1', 'n0', 'why?', undefined);
+
+    const payload = post.mock.calls[0][1] as { item: Record<string, unknown> };
+    expect(payload.item).toEqual(expect.objectContaining({ qualityChecks: checks, customerId: 'SRS-7', traceRefs: ['SYS-12'] }));
+    post.mockRestore();
+  });
+
   it('sends null when the item has no category scores', async () => {
     const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: {} } as never);
     const prisma = { job: { findUnique: jest.fn().mockResolvedValue({ ...makeDiffJob(), userId: 'user-1' }) }, chatMessage: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) } };

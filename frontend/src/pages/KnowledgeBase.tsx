@@ -1,7 +1,7 @@
 import { reconnectFailureMessage } from '../utils/sharePointReconnect';
 import { SharePointTokenHelp, SHAREPOINT_TOKEN_DIALOG_DESCRIPTION } from '../components/SharePointTokenHelp';
 import { readKbBrowseUrl, removeLegacyKbBrowseUrl, writeKbBrowseUrl } from '../utils/kbBrowseUrl';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { FolderTree } from 'lucide-react';
 import {
@@ -21,6 +21,7 @@ import {
   type FolderTreeEntry,
   type KbRetrievalMode,
   type SharePointStatus,
+  setKbFileUsedAnyway,
 } from '../api/kb';
 import { SharePointFolderTree } from '../components/SharePointFolderTree';
 import { inOrganisationOnly } from '../components/KbIngestStatusChip';
@@ -346,7 +347,22 @@ function KnowledgeBaseContent({ scope, organisationEnabled }: { scope: KbScope; 
   const ingestError = useKbIngestStore((s) => s.error);
   // The rubric is rebuilt after a batch that added files; a rubric built before the batch finished does not include them yet.
   const rebuildSince = ingestBatch && isBatchStatusFinished(ingestBatch.status) && ingestBatch.counts.added > 0 ? ingestBatch.finishedAt : null;
-  const rubric = useKbProfile({ enabled: !!userId, since: rebuildSince });
+  // A "Use it anyway" choice rebuilds the rubric too: wait for one built after the server took the choice.
+  const [choiceSince, setChoiceSince] = useState<string | null>(null);
+  const since = [rebuildSince, choiceSince].filter((t): t is string => t !== null).sort().at(-1) ?? null;
+  const rubric = useKbProfile({ enabled: !!userId, since });
+  const onUseAnyway = useCallback(
+    async (file: string, use: boolean): Promise<void> => {
+      try {
+        const { requestedAt } = await setKbFileUsedAnyway(file, use);
+        setChoiceSince(requestedAt);
+        showToast(use ? `"${file}" will be used by the rubric. Updating it now.` : `"${file}" is judged again. Updating the rubric now.`, 'success');
+      } catch (err) {
+        showErrorToast(`Could not change how "${file}" is used — please try again.`, err);
+      }
+    },
+    [showToast, showErrorToast],
+  );
   const ingestBusy = useKbIngestStore((s) => s.busy);
 
   const [documentPendingRemoval, setDocumentPendingRemoval] = useState<PendingRemoval | null>(null);
@@ -1107,7 +1123,7 @@ function KnowledgeBaseContent({ scope, organisationEnabled }: { scope: KbScope; 
       />
       <KbHealthSummary rubric={rubric} hasReport={!!ingestBatch && isBatchStatusFinished(ingestBatch.status)} onViewReport={() => setReportOpen(true)} onCustomizeRubric={() => setRubricOpen(true)} />
       {ingestBatch && isBatchStatusFinished(ingestBatch.status) && (
-        <KbIngestReport open={reportOpen} onOpenChange={setReportOpen} batch={ingestBatch} rubric={rubric} onCustomizeRubric={() => setRubricOpen(true)} />
+        <KbIngestReport open={reportOpen} onOpenChange={setReportOpen} batch={ingestBatch} rubric={rubric} onCustomizeRubric={() => setRubricOpen(true)} onUseAnyway={onUseAnyway} />
       )}
       <RubricDialog open={rubricOpen} onOpenChange={setRubricOpen} />
     </>

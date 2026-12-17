@@ -1,6 +1,20 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpException, NotFoundException, Optional, Param, Post, Put, Query } from '@nestjs/common';
 import { BrowseBeside, BrowseFolderEntry, FolderIngestUrlResult, IngestedDocumentSummary, IngestUrlResult, KbProfileView, KbReconcileResult, KbService } from './kb.service';
-import { IngestionHttpError, Rubric, SharePointStatus } from '../pipeline/ingestion-http.client';
+import { IngestionHttpError, Rubric, RubricPinInput, SharePointStatus } from '../pipeline/ingestion-http.client';
+
+/** A list of {kind, question} objects: the shape only; ingestion judges the content. */
+function isCheckList(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (c) =>
+        typeof c === 'object' &&
+        c !== null &&
+        typeof (c as { kind?: unknown }).kind === 'string' &&
+        typeof (c as { question?: unknown }).question === 'string',
+    )
+  );
+}
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
 import { KbScopeService, type KbAccess, type KbScopesView } from './kb-scope.service';
@@ -146,6 +160,14 @@ export class KbController {
     return this.kbService.getProfile(await this.owner(user, scope, 'read'));
   }
 
+  // The KB page's Rebuild (#10): rebuilds the grading rubric now. The organisation's is a change of it (an administrator only, kb-scope.ts),
+  // built with that administrator's model connection; a user's own, with theirs.
+  @Post('profile/rebuild')
+  @HttpCode(202)
+  async rebuildProfile(@CurrentUser() user: SessionUser, @Query('scope') scope?: string): Promise<{ requestedAt: string }> {
+    return this.kbService.rebuildProfile(await this.owner(user, scope, 'write'));
+  }
+
   @Get('rubric')
   async getRubric(@CurrentUser() user: SessionUser, @Query('scope') scope?: string): Promise<Rubric> {
     return this.kbService.getRubric(await this.owner(user, scope, 'read'));
@@ -155,7 +177,7 @@ export class KbController {
   @Put('rubric')
   async putRubric(
     @CurrentUser() user: SessionUser,
-    @Body() body: { pinned?: { name?: unknown; passCondition?: unknown }[]; removed?: unknown },
+    @Body() body: { pinned?: { name?: unknown; passCondition?: unknown; checks?: unknown; weight?: unknown }[]; removed?: unknown },
     @Query('scope') scope?: string,
   ): Promise<Rubric> {
     const pinned = body?.pinned ?? [];
@@ -163,19 +185,52 @@ export class KbController {
     if (
       !Array.isArray(pinned) ||
       !Array.isArray(removed) ||
-      pinned.some((p) => typeof p?.name !== 'string' || typeof p?.passCondition !== 'string') ||
+      pinned.some(
+        (p) =>
+          typeof p?.name !== 'string' ||
+          typeof p?.passCondition !== 'string' ||
+          (p.checks !== undefined && !isCheckList(p.checks)) ||
+          (p.weight !== undefined && p.weight !== null && (typeof p.weight !== 'number' || !Number.isFinite(p.weight)))
+      ) ||
       removed.some((r) => typeof r !== 'string')
     ) {
-      throw new BadRequestException('pinned must be a list of {name, passCondition} and removed a list of names');
+      throw new BadRequestException(
+        'pinned must be a list of {name, passCondition, checks?, weight?} and removed a list of names',
+      );
     }
     try {
       return await this.kbService.putRubric(await this.owner(user, scope, 'write'), {
-        pinned: pinned.map((p) => ({ name: p.name as string, passCondition: p.passCondition as string })),
+        pinned: pinned.map((p) => ({
+          name: p.name as string,
+          passCondition: p.passCondition as string,
+          // Ingestion checks the content (known kinds and catalog ids, 1-5 checks, weight above 0).
+          ...(p.checks !== undefined ? { checks: p.checks as RubricPinInput['checks'] } : {}),
+          ...(typeof p.weight === 'number' ? { weight: p.weight } : {}),
+        })),
         removed: removed as string[],
       });
     } catch (err) {
       // Ingestion refuses a list that makes no sense (a duplicate, a blank name, too many) with a 400 and the reason.
       if (err instanceof IngestionHttpError && err.status === 400) throw new BadRequestException(err.message);
+      throw err;
+    }
+  }
+
+  // Uses a file the rubric judged not relevant anyway, or takes that back; the rubric is rebuilt. Writes the knowledge base it names.
+  @Put('documents/use-anyway')
+  async useAnyway(
+    @CurrentUser() user: SessionUser,
+    @Body() body: { file?: unknown; use?: unknown },
+    @Query('scope') scope?: string,
+  ): Promise<{ useAnyway: string[]; requestedAt: string }> {
+    if (typeof body?.file !== 'string' || !body.file.trim() || typeof body?.use !== 'boolean') {
+      throw new BadRequestException('file must be a file name and use a boolean');
+    }
+    try {
+      return await this.kbService.setUseAnyway(await this.owner(user, scope, 'write'), body.file, body.use);
+    } catch (err) {
+      // Ingestion refuses a file that is not in this knowledge base (404) or a blank one (400).
+      if (err instanceof IngestionHttpError && (err.status === 400 || err.status === 404)) throw new BadRequestException(err.message);
       throw err;
     }
   }

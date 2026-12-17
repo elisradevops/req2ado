@@ -21,11 +21,11 @@ import { IngestionHttpError, type IngestionHttpClient, type RewriteComparison, t
 import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
-import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, SuggestionDecision, TraceLink, WarningRecord } from '../writeback/dry-run.service';
+import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, QualityCheckResult, SuggestionDecision, TraceLink, WarningRecord } from '../writeback/dry-run.service';
 import { parentPathsOf } from '../writeback/dry-run.service';
 import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
-import { buildExclusionChecker, filterExcludedDiffEntries, summarizeDiffEntries } from './diff-summary';
+import { buildExclusionChecker, filterExcludedDiffEntries, itemRelatives, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
 import { attachableFigureIds, buildWritePreview, checkExternalParentRoots, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
 import {
@@ -45,7 +45,7 @@ import {
 import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
 import { resolveExternalParentById } from './external-parent';
 import { DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES } from '../../config/se-coverage-ref-fields';
-import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeImpactHtml, normalizeAdoStoredHtml, type DiffImpact } from './description-html';
+import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeAdoReviewNoteHtml, composeImpactHtml, normalizeAdoStoredHtml, type DiffImpact } from './description-html';
 import type { JobEventsPublisher, JobStage } from './job-events.publisher';
 import { canNest, canBeRoot } from './canNest';
 import { attachFigures, buildFigureAttachmentFilename, sanitizeFigureError } from './figure-attach';
@@ -1830,14 +1830,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           if (entry.proposalAccepted) entry.proposalAccepted = false; // the criteria were proposed for the old text
           if (result.groundingScore != null) entry.groundingScore = result.groundingScore;
           // The score (if any) judged the OLD text -- same stale marking as a manual edit.
-          if (entry.qualityScore != null) entry.qualityStale = true;
+          if (JobsService.wasGraded(entry)) entry.qualityStale = true;
         }
         if (input.pass === 'synthesis' && result.description) {
           entry.description = result.description;
           if (entry.proposalAccepted) entry.proposalAccepted = false; // the criteria were proposed for the old text
           if (result.groundingScore != null) entry.groundingScore = result.groundingScore;
           // The score (if any) judged the OLD text -- same stale marking as a manual edit.
-          if (entry.qualityScore != null) entry.qualityStale = true;
+          if (JobsService.wasGraded(entry)) entry.qualityStale = true;
         }
         enhanced.push(entry.localId);
       }
@@ -2070,11 +2070,11 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // ingestion's _apply_quality_scores) -- a title-only edit changes
       // nothing the score was judged against, so only a real description
       // change marks the gauge stale. Only meaningful for an entry that was
-      // actually scored before (qualityScore != null) -- an Epic/Feature or
+      // actually graded before (JobsService.wasGraded) -- an Epic/Feature or
       // never-scored Requirement has nothing to go stale.
       const descriptionChanged =
         definedPatch.description !== undefined && definedPatch.description !== diff[index].description;
-      const staleness = descriptionChanged && diff[index].qualityScore != null ? { qualityStale: true } : {};
+      const staleness = descriptionChanged && JobsService.wasGraded(diff[index]) ? { qualityStale: true } : {};
       // The criteria were proposed for the previous text: a changed description withdraws their acceptance (the reviewer can accept again).
       const withdrawn = descriptionChanged && diff[index].proposalAccepted ? { proposalAccepted: false } : {};
       const previous = diff[index];
@@ -2088,6 +2088,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           qualityCategoryScores: previous.qualityCategoryScores,
           qualityCategoryChecklist: previous.qualityCategoryChecklist,
           qualityCategoryStatus: previous.qualityCategoryStatus,
+          qualityChecks: previous.qualityChecks ?? null,
+          qualityFailedCategories: previous.qualityFailedCategories ?? null,
           qualityConfidence: previous.qualityConfidence,
           qualityStale: previous.qualityStale,
           afterHash: textHash(next.title, next.description),
@@ -2168,6 +2170,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       qualityCategoryScores: Record<string, number> | null;
       qualityCategoryStatus: QualityCategoryStatus | null;
       qualityConfidence: string | null;
+      qualityChecks?: QualityCheckResult[] | null;
+      qualityCategoryWeights?: Record<string, number> | null;
+      qualityFailedCategories?: string[] | null;
     };
     try {
       result = await this.ingestionClient.scoreItem(
@@ -2175,6 +2180,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         categoryChecklist,
         job.userId ?? undefined,
         job.model ?? undefined,
+        // The model grades the item with its parents and children, as the job did (owner rule, 2026-12-16).
+        itemRelatives(diff, localId),
       );
     } catch (err) {
       // Preserve the real reason (a real ingestion 5xx/timeout/etc.) instead
@@ -2206,7 +2213,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // catch-and-revert-to-Stale path (NodeDetailPanel.tsx's
     // handleRescoreClick) handles this exactly like any other failure --
     // the entry (and its qualityStale flag) stays untouched.
-    if (result.qualityScore == null) {
+    // A check-graded answer with no graded category (pending in ADO, reviewer, not judged) has no overall number by design: its check
+    // results are the fresh judgment, so it is stored like any other.
+    if (result.qualityScore == null && result.qualityChecks == null) {
       if (noQualityCategories(Object.keys(result.qualityCategoryScores ?? {}))) throw JobsService.noQualityCategoriesError();
       throw new BadGatewayException('Rescore did not return a usable score -- the item was left unchanged.');
     }
@@ -2260,10 +2269,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         qualityCategoryScores: result.qualityCategoryScores,
         // A property of this judgment of this text, like the scores themselves: never carried over from the pre-edit text.
         qualityCategoryStatus: result.qualityCategoryStatus,
+        // Like the status: what THIS judgment of THIS text found, never the pre-edit text's check results.
+        qualityChecks: result.qualityChecks ?? null,
+        qualityCategoryWeights: result.qualityCategoryWeights ?? null,
+        qualityFailedCategories: result.qualityFailedCategories ?? null,
         // Overwritten unconditionally, unlike qualityCategoryChecklist above:
         // confidence is a property of THIS judgment of THIS text, so carrying
         // the pre-edit value forward would be exactly the stale-number
-        // laundering DESIGN.md §11.4.4 forbids. The `qualityScore == null`
+        // laundering DESIGN.md §11.4.4 forbids. The no-score-and-no-checks
         // guard above already rejected the failed-rescore case, so reaching
         // here means we have a real fresh judgment to write.
         qualityConfidence: rescoredQualityConfidence,
@@ -2415,7 +2428,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         this.resolveCategoryChecklist(diff, index),
         job.userId ?? undefined,
         job.model ?? undefined,
-        ...(proposal.warningsOnly ? [{ warningsOnly: true }] : []),
+        { ...(proposal.warningsOnly ? { warningsOnly: true } : {}), relatives: itemRelatives(diff, localId) },
       );
       // Only an answer that carries a score is kept: one without (the scorer did not answer) is worth asking again.
       if (!proposal.warningsOnly && result.delta !== null) this.rewriteChecks.set(cacheKey, result);
@@ -2431,6 +2444,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       }
       throw err;
     }
+  }
+
+  /**
+   * Whether an entry carries a judgment its text can make stale: an overall score, or check results (a check-graded item with no graded
+   * category has no overall number, but its grades still judged this text).
+   */
+  private static wasGraded(entry: { qualityScore?: number | null; qualityChecks?: unknown[] | null }): boolean {
+    return entry.qualityScore != null || entry.qualityChecks != null;
   }
 
   private static noQualityCategoriesError(): UnprocessableEntityException {
@@ -2738,7 +2759,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   } | null> {
     const job = await this.prisma.job.findUnique({ where: { id } });
     if (!job) return null;
-    const diff = (job.dryRunDiff as { action: string; type: string; localId: string; parentLocalId: string | null; excluded?: boolean; groundingScore?: number | null; qualityScore?: number | null; qualityConfidence?: string | null }[] | null) ?? [];
+    const diff = (job.dryRunDiff as { action: string; type: string; localId: string; parentLocalId: string | null; excluded?: boolean; groundingScore?: number | null; qualityScore?: number | null; qualityConfidence?: string | null; qualityFailedCategories?: string[] | null }[] | null) ?? [];
     return {
       // Excluded entries (and their whole subtree) must never count toward
       // "N new work items" -- confirm() itself skips them entirely (see
@@ -3680,6 +3701,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // The business impact and the reviewer's decision on it (DryRunDiffEntry.impact): written to the field Start chose when accepted.
       impact?: DiffImpact | null;
       impactAccepted?: boolean;
+      // Grading by KB conditions (DryRunDiffEntry): read for the review note written to the item's Discussion.
+      qualityScore?: number | null;
+      qualityCategoryScores?: Record<string, number> | null;
+      qualityChecks?: { category: string; question: string; verdict: string; condition?: string; source?: string }[] | null;
+      qualityFailedCategories?: string[] | null;
+      qualityStale?: boolean;
     }[];
 
     // Excluding an entry excludes its whole subtree too, even if a descendant itself isn't marked excluded. One walker (diff-summary.ts), shared
@@ -3749,6 +3776,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     const impactChoice = storedBusinessImpactField(job.targetProfile);
     let impactField: string | null | undefined;
     const impactNotWrittenLocalIds: string[] = [];
+    // Items whose req2ado review note Azure DevOps refused (System.History rejected on create): created without it.
+    const reviewNoteNotWrittenLocalIds: string[] = [];
     // Backs fieldsFor()'s per-confirm()-call memo of ado_discover_fields_detailed
     // -- shared by resolveCustomerIdField/resolveSourceRefField above (and
     // the classification field resolver) so each work-item type triggers at
@@ -3936,9 +3965,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         if (job.iterationPath) {
           fields['System.IterationPath'] = job.iterationPath;
         }
-        // Reviewer-parked rewrites go to the ADO Discussion, never into System.Description (BASELINE keeps the description verbatim).
-        if (entry.discussion?.length) {
-          fields['System.History'] = composeAdoDiscussionHtml(entry.discussion);
+        // Reviewer-parked rewrites go to the ADO Discussion, never into System.Description (BASELINE keeps the description verbatim). The
+        // req2ado review note (the unmet knowledge-base conditions) follows them there; no other field, tag or state changes for it.
+        const reviewNote = composeAdoReviewNoteHtml(entry);
+        const history = [entry.discussion?.length ? composeAdoDiscussionHtml(entry.discussion) : '', reviewNote ?? ''].join('');
+        if (history) {
+          fields['System.History'] = history;
         }
         // Requirement-only, per the gate above -- Epic/Feature never reach
         // here even when entry.customerId happens to be non-null (belt-and-
@@ -4037,7 +4069,16 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         if (systemTags) fields['System.Tags'] = systemTags;
         let created: { id: number };
         try {
-          created = await this.mcpClient.createWorkItem(realType(entry.type), fields, project, credential);
+          try {
+            created = await this.mcpClient.createWorkItem(realType(entry.type), fields, project, credential);
+          } catch (error) {
+            // The review note is req2ado's own, not the reviewer's: an org that rejects System.History on create must not block the write for
+            // it. Only when the Discussion carried nothing but the note and ADO's rejection names that field (nothing was created then).
+            if (!reviewNote || entry.discussion?.length || !(error instanceof Error) || !/\bHistory\b/.test(error.message)) throw error;
+            const { 'System.History': _note, ...withoutNote } = fields;
+            created = await this.mcpClient.createWorkItem(realType(entry.type), withoutNote, project, credential);
+            reviewNoteNotWrittenLocalIds.push(entry.localId);
+          }
         } catch (error) {
           // An org can reject System.History on create. ADO's text alone does not say which item failed or that the "To be discussed" entries
           // caused it, so name both. The same error object is rethrown (message extended in place) so its type, and so the caller's handling, is kept.
@@ -4568,6 +4609,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           nodeIds: Array.from(new Set(customerIdFieldMissingLocalIds)),
           detail: {},
           raw: `${customerIdFieldMissingLocalIds.length} Requirement(s) had a Customer ID value that could not be written -- this project exposes no matching Customer ID field for the Requirement type. The value is preserved in req2ado's own review UI; configure CUSTOMER_ID_FIELD_CANDIDATES or add a matching field in Azure DevOps if this should be written there.`,
+        } satisfies WarningRecord,
+      ];
+    }
+    if (reviewNoteNotWrittenLocalIds.length > 0) {
+      updatedWarnings = [
+        ...updatedWarnings,
+        {
+          kind: 'review_note_not_written',
+          severity: 'needs_review',
+          nodeIds: Array.from(new Set(reviewNoteNotWrittenLocalIds)),
+          detail: {},
+          raw: `${reviewNoteNotWrittenLocalIds.length} item(s) were created without their req2ado review note: Azure DevOps refused the Discussion (System.History) on create. The unmet conditions are still shown in req2ado's review.`,
         } satisfies WarningRecord,
       ];
     }

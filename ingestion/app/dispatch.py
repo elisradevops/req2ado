@@ -119,6 +119,7 @@ def _load_legacy_office(
     tmp_path: str,
     describe_figure: Callable[[bytes], str] | None,
     on_figure_bytes: Callable[[bytes], None] | None,
+    for_kb: bool = False,
 ) -> CanonicalDoc:
     """A .doc read through its converted .docx. A file that cannot be converted (damaged, password-protected, or no LibreOffice here) is
     refused with a message that says so, never read as something it is not."""
@@ -128,10 +129,23 @@ def _load_legacy_office(
         converted = convert_legacy_office(tmp_path, extension, work_dir)
         if converted is None:
             raise _unreadable_legacy_file(extension, ".docx")
-        doc = load_docx(converted, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
+        doc = load_docx(converted, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes, for_kb=for_kb)
     # The converted bytes differ from run to run (timestamps inside the container), so the hash that stands for this file is the upload's.
     doc.document.sha256 = original_sha256
     return doc
+
+
+def tesseract_languages(languages: str) -> str:
+    """OCR languages in Tesseract's own form: "eng+heb". A comma-separated list (how the Helm values write OCR_LANGUAGES,
+    "eng,heb") makes Tesseract look for a single "eng,heb" language and fail, so commas become "+"."""
+    return languages.replace(",", "+")
+
+
+def reads_with_ocr(filename: str) -> bool:
+    """Whether dispatch_by_extension reads this file type with OCR, so its `languages` change what the file reads as
+    (a scanned PDF page, an image)."""
+    extension = Path(filename).suffix.lower()
+    return extension == ".pdf" or extension in _IMAGE_EXTENSIONS
 
 
 def dispatch_by_extension(
@@ -141,7 +155,11 @@ def dispatch_by_extension(
     describe_figure: Callable[[bytes], str] | None = None,
     on_figure_bytes: Callable[[bytes], None] | None = None,
     on_ocr_page: Callable[[int, int, int, int, str], None] | None = None,
+    for_kb: bool = False,
 ) -> CanonicalDoc:
+    """`for_kb`: read for the knowledge base (app.kb.ingest_service) -- diagrams with their structure and text boxes' text, which
+    requirement-file parsing does not do (its output is unchanged)."""
+    languages = tesseract_languages(languages)
     extension = Path(filename).suffix.lower()
     if extension not in _SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Unsupported file extension: {extension}")
@@ -151,13 +169,13 @@ def dispatch_by_extension(
     elif extension == ".md":
         doc = load_markdown(tmp_path)
     elif extension == ".docx":
-        doc = load_docx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
+        doc = load_docx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes, for_kb=for_kb)
     elif extension == ".xlsx":
         doc = load_xlsx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
     elif extension == ".pptx":
-        doc = load_pptx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes)
+        doc = load_pptx(tmp_path, describe_figure=describe_figure, on_figure_bytes=on_figure_bytes, for_kb=for_kb)
     elif extension in LEGACY_CONVERSIONS:
-        doc = _load_legacy_office(extension, tmp_path, describe_figure, on_figure_bytes)
+        doc = _load_legacy_office(extension, tmp_path, describe_figure, on_figure_bytes, for_kb=for_kb)
     elif extension == ".xls":
         doc = _load_xls(tmp_path)
     elif extension == ".csv":
@@ -177,6 +195,7 @@ def dispatch_by_extension(
             describe_figure=describe_figure,
             on_figure_bytes=on_figure_bytes,
             on_ocr_page=on_ocr_page,
+            for_kb=for_kb,
         )
     # Markup inside running text (HTML pasted into a Word paragraph, an HTML block in Markdown, a tracker's rich text) becomes Markdown here, once, for
     # every format: a description is stored as Markdown and nothing downstream renders raw tags.

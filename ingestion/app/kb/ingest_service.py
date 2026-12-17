@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from app.dispatch import dispatch_by_extension
+from app.dispatch import dispatch_by_extension, reads_with_ocr
 from app.kb.chunker import chunk_canonical_doc
 from app.kb.kb_vector_store import KbVectorStore
 from app.kb.url_security import MAX_FILE_SIZE_BYTES, validate_share_url, verify_supported_content
@@ -88,14 +88,30 @@ def _item_lock(user_id: str, item_id: str):
                 _item_locks.pop(key, None)
 
 
-# Bump when the .pptx loader/chunker starts extracting more of a deck. An already-ingested deck
-# whose bytes are unchanged is otherwise skipped by the hash check and would never get the fix.
-PPTX_PARSE_VERSION = 2
+# Bump a file type's version when the KB starts reading more of it (a loader, the chunker or figure captions). An
+# already-ingested file whose bytes are unchanged is otherwise skipped by the hash check and would never get the fix.
+# pptx 3, docx/doc 1: diagrams with their structure, text boxes (for_kb). docx/doc, xlsx and the OCR-read types 1: a
+# figure's description is marked as model-written, so a condition can never quote it.
+_KB_PARSE_VERSIONS = {".pptx": 3, ".docx": 1, ".doc": 1, ".xlsx": 1}
+# PDFs and images (dispatch.reads_with_ocr) share one version.
+_OCR_READ_PARSE_VERSION = 1
 
 
 def parse_version_for(name: str) -> int | None:
     """The current parser revision for this file type, None for types with no versioned parser."""
-    return PPTX_PARSE_VERSION if Path(name).suffix.lower() == ".pptx" else None
+    if reads_with_ocr(name):
+        return _OCR_READ_PARSE_VERSION
+    return _KB_PARSE_VERSIONS.get(Path(name).suffix.lower())
+
+
+# What a KB document is read with when the caller names no OCR languages: dispatch_by_extension's own default.
+DEFAULT_OCR_LANGUAGES = "eng"
+
+
+def ocr_languages_for(name: str, languages: str | None) -> str | None:
+    """The OCR languages this file is read with, None for a file type read without OCR. Stored on its chunks, so a
+    document read with other languages (e.g. before Hebrew was added) is read again instead of skipped as unchanged."""
+    return (languages or DEFAULT_OCR_LANGUAGES) if reads_with_ocr(name) else None
 
 
 def _store_document(
@@ -109,6 +125,7 @@ def _store_document(
     describe_figure: Callable[[bytes], str] | None = None,
     checklist_client: object | None = None,
     retrieval_mode: str | None = None,
+    languages: str | None = None,
 ) -> IngestResult:
     """Shared core once a document's bytes are in hand, regardless of
     whether they came from a single-document share link or a folder
@@ -139,14 +156,19 @@ def _store_document(
     `retrieval_mode`: "retrieve" (default, None also means this) similarity-
     gates this file exactly as before; "always_include" tags it for
     app.kb.retrieval.fetch_always_include_context's unconditional-injection
-    path instead -- see KbVectorStore.upsert_chunk's own docstring."""
+    path instead -- see KbVectorStore.upsert_chunk's own docstring.
+
+    `languages`: the Tesseract languages a scanned page or image is read with (the orchestrator's OCR_LANGUAGES, e.g.
+    "heb+eng", the same ones a job parses with); None reads with DEFAULT_OCR_LANGUAGES."""
     verify_supported_content(name, content)
 
     file_hash = hashlib.sha256(content).hexdigest()
     parse_version = parse_version_for(name)
+    ocr_languages = ocr_languages_for(name, languages)
     if (
         vector_store.existing_file_hash(user_id, name, item_id) == file_hash
         and vector_store.existing_parse_version(user_id, item_id) == parse_version
+        and vector_store.existing_ocr_languages(user_id, item_id) == ocr_languages
     ):
         # Content unchanged, so no re-parse/re-embed needed -- but the file
         # may have been renamed/moved on SharePoint since it was last
@@ -199,7 +221,10 @@ def _store_document(
         tmp.write(content)
         tmp_path = tmp.name
     try:
-        doc = dispatch_by_extension(name, tmp_path, describe_figure=describe_figure)
+        # for_kb: diagrams with their structure and text boxes' text, which requirement-file parsing leaves out.
+        doc = dispatch_by_extension(
+            name, tmp_path, languages=ocr_languages or DEFAULT_OCR_LANGUAGES, describe_figure=describe_figure, for_kb=True
+        )
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
@@ -269,6 +294,7 @@ def _store_document(
             quality_checklist_definitions=quality_checklist_definitions,
             retrieval_mode=retrieval_mode,
             parse_version=parse_version,
+            ocr_languages=ocr_languages,
         )
 
     return IngestResult(
@@ -292,6 +318,7 @@ def ingest_document_from_url(
     describe_figure: Callable[[bytes], str] | None = None,
     checklist_client: object | None = None,
     retrieval_mode: str | None = None,
+    languages: str | None = None,
 ) -> IngestResult:
     """Ingests a single document from a SharePoint/OneDrive sharing URL via
     the Microsoft Graph client: validate -> fetch metadata + bytes -> verify
@@ -321,6 +348,7 @@ def ingest_document_from_url(
         describe_figure=describe_figure,
         checklist_client=checklist_client,
         retrieval_mode=retrieval_mode,
+        languages=languages,
     )
     return result.model_copy(update={"mime_type": item.mime_type, "drive_id": item.drive_id})
 
@@ -336,6 +364,7 @@ def ingest_drive_item(
     describe_figure: Callable[[bytes], str] | None = None,
     checklist_client: object | None = None,
     retrieval_mode: str | None = None,
+    languages: str | None = None,
 ) -> IngestResult:
     """Ingests one file addressed by drive + item id, the way the batch runner does: the item is looked up and its bytes
     downloaded NOW, with a download link issued for this call (see GraphClient.get_item_by_id), so a file queued long ago
@@ -365,6 +394,7 @@ def ingest_drive_item(
             describe_figure=describe_figure,
             checklist_client=checklist_client,
             retrieval_mode=retrieval_mode,
+            languages=languages,
         )
     return result.model_copy(update={"mime_type": item.mime_type})
 
@@ -381,6 +411,7 @@ def ingest_folder_child(
     describe_figure: Callable[[bytes], str] | None = None,
     checklist_client: object | None = None,
     retrieval_mode: str | None = None,
+    languages: str | None = None,
 ) -> IngestResult:
     """Ingests exactly one file the caller already saw via
     browse_shared_folder/browse_subfolder, addressed by its pre-signed Graph
@@ -403,6 +434,7 @@ def ingest_folder_child(
         describe_figure=describe_figure,
         checklist_client=checklist_client,
         retrieval_mode=retrieval_mode,
+        languages=languages,
     )
 
 
@@ -419,6 +451,7 @@ def _ingest_folder_children(
     results: list[FolderIngestFileResult],
     describe_figure: Callable[[bytes], str] | None = None,
     checklist_client: object | None = None,
+    languages: str | None = None,
 ) -> None:
     """Processes one folder level's children in place, appending to
     `results`. Files are stored via `_store_document`; folders are
@@ -458,6 +491,7 @@ def _ingest_folder_children(
                 results,
                 describe_figure=describe_figure,
                 checklist_client=checklist_client,
+                languages=languages,
             )
             continue
 
@@ -484,6 +518,7 @@ def _ingest_folder_children(
                 # The folder route has no per-file mode: re-parsing a file (changed, or ingested by
                 # an older parser) must keep the mode it already has, not reset it to retrieval.
                 retrieval_mode=vector_store.existing_retrieval_mode(user_id, child.id),
+                languages=languages,
             )
             results.append(
                 FolderIngestFileResult(
@@ -520,6 +555,7 @@ def ingest_folder_from_url(
     recursive: bool = False,
     describe_figure: Callable[[bytes], str] | None = None,
     checklist_client: object | None = None,
+    languages: str | None = None,
 ) -> FolderIngestResult:
     """Ingests every file inside a shared SharePoint/OneDrive folder.
     Single-level by default; when `recursive` is set, descends into
@@ -548,5 +584,6 @@ def ingest_folder_from_url(
         results,
         describe_figure=describe_figure,
         checklist_client=checklist_client,
+        languages=languages,
     )
     return FolderIngestResult(files=results)

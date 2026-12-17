@@ -1569,6 +1569,23 @@ describe('DryRunService: the canonical context the duplicate check gets (C4)', (
     expect(entries[0]).not.toHaveProperty('statement'); // the legacy path's entries are unchanged
   });
 
+  it('keeps the failed categories and the proposal\'s check grades on the entry, also when the proposal has no overall number', async () => {
+    const service = new DryRunService();
+    const idempotency = { lookupMany: jest.fn().mockResolvedValue(new Map()) } as any;
+    const checks = [{ category: 'T', kind: 'judgment', question: 'q', codeId: null, verdict: 'fail', evidence: '' }];
+    const nodes = [
+      {
+        sourceHash: 'h', customerId: null, areaPath: 'P\\A', groundingScore: null, qualityScore: 93, qualityIssues: [], sourceRef: null, tags: [],
+        localId: 'r', parentLocalId: null, type: 'Requirement', title: 'R', description: 'The PSU shall deliver 28 V DC.', statement: 'The PSU shall deliver 28 V DC.',
+        qualityChecks: checks, qualityFailedCategories: ['T'],
+        proposedQualityScore: null, proposedQualityCategoryScores: {}, proposedQualityChecks: checks, proposedQualityFailedCategories: ['T'],
+      },
+    ];
+    const entries = await service.diff(nodes as any, idempotency, jest.fn().mockResolvedValue({ isDuplicate: false, matchedItemId: null, similarity: null }));
+    expect(entries[0]).toMatchObject({ qualityFailedCategories: ['T'], proposedQualityChecks: checks, proposedQualityFailedCategories: ['T'] });
+    expect(entries[0].proposedQualityScore).toBeNull();
+  });
+
   it('builds each section path from the Epic and Feature titles above the item, outermost first', () => {
     const paths = parentPathsOf([
       { localId: 'e', parentLocalId: null, type: 'Epic', title: 'Power' },

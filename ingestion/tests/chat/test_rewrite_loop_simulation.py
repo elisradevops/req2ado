@@ -212,6 +212,9 @@ def test_the_request_fields_are_the_ones_the_orchestrator_client_sends() -> None
         "user_id",
         "model",
         "warnings_only",
+        # The item's parents and children, both texts are judged with them (owner rule, 2026-12-16).
+        "parents",
+        "children",
     }
 
 

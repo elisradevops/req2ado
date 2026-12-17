@@ -1,8 +1,8 @@
 import { isOrgScope, ownerOf, type KbOwner } from './kb-scope';
 import { createHash } from 'node:crypto';
-import { ConflictException, HttpException, Injectable, Logger } from '@nestjs/common';
+import { ConflictException, HttpException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
-import type { FolderChild, IngestionHttpClient, Rubric, SharePointStatus } from '../pipeline/ingestion-http.client';
+import type { FolderChild, IngestionHttpClient, Rubric, RubricPinInput, SharePointStatus } from '../pipeline/ingestion-http.client';
 import { CredentialVaultService, userOwnerKey } from '../auth/credential-vault.service';
 import { kbFileStatus, type KbFileStatus } from './kb-file-types';
 import { KbDriveMismatchException, findDriveConflict } from './kb-drive';
@@ -46,8 +46,15 @@ export interface KbProfileView {
   docsInKb: number;
   docsContributing: number;
   truncated: boolean;
-  docs: { file: string; status: string; reason: string | null; categories: number; rules: number; typeDefinitions: number; glossary: number }[];
-  conflicts: { kind: string; key: string; variantCount: number }[];
+  // The stored profile no longer matches the knowledge base (a document added, changed or removed, or a use-anyway choice made since
+  // it was built): the page shows a notice beside Rebuild. False when none is stored.
+  outdated: boolean;
+  // usedAnyway: a user chose to use the file although it was judged not relevant.
+  docs: { file: string; status: string; reason: string | null; categories: number; rules: number; typeDefinitions: number; glossary: number; usedAnyway: boolean }[];
+  // `contradiction`: two conditions of one category the KB states differently (an admin decides); each variant with the documents stating it.
+  conflicts: { kind: string; key: string; variantCount: number; variants: { text: string; sources: string[] }[] }[];
+  // What the KB states as normative but about no graded category, with the reason: listed as not graded on the page.
+  ungraded: { quote: string; source: string; reason: string }[];
 }
 
 /** Stored KB content with no matching document on the KB page (see KbService.reconcileOrphans). */
@@ -285,17 +292,60 @@ export class KbService {
     return this.ingestionClient.getRubric(ownerOf(kbOwner).scopeKey);
   }
 
-  async putRubric(kbOwner: string | KbOwner, input: { pinned: { name: string; passCondition: string }[]; removed: string[] }): Promise<Rubric> {
+  async putRubric(kbOwner: string | KbOwner, input: { pinned: RubricPinInput[]; removed: string[] }): Promise<Rubric> {
     return this.ingestionClient.putRubric(ownerOf(kbOwner).scopeKey, input);
+  }
+
+  /**
+   * Queues a rebuild of the knowledge base's grading rubric (the KB page's Rebuild, #10): the organisation's with the acting administrator
+   * as the actor (their model connection builds it), a user's own with theirs. `requestedAt` is this server's time: a rubric built before
+   * it is the old one.
+   */
+  async rebuildProfile(kbOwner: string | KbOwner): Promise<{ requestedAt: string }> {
+    if (!this.profileScheduler) throw new ServiceUnavailableException('Rubric builds are not available on this server.');
+    const requestedAt = new Date().toISOString();
+    await this.profileScheduler.schedule(plain(ownerOf(kbOwner)));
+    return { requestedAt };
+  }
+
+  /**
+   * Uses a file the rubric judged not relevant anyway, or takes that back (owner finding 2026-12-15), then queues a rebuild of the rubric.
+   * `requestedAt` is this server's time: a rubric built before it does not reflect the choice yet.
+   */
+  async setUseAnyway(kbOwner: string | KbOwner, file: string, use: boolean): Promise<{ useAnyway: string[]; requestedAt: string }> {
+    const owner = ownerOf(kbOwner);
+    const requestedAt = new Date().toISOString();
+    const result = await this.ingestionClient.putRelevanceOverride(owner.scopeKey, file, use);
+    await this.profileScheduler?.schedule(plain(owner));
+    return { useAnyway: result.useAnyway, requestedAt };
   }
 
   /** The files of one knowledge base (its scope key: a user's id or the organisation's); every one with no scope given. */
   async listDocuments(scopeKey?: string): Promise<IngestedDocumentSummary[]> {
-    const rows = await this.prisma.ingestedDocument.findMany({
-      where: scopeKey ? { scopeKey } : {},
-      orderBy: { ingestedAt: 'desc' },
-    });
-    return rows.map((row) => ({ ...row, status: kbFileStatus(row) }));
+    const [rows, live] = await Promise.all([
+      this.prisma.ingestedDocument.findMany({
+        where: scopeKey ? { scopeKey } : {},
+        orderBy: { ingestedAt: 'desc' },
+      }),
+      scopeKey ? this.liveChunkCounts(scopeKey) : Promise.resolve(null),
+    ]);
+    return rows.map((row) => ({ ...row, chunkCount: live ? (live.get(row.driveItemId) ?? 0) : row.chunkCount, status: kbFileStatus(row) }));
+  }
+
+  /**
+   * How many chunks the vector store holds now for each file of this knowledge base (keyed by drive item id), so the KB page shows a
+   * file whose chunks are gone as holding none -- e.g. rows from before the embedding model became part of the store's collection
+   * name (2026-08-31), whose chunks no reader reaches any more. The row's own chunkCount is a snapshot of the last ingest. Null when
+   * the store cannot be read: the page then shows the snapshot.
+   */
+  private async liveChunkCounts(scopeKey: string): Promise<Map<string, number> | null> {
+    try {
+      const sources = await this.ingestionClient.listKbSources(scopeKey);
+      return new Map(sources.flatMap((source) => (source.source_id === null ? [] : [[source.source_id, source.chunks] as [string, number]])));
+    } catch (error) {
+      logger.warn(`KB chunk counts unavailable, showing the last ingest's: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
   }
 
   /**
@@ -376,10 +426,13 @@ export class KbService {
     pathPrefix: string,
     beside?: BrowseBeside,
   ): Promise<BrowseFolderEntry[]> {
-    const documents = await this.prisma.ingestedDocument.findMany({
-      where: { scopeKey },
-      select: { id: true, driveItemId: true, chunkCount: true, retrievalMode: true },
-    });
+    const [documents, live] = await Promise.all([
+      this.prisma.ingestedDocument.findMany({
+        where: { scopeKey },
+        select: { id: true, driveItemId: true, chunkCount: true, retrievalMode: true },
+      }),
+      this.liveChunkCounts(scopeKey),
+    ]);
     const besideScope = beside && beside.scopeKey !== scopeKey ? beside : null;
     const heldBeside = new Set(
       besideScope
@@ -394,7 +447,7 @@ export class KbService {
     // required, unique-per-user column (schema.prisma), so every row has
     // one -- no fallback needed.
     const idByDriveItemId = new Map(documents.map((d) => [d.driveItemId, d.id]));
-    const chunkCountByDriveItemId = new Map(documents.map((d) => [d.driveItemId, d.chunkCount ?? null]));
+    const chunkCountByDriveItemId = new Map(documents.map((d) => [d.driveItemId, live ? (live.get(d.driveItemId) ?? 0) : (d.chunkCount ?? null)]));
     const retrievalModeByDriveItemId = new Map(documents.map((d) => [d.driveItemId, d.retrievalMode ?? null]));
     return children.map((child) => {
       const ingestedDocumentId = !child.isFolder ? (idByDriveItemId.get(child.id) ?? null) : null;
@@ -430,8 +483,10 @@ export class KbService {
         docsInKb: 0,
         docsContributing: 0,
         truncated: false,
+        outdated: false,
         docs: [],
         conflicts: [],
+        ungraded: [],
       };
     }
     const profile = stored.profile ?? {};
@@ -443,6 +498,7 @@ export class KbService {
       docsInKb: stored.docsInKb,
       docsContributing: stored.docsContributing,
       truncated: profile.truncated ?? false,
+      outdated: stored.outdated ?? false,
       docs: (profile.docs ?? []).map((d) => ({
         file: d.file,
         status: d.status,
@@ -451,8 +507,15 @@ export class KbService {
         rules: d.rules,
         typeDefinitions: d.type_definitions,
         glossary: d.glossary,
+        usedAnyway: d.used_anyway ?? false,
       })),
-      conflicts: (profile.conflicts ?? []).map((c) => ({ kind: c.kind, key: c.key, variantCount: c.variants.length })),
+      conflicts: (profile.conflicts ?? []).map((c) => ({
+        kind: c.kind,
+        key: c.key,
+        variantCount: c.variants.length,
+        variants: c.variants.map((v) => ({ text: v.text ?? '', sources: v.sources ?? [] })),
+      })),
+      ungraded: (profile.ungraded ?? []).map((u) => ({ quote: u.quote, source: u.source, reason: u.reason ?? '' })),
     };
   }
 

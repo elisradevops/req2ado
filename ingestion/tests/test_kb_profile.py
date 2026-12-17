@@ -245,6 +245,7 @@ def test_a_change_to_a_prompt_the_build_uses_makes_a_stored_profile_stale(monkey
         "kb_document_relevance",
         "extract_kb_document_profile",
         "consolidate_kb_categories",
+        "draft_category_checks",
     ):
         monkeypatch.setattr(
             profile_module,
