@@ -286,6 +286,35 @@ def test_ensure_profile_builds_once_and_rebuilds_only_when_the_knowledge_base_ch
     assert other_model.version != rebuilt.version and other_model.built_with == "m2"
 
 
+def test_an_unchanged_stored_profile_from_before_the_method_stamp_is_stamped_without_a_rebuild() -> None:
+    # A profile whose version matches was built by today's prompts, so its conditions were learned by today's method: stamping it
+    # lets the next KB change carry them over instead of re-learning every category once.
+    from app.kb.condition_model import Condition, ConditionQuote
+    from app.kb.conditions import condition_method
+
+    store, client, kb = InMemoryProfileStore(), FakeProfileClient(), _Kb(dict(DOCS))
+    first = ensure_profile("u1", kb, store, client, model="m1")
+    held = Condition(id="c1", text="A source is recorded.", quotes=[ConditionQuote(quote="A source is recorded.", source="a.pdf")])
+    legacy = first.model_copy(
+        update={
+            "categories": [
+                c.model_copy(update={"conditions": [held] if i == 0 else [], "condition_method": None})
+                for i, c in enumerate(first.categories)
+            ]
+        }
+    )
+    store.put("u1", legacy)
+    calls = len(client.extract_calls)
+
+    again = ensure_profile("u1", kb, store, client, model="m1")
+
+    assert len(client.extract_calls) == calls  # no rebuild
+    assert again.version == first.version
+    assert again.categories[0].condition_method == condition_method()
+    assert [c.condition_method for c in again.categories[1:]] == [None] * (len(again.categories) - 1)  # nothing learned, nothing stamped
+    assert store.get("u1").categories[0].condition_method == condition_method()  # stored
+
+
 def test_no_knowledge_base_means_no_profile_and_other_users_are_separate() -> None:
     store, client = InMemoryProfileStore(), FakeProfileClient()
     assert ensure_profile("u1", _Kb({}), store, client, model="m1") is None

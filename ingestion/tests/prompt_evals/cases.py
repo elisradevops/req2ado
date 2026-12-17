@@ -282,9 +282,14 @@ def _check_checklist_scores(result: object) -> Checks:
     entry = lambda i: (result.get(i) or {}) if isinstance(result, dict) else {}  # noqa: E731
     return {
         "every_item": p.same_ids(result, _SCORE_TEXTS),
-        # Every category judged for every item: a category dropped, renamed or misplaced shows up here.
+        # Every category answered for every item: a category dropped, renamed or misplaced shows up here. Since v4 of the checklist
+        # levels (owner decision 2026-11-30) a category may be answered "does not apply" or "too little to judge"; such a category is
+        # in categoryStatus instead of categoryScores, and still counts as answered.
         "all_categories": (
-            all(set(entry(i).get("categoryScores") or {}) == set(_CHECKLIST_NAMES) for i in _SCORE_TEXTS),
+            all(
+                set(entry(i).get("categoryScores") or {}) | set(entry(i).get("categoryStatus") or {}) == set(_CHECKLIST_NAMES)
+                for i in _SCORE_TEXTS
+            ),
             "an item is missing checklist categories",
         ),
         "good": p.within(entry("good").get("score"), 70, 100, "good score"),

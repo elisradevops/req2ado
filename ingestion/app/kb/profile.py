@@ -1118,6 +1118,26 @@ def profile_is_outdated(user_id: str, kb: KbDocuments, store: ProfileStore, prof
     return profile.version != profile_version(texts, profile.built_with, use_anyway)
 
 
+def _stamp_condition_method(user_id: str, store: ProfileStore, profile: KbProfile) -> KbProfile:
+    """A current profile stored before categories recorded their condition method. Its version matches, so today's prompts learned its
+    conditions: stamp them (and store it) so the next KB change carries them over instead of re-learning every category once."""
+    from app.kb.conditions import condition_method
+
+    unstamped = [c for c in profile.categories if (c.conditions or c.unplaced) and c.condition_method is None]
+    if not unstamped:
+        return profile
+    method = condition_method()
+    stamped = profile.model_copy(
+        update={
+            "categories": [
+                c.model_copy(update={"condition_method": method}) if c in unstamped else c for c in profile.categories
+            ]
+        }
+    )
+    store.put(user_id, stamped)
+    return stamped
+
+
 def ensure_profile(
     user_id: str,
     kb: KbDocuments,
@@ -1143,7 +1163,7 @@ def ensure_profile(
             and not refresh
             and existing.version == profile_version(texts, model, use_anyway)
         ):
-            return existing
+            return _stamp_condition_method(user_id, store, existing)
         make_cache = getattr(store, "document_cache", None)
         profile = build_profile(
             texts,
