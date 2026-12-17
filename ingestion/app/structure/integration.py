@@ -501,7 +501,8 @@ def canonical_tree(doc: CanonicalDoc, mode: WorkItemMode) -> WorkItemTree:
     _table_row_items(nodes, reading["contract"], doc)
     warnings += attach_assets(nodes, reading["contract"], doc).warnings
     warnings += _reader_notices(nodes, doc)
-    return WorkItemTree(nodes=nodes, warnings=warnings)
+    code_rule = _customer_code_rule(doc)
+    return WorkItemTree(nodes=nodes, warnings=warnings, customer_code_pattern=code_rule.pattern if code_rule is not None else None)
 
 
 def _read_from_one_row(refs: list[tuple[str, dict]]) -> str | None:
@@ -547,11 +548,15 @@ def _table_row_items(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDo
             continue
         statement_rows.setdefault(table_id, set()).add(row)
         own_row[node.local_id] = (table_id, row, [ref for role, ref in refs.get(node.local_id, []) if role == "statement"])
+    code_rule = _customer_code_rule(doc)
     for node in nodes:
         if node.local_id not in own_row:
             continue
         table_id, row, spans = own_row[node.local_id]
         table = tables[table_id]
+        if code_rule is not None:
+            header = _table_header_rows(table, min(statement_rows[table_id]), statement_rows[table_id])
+            node.customer_codes = _row_customer_codes(table, row, table.cells[min(header)] if header else None, code_rule)
         node.source_ref = node.source_ref.model_copy(
             update={
                 "start_offset": table.source_ref.start_offset,
@@ -567,6 +572,7 @@ def _table_row_items(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDo
         header = _table_header_rows(table, min(statement_rows[table_id]), statement_rows[table_id])
         labels = table.cells[min(header)] if header else None
         code = (node.customer_id or "").strip()
+        code_column = _customer_code_column(len(cells), labels, code_rule) if code_rule is not None else None
         filled = [
             (c, cell_text(cell), columns[c]) for c, cell in enumerate(cells) if cell is not None and cell_text(cell) and cell_text(cell) != code
         ]
@@ -587,10 +593,75 @@ def _table_row_items(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDo
                 node.requirement_type = text.strip()
             elif c != main[0] and name in _DISCIPLINE_LABELS:
                 node.discipline = text.strip()
-        written = "\n\n".join([main[1], *(f"{label(c)}: {text}" for c, text, _ in filled if c != main[0])])
+        # Not description (owner decision 2026-12-17): a workflow column (Status, Owner) says who handles the row and where it stands, and the
+        # column a customer code is read from is a link to that requirement. Both stay in the source row the item points at.
+        kept = [(c, text) for c, text, _ in filled if c != main[0] and c != code_column and not _is_workflow_heading(label(c))]
+        written = "\n\n".join([main[1], *(f"{label(c)}: {text}" for c, text in kept)])
+        # The reading (a model's) can take such a cell for a note or a trace line of the requirement; it is dropped from those too.
+        dropped = {text.strip() for c, text, _ in filled if c != main[0] and (c == code_column or _is_workflow_heading(label(c)))}
         first = without_customer_id(node.statement or "", node.customer_id)
         if (node.description or "").startswith(first):
-            node.description = written + (node.description or "")[len(first) :]
+            node.description = written + _without_lines((node.description or "")[len(first) :], dropped)
+
+
+def _without_lines(tail: str, dropped: set[str]) -> str:
+    """`tail` (what follows the statement in a description: notes and trace lines, each paragraph set apart by a blank line) without the lines
+    that are exactly one of `dropped`; a paragraph left empty goes with them."""
+    if not dropped or not tail:
+        return tail
+    paragraphs = []
+    for paragraph in tail.split("\n\n"):
+        lines = [line for line in paragraph.split("\n") if line.strip() not in dropped]
+        if lines and any(line.strip() for line in lines):
+            paragraphs.append("\n".join(lines))
+    return "\n\n" + "\n\n".join(paragraphs) if paragraphs else ""
+
+
+def _customer_code_rule(doc: CanonicalDoc):  # noqa: ANN202
+    """The file's customer-code rule when the stored rulebook has one and it is switched on, else None. The rulebook was validated when the
+    document was received (app.main._rulebook_of), so a parse error here is a bug and is not hidden."""
+    from app.study.rulebook import rulebook_from_json
+
+    if not doc.rulebook:
+        return None
+    rule = rulebook_from_json(doc.rulebook).customer_code
+    return rule if rule is not None and rule.enabled else None
+
+
+def _customer_code_column(width: int, labels: list | None, rule) -> int | None:  # noqa: ANN001
+    """The index of the column the rule reads customer codes from: the heading it names, in every table that has it (a document of many small
+    requirement tables); a table with no heading row has "Column N"."""
+    from app.leveling.customer_code_pattern import fold_label
+    from app.structure.engine import cell_text
+
+    wanted = fold_label(rule.column)
+    for c in range(width):
+        label = (cell_text(labels[c]) if labels is not None and c < len(labels) and labels[c] is not None else "") or f"Column {c + 1}"
+        if fold_label(label) == wanted:
+            return c
+    return None
+
+
+def _row_customer_codes(table: Table, row: int, labels: list | None, rule) -> list[str]:  # noqa: ANN001
+    """The customer codes in one row's cell of the rule's column."""
+    from app.leveling.customer_code_pattern import codes_in
+    from app.structure.engine import cell_text
+
+    cells = table.cells[row]
+    column = _customer_code_column(len(cells), labels, rule)
+    cell = cells[column] if column is not None else None
+    return codes_in(cell_text(cell), rule.pattern) if cell is not None else []
+
+
+_WORKFLOW_WORDS = frozenset({"status", "owner", "state", "assignee", "assigned", "to"})
+_WORKFLOW_ROLE_WORDS = frozenset({"status", "owner", "state", "assignee", "assigned"})
+
+
+def _is_workflow_heading(heading: str) -> bool:
+    """A column about who handles a row and where it stands: "Status", "Owner", "Status/owner", "Owner / Status", "State", "Assigned to". A heading with any
+    other word ("Owner approval", "Verification status code") is a column of its own."""
+    words = re.findall(r"[a-z]+", heading.lower())
+    return bool(words) and all(w in _WORKFLOW_WORDS for w in words) and any(w in _WORKFLOW_ROLE_WORDS for w in words)
 
 
 def _reader_notices(nodes: list[WorkItemNode], doc: CanonicalDoc) -> list[IntegrityWarning]:
@@ -834,6 +905,9 @@ def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     nodes += [n for n in original if n.local_id not in present]
     reverted = [r.replace("removed by enrichment", "removed by enrichment, put back") for r in reverted]
     tree.nodes[:] = nodes
+    # A pass that built a new tree (With AI review) has dropped the tree-level pattern the customer links are read with: it is the reading's.
+    code_rule = _customer_code_rule(doc)
+    tree.customer_code_pattern = code_rule.pattern if code_rule is not None else None
     if reverted:
         tree.warnings.append(
             IntegrityWarning.make(

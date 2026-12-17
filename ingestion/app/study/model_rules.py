@@ -1279,6 +1279,12 @@ def check_rulebook(doc: CanonicalDoc, rulebook: FileRulebook) -> str | None:
         for rule in rulebook.document.labels:
             if sum(1 for h in headings if _starts_with_label(h["text"], rule.label, rule.separator)) < MIN_LABELLED:
                 return f"the label '{rule.label}{rule.separator}' does not begin at least {MIN_LABELLED} headings"
+    if rulebook.customer_code is not None:
+        from app.study.customer_code import check_customer_code
+
+        reason = check_customer_code(doc, rulebook.customer_code)
+        if reason is not None:
+            return reason
     if rulebook.document is not None:
         for part in rulebook.document.front_matter:
             section, _tables = section_of(doc, part.block_id)

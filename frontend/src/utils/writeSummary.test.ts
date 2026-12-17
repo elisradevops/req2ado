@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { WritePreview } from '../api/jobs';
-import { countWarningsForWrite, isFiguresOnlyWrite, writeHasWork, writeSummaryLines } from './writeSummary';
+import { countWarningsForWrite, isFiguresOnlyWrite, writeHasWork, writeSummaryLines, writeTiles } from './writeSummary';
 
 const preview = (overrides: Partial<WritePreview> = {}): WritePreview => ({
   createdTotal: 4,
@@ -13,6 +13,8 @@ const preview = (overrides: Partial<WritePreview> = {}): WritePreview => ({
   traceLinks: { planned: 0, skipped: 0 },
   alreadyWritten: 0,
   figuresToAttach: 0,
+  existingItemsChanged: 0,
+  existingChanges: [],
   figuresUnavailable: 0,
   hasWork: true,
   figuresOnly: false,
@@ -200,5 +202,61 @@ describe('writeSummaryLines with unavailable figures', () => {
   it('does not change hasWork', () => {
     const none = preview({ createdTotal: 0, createdLocalIds: [], createdByType: {}, parentLinks: 0, figuresUnavailable: 5, hasWork: false });
     expect(writeHasWork(none)).toBe(false);
+  });
+});
+
+describe('writeTiles', () => {
+  it('counts what is created, linked and changed, with the types as the created tile caption', () => {
+    const tiles = writeTiles(preview({ traceLinks: { planned: 2, skipped: 1 }, existingGettingChildren: 2, existingItemsChanged: 2 }));
+    expect(tiles.map((t) => [t.id, t.value, t.label])).toEqual([
+      ['created', 4, 'created'],
+      ['links', 5, 'links added'],
+      ['changed', 2, 'changed'],
+    ]);
+    expect(tiles[0].caption).toBe('1 Epic, 1 Feature, 2 Requirements');
+    expect(tiles[1].caption).toBe('3 parent links, 2 trace links');
+    expect(tiles[2]).toMatchObject({ caption: 'Existing items', tone: 'notice' });
+  });
+
+  it('says no existing item is touched when none changes, in the plain tone', () => {
+    const changed = writeTiles(preview())[2];
+    expect(changed).toMatchObject({ value: 0, caption: 'No existing item touched', tone: 'plain' });
+  });
+
+  it('shows a retry with only links left as nothing created, and how many items are already written', () => {
+    const tiles = writeTiles(preview({ createdTotal: 0, createdByType: {}, createdLocalIds: [], parentLinks: 3, alreadyWritten: 4 }));
+    expect(tiles[0]).toMatchObject({ value: 0, caption: '4 items already written' });
+    expect(tiles[1]).toMatchObject({ value: 3, caption: '3 parent links' });
+  });
+
+  it('adds a figures tile only when figures are to be attached', () => {
+    expect(writeTiles(preview()).some((t) => t.id === 'figures')).toBe(false);
+    const withFigures = writeTiles(preview({ figuresToAttach: 36, figuresOnly: true, createdTotal: 0, createdByType: {}, parentLinks: 0 }));
+    expect(withFigures[3]).toMatchObject({ id: 'figures', value: 36, label: 'figures', caption: 'Attached to their items' });
+  });
+
+  it('uses the singular for one of each', () => {
+    const tiles = writeTiles(preview({ createdTotal: 1, createdByType: { Requirement: 1 }, parentLinks: 1, traceLinks: { planned: 1, skipped: 0 } }));
+    expect(tiles[0].caption).toBe('1 Requirement');
+    expect(tiles[1].caption).toBe('1 parent link, 1 trace link');
+  });
+});
+
+
+describe('writeTiles with customer links', () => {
+  const AFFECTS = 'Microsoft.VSTS.Common.Affects-Forward';
+  const changes = [
+    { adoId: 500, title: 'Triangle Properties', links: [{ fromLocalId: 'r1', fromTitle: 'The housing shall withstand 20 G shock.', referenceName: AFFECTS }, { fromLocalId: 'r3', fromTitle: 'The pins shall hold alignment.', referenceName: AFFECTS }], fillCustomerId: null },
+    { adoId: 612, title: 'External envelope', links: [{ fromLocalId: 'f', fromTitle: '4.2 Dimensions', referenceName: AFFECTS }], fillCustomerId: '004.2-02' },
+  ];
+
+  it('counts the changed existing items once, and names them', () => {
+    const tiles = writeTiles(preview({ existingGettingChildren: 1, existingItemsChanged: 2, existingChanges: changes }));
+    expect(tiles[2]).toMatchObject({ value: 2, caption: '#500, #612', tone: 'notice' });
+  });
+
+  it('says Affects links apart from the other trace links', () => {
+    const tiles = writeTiles(preview({ parentLinks: 7, traceLinks: { planned: 4, skipped: 0 }, existingChanges: changes }));
+    expect(tiles[1]).toMatchObject({ value: 11, caption: '7 parent links, 3 Affects links, 1 trace link' });
   });
 });

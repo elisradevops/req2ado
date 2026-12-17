@@ -543,6 +543,42 @@ describe('runPipelineJob', () => {
       expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [], rulebook });
     });
 
+    describe('the customer code the wizard chose', () => {
+      const choice = {
+        column: 'Status/owner',
+        segments: [{ kind: 'letters', min: 1, max: 1, case: 'upper' }, { kind: 'separator', text: '-' }, { kind: 'digits', min: 1, max: 4 }],
+        example: 'X-123',
+        enabled: true,
+      };
+      const alone = { version: 1, tables: {}, document: null, customer_code: choice };
+
+      it('is put on the rulebook the study learns, and the job still studies the file', async () => {
+        const forJob = jest.fn().mockResolvedValue({ rulebook, hash: 'h1' });
+        await runPipelineJob(jobOf({ fileRulebook: alone, fileRulebookHash: null }), { ...baseDeps(), fileRulebooks: { forJob } });
+        expect(forJob).toHaveBeenCalled();
+        expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [], rulebook: { ...rulebook, customer_code: choice } });
+      });
+
+      it('is still sent when the study is skipped, on a rulebook of its own', async () => {
+        const forJob = jest.fn().mockResolvedValue({ rulebook: null, hash: null });
+        await runPipelineJob(jobOf({ fileRulebook: alone }), { ...baseDeps(), fileRulebooks: { forJob } });
+        expect(fakeIngestionClient.level.mock.calls[0][0]).toEqual({ blocks: [], rulebook: alone });
+      });
+
+      it('overrides a rule the learned rulebook proposed', async () => {
+        const proposed = { ...rulebook, customer_code: { ...choice, column: 'Other' } };
+        const forJob = jest.fn().mockResolvedValue({ rulebook: proposed, hash: 'h2' });
+        await runPipelineJob(jobOf({ fileRulebook: { ...alone, customer_code: { ...choice, enabled: false } } }), { ...baseDeps(), fileRulebooks: { forJob } });
+        expect(fakeIngestionClient.level.mock.calls[0][0].rulebook.customer_code).toEqual({ ...choice, enabled: false });
+      });
+
+      it('is not asked for again when the wizard stored a studied rulebook with the choice on it', async () => {
+        const forJob = jest.fn();
+        await runPipelineJob(jobOf({ fileRulebook: { ...rulebook, customer_code: choice }, fileRulebookHash: 'x' }), { ...baseDeps(), fileRulebooks: { forJob } });
+        expect(forJob).not.toHaveBeenCalled();
+      });
+    });
+
     it('does not ask a job that has no user (no connection can exist)', async () => {
       const forJob = jest.fn();
       await runPipelineJob(jobOf({ userId: null }), { ...baseDeps(), fileRulebooks: { forJob } });

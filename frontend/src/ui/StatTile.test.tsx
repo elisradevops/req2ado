@@ -23,4 +23,11 @@ describe('StatTile', () => {
     rerender(<StatTile value={1} label="Files" interactive />);
     expect(container.firstElementChild).toHaveClass('liftable');
   });
+
+  it('shows an optional caption under its label, and nothing when it has none', () => {
+    const { rerender } = render(<StatTile value={8} label="Created" caption="1 Epic, 7 Requirements" />);
+    expect(screen.getByText('1 Epic, 7 Requirements')).toBeInTheDocument();
+    rerender(<StatTile value={8} label="Created" />);
+    expect(screen.queryByText('1 Epic, 7 Requirements')).toBeNull();
+  });
 });

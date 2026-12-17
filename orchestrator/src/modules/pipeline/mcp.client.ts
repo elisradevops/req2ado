@@ -156,6 +156,17 @@ export class McpClient {
     await this.call('ado_link_parent_child', { childId, parentId }, credential);
   }
 
+  // Fills one field of an existing item only if it is empty and the item is unchanged since it was read; never overwrites (mcp-ado-server).
+  async setFieldIfEmpty(
+    id: number,
+    field: string,
+    value: string,
+    credential?: AdoRequestCredential,
+  ): Promise<'filled' | 'already_set' | 'conflict'> {
+    const response = await this.call<{ result: 'filled' | 'already_set' | 'conflict' }>('ado_set_field_if_empty', { id, field, value }, credential);
+    return response.result;
+  }
+
   async linkWorkItems(
     fromId: number,
     toId: number,

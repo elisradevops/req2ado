@@ -268,6 +268,36 @@ describe('DiffTree', () => {
     expect(screen.getByTestId('row-marks')).toHaveTextContent('TBD · Accepted without ID');
   });
 
+  it('says on the row what a customer link will do: quiet when settled, a warning when a choice is open', () => {
+    const last = ENTRIES[ENTRIES.length - 1];
+    const link = { sourceLocalId: last.localId, referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob' as const, targetCustomerId: 'X-ABC-124', origin: 'customer_code' as const };
+    const candidate = (adoId: number) => ({ adoId, type: 'Requirement', title: `T${adoId}`, areaPath: 'Customer\\Shapes', parentId: null, customerId: 'X-ABC-124' });
+    const settled = [...ENTRIES.slice(0, -1), { ...last, traceLinks: [{ ...link, resolutionStatus: 'resolved' as const, resolvedAdoId: 500 }] }];
+    const { unmount } = render(<DiffTree entries={settled} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
+    expect(screen.getByTestId('customer-link-mark')).toHaveTextContent('Affects WI-500');
+    unmount();
+    const open = [...ENTRIES.slice(0, -1), { ...last, traceLinks: [{ ...link, resolutionStatus: 'needs_choice' as const, candidates: [candidate(500), candidate(731)] }] }];
+    render(<DiffTree entries={open} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
+    expect(screen.getByTestId('customer-link-mark')).toHaveTextContent('Choose a link (2 matches)');
+    // An open decision leads the marks, which wrap away from the end: it is never the one cut off behind the parent's name.
+    expect(screen.getByTestId('customer-link-mark').parentElement?.firstElementChild).toBe(screen.getByTestId('customer-link-mark'));
+  });
+
+  it('says on a new Feature\'s own row that it Affects the existing item below it, a link that item carries', () => {
+    const carried = { sourceLocalId: 'f1', referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob' as const, origin: 'existing_item' as const, resolutionStatus: 'resolved' as const, resolvedAdoId: 612 };
+    const existing = { localId: 'r1', parentLocalId: 'f1', type: 'Requirement', title: 'Existing req', description: '', action: 'dedup_skip' as const, existingAdoId: 612, customerId: null, tags: [], traceLinks: [carried] };
+    render(<DiffTree entries={[...ENTRIES.slice(0, 2), existing as never]} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
+    const marks = screen.getAllByTestId('customer-link-mark');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveTextContent('Affects WI-612');
+    expect(screen.getByText('Child Feature').closest('[role="treeitem"], [data-testid^="diff-row"], div')?.parentElement).toContainElement(marks[0]);
+  });
+
+  it('draws no link mark on a row with no customer link', () => {
+    render(<DiffTree entries={ENTRIES} selectedId={null} onSelect={vi.fn()} filterAction={null} filterText="" onToggleExclude={vi.fn()} />);
+    expect(screen.queryByTestId('customer-link-mark')).toBeNull();
+  });
+
   it('dims an excluded row', () => {
     const excludedEntries = [{ ...ENTRIES[0], excluded: true }, ...ENTRIES.slice(1)];
     render(

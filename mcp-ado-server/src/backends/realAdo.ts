@@ -121,7 +121,7 @@ function escapeWiqlValue(value: string): string {
 
 const WIQL_KEYSET_PAGE_SIZE = 10_000;
 
-function buildWiqlWhere(fieldMatch: Record<string, string>): string {
+function buildWiqlWhere(fieldMatch: Record<string, string>, containsWords = false): string {
   // System.AreaPath uses UNDER, not = -- callers querying "everything under
   // this area path" (e.g. backfill.service.ts) need the whole subtree, not
   // just an exact-match node; confirmed via Microsoft's WIQL docs that
@@ -135,7 +135,7 @@ function buildWiqlWhere(fieldMatch: Record<string, string>): string {
     .map(([key, value]) => {
       const contains = key.endsWith('~');
       const field = contains ? key.slice(0, -1) : key;
-      const op = contains ? 'CONTAINS' : field === 'System.AreaPath' ? 'UNDER' : '=';
+      const op = contains ? (containsWords ? 'CONTAINS WORDS' : 'CONTAINS') : field === 'System.AreaPath' ? 'UNDER' : '=';
       return `[${field}] ${op} '${escapeWiqlValue(value)}'`;
     })
     .join(' AND ');
@@ -150,8 +150,8 @@ function buildSearchQuery(query: SearchWorkItemsQuery): string {
   return `SELECT [System.Id] FROM WorkItems WHERE ${clauses.join(' AND ')} ORDER BY [System.ChangedDate] DESC`;
 }
 
-function buildWiqlQuery(fieldMatch: Record<string, string>): string {
-  const where = buildWiqlWhere(fieldMatch);
+function buildWiqlQuery(fieldMatch: Record<string, string>, containsWords = false): string {
+  const where = buildWiqlWhere(fieldMatch, containsWords);
   return where ? `SELECT [System.Id] FROM WorkItems WHERE ${where}` : 'SELECT [System.Id] FROM WorkItems';
 }
 
@@ -159,6 +159,14 @@ function buildWiqlKeysetQuery(fieldMatch: Record<string, string>, lastId: number
   const where = buildWiqlWhere(fieldMatch);
   const keyset = where ? `${where} AND [System.Id] > ${lastId}` : `[System.Id] > ${lastId}`;
   return `SELECT [System.Id] FROM WorkItems WHERE ${keyset} ORDER BY [System.Id] asc`;
+}
+
+// A PlainText field takes CONTAINS WORDS and refuses CONTAINS; the answer names the operator (a customer's Customer ID field can be either).
+function isContainsRefusal(error: unknown): boolean {
+  const res = (error as { response?: { status?: number; data?: unknown } } | null)?.response;
+  if (res?.status !== 400) return false;
+  const serialized = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? {});
+  return /\bcontains\b/i.test(serialized) && /not supported|cannot be used|invalid|field type/i.test(serialized);
 }
 
 function isWiqlResultLimitError(error: unknown): boolean {
@@ -394,10 +402,14 @@ export class RealAdoBackend implements AdoBackend {
     const version = await this.getApiVersion();
     const url = `${this.credential.orgUrl.replace(/\/$/, '')}/${proj}/_apis/wit/wiql${versionQueryParam(version)}`;
     const headers = { Authorization: this.authHeader(), 'Content-Type': 'application/json' };
+    const asksContains = Object.keys(fieldMatch).some((key) => key.endsWith('~'));
     try {
       const response = await retryWithBackoff(() =>
         this.httpClient.post(url, { query: buildWiqlQuery(fieldMatch) }, { headers }),
-      );
+      ).catch((error: unknown) => {
+        if (!asksContains || !isContainsRefusal(error)) throw error;
+        return retryWithBackoff(() => this.httpClient.post(url, { query: buildWiqlQuery(fieldMatch, true) }, { headers }));
+      });
       return (response.data.workItems as { id: number }[]).map((item) => item.id);
     } catch (error) {
       if (!isWiqlResultLimitError(error)) throw error;
@@ -443,6 +455,42 @@ export class RealAdoBackend implements AdoBackend {
         headers: { Authorization: this.authHeader(), 'Content-Type': 'application/json-patch+json' },
       }),
     );
+  }
+
+  async setFieldIfEmpty(id: number, field: string, value: string): Promise<'filled' | 'already_set' | 'conflict'> {
+    const version = await this.getApiVersion();
+    const base = `${this.credential.orgUrl.replace(/\/$/, '')}/_apis/wit/workitems/${id}${versionQueryParam(version)}`;
+    const read = async (): Promise<{ rev: number; value: string }> => {
+      const response = await retryWithBackoff(() =>
+        this.httpClient.get(`${base}${version === 'none' ? '?' : '&'}fields=${encodeURIComponent(field)}`, { headers: { Authorization: this.authHeader() } }),
+      );
+      const current = response.data?.fields?.[field];
+      return { rev: response.data.rev as number, value: typeof current === 'string' ? current : '' };
+    };
+    let seen = await read();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (seen.value.trim() !== '') return 'already_set';
+      try {
+        // The test op makes the write conditional on the revision just read: if anyone changed the item since, ADO refuses it.
+        await this.httpClient.patch(
+          base,
+          [
+            { op: 'test', path: '/rev', value: seen.rev },
+            { op: 'add', path: `/fields/${field}`, value },
+          ],
+          { headers: { Authorization: this.authHeader(), 'Content-Type': 'application/json-patch+json' } },
+        );
+        return 'filled';
+      } catch (error) {
+        // Whatever the refusal was called, read again: filled meanwhile means leave it; changed means try once more; unchanged means it was
+        // some other refusal, which is the caller's to hear about.
+        const again = await read();
+        if (again.value.trim() !== '') return 'already_set';
+        if (again.rev === seen.rev) throw error;
+        seen = again;
+      }
+    }
+    return 'conflict';
   }
 
   async discoverFields(workItemType: string, project?: string): Promise<string[]> {

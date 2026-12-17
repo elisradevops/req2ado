@@ -204,3 +204,13 @@ describe('MockAdoBackend.setFields', () => {
     expect(result).toEqual({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' });
   });
 });
+
+describe('MockAdoBackend.setFieldIfEmpty', () => {
+  it('fills an empty field once and never overwrites it', async () => {
+    const backend = new MockAdoBackend(':memory:');
+    const created = await backend.createWorkItem({ type: 'Requirement', title: 'T', fields: {} });
+    expect(await backend.setFieldIfEmpty(created.id, 'Custom.CustomerId', 'A-1')).toBe('filled');
+    expect(await backend.setFieldIfEmpty(created.id, 'Custom.CustomerId', 'B-2')).toBe('already_set');
+    expect((await backend.getWorkItem(created.id))?.fields['Custom.CustomerId']).toBe('A-1');
+  });
+});

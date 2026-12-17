@@ -807,6 +807,20 @@ export class IngestionHttpClient {
     return (await response.json()) as PrestudyResult;
   }
 
+  // The customer-code pass of the study on its own (ingestion's /customer-code/study): by code, no model, the same for every engine. `rule` is the
+  // proposal in the rule's JSON form (null when no column fits); `details` lists every candidate column for the wizard.
+  async customerCodeStudy(doc: CanonicalDoc, options: { signal?: AbortSignal } = {}): Promise<{ rule: Record<string, unknown> | null; details: Record<string, unknown> }> {
+    const response = await fetch(`${this.baseUrl}/customer-code/study`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doc }),
+      dispatcher: this.longRunningAgent,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!response.ok) throw await _ingestionError(response, 'Ingestion /customer-code/study request failed: ');
+    return (await response.json()) as { rule: Record<string, unknown> | null; details: Record<string, unknown> };
+  }
+
   // The Study of a parsed document (ingestion's /study): one reading of it, its grounded facts and orientation. Fail-open on ingestion's
   // side (a partial Study, never an error for a model that fails); aborting the signal cancels the reading.
   // `jobId`: the job the reading is for, so its study stage counts the windows as they are read.

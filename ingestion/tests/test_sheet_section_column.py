@@ -221,6 +221,8 @@ def test_a_requirements_tables_type_and_discipline_columns_fill_those_fields(tmp
     reqs = {n.customer_id: n for n in tree.nodes if n.type == WorkItemType.REQUIREMENT}
     assert (reqs["MEC-001"].requirement_type, reqs["MEC-001"].discipline) == ("Functional", "Mechanical")
     assert (reqs["MEC-002"].requirement_type, reqs["MEC-002"].discipline) == (None, None)
-    assert "Status/Owner: Approved" in reqs["MEC-001"].description and reqs["MEC-001"].title == "The enclosure shall be sealed to IP65."
+    # A workflow column (Status/Owner) is not description (owner decision 2026-12-17); the columns that fill fields keep their lines.
+    assert "Status/Owner" not in reqs["MEC-001"].description and "Approved" not in reqs["MEC-001"].description
+    assert "Requirement Type: Functional" in reqs["MEC-001"].description and reqs["MEC-001"].title == "The enclosure shall be sealed to IP65."
     assert [n.title for n in tree.nodes if n.type == WorkItemType.FEATURE] == ["Enclosure"]
     assert not [n for n in tree.nodes if n.mapping_artifact]

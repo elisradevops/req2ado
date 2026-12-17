@@ -164,6 +164,18 @@ describe('McpClient', () => {
     expect(JSON.parse(options.body)).toEqual({});
   });
 
+  it('setFieldIfEmpty POSTs to ado_set_field_if_empty and returns what the server decided', async () => {
+    mockJsonResponse({ result: 'already_set' });
+
+    const client = new McpClient('http://mcp.internal/api/ado', 'test-bearer');
+    const result = await client.setFieldIfEmpty(612, 'Custom.CustomerId', '004.2-02');
+
+    expect(result).toBe('already_set');
+    const [url, options] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(url).toBe('http://mcp.internal/api/ado/ado_set_field_if_empty');
+    expect(JSON.parse(options.body)).toEqual({ id: 612, field: 'Custom.CustomerId', value: '004.2-02' });
+  });
+
   it('linkWorkItems POSTs to ado_link_work_items with fromId/toId/referenceName', async () => {
     mockJsonResponse({ ok: true });
 

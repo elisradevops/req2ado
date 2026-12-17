@@ -28,6 +28,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { FileRulebookService, RulebookRejected, type RulebookView } from './file-rulebook.service';
 import { StudyPreviewService } from './study-preview.service';
+import { parseCustomerCodeRule, withCustomerCode } from './customer-code-rule';
 import { Throttle } from '@nestjs/throttler';
 import { Body } from '@nestjs/common';
 import type { Response } from 'express';
@@ -365,6 +366,8 @@ export class JobsController {
     @Body('intakeKey') intakeKey?: string,
     // SURVEY: the field the business impact goes to (target-profile.ts), when the project's Requirement type offers more than one.
     @Body('businessImpactField') businessImpactField?: string,
+    // The customer-code rule the wizard chose (preview/customer-code gave it): the column the code is read from and its shape, or switched off.
+    @Body('customerCode') customerCodeRaw?: string,
   ): Promise<{ jobId: string }> {
     if (intakeKey !== undefined && !/^[A-Za-z0-9-]{8,64}$/.test(intakeKey)) {
       throw new BadRequestException('intakeKey must be 8 to 64 letters, digits or hyphens');
@@ -456,13 +459,21 @@ export class JobsController {
     const sourceHash = createHash('sha256').update(file.buffer).digest('hex');
     // Parsed defensively: a malformed overview is no overview, and never fails job creation.
     const documentOverview = parseDocumentOverview(documentOverviewRaw);
-    let storedRulebook: { rulebook: Record<string, unknown>; hash: string } | undefined;
+    let storedRulebook: { rulebook: Record<string, unknown>; hash: string | null } | undefined;
     // The file pre-study's rulebook drives the legacy builders only: an SSE job never takes it.
     if (rulebookId && engine.engine === 'legacy') {
       const row = await this.fileRulebooks?.getFor(user.userId, rulebookId, sourceHash);
       if (!row) throw new BadRequestException('rulebookId does not name a rulebook stored for this file');
       storedRulebook = { rulebook: row.rulebook as Record<string, unknown>, hash: row.hash };
     }
+    // The customer-code choice rides on the job's rulebook for every engine: put on the stored one (legacy), else alone, and the job studies the file.
+    let customerCode: ReturnType<typeof parseCustomerCodeRule>;
+    try {
+      customerCode = parseCustomerCodeRule(customerCodeRaw);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : 'The customer code rule is not valid');
+    }
+    if (customerCode) storedRulebook = withCustomerCode(storedRulebook?.rulebook ?? null, storedRulebook?.hash ?? null, customerCode);
     // The job's model is decided here, once, in both modes: the reviewer's choice, or else the user's own connection model as it is now.
     // A later change of the Settings model then never changes a job already submitted (the reading and the job run on the same model).
     const effectiveModel = model || (await this.connectionModelOf(user.userId));
@@ -839,6 +850,24 @@ export class JobsController {
       relearn: relearn === 'true',
       signal: abort.signal,
     });
+  }
+
+  // The customer-code pass of the study (no model): which column names the customer's requirement and what its codes look like, for any file and
+  // either engine. Read by code, so it is quick and needs no model connection.
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Post('preview/customer-code')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  async previewCustomerCode(
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Res({ passthrough: true }) res?: Response,
+  ): Promise<{ rule: Record<string, unknown> | null; details: Record<string, unknown> }> {
+    const upload = this.checkedUpload(file);
+    if (!this.fileRulebooks) throw new BadRequestException('the customer code study is not available');
+    const abort = new AbortController();
+    res?.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    return this.fileRulebooks.customerCode({ file: upload.buffer, filename: upload.originalname, signal: abort.signal });
   }
 
   // The wizard's "Reading and analyzing the document" step: the Study the job will read, streamed as it reads (heartbeat lines with
@@ -1383,6 +1412,38 @@ export class JobsController {
     return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
   }
 
+  // Opts in to filling an existing item's empty Customer ID with `value` (null takes it back). Written at the write, only if still empty.
+  @Put(':id/diff/:localId/customer-id-fill')
+  async setCustomerIdFill(
+    @Param('id') id: string,
+    @Param('localId') localId: string,
+    @CurrentUser() user: SessionUser,
+    @Body('value') value: string | null | undefined,
+  ): Promise<{ dryRunDiff: unknown }> {
+    if (value !== null && typeof value !== 'string') throw new BadRequestException('value must be the Customer ID to write, or null');
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const dryRunDiff = await this.jobsService.setCustomerIdFill(id, localId, value);
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
+  }
+
+  // Chooses which existing items a row's customer code links to (several carry it), or none (an empty list). An unchosen code blocks the write.
+  @Post(':id/diff/:localId/customer-link')
+  async chooseCustomerLink(
+    @Param('id') id: string,
+    @Param('localId') localId: string,
+    @CurrentUser() user: SessionUser,
+    @Body('code') code: string | undefined,
+    @Body('adoIds') adoIds: number[] | undefined,
+  ): Promise<{ dryRunDiff: unknown }> {
+    if (typeof code !== 'string' || code.trim() === '') throw new BadRequestException('code must be the customer code');
+    if (!Array.isArray(adoIds) || adoIds.some((adoId) => !Number.isInteger(adoId) || adoId <= 0)) {
+      throw new BadRequestException('adoIds must be a list of work item ids (empty to link none)');
+    }
+    const { writtenLocalIds } = await this.ownedJob(id, user);
+    const dryRunDiff = await this.jobsService.chooseCustomerLink(id, localId, code, adoIds);
+    return { dryRunDiff: decorateStoredDiff(dryRunDiff, writtenLocalIds) };
+  }
+
   // Approves (or takes back the approval of) one proposed near-duplicate skip. An unapproved skip blocks the write.
   @Patch(':id/diff/:localId/skip-approval')
   async setDuplicateSkipApproval(
@@ -1755,15 +1816,11 @@ export class JobsController {
   async resubmit(@Param('id') id: string, @CurrentUser() user: SessionUser): Promise<{ jobId: string }> {
     const job = await this.ownedJob(id, user);
     await this.assertModelAllowed(await this.jobsService.modelOf(id));
-    // A resubmit rebuilds from the stored file without a reading: never an SSE job through the legacy engine, and never a
-    // silent legacy run where SSE applies. Both are refused with what to do.
+    // A resubmit builds from the stored file without a reading made in New job. Under SSE the job reads the structure itself after it starts, as
+    // every job does when Start was pressed without a reading (owner finding 2026-12-17: refusing here made a resubmit mean redoing the whole job).
+    // Never an SSE job through the legacy engine, though: that is refused with what to do.
     const engine = await this.structureEngineFor(job.areaPath);
-    if (engine.engine === 'sse') {
-      throw new ConflictException({
-        code: 'structure_reading_required',
-        message: 'SSE reads the structure again for a new run: start New job with this file.',
-      });
-    }
+    if (engine.engine === 'sse') return this.jobsService.resubmit(id, { readsStructure: true });
     const builtBySse = ((job.dryRunDiff as { statement?: unknown }[] | null) ?? []).some((entry) => typeof entry.statement === 'string');
     if (builtBySse) {
       throw new ConflictException({

@@ -13,6 +13,8 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
+from app.leveling.customer_code_pattern import Segment, fold_label, pattern_of
+
 LADDER = ("Epic", "Feature", "Requirement")
 
 # How a row's parent is written. "levels" (Title 1..N columns), "level_number" (a depth number per row), "outline_number" (1.2.3 dots),
@@ -113,6 +115,29 @@ class Proposal:
 
 
 @dataclass(frozen=True)
+class CustomerCodeRule:
+    """Where a row names the customer requirement it derives from, and what that code looks like (leveling/customer_code_pattern.py). `column` is
+    a table heading, matched across every table of the file; `segments` are the code's shape, from which the pattern is built (a pattern is
+    never stored or read as text). `enabled` is the user's switch: off, the file is read as if the rule were not there."""
+
+    column: str
+    segments: tuple[Segment, ...]
+    example: str = ""
+    enabled: bool = True
+
+    @property
+    def pattern(self) -> str:
+        return pattern_of(self.segments)
+
+    def canonical(self) -> dict:
+        return {
+            "column": fold_label(self.column),
+            "segments": [[s.kind, s.text, s.min, s.max, s.case] for s in self.segments],
+            "enabled": self.enabled,
+        }
+
+
+@dataclass(frozen=True)
 class DocumentRules:
     labels: tuple[LabelRule, ...] = ()
     depth_types: tuple[tuple[int, str], ...] = ()  # (0-based nesting depth, type), only when the document is consistent
@@ -185,12 +210,18 @@ class FileRulebook:
 
     tables: dict[str, RuleSpec] = field(default_factory=dict)
     document: DocumentRules | None = None
+    # Where a row names the customer requirement it derives from, and the code's shape (owner decision 2026-12-17): used to link the item to it.
+    # Its own part of the rulebook, not of `document`: a rulebook with only this rule has no heading rules, and `document` stays None.
+    customer_code: CustomerCodeRule | None = None
 
     def canonical(self) -> dict:
-        return {
+        canonical = {
             "tables": {table_id: spec.canonical() for table_id, spec in sorted(self.tables.items())},
             "document": self.document.canonical() if self.document is not None else None,
         }
+        if self.customer_code is not None:  # only when present, so a rulebook stored before this rule keeps its hash
+            canonical["customer_code"] = self.customer_code.canonical()
+        return canonical
 
     @property
     def hash(self) -> str:
@@ -198,7 +229,7 @@ class FileRulebook:
         return hashlib.sha256(text.encode()).hexdigest()
 
     def is_empty(self) -> bool:
-        return not self.tables and (
+        return not self.tables and self.customer_code is None and (
             self.document is None
             or not (
                 self.document.labels
@@ -215,6 +246,7 @@ class FileRulebook:
 # --------------------------------------------------------------------------------------------------------------------------------------------
 
 RULEBOOK_VERSION = 1
+_CODE_COLUMN_MAX = 80
 
 
 def _int(value: object, name: str, *, low: int = 0, high: int = 10_000) -> int:
@@ -294,7 +326,7 @@ def spec_from_json(raw: object, origin: str | None = None) -> RuleSpec:
 
 def rulebook_to_json(rulebook: FileRulebook) -> dict:
     document = rulebook.document
-    return {
+    out = {
         "version": RULEBOOK_VERSION,
         "hash": rulebook.hash,
         "tables": {table_id: spec_to_json(spec) for table_id, spec in sorted(rulebook.tables.items())},
@@ -336,6 +368,9 @@ def rulebook_to_json(rulebook: FileRulebook) -> dict:
             **({"decisions": [[block_id, d] for block_id, d in document.proposal_decisions]} if document.proposal_decisions else {}),
         },
     }
+    if rulebook.customer_code is not None:
+        out["customer_code"] = _customer_code_to_json(rulebook.customer_code)
+    return out
 
 
 def rulebook_from_json(raw: object, origin: str | None = None) -> FileRulebook:
@@ -386,7 +421,68 @@ def rulebook_from_json(raw: object, origin: str | None = None) -> FileRulebook:
         profile = _profile_from_json(document_raw.get("profile"))
         decisions = _decisions_from_json(document_raw.get("decisions"), {p.block_id for p in profile.get("proposals", ())})
         document = DocumentRules(labels=tuple(labels), depth_types=tuple(sorted(dict(depths).items())), origin=origin or ("user" if document_raw.get("origin") == "user" else "model"), front_matter=tuple(front), **grammar, **profile, proposal_decisions=decisions)  # type: ignore[arg-type]
-    return FileRulebook(tables=tables, document=document)
+    return FileRulebook(tables=tables, document=document, customer_code=_customer_code_from_json(raw.get("customer_code")))
+
+
+_CODE_SEGMENTS_MAX = 12
+_CODE_RUN_MAX = 32
+_CODE_CASES = ("upper", "lower", "mixed")
+
+
+def _customer_code_to_json(rule: CustomerCodeRule) -> dict:
+    return {
+        "column": rule.column,
+        "segments": [
+            {"kind": s.kind, **({"text": s.text} if s.kind == "separator" else {"min": s.min, "max": s.max}), **({"case": s.case} if s.kind == "letters" else {})}
+            for s in rule.segments
+        ],
+        "example": rule.example,
+        "enabled": rule.enabled,
+    }
+
+
+customer_code_to_json = _customer_code_to_json  # public: the wizard's study answers rules in this form
+
+
+def _customer_code_from_json(raw: object) -> CustomerCodeRule | None:
+    """The customer-code rule from its JSON form (None when absent), or ValueError naming what is wrong. Strict: it arrives from the browser. Only a
+    shape is accepted (runs of letters or digits with a length range, and separators); there is no pattern field, so nothing is ever compiled from input."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"column", "segments", "example", "enabled"}:
+        raise ValueError("the customer code rule must be an object with a column, a shape, an example and an on/off switch")
+    column = raw.get("column")
+    if not isinstance(column, str) or not column.strip() or len(column) > _CODE_COLUMN_MAX:
+        raise ValueError(f"the customer code's column must be a heading of at most {_CODE_COLUMN_MAX} characters")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("the customer code's on/off switch must be true or false")
+    example = raw.get("example", "")
+    if not isinstance(example, str) or len(example) > 80:
+        raise ValueError("the customer code's example must be a short string")
+    items = raw.get("segments")
+    if not isinstance(items, list) or not 1 <= len(items) <= _CODE_SEGMENTS_MAX:
+        raise ValueError(f"the customer code's shape must have 1 to {_CODE_SEGMENTS_MAX} parts")
+    segments: list[Segment] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("a customer code shape part must be an object")
+        kind = item.get("kind")
+        if kind == "separator":
+            if item.get("text") not in tuple("-_./"):
+                raise ValueError("a customer code separator must be one of - _ . /")
+            segments.append(Segment("separator", text=item["text"]))
+        elif kind in ("letters", "digits"):
+            low, high = item.get("min"), item.get("max")
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in (low, high)) or not 1 <= low <= high <= _CODE_RUN_MAX:  # type: ignore[operator]
+                raise ValueError(f"a customer code run must be {1} to {_CODE_RUN_MAX} characters, shortest first")
+            case = item.get("case", "mixed") if kind == "letters" else ""
+            if kind == "letters" and case not in _CODE_CASES:
+                raise ValueError("a customer code's letters must be upper, lower or mixed case")
+            segments.append(Segment(kind, min=low, max=high, case=case))  # type: ignore[arg-type]
+        else:
+            raise ValueError("a customer code shape part must be letters, digits or a separator")
+    return CustomerCodeRule(column=column.strip(), segments=tuple(segments), example=example, enabled=enabled)
 
 
 LEAF_CONVENTIONS = ("feature_and_requirement", "heading_is_requirement")

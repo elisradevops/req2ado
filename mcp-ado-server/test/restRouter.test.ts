@@ -23,7 +23,8 @@ describe('REST ADO router', () => {
     expect(names).toContain('ado_discover_fields_detailed');
     expect(names).toContain('ado_discover_field_types');
     expect(names).toContain('ado_search_work_items');
-    expect(names.length).toBe(20);
+    expect(names).toContain('ado_set_field_if_empty');
+    expect(names.length).toBe(21);
   });
 
   it('POST /:operation 404s for an unknown operation', async () => {

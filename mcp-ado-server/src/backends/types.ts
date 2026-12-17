@@ -168,6 +168,12 @@ export interface AdoBackend {
   /** Updates (merges) fields on an existing work item without changing its type or parent link. */
   setFields(id: number, fields: Record<string, string>): Promise<void>;
   /**
+   * Writes `value` into `field` only when the item has nothing there, and only if the item has not changed since it was read, so a value someone
+   * typed meanwhile is never overwritten. 'filled': written. 'already_set': the field had a value (before or by the time of the write), left alone.
+   * 'conflict': the item kept changing under the write, so nothing was written.
+   */
+  setFieldIfEmpty(id: number, field: string, value: string): Promise<'filled' | 'already_set' | 'conflict'>;
+  /**
    * Reads the ADO classification-node area-path tree, nested to `depth`
    * levels. `project`, when supplied, overrides the backend's configured
    * default project (config.adoProject) for this call only.

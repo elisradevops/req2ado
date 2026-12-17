@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getTargetProfile, getWorkItemTypes, lookupParentWorkItems, type ExternalParentCandidate } from '../api/ado';
+import { getAffectsLink, getTargetProfile, getWorkItemTypes, lookupParentWorkItems, type ExternalParentCandidate } from '../api/ado';
 import { BusinessImpactFieldChoice, type TargetProfileState } from '../components/BusinessImpactFieldChoice';
 import { Link, useNavigate } from 'react-router-dom';
 import { LayoutGrid, AlignLeft, Image, Layers, Table2, TriangleAlert, ArrowRight, Activity, Info } from 'lucide-react';
@@ -49,7 +49,13 @@ import {
   type DocumentStudy,
   type RulebookView,
   type ProposalDecision,
+  previewCustomerCode,
+  type CustomerCodeRule,
+  type CustomerCodeStudy,
 } from '../api/jobs';
+import { CustomerCodeSection } from '../components/CustomerCodeSection';
+import { CustomerCodePanel } from '../components/CustomerCodePanel';
+import { bestChoosable, initialRule, ruleFor, ruleToSend, rowFigures } from '../utils/customerCode';
 import { isSseEngine } from '../utils/structureEngine';
 import { estimateLine, formatTokenCount, formatUsdRange, tokenForecastLine } from '../utils/eta';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -564,6 +570,19 @@ export function NewJobWizard(): React.ReactElement {
       cancelled = true;
     };
   }, [project]);
+  // Whether this Azure DevOps has the Affects link type: without it the customer requirement links are off, with the reason. Null: not known.
+  const [affects, setAffects] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!project) {
+      setAffects(null);
+      return;
+    }
+    const controller = new AbortController();
+    void getAffectsLink(project, controller.signal).then((available) => {
+      if (!controller.signal.aborted) setAffects(available);
+    });
+    return () => controller.abort();
+  }, [project]);
   const [areaPath, setAreaPath] = useState(initial.areaPath);
   const [parentMode, setParentMode] = useState<ParentPlacementMode>('top_level');
   const [confirmedParent, setConfirmedParent] = useState<ExternalParentCandidate | null>(null);
@@ -1046,6 +1065,49 @@ export function NewJobWizard(): React.ReactElement {
     void learnRules(file, false);
   }, [step, file, fileHash, hasPreview, learnRules, deploymentEngine, readingsWanted.layout]);
 
+  // The customer-code pass of the study (owner decision 2026-12-17): by code, no model, for every engine, asked once per file as soon as it is parsed.
+  // `codeRule` is the user's choice (the column and its shape, on or off); it starts from the proposal and is sent with the job.
+  const [codeStudy, setCodeStudy] = useState<{ status: 'idle' | 'loading' | 'ready' | 'error'; study: CustomerCodeStudy | null }>({ status: 'idle', study: null });
+  const [codeRule, setCodeRule] = useState<CustomerCodeRule | null>(null);
+  const [codePanelOpen, setCodePanelOpen] = useState(false);
+  useEffect(() => {
+    setCodeRule(null);
+    setCodePanelOpen(false);
+    if (!file || !hasPreview) {
+      setCodeStudy({ status: 'idle', study: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setCodeStudy({ status: 'loading', study: null });
+    previewCustomerCode(file, controller.signal)
+      .then((study) => {
+        if (controller.signal.aborted) return;
+        setCodeStudy({ status: 'ready', study });
+        setCodeRule(initialRule(study));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setCodeStudy({ status: 'error', study: null });
+      });
+    return () => controller.abort();
+  }, [file, fileHash, hasPreview]);
+  // The box: off keeps the choice (and sends "no links"); on with nothing chosen yet opens the panel from the best column.
+  const toggleCodeLinks = (enabled: boolean): void => {
+    if (!codeStudy.study) return;
+    if (codeRule) {
+      setCodeRule({ ...codeRule, enabled });
+      return;
+    }
+    const best = bestChoosable(codeStudy.study);
+    if (enabled && best) {
+      setCodeRule(ruleFor(best));
+      setCodePanelOpen(true);
+    }
+  };
+  // With no Affects link type nothing is linked, whatever the box held.
+  const codeRuleToSend = ruleToSend(codeStudy.study, affects === false && codeRule ? { ...codeRule, enabled: false } : codeRule);
+  const codeFigures = codeStudy.study && affects !== false ? rowFigures(codeStudy.study, codeRule) : null;
+  const codeBusy = codeStudy.status === 'loading';
+
   async function handleSaveRulesEdit(edited: Record<string, unknown>): Promise<string | null> {
     if (!file) return 'There is no file.';
     try {
@@ -1353,6 +1415,8 @@ export function NewJobWizard(): React.ReactElement {
         model: model || undefined,
         // The rulebook shown in the card: the job is built from exactly it (only when the study learned something worth storing).
         rulebookId,
+        // The customer code the study proposed and the user confirmed or switched off, for every engine.
+        ...(codeRuleToSend ? { customerCode: codeRuleToSend } : {}),
         // The reading goes only into an SSE job; for an area path the legacy engine builds (rollback, outside the activation scope)
         // it is not sent, and leaving the wizard deletes it.
         ...(structure.status === 'ready' && sseJob ? { readingSessionId: structure.sessionId } : {}),
@@ -1678,6 +1742,11 @@ export function NewJobWizard(): React.ReactElement {
               Checking which engine this area path uses.
             </p>
           )}
+          {codeBusy && !waitsLine && (
+            <p className="text-xs text-ink-2" data-testid="start-checking-codes">
+              Start waits for: checking the file for customer codes.
+            </p>
+          )}
           {/* Why Start waits, beside Start at every width (the card above holds the one status region and the timer). */}
           {waitsLine && (
             <p className="flex flex-wrap items-center gap-2 text-xs text-ink-2" data-testid="start-waits">
@@ -1707,7 +1776,7 @@ export function NewJobWizard(): React.ReactElement {
           </div>
           <Button
             onClick={requestStart}
-            disabled={isSubmitting || rulesBusy || studyBusy || structureNotReady || destinationMissing || parentUnconfirmed || noModel || studyFailed || !engineSettled || impactChoiceMissing}
+            disabled={isSubmitting || rulesBusy || studyBusy || codeBusy || structureNotReady || destinationMissing || parentUnconfirmed || noModel || studyFailed || !engineSettled || impactChoiceMissing}
             className="ml-auto"
           >
             {isSubmitting ? <Spinner /> : <Activity className="h-3.5 w-3.5" />}
@@ -1715,7 +1784,9 @@ export function NewJobWizard(): React.ReactElement {
               ? 'Starting…'
               : rulesBusy || studyBusy || (structureNotReady && (structure.status === 'loading' || structure.status === 'off'))
                 ? 'Reading the file…'
-                : 'Start analysis'}
+                : codeBusy
+                  ? 'Checking…'
+                  : 'Start analysis'}
           </Button>
         </div>
   );
@@ -1736,6 +1807,16 @@ export function NewJobWizard(): React.ReactElement {
           {/* The approved mockup's order: what was read from the file, how to read it, where it lands, then the folded options and Start.
               Headings sit on the page, not in cards. */}
           {finalStep && understanding}
+          {finalStep && (
+            <CustomerCodeSection
+              status={codeStudy.status}
+              study={codeStudy.study}
+              rule={codeRule}
+              affects={affects}
+              onToggle={toggleCodeLinks}
+              onChangeColumn={() => setCodePanelOpen(true)}
+            />
+          )}
           <section aria-labelledby="wizard-mode-heading" className="flex flex-col gap-2.5">
             <h2 id="wizard-mode-heading" className="text-title">
               How should it read the document?
@@ -1930,7 +2011,7 @@ export function NewJobWizard(): React.ReactElement {
             </p>
           )}
           {finalStep && reading && (
-            <BuildPreview reading={reading} decisions={decisions} typeCatalog={typeIcons?.catalog} categoryLabels={typeIcons?.labels} parent={treeParent} />
+            <BuildPreview reading={reading} decisions={decisions} typeCatalog={typeIcons?.catalog} categoryLabels={typeIcons?.labels} parent={treeParent} customerLinks={codeFigures} />
           )}
           {finalStep && !reading && (sseJob || (!engineSettled && needsStructure)) && (
             <ReadingBuildPreview
@@ -1944,10 +2025,14 @@ export function NewJobWizard(): React.ReactElement {
               }
               typeCatalog={typeIcons?.catalog}
               categoryLabels={typeIcons?.labels}
+              customerLinks={codeFigures}
             />
           )}
         </aside>
       </div>
+      {codeStudy.study && codeStudy.study.details.columns.length > 0 && (
+        <CustomerCodePanel open={codePanelOpen} onOpenChange={setCodePanelOpen} study={codeStudy.study} rule={codeRule} onUse={setCodeRule} />
+      )}
       {forecast && (
         <ConfirmDialog
           open={costConfirmOpen}

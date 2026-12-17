@@ -11,6 +11,7 @@ export function StatTile({
   interactive,
   icon: Icon,
   hint,
+  caption,
 }: {
   value: ReactNode;
   label: ReactNode;
@@ -25,6 +26,8 @@ export function StatTile({
   // Plain-language meaning of the number, in-place via the app's one
   // standard InfoTip pattern -- not a second tooltip mechanism.
   hint?: ReactNode;
+  // A short line under the label that says what the number is made of ("1 Epic, 7 Requirements"). Optional: most tiles have none.
+  caption?: ReactNode;
 }): React.ReactElement {
   return (
     <div
@@ -52,6 +55,7 @@ export function StatTile({
         {label}
         {hint && <InfoTip content={hint} label={`About ${typeof label === 'string' ? label : 'this number'}`} />}
       </p>
+      {caption && <p className="mt-0.5 text-xs text-ink-2">{caption}</p>}
     </div>
   );
 }

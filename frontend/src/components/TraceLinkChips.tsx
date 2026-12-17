@@ -10,7 +10,8 @@ interface TraceLinkView {
   targetLocalId?: string;
   targetCustomerId?: string;
   resolvedAdoId?: number;
-  resolutionStatus: 'resolved' | 'unresolved' | 'pending';
+  resolutionStatus: 'resolved' | 'unresolved' | 'pending' | 'needs_choice' | 'skipped';
+  origin?: 'customer_code' | 'existing_item';
 }
 
 // A JobTraceLinkFailure row (see jobsStore.TraceLinkFailure), narrowed to

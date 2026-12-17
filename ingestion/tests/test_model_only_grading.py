@@ -257,3 +257,75 @@ def test_drafting_sends_no_catalog_and_stores_model_questions_only() -> None:
     assert ok
     assert "catalog" not in seen
     assert [(c.kind, c.condition_id) for c in out[0].checks] == [("judgment", "c1"), ("judgment", "c2")]
+
+
+# -- a batch answered "no" to everything is not trusted (finding 2026-12-17) ----------------------------------------------------------------
+
+
+class _MemoryCache:
+    def __init__(self) -> None:
+        self.store: dict = {}
+
+    def get(self, key):  # noqa: ANN001, ANN201
+        return self.store.get(key)
+
+    def set(self, key, value):  # noqa: ANN001, ANN201
+        self.store[key] = value
+
+
+def _items(count: int = 2, questions: int = 10) -> dict[str, dict]:
+    return {f"n{i}": {"text": f"{TEXT} ({i})", "parents": [], "children": [], "questions": {f"q{k}": f"Question {k}?" for k in range(questions)}} for i in range(count)}
+
+
+def _judge_handler(batch_answer: str, calls: list[int], single_answer: str = "yes"):  # noqa: ANN202
+    def handler(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        payload = json.loads(block_text(messages[1]["content"]))
+        calls.append(len(payload))
+        answer = batch_answer if len(payload) > 1 else single_answer
+        answers = {k: {"answers": [{"id": q, "answer": answer, "quote": "28 V" if answer == "yes" else ""} for q in v["questions"]]} for k, v in payload.items()}
+        return httpx.Response(200, json={"content": json.dumps(answers)})
+
+    return handler
+
+
+def test_an_item_a_batch_answered_no_to_everything_is_asked_again_on_its_own() -> None:
+    calls: list[int] = []
+    client = _client(_judge_handler("no", calls))
+    result = client.judge_requirement_checks(_items(), None, user_id="u")
+    assert calls == [2, 1, 1]  # the batch, then each item alone
+    assert all(a["answer"] == "yes" for answers in result.values() for a in answers.values())
+
+
+def test_an_answer_with_no_yes_at_all_is_not_remembered_and_a_good_one_is() -> None:
+    cache = _MemoryCache()
+    calls: list[int] = []
+    client = _client(_judge_handler("no", calls, single_answer="no"))
+    client._cache = cache  # type: ignore[assignment]
+    client.judge_requirement_checks(_items(), None, user_id="u")  # said no to everything even alone: asked again, not remembered
+    assert cache.store == {}
+    good = _client(_judge_handler("no", calls))
+    good._cache = cache  # type: ignore[assignment]
+    good.judge_requirement_checks(_items(), None, user_id="u")  # the items' own answers are good: remembered
+    assert len(cache.store) == 2
+
+
+def test_a_batch_with_some_yes_is_trusted_as_it_is() -> None:
+    calls: list[int] = []
+    client = _client(_judge_handler("yes", calls))
+    client.judge_requirement_checks(_items(), None, user_id="u")
+    assert calls == [2]
+
+
+def test_a_second_look_that_fails_leaves_the_first_answer() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(block_text(json.loads(request.content)["messages"][1]["content"]))
+        calls.append(len(payload))
+        if len(payload) == 1:
+            return httpx.Response(500, text="down")
+        return httpx.Response(200, json={"content": json.dumps({k: {"answers": [{"id": q, "answer": "no", "quote": ""} for q in v["questions"]]} for k, v in payload.items()})})
+
+    result = _client(handler).judge_requirement_checks(_items(), None, user_id="u")
+    assert all(a["answer"] == "no" for answers in result.values() for a in answers.values())

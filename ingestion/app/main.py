@@ -130,9 +130,10 @@ from app.request_identity import (
 from app.source_excerpt import SourceExcerpt, excerpt_for_span, parse_cached
 from app.structure.reading_session import ReadingSessionError, ReadingSessionStore
 from app.study.file_rules import study_tables, table_details
+from app.study.customer_code import customer_code_details, propose_customer_code, with_proposed_customer_code
 from app.study.model_rules import check_rulebook, document_details, prestudy, prestudy_version
 from app.study.reading import file_reading
-from app.study.rulebook import FileRulebook, rulebook_from_json, rulebook_to_json
+from app.study.rulebook import FileRulebook, customer_code_to_json, rulebook_from_json, rulebook_to_json
 from app.survey.llm_cache import LlmResponseCache
 from app.survey.orchestrator_llm_client import OrchestratorLlmClient
 from app.vision.emf_converter import convert_vector_image_to_png, sniff_vector_image_extension
@@ -2733,7 +2734,8 @@ def _prestudy_response(
     # The new-job page's verdict, decisions and outline, for every file type (app.study.reading): a plain sheet is read with the job's own
     # sheet study, so the page shows the tree the job builds.
     reading = file_reading(doc, rulebook, sheet_client, user_id)
-    details = {"approximate": document_part is not None, "tables": tables, "document": document_part, "reading": reading}
+    customer_code = customer_code_details(doc, rulebook.customer_code)
+    details = {"approximate": document_part is not None, "tables": tables, "document": document_part, "reading": reading, "customer_code": customer_code}
     return PrestudyResponse(
         rulebook=rulebook_to_json(rulebook),
         hash=rulebook.hash,
@@ -2798,9 +2800,26 @@ async def prestudy_route(
             raise HTTPException(
                 status_code=499, detail="the caller disconnected; the study was cancelled"
             )
-    return await run_in_threadpool(
-        _prestudy_response, doc, rulebook, "none" if rulebook.is_empty() else "model", warnings, client, user_id
-    )
+    # "none" says the MODEL learned nothing; the customer-code pass is code, added after, and does not change that.
+    source = "none" if rulebook.is_empty() else "model"
+    rulebook = with_proposed_customer_code(doc, rulebook, source)
+    return await run_in_threadpool(_prestudy_response, doc, rulebook, source, warnings, client, user_id)
+
+
+class CustomerCodeStudyRequest(BaseModel):
+    doc: CanonicalDoc
+
+
+@app.post("/customer-code/study")
+async def customer_code_study_route(body: CustomerCodeStudyRequest) -> dict:
+    """The customer-code pass of the study on its own (owner decision 2026-12-17): by code, no model, so it is cheap and the same for every engine.
+    `rule` is the proposal (the rule's JSON form) or null when no column fits; `details` lists every candidate column for the wizard."""
+    doc = body.doc
+    proposal = propose_customer_code(doc)
+    return {
+        "rule": customer_code_to_json(proposal) if proposal is not None else None,
+        "details": customer_code_details(doc, proposal),
+    }
 
 
 def _study_progress(job_id: str | None) -> Callable[[int, int], None] | None:

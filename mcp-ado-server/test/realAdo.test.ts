@@ -613,6 +613,35 @@ describe('RealAdoBackend.queryIds', () => {
     expect(query).not.toContain('System.Title~');
   });
 
+  it('asks again with CONTAINS WORDS when the server refuses CONTAINS for the field (a PlainText field), and only then', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const refusal = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: { message: "TF51005: The operator 'Contains' is not supported for the field type PlainText." } },
+    });
+    const postSpy = vi.spyOn(httpClient, 'post').mockRejectedValueOnce(refusal).mockResolvedValueOnce({ status: 200, data: { workItems: [{ id: 7 }] } });
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+
+    const ids = await backend.queryIds({ 'Custom.CustomerId~': 'X-ABC-123' });
+
+    expect(ids).toEqual([7]);
+    expect(postSpy.mock.calls[0][1].query).toContain("[Custom.CustomerId] CONTAINS 'X-ABC-123'");
+    expect(postSpy.mock.calls[1][1].query).toContain("[Custom.CustomerId] CONTAINS WORDS 'X-ABC-123'");
+  });
+
+  it('does not retry an unrelated failure, nor an exact-match query', async () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} });
+    const postSpy = vi.spyOn(httpClient, 'post').mockRejectedValue(Object.assign(new Error('boom'), { response: { status: 400, data: 'The query is malformed.' } }));
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+    await expect(backend.queryIds({ 'Custom.CustomerId~': 'X' })).rejects.toThrow();
+    expect(postSpy.mock.calls.filter((c) => String(c[1].query).includes('WORDS'))).toHaveLength(0);
+  });
+
   it('returns an empty array when nothing matches', async () => {
     const backend = new RealAdoBackend(testConfig, credential);
     const httpClient = axios.create();
@@ -1332,5 +1361,71 @@ describe('api-version probe cache across backend instances', () => {
     await backendWith(credential, get).readAreaPaths(5, 'P');
     now.mockRestore();
     expect(probesIn(get)).toBe(2);
+  });
+});
+
+describe('RealAdoBackend.setFieldIfEmpty', () => {
+  const FIELD = 'Custom.CustomerId';
+  const item = (rev: number, value?: string) => ({ status: 200, data: { id: 612, rev, fields: value === undefined ? {} : { [FIELD]: value } } });
+  const setup = () => {
+    const backend = new RealAdoBackend(testConfig, credential);
+    const httpClient = axios.create();
+    const get = vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ status: 200, data: {} }); // api-version probe
+    const patch = vi.spyOn(httpClient, 'patch');
+    // @ts-expect-error -- injecting the spied client
+    backend.httpClient = httpClient;
+    return { backend, get, patch };
+  };
+
+  it('writes the value when the field is empty, only if the item has not changed since it was read', async () => {
+    const { backend, get, patch } = setup();
+    get.mockResolvedValueOnce(item(7, ''));
+    patch.mockResolvedValueOnce({ status: 200, data: {} });
+
+    expect(await backend.setFieldIfEmpty(612, FIELD, '004.2-02')).toBe('filled');
+
+    expect(patch.mock.calls[0][0]).toContain('/wit/workitems/612');
+    expect(patch.mock.calls[0][1]).toEqual([
+      { op: 'test', path: '/rev', value: 7 },
+      { op: 'add', path: `/fields/${FIELD}`, value: '004.2-02' },
+    ]);
+  });
+
+  it('treats a field the item does not carry a value for as empty', async () => {
+    const { backend, get, patch } = setup();
+    get.mockResolvedValueOnce(item(3));
+    patch.mockResolvedValueOnce({ status: 200, data: {} });
+    expect(await backend.setFieldIfEmpty(612, FIELD, 'X')).toBe('filled');
+  });
+
+  it('never overwrites a value, and writes nothing', async () => {
+    const { backend, get, patch } = setup();
+    get.mockResolvedValueOnce(item(7, 'X-ABC-130#'));
+    expect(await backend.setFieldIfEmpty(612, FIELD, '004.2-02')).toBe('already_set');
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it('reads again when the write fails, and does not overwrite what someone filled meanwhile', async () => {
+    const { backend, get, patch } = setup();
+    get.mockResolvedValueOnce(item(7, '')).mockResolvedValueOnce(item(8, 'typed by someone'));
+    patch.mockRejectedValueOnce(Object.assign(new Error('precondition failed'), { response: { status: 412 } }));
+    expect(await backend.setFieldIfEmpty(612, FIELD, '004.2-02')).toBe('already_set');
+    expect(patch).toHaveBeenCalledTimes(1);
+  });
+
+  it('tries once more when the item changed for another reason, and gives up as a conflict if it changes again', async () => {
+    const { backend, get, patch } = setup();
+    const fail = () => Object.assign(new Error('precondition failed'), { response: { status: 412 } });
+    get.mockResolvedValueOnce(item(7, '')).mockResolvedValueOnce(item(8, '')).mockResolvedValueOnce(item(9, ''));
+    patch.mockRejectedValueOnce(fail()).mockRejectedValueOnce(fail());
+    expect(await backend.setFieldIfEmpty(612, FIELD, '004.2-02')).toBe('conflict');
+    expect(patch).toHaveBeenCalledTimes(2);
+  });
+
+  it('raises a real failure (the item did not change, so the write was not refused for that reason)', async () => {
+    const { backend, get, patch } = setup();
+    get.mockResolvedValueOnce(item(7, '')).mockResolvedValueOnce(item(7, ''));
+    patch.mockRejectedValueOnce(new Error('field is read only'));
+    await expect(backend.setFieldIfEmpty(612, FIELD, 'X')).rejects.toThrow('field is read only');
   });
 });

@@ -27,6 +27,7 @@ import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
 import { buildExclusionChecker, filterExcludedDiffEntries, itemRelatives, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
+import { chooseCustomerLink } from './customer-links';
 import { attachableFigureIds, buildWritePreview, checkExternalParentRoots, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
 import {
   ACKNOWLEDGE_ONLY_KINDS,
@@ -45,7 +46,7 @@ import {
 import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
 import { resolveExternalParentById } from './external-parent';
 import { DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES } from '../../config/se-coverage-ref-fields';
-import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeAdoReviewNoteHtml, composeImpactHtml, normalizeAdoStoredHtml, type DiffImpact } from './description-html';
+import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeImpactHtml, normalizeAdoStoredHtml, type DiffImpact } from './description-html';
 import type { JobEventsPublisher, JobStage } from './job-events.publisher';
 import { canNest, canBeRoot } from './canNest';
 import { attachFigures, buildFigureAttachmentFilename, sanitizeFigureError } from './figure-attach';
@@ -679,7 +680,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // any other duplicate-content submission. If the caller wants genuinely
   // NEW items, they must change areaPath (a real product decision, not
   // something this method second-guesses).
-  async resubmit(id: string): Promise<{ jobId: string }> {
+  async resubmit(id: string, options: { readsStructure?: boolean } = {}): Promise<{ jobId: string }> {
     const job = await this.prisma.job.findUnique({ where: { id } });
     if (!job) {
       throw new NotFoundException(`Job ${id} not found`);
@@ -723,6 +724,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       fileRulebookHash: job.fileRulebookHash,
       // The same target and the same business-impact field as the run being repeated.
       targetProfile: (job.targetProfile as unknown as TargetProfile | null) ?? null,
+      // Under SSE the new run reads the structure itself (the page draws its steps from this, as for any job started without a reading).
+      ...(options.readsStructure !== undefined ? { readsStructure: options.readsStructure } : {}),
     });
   }
 
@@ -1322,6 +1325,78 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // The decision log learns what the reviewer chose (best-effort: never fails the action).
     await setReviewerOutcomes(this.prisma, id, approved ? { keptSkipped: unique } : { undone: unique });
     return { dryRunDiff, changed };
+  }
+
+  // Writes the Customer IDs the reviewer opted in for into existing items, after the items and links: one best-effort call per item that never
+  // overwrites, and a note in the audit of what happened to each. A failure here never undoes a write whose items and links already succeeded.
+  private async fillCustomerIds<T extends { action: string; existingAdoId: number | null; customerIdField?: string; customerIdFill?: { value: string } }>(
+    id: string,
+    diff: T[],
+    isExcluded: (entry: T) => boolean,
+    credential: { orgUrl: string; pat: string } | undefined,
+  ): Promise<void> {
+    for (const entry of diff) {
+      if (!entry.customerIdFill || !entry.customerIdField || entry.existingAdoId === null || isExcluded(entry)) continue;
+      if (entry.action !== 'reuse' && entry.action !== 'dedup_skip') continue;
+      let message: string;
+      try {
+        const result = await this.mcpClient.setFieldIfEmpty(entry.existingAdoId, entry.customerIdField, entry.customerIdFill.value, credential);
+        message =
+          result === 'filled'
+            ? `Customer ID of #${entry.existingAdoId} set to ${entry.customerIdFill.value}.`
+            : result === 'already_set'
+              ? `Customer ID of #${entry.existingAdoId} was not filled: it already had a value.`
+              : `Customer ID of #${entry.existingAdoId} was not filled: the item kept changing.`;
+      } catch (error) {
+        // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
+        console.error(`Customer ID fill failed for #${entry.existingAdoId}:`, error);
+        message = `Customer ID of #${entry.existingAdoId} could not be filled.`;
+      }
+      try {
+        await this.prisma.auditEntry.create({ data: { jobId: id, message } });
+      } catch {
+        // the note is a courtesy: never fail the write over it
+      }
+    }
+  }
+
+  // The reviewer's choice among the existing items that carry a customer code a row names (customer-links.ts): the items to link, or none.
+  // A code several items carry blocks the write until it is chosen (write-gate.ts); the choice can be made again until the write.
+  async chooseCustomerLink(id: string, localId: string, code: string, adoIds: number[]): Promise<DryRunDiffEntry[]> {
+    await this.assertNotWritten(id, localId);
+    return this.mutateDiffVersioned(id, (diff) => {
+      const index = diff.findIndex((entry) => entry.localId === localId);
+      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
+      try {
+        diff[index] = { ...diff[index], traceLinks: chooseCustomerLink(diff[index].traceLinks ?? [], { code, adoIds }) };
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : 'that choice cannot be made');
+      }
+      return diff;
+    });
+  }
+
+  // The reviewer's opt-in to fill an existing item's empty Customer ID (owner decision 2026-12-17): the value to write, or null to take it back.
+  // Only an item that already exists can be filled, and only where the project has a Customer ID field. It is written at the write, and only if
+  // the field is still empty then.
+  async setCustomerIdFill(id: string, localId: string, value: string | null): Promise<DryRunDiffEntry[]> {
+    await this.assertNotWritten(id, localId);
+    const trimmed = value === null ? null : value.trim();
+    if (trimmed !== null && (trimmed === '' || trimmed.length > 255)) throw new BadRequestException('the Customer ID to write must be 1 to 255 characters');
+    return this.mutateDiffVersioned(id, (diff) => {
+      const index = diff.findIndex((entry) => entry.localId === localId);
+      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
+      const entry = diff[index];
+      if (trimmed !== null) {
+        if ((entry.action !== 'reuse' && entry.action !== 'dedup_skip') || entry.existingAdoId === null) {
+          throw new BadRequestException('only an item that already exists in Azure DevOps can have its Customer ID filled');
+        }
+        if (!entry.customerIdField) throw new BadRequestException('this project has no Customer ID field to fill');
+      }
+      const { customerIdFill: _was, ...rest } = entry;
+      diff[index] = trimmed === null ? rest : { ...rest, customerIdFill: { value: trimmed } };
+      return diff;
+    });
   }
 
   async undoDuplicateOverride(id: string, localId: string): Promise<DryRunDiffEntry[]> {
@@ -3701,7 +3776,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // The business impact and the reviewer's decision on it (DryRunDiffEntry.impact): written to the field Start chose when accepted.
       impact?: DiffImpact | null;
       impactAccepted?: boolean;
-      // Grading by KB conditions (DryRunDiffEntry): read for the review note written to the item's Discussion.
+      // Grading by KB conditions (DryRunDiffEntry).
       qualityScore?: number | null;
       qualityCategoryScores?: Record<string, number> | null;
       qualityChecks?: { category: string; question: string; verdict: string; condition?: string; source?: string }[] | null;
@@ -3776,8 +3851,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     const impactChoice = storedBusinessImpactField(job.targetProfile);
     let impactField: string | null | undefined;
     const impactNotWrittenLocalIds: string[] = [];
-    // Items whose req2ado review note Azure DevOps refused (System.History rejected on create): created without it.
-    const reviewNoteNotWrittenLocalIds: string[] = [];
     // Backs fieldsFor()'s per-confirm()-call memo of ado_discover_fields_detailed
     // -- shared by resolveCustomerIdField/resolveSourceRefField above (and
     // the classification field resolver) so each work-item type triggers at
@@ -3966,9 +4039,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           fields['System.IterationPath'] = job.iterationPath;
         }
         // Reviewer-parked rewrites go to the ADO Discussion, never into System.Description (BASELINE keeps the description verbatim). The
-        // req2ado review note (the unmet knowledge-base conditions) follows them there; no other field, tag or state changes for it.
-        const reviewNote = composeAdoReviewNoteHtml(entry);
-        const history = [entry.discussion?.length ? composeAdoDiscussionHtml(entry.discussion) : '', reviewNote ?? ''].join('');
+        // grading stays in req2ado: nothing of it is written to Azure DevOps (owner decision 2026-12-17).
+        const history = entry.discussion?.length ? composeAdoDiscussionHtml(entry.discussion) : '';
         if (history) {
           fields['System.History'] = history;
         }
@@ -4069,16 +4141,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         if (systemTags) fields['System.Tags'] = systemTags;
         let created: { id: number };
         try {
-          try {
-            created = await this.mcpClient.createWorkItem(realType(entry.type), fields, project, credential);
-          } catch (error) {
-            // The review note is req2ado's own, not the reviewer's: an org that rejects System.History on create must not block the write for
-            // it. Only when the Discussion carried nothing but the note and ADO's rejection names that field (nothing was created then).
-            if (!reviewNote || entry.discussion?.length || !(error instanceof Error) || !/\bHistory\b/.test(error.message)) throw error;
-            const { 'System.History': _note, ...withoutNote } = fields;
-            created = await this.mcpClient.createWorkItem(realType(entry.type), withoutNote, project, credential);
-            reviewNoteNotWrittenLocalIds.push(entry.localId);
-          }
+          created = await this.mcpClient.createWorkItem(realType(entry.type), fields, project, credential);
         } catch (error) {
           // An org can reject System.History on create. ADO's text alone does not say which item failed or that the "To be discussed" entries
           // caused it, so name both. The same error object is rethrown (message extended in place) so its type, and so the caller's handling, is kept.
@@ -4461,6 +4524,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         }
       });
 
+      await this.fillCustomerIds(id, diff, isExcluded, credential);
+
       // Attach each entry's cited figures (item 20d) last, once every entry
       // in this confirm() call has a real ADO id -- same ordering guarantee
       // the trace-link phase above relies on. Deliberately silent (no
@@ -4609,18 +4674,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           nodeIds: Array.from(new Set(customerIdFieldMissingLocalIds)),
           detail: {},
           raw: `${customerIdFieldMissingLocalIds.length} Requirement(s) had a Customer ID value that could not be written -- this project exposes no matching Customer ID field for the Requirement type. The value is preserved in req2ado's own review UI; configure CUSTOMER_ID_FIELD_CANDIDATES or add a matching field in Azure DevOps if this should be written there.`,
-        } satisfies WarningRecord,
-      ];
-    }
-    if (reviewNoteNotWrittenLocalIds.length > 0) {
-      updatedWarnings = [
-        ...updatedWarnings,
-        {
-          kind: 'review_note_not_written',
-          severity: 'needs_review',
-          nodeIds: Array.from(new Set(reviewNoteNotWrittenLocalIds)),
-          detail: {},
-          raw: `${reviewNoteNotWrittenLocalIds.length} item(s) were created without their req2ado review note: Azure DevOps refused the Discussion (System.History) on create. The unmet conditions are still shown in req2ado's review.`,
         } satisfies WarningRecord,
       ];
     }

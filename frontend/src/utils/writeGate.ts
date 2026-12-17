@@ -39,6 +39,8 @@ export function computeWriteGate(
   leftOutIds: ReadonlySet<string> = new Set(),
   // Figures and tables no item carries that still need a decision (unresolvedAssetCount): counted like records, not items.
   unresolvedAssets = 0,
+  // Items to create whose customer code several existing items carry, not yet chosen (unchosenCustomerLinkIds below).
+  unchosenCustomerLinks: ReadonlyArray<string> = [],
 ): WriteGate {
   const blockers: WriteBlocker[] = [];
   let remaining = 0;
@@ -77,6 +79,17 @@ export function computeWriteGate(
       total: unapprovedSkipIds.length,
     });
     remaining += unapprovedSkipIds.length;
+  }
+  if (unchosenCustomerLinks.length > 0) {
+    blockers.push({
+      kind: UNCHOSEN_CUSTOMER_LINK,
+      title: kindMeta(UNCHOSEN_CUSTOMER_LINK).title,
+      ackPolicy: 'per_item',
+      nodeIds: [...unchosenCustomerLinks],
+      remaining: unchosenCustomerLinks.length,
+      total: unchosenCustomerLinks.length,
+    });
+    remaining += unchosenCustomerLinks.length;
   }
   if (unresolvedAssets > 0) {
     blockers.push({
@@ -138,6 +151,11 @@ export function blockedSummary(gate: Pick<WriteGate, 'openItems' | 'openConflict
 
 export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
 
+// Not a warning record: an item to create whose customer code several existing items carry (a link with status 'needs_choice'). Linking to the wrong one
+// is worse than not linking, so the reviewer chooses which (or none) before the write. Counted from the diff itself; the server holds the write to the same
+// rule (orchestrator write-gate.ts UNCHOSEN_CUSTOMER_LINK).
+export const UNCHOSEN_CUSTOMER_LINK = 'customer_link_unchosen';
+
 // A figure or table of a canonical reading that no item carries ('assets_unattached'), may hold requirement content, and has no reviewer
 // decision yet (attach it, or mark it not needed). Counted from the record's own detail, as the server counts it (write-gate.ts
 // unresolvedAssetIds); a figure judged decorative is listed but never blocks.
@@ -184,6 +202,20 @@ export function unapprovedSkipIds<T extends SkipEntry>(diff: ReadonlyArray<T>, i
   const needsApproval = (entry: T): boolean =>
     entry.action === 'dedup_skip' || (entry.action === 'reuse' && entry.changedSinceWritten === true && !!entry.statement);
   return diff.filter((entry) => needsApproval(entry) && entry.skipApproved !== true && !isLeftOut(entry)).map((entry) => entry.localId);
+}
+
+interface CustomerLinkEntry {
+  localId: string;
+  action: string;
+  traceLinks?: { resolutionStatus: string }[];
+}
+
+// The items to create that still need a choice of customer link, unless left out of the write (itself or under an excluded parent, `isLeftOut`). An item that
+// already exists is never created, so its customer link is never written and never held. Same rule as the server (write-gate.ts openFixItems).
+export function unchosenCustomerLinkIds<T extends CustomerLinkEntry>(diff: ReadonlyArray<T>, isLeftOut: (entry: T) => boolean): string[] {
+  return diff
+    .filter((entry) => entry.action === 'create' && !isLeftOut(entry) && (entry.traceLinks ?? []).some((link) => link.resolutionStatus === 'needs_choice'))
+    .map((entry) => entry.localId);
 }
 
 // Records of "Check" kinds the reviewer has not finished: the dialog's "N to check", read from the same progress the page banner uses, so

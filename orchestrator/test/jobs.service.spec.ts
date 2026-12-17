@@ -2070,7 +2070,7 @@ describe('JobsService.validateCreatedTree', () => {
         fields: {
           'System.Title': 'Table 1',
           'System.Description':
-            '<table><thead><tr><th colspan=3 style="text-align:center;">Config</th></tr></thead><tbody><tr><td rowspan=2>GPU </td><td>60 </td><td>3 </td></tr><tr><td>85 </td><td>2 </td></tr></tbody></table><p data-r2a="ai-label">AI-generated content may be incorrect </p>',
+            '<table><thead><tr><th colspan=3 style="text-align:center;">Config</th></tr></thead><tbody><tr><td rowspan=2>GPU </td><td>60 </td><td>3 </td></tr><tr><td>85 </td><td>2 </td></tr></tbody></table><div data-r2a="ai-label"><hr><p style="color:#6b7280;font-size:12px;"><em>AI-generated content may be incorrect </em></p></div>',
         },
         parentId: null,
       },
@@ -2097,7 +2097,7 @@ describe('JobsService.validateCreatedTree', () => {
 
   it('does not false-positive on ADO entity/space/style re-serialization, but still flags a changed word', async () => {
     const getWorkItemsBatch = jest.fn().mockResolvedValue([
-      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': "<p>The SRUs' locations&nbsp;are: </p>\n<table style=\"width:100%;border-collapse:collapse;\"><tr><td>x </td></tr></table><p data-r2a=\"ai-label\">AI-generated content may be incorrect </p>" }, parentId: null },
+      { id: 100, type: 'Requirement', fields: { 'System.Title': 'T', 'System.Description': "<p>The SRUs' locations&nbsp;are: </p>\n<table style=\"width:100%;border-collapse:collapse;\"><tr><td>x </td></tr></table><div data-r2a=\"ai-label\"><hr><p style=\"color:#6b7280;font-size:12px;\"><em>AI-generated content may be incorrect </em></p></div>" }, parentId: null },
       { id: 101, type: 'Requirement', fields: { 'System.Title': 'U', 'System.Description': '<p>changed word </p>' }, parentId: null },
     ]);
     const service = makeService(
@@ -6205,6 +6205,25 @@ describe('JobsService.resubmit', () => {
       }),
     });
   });
+  it('keeps the customer-code choice with the stored rulebook, and says under SSE that the new run reads the structure itself', async () => {
+    jest.spyOn(Queue.prototype, 'add').mockResolvedValue(undefined as any);
+    const jobCreate = jest.fn().mockResolvedValue({ id: 'job-2' });
+    const rule = { column: 'Status/owner', segments: [{ kind: 'digits', min: 1, max: 3 }], example: '1', enabled: true };
+    const prisma = {
+      job: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', areaPath: 'Project\\Area1', adoProject: 'Project', userId: 'user-1', mode: 'survey', originalFilename: 'doc.txt',
+          sourceHash: 'hash-1', state: 'Approved', iterationPath: 'Iter\\1', fileRulebook: { version: 1, tables: {}, document: null, customer_code: rule }, fileRulebookHash: null,
+        }),
+        create: jobCreate,
+      },
+      jobSourceFile: { findUnique: jest.fn().mockResolvedValue({ jobId: 'job-1', bytes: Buffer.from('b') }) },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new JobsService(prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused');
+    await service.resubmit('job-1', { readsStructure: true });
+    expect(jobCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ readsStructure: true, fileRulebook: expect.objectContaining({ customer_code: rule }) }) });
+  });
 });
 
 describe('JobsService.list', () => {
@@ -9206,7 +9225,7 @@ describe('queuePayloadOf: the business-impact framing', () => {
 });
 
 // Grading by KB conditions (plan step 4, 2026-12-16): a check-graded item's overall is the average of its graded categories, null when no
-// category is graded; its failed categories travel with it, and the write adds a review note to the ADO Discussion.
+// category is graded; its failed categories travel with it. None of it is written to Azure DevOps (owner decision 2026-12-17).
 describe('JobsService: check-graded items (KB conditions)', () => {
   const traceRows = [
     { category: 'Traceable?', kind: 'judgment', question: 'Refers to its source?', codeId: null, verdict: 'pass', evidence: 'SYS-1', conditionId: 'c1', condition: 'has an id', source: 'Traceability.pptx' },
@@ -9281,30 +9300,127 @@ describe('JobsService: check-graded items (KB conditions)', () => {
   }
   const failing = { qualityScore: 67, qualityCategoryScores: { 'Traceable?': 67 }, qualityChecks: traceRows, qualityFailedCategories: ['Traceable?'] };
 
-  it('writes the review note to the Discussion, after any "To be discussed" entries, and changes no other field', async () => {
-    const { service, createWorkItem } = confirmService([{ ...entry, ...failing, discussion: [{ id: 'a', proposedTitle: 'PT', proposedDescription: 'PD', createdAt: 'now' }] }]);
+  it('writes nothing of the grading to Azure DevOps: the Discussion holds only the reviewer\'s "To be discussed" entries, and no other field changes for it', async () => {
+    const { service, createWorkItem } = confirmService([{ ...entry, ...failing, discussion: [{ id: 'a', proposedTitle: 'PT', proposedDescription: 'PD' }] }]);
     await service.confirm('job-1');
     const fields = createWorkItem.mock.calls[0][1] as Record<string, string>;
     expect(fields['System.History']).toContain('To be discussed');
-    expect(fields['System.History']).toContain("req2ado review — Traceable? 67% (2 of 3): missing 'refers to its source' (from Traceability.pptx)");
-    expect(fields['System.History'].indexOf('To be discussed')).toBeLessThan(fields['System.History'].indexOf('req2ado review'));
+    expect(fields['System.History']).not.toContain('req2ado review');
     expect(fields['System.Description']).toBe(written('D'));
     expect(fields['System.Tags']).toBeUndefined();
   });
 
-  it('writes no note for an item that meets every condition', async () => {
-    const { service, createWorkItem } = confirmService([{ ...entry, qualityScore: 100, qualityCategoryScores: { 'Traceable?': 100 }, qualityChecks: traceRows.map((r) => ({ ...r, verdict: 'pass' })), qualityFailedCategories: [] }]);
+  it('writes no Discussion at all for a graded item with nothing parked', async () => {
+    const { service, createWorkItem } = confirmService([{ ...entry, ...failing }]);
     await service.confirm('job-1');
     expect('System.History' in (createWorkItem.mock.calls[0][1] as Record<string, string>)).toBe(false);
   });
+});
 
-  it('when ADO rejects the Discussion field, an item carrying only the review note is created without it and a warning says so', async () => {
-    const { service, prisma, createWorkItem } = confirmService([{ ...entry, ...failing }], true);
+describe('JobsService customer link choice', () => {
+  const cand = (adoId: number) => ({ adoId, type: 'Requirement', title: `T${adoId}`, areaPath: 'Customer\\Shapes', parentId: null, customerId: 'X-ABC-124' });
+  const pendingLink = { sourceLocalId: 'n1', referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob', targetCustomerId: 'X-ABC-124', origin: 'customer_code', resolutionStatus: 'needs_choice', candidates: [cand(500), cand(731)] };
+  const entry = { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Pins', description: 'd', action: 'create', existingAdoId: null, sourceHash: 'h1', customerId: null, traceLinks: [pendingLink] };
+  const build = (entries: Record<string, unknown>[]) => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const prisma = {
+      createdItemMapping: { findUnique: jest.fn().mockResolvedValue(null) },
+      job: { updateMany, findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 0, dryRunDiff: entries }) },
+    };
+    return { service: new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused'), updateMany };
+  };
+
+  it('turns the choice into one resolved link per chosen item, on the item it belongs to', async () => {
+    const { service } = build([entry]);
+    const result = await service.chooseCustomerLink('job-1', 'n1', 'X-ABC-124', [500, 731]);
+    expect(result[0].traceLinks?.map((l) => [l.resolutionStatus, l.resolvedAdoId])).toEqual([['resolved', 500], ['resolved', 731]]);
+  });
+
+  it('records "do not link" as skipped', async () => {
+    const { service } = build([entry]);
+    const result = await service.chooseCustomerLink('job-1', 'n1', 'X-ABC-124', []);
+    expect(result[0].traceLinks?.map((l) => l.resolutionStatus)).toEqual(['skipped']);
+  });
+
+  it('refuses an item that is not a candidate, an unknown item, and a code with nothing to choose, changing nothing', async () => {
+    const { service, updateMany } = build([entry]);
+    await expect(service.chooseCustomerLink('job-1', 'n1', 'X-ABC-124', [999])).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.chooseCustomerLink('job-1', 'n1', 'Q-NONE-1', [])).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.chooseCustomerLink('job-1', 'nope', 'X-ABC-124', [500])).rejects.toBeInstanceOf(NotFoundException);
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('JobsService customer ID fill (opt-in, existing items only)', () => {
+  const existing = { localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Envelope', description: 'd', action: 'dedup_skip', existingAdoId: 612, sourceHash: 'h1', customerId: '004.2-02', customerIdField: 'Custom.CustomerId', traceLinks: [] };
+  const build = (entries: Record<string, unknown>[]) => {
+    const prisma = {
+      createdItemMapping: { findUnique: jest.fn().mockResolvedValue(null) },
+      job: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', diffVersion: 0, dryRunDiff: entries }) },
+    };
+    return new JobsService(prisma as any, {} as any, {} as any, {} as any, 'redis://unused');
+  };
+
+  it('records the value the reviewer chose, and takes it back with null', async () => {
+    const result = await build([existing]).setCustomerIdFill('job-1', 'n1', '  004.2-02 ');
+    expect(result[0].customerIdFill).toEqual({ value: '004.2-02' });
+    const cleared = await build([{ ...existing, customerIdFill: { value: 'x' } }]).setCustomerIdFill('job-1', 'n1', null);
+    expect(cleared[0].customerIdFill).toBeUndefined();
+  });
+
+  it('refuses an item this job creates, an unknown item, an empty or long value, and a project with no Customer ID field', async () => {
+    await expect(build([{ ...existing, action: 'create', existingAdoId: null }]).setCustomerIdFill('job-1', 'n1', 'x')).rejects.toBeInstanceOf(BadRequestException);
+    await expect(build([existing]).setCustomerIdFill('job-1', 'nope', 'x')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(build([existing]).setCustomerIdFill('job-1', 'n1', '   ')).rejects.toBeInstanceOf(BadRequestException);
+    await expect(build([existing]).setCustomerIdFill('job-1', 'n1', 'x'.repeat(256))).rejects.toBeInstanceOf(BadRequestException);
+    const { customerIdField: _field, ...noField } = existing;
+    await expect(build([noField]).setCustomerIdFill('job-1', 'n1', 'x')).rejects.toBeInstanceOf(BadRequestException);
+  });
+});
+
+describe('JobsService.confirm — filling an existing item\'s empty Customer ID', () => {
+  const run = async (entries: Record<string, unknown>[], setFieldIfEmpty: jest.Mock) => {
+    const auditCreate = jest.fn().mockResolvedValue(undefined);
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project', dryRunDiff: entries }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      auditEntry: { create: auditCreate },
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem: jest.fn().mockResolvedValueOnce({ id: 100 }), linkParentChild: jest.fn(), linkWorkItems: jest.fn(), setFieldIfEmpty, discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) } as any,
+      'redis://unused',
+    );
     await service.confirm('job-1');
-    expect(createWorkItem).toHaveBeenCalledTimes(2);
-    expect('System.History' in (createWorkItem.mock.calls[1][1] as Record<string, string>)).toBe(false);
-    const updates = (prisma.job.update.mock.calls as { data?: { warnings?: { kind: string; nodeIds: string[] }[] } }[][]).map((c) => c[0]?.data?.warnings).filter(Boolean);
-    const warning = updates.flat().find((w) => w!.kind === 'review_note_not_written');
-    expect(warning).toMatchObject({ nodeIds: ['n0'] });
+    return auditCreate;
+  };
+  const feature = { localId: 'n0', parentLocalId: null, type: 'Requirement', title: 'New', description: 'd0', action: 'create', existingAdoId: null, sourceHash: 'h0', customerId: null };
+  const existing = (over: Record<string, unknown> = {}) => ({ localId: 'n1', parentLocalId: null, type: 'Requirement', title: 'Envelope', description: 'd1', action: 'dedup_skip', skipApproved: true, existingAdoId: 612, sourceHash: 'h1', customerId: '004.2-02', customerIdField: 'Custom.CustomerId', customerIdFill: { value: '004.2-02' }, ...over });
+
+  it('fills the field the reviewer opted in for, once the items are written', async () => {
+    const setFieldIfEmpty = jest.fn().mockResolvedValue('filled');
+    await run([feature, existing()], setFieldIfEmpty);
+    expect(setFieldIfEmpty).toHaveBeenCalledWith(612, 'Custom.CustomerId', '004.2-02', undefined);
+  });
+
+  it('does nothing for an item left out, or one the reviewer did not opt in for', async () => {
+    const setFieldIfEmpty = jest.fn();
+    await run([feature, existing({ excluded: true })], setFieldIfEmpty);
+    await run([feature, existing({ customerIdFill: undefined })], setFieldIfEmpty);
+    expect(setFieldIfEmpty).not.toHaveBeenCalled();
+  });
+
+  it('says in the audit when the field already had a value, and never fails the write over it', async () => {
+    const audit = await run([feature, existing()], jest.fn().mockResolvedValue('already_set'));
+    expect(JSON.stringify(audit.mock.calls)).toMatch(/#612.*already had a value/);
+    const failing = await run([feature, existing()], jest.fn().mockRejectedValue(new Error('ADO down')));
+    expect(JSON.stringify(failing.mock.calls)).toMatch(/#612.*could not be filled/);
   });
 });

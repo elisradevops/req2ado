@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, FIX_WARNING_KINDS, openFixItems, UNAPPROVED_DUPLICATE_SKIP } from '../src/modules/pipeline/write-gate';
+import { ACKNOWLEDGE_ONLY_KINDS, COUNTED_ACK_KINDS, FIX_WARNING_KINDS, openFixItems, UNAPPROVED_DUPLICATE_SKIP, UNCHOSEN_CUSTOMER_LINK } from '../src/modules/pipeline/write-gate';
 
 type Warning = { kind: string; severity: string; nodeIds: string[]; detail: Record<string, unknown>; raw: string; acknowledged?: boolean };
 const warning = (kind: string, nodeIds: string[], extra: Partial<Warning> = {}): Warning => ({
@@ -167,5 +167,26 @@ describe('openFixItems: a canonical reading\'s identity match whose text changed
 
   it('never blocks an unchanged identity match: it is certain', () => {
     expect(openFixItems([], [entry('a', { action: 'reuse' })]).remaining).toBe(0);
+  });
+});
+
+
+describe('openFixItems: a customer code that several items carry', () => {
+  const choose = { resolutionStatus: 'needs_choice' };
+  const done = { resolutionStatus: 'resolved' };
+
+  it('blocks the write until each such item is chosen, counting items not links', () => {
+    const diff = [entry('a', { traceLinks: [choose, choose] }), entry('b', { traceLinks: [choose] }), entry('c', { traceLinks: [done] })];
+    expect(openFixItems([], diff).blockers).toEqual([{ kind: UNCHOSEN_CUSTOMER_LINK, remaining: 2 }]);
+  });
+
+  it('is open no longer once the item is chosen, declined, or the item is left out of the write', () => {
+    expect(openFixItems([], [entry('a', { traceLinks: [{ resolutionStatus: 'skipped' }] })]).remaining).toBe(0);
+    expect(openFixItems([], [entry('a', { excluded: true, traceLinks: [choose] })]).remaining).toBe(0);
+    expect(openFixItems([], [entry('a', { traceLinks: [choose] })], ['b']).remaining).toBe(0); // not in the selection: not written
+  });
+
+  it('does not block an item that already exists: it is never created, so its customer link is never written', () => {
+    expect(openFixItems([], [entry('a', { action: 'reuse', skipApproved: true, traceLinks: [choose] })]).remaining).toBe(0);
   });
 });

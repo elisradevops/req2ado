@@ -27,12 +27,12 @@ export const SEED_LINK_TYPES: AdoLinkType[] = [
     semanticHint: 'generic association between two work items',
   },
   {
-    referenceName: 'System.LinkTypes.Affects-Forward',
+    referenceName: 'Microsoft.VSTS.Common.Affects-Forward',
     name: 'Affects',
     semanticHint: 'source item affects the target item',
   },
   {
-    referenceName: 'System.LinkTypes.Affects-Reverse',
+    referenceName: 'Microsoft.VSTS.Common.Affects-Reverse',
     name: 'Affected By',
     semanticHint: 'source item is affected by the target item',
   },

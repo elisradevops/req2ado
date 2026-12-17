@@ -233,6 +233,11 @@ class WorkItemNode(BaseModel):
     # concept: unrelated to the orchestrator's own idempotency key
     # (sourceHash, areaPath), which this field is never part of.
     customer_id: str | None = None
+    # The customer requirements this row names (owner decision 2026-12-17), read from the table column and shape the document's rulebook
+    # states (study/rulebook.CustomerCodeRule). NOT this item's identity: its own Customer ID stays what it was. Each code is looked up in
+    # Azure DevOps to link this item to the customer's requirement. Set only for a requirement read from a table row while the rule is on: [] says the
+    # row was read and names none (reported to the reviewer); None says it is not a row the rule reads (a requirement in running text, a rule off).
+    customer_codes: list[str] | None = None
     # The canonical reading (app.structure, SSE): the requirement's own statement, verbatim, its notes and its trace references,
     # each kept apart. Set only by the structure adapter (app.structure.adapter); None/empty on every other path. Protected: enrichment
     # may rewrite `description` (a proposal) but never `statement` (app.structure.adapter.restore_canonical).
@@ -775,6 +780,10 @@ class WorkItemTree(BaseModel):
     # KB file listing failed -- reporting coverage never fails a job.
     kb_coverage: KbCoverage | None = None
     trace_links: list[TraceLink] = Field(default_factory=list)
+    # The pattern that reads this document's customer code (study/rulebook.CustomerCodeRule), built in code from its learned shape. The orchestrator
+    # reads the same code out of Azure DevOps values with it ("SHAPE-023#" is the code "SHAPE-023"), so both sides use one definition of a code.
+    # None when the file has no such rule or it is switched off.
+    customer_code_pattern: str | None = None
     # Figures/tables SURVEY's whole-document mapping stage judged structurally
     # irrelevant to every work item (a decorative logo, a divider, a page
     # ornament), or could not place at all because the mapping call itself

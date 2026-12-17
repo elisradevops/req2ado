@@ -1510,7 +1510,11 @@ class OrchestratorLlmClient:
 
     # Questions per checks call: each answer is ~15 tokens, so a call stays well inside every output budget.
     _CHECK_QUESTIONS_PER_CALL = 120
-    CHECKS_PASS_VERSION = 1
+    # 2: answers cached before 2026-12-17 may hold a run that said "no" to everything (replayed on every later run of the same file).
+    CHECKS_PASS_VERSION = 2
+    # An item with at least this many answers and not one "yes" is asked once more on its own: a model that says "no" to all of a long
+    # batch is often not reading each item (seen live 2026-12-17: the same file graded 16-39% by one run and 0% by two others).
+    _SUSPECT_ALL_NO_MIN_QUESTIONS = 8
 
     def judge_requirement_checks(
         self, items: dict[str, dict], rubric: str | None = None, user_id: str | None = None
@@ -1558,6 +1562,24 @@ class OrchestratorLlmClient:
                 count = 0
             chunks[-1][item_id] = item
             count += size
+        def answers_of(entry: dict, asked: dict) -> dict[str, dict]:
+            return {
+                a["id"]: {
+                    "answer": a["answer"],
+                    "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
+                    "parts": [
+                        {"asks": p["asks"], "quote": p["quote"]}
+                        for p in a.get("parts") or []
+                        if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
+                    ],
+                }
+                for a in entry.get("answers") or []
+                if isinstance(a, dict) and a.get("id") in asked and a.get("answer") in ("yes", "no", "not_applicable", "uncertain")
+            }
+
+        def suspect(answers: dict[str, dict]) -> bool:
+            return len(answers) >= self._SUSPECT_ALL_NO_MIN_QUESTIONS and not any(a["answer"] == "yes" for a in answers.values())
+
         for chunk in (c for c in chunks if c):
             with model_call_pass("quality checks"):
                 entries = run_keyed(send, chunk, spec, model=self._model)
@@ -1565,22 +1587,25 @@ class OrchestratorLlmClient:
                 if item_id not in chunk or not isinstance(entry, dict):
                     continue
                 asked = chunk[item_id]["questions"]
-                answers = {
-                    a["id"]: {
-                        "answer": a["answer"],
-                        "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
-                        "parts": [
-                            {"asks": p["asks"], "quote": p["quote"]}
-                            for p in a.get("parts") or []
-                            if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
-                        ],
-                    }
-                    for a in entry.get("answers") or []
-                    if isinstance(a, dict) and a.get("id") in asked and a.get("answer") in ("yes", "no", "not_applicable", "uncertain")
-                }
+                answers = answers_of(entry, asked)
+                doubted = suspect(answers)
+                if doubted and len(chunk) > 1:
+                    # Asked again on its own, once: a run that answered "no" to everything in a batch is not trusted, and not remembered.
+                    try:
+                        with model_call_pass("quality checks (again)"):
+                            again = dict(run_keyed(send, {item_id: chunk[item_id]}, spec, model=self._model)).get(item_id)
+                        if isinstance(again, dict):
+                            retried = answers_of(again, asked)
+                            if len(retried) >= len(answers):
+                                answers, doubted = retried, suspect(retried)
+                    except JobCancelled:
+                        raise
+                    except Exception:  # noqa: BLE001 - the first answer stands; the grade is never lost to a failed second look
+                        logger.warning("judge_requirement_checks: the second look at %s failed; its first answer stands", item_id, exc_info=True)
                 out[item_id] = answers
-                # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run.
-                if self._cache is not None and user_id and len(answers) == len(asked):
+                # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run. An answer with no "yes"
+                # at all is never reused: the same file would then be graded 0% again by a run that may have simply not read it.
+                if self._cache is not None and user_id and len(answers) == len(asked) and not doubted:
                     self._cache.set(key(chunk[item_id]), answers)
         return out
 

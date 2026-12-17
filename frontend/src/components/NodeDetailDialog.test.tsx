@@ -1379,3 +1379,43 @@ describe('NodeDetailDialog: the quality issue opens the quality details', () => 
     expect(screen.getByRole('region', { name: 'Quality details' })).toHaveTextContent('Refers to its source requirement.');
   });
 });
+
+describe('NodeDetailDialog customer links', () => {
+  const candidate = (adoId: number) => ({ adoId, type: 'Requirement', title: `Triangle ${adoId}`, areaPath: 'Customer\\Shapes', parentId: null, customerId: 'X-ABC-124' });
+  const needsChoice = {
+    sourceLocalId: 'e1', referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob' as const, targetCustomerId: 'X-ABC-124',
+    origin: 'customer_code' as const, resolutionStatus: 'needs_choice' as const, candidates: [candidate(500), candidate(731)],
+  };
+
+  it('asks which customer requirement to link, and saves the choice for this item', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const onChooseCustomerLink = vi.fn().mockResolvedValue(undefined);
+    renderDialog({ entry: { ...ENTRY, traceLinks: [needsChoice] }, jobStatus: 'diff_ready', onChooseCustomerLink });
+    expect(screen.getByRole('heading', { name: 'Links to the customer’s requirement' })).toBeInTheDocument();
+    await userEvent.click(within(screen.getByTestId('customer-candidate-731')).getByRole('checkbox'));
+    await userEvent.click(screen.getByRole('button', { name: 'Link selected (1)' }));
+    expect(onChooseCustomerLink).toHaveBeenCalledWith('e1', 'X-ABC-124', [731]);
+  });
+
+  it('offers the Customer ID fill on an existing item and saves the opt-in for it', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const onSetCustomerIdFill = vi.fn().mockResolvedValue(undefined);
+    renderDialog({
+      entry: { ...ENTRY, localId: 'e2', action: 'dedup_skip', existingAdoId: 612, customerId: '004.2-02', customerIdField: 'Custom.CustomerId', similarity: 0.95 },
+      jobStatus: 'diff_ready',
+      onSetCustomerIdFill,
+    });
+    await userEvent.click(screen.getByRole('checkbox', { name: /fill its empty customer id/i }));
+    expect(onSetCustomerIdFill).toHaveBeenCalledWith('e2', '004.2-02');
+  });
+
+  it('shows nothing about customers for an item with no customer link', () => {
+    renderDialog({ jobStatus: 'diff_ready' });
+    expect(screen.queryByRole('heading', { name: /customer/i })).toBeNull();
+  });
+
+  it('does not let a written item be changed', () => {
+    renderDialog({ entry: { ...ENTRY, traceLinks: [needsChoice] }, jobStatus: 'succeeded', onChooseCustomerLink: vi.fn() });
+    expect(screen.queryByRole('button', { name: /link selected/i })).toBeNull();
+  });
+});

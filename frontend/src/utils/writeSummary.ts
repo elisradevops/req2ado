@@ -13,8 +13,57 @@ export interface SummaryLine {
 
 const TYPE_ORDER = ['Epic', 'Feature', 'Requirement'];
 
+// An Affects link, whichever process template names it (System.LinkTypes.Affects-Forward, Microsoft.VSTS.Common.Affects-Forward).
+export function isAffects(referenceName: string): boolean {
+  return referenceName.endsWith('Affects-Forward');
+}
+
 function plural(count: number, one: string, many = `${one}s`): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+}
+
+// "1 Epic, 2 Features, 5 Requirements": the created items by type, in tree order (said by the create line and the created tile).
+function createdBreakdown(preview: WritePreview): string {
+  const types = Object.keys(preview.createdByType).sort((a, b) => {
+    const rank = (type: string) => (TYPE_ORDER.includes(type) ? TYPE_ORDER.indexOf(type) : TYPE_ORDER.length);
+    return rank(a) - rank(b) || a.localeCompare(b);
+  });
+  return types.map((type) => plural(preview.createdByType[type], type)).join(', ');
+}
+
+// The numbers a reviewer reads first, one tile each: what is created, how many links are added, how many existing items change.
+// A figures tile joins them only when figures are to be attached. The numbers are the server's; this only groups and words them.
+export interface SummaryTile {
+  id: 'created' | 'links' | 'changed' | 'figures';
+  value: number;
+  label: string;
+  caption: string;
+  // 'notice' when an existing item is touched: the reviewer should look twice (the same tone as the "existing" line).
+  tone: 'plain' | 'notice';
+}
+
+export function writeTiles(preview: WritePreview): SummaryTile[] {
+  const links = preview.parentLinks + preview.traceLinks.planned;
+  const existing = preview.existingChanges;
+  // Customer links are Affects links, said apart from the other trace links.
+  const affects = existing.flatMap((change) => change.links).filter((link) => isAffects(link.referenceName)).length;
+  const otherTrace = Math.max(0, preview.traceLinks.planned - affects);
+  const linkParts = [
+    preview.parentLinks > 0 ? plural(preview.parentLinks, 'parent link') : null,
+    affects > 0 ? plural(affects, 'Affects link') : null,
+    otherTrace > 0 ? plural(otherTrace, 'trace link') : null,
+  ].filter((part): part is string => part !== null);
+  const created = preview.createdTotal > 0 ? createdBreakdown(preview) : preview.alreadyWritten > 0 ? `${plural(preview.alreadyWritten, 'item')} already written` : '';
+  const changed = preview.existingItemsChanged;
+  const tiles: SummaryTile[] = [
+    { id: 'created', value: preview.createdTotal, label: 'created', caption: created, tone: 'plain' },
+    { id: 'links', value: links, label: 'links added', caption: linkParts.join(', '), tone: 'plain' },
+    { id: 'changed', value: changed, label: 'changed', caption: existing.length > 0 ? existing.map((change) => `#${change.adoId}`).join(', ') : changed > 0 ? 'Existing items' : 'No existing item touched', tone: changed > 0 ? 'notice' : 'plain' },
+  ];
+  if (preview.figuresToAttach > 0) {
+    tiles.push({ id: 'figures', value: preview.figuresToAttach, label: preview.figuresToAttach === 1 ? 'figure' : 'figures', caption: 'Attached to their items', tone: 'plain' });
+  }
+  return tiles;
 }
 
 // Whether the write has anything left to do (the server decides; a retry after a failed write can have only links or figures left).
@@ -53,12 +102,7 @@ export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdo
   } else if (preview.createdTotal === 0) {
     lines.push({ id: 'create', text: 'Nothing will be created.', tone: 'notice' });
   } else {
-    const types = Object.keys(preview.createdByType).sort((a, b) => {
-      const rank = (type: string) => (TYPE_ORDER.includes(type) ? TYPE_ORDER.indexOf(type) : TYPE_ORDER.length);
-      return rank(a) - rank(b) || a.localeCompare(b);
-    });
-    const parts = types.map((type) => plural(preview.createdByType[type], type));
-    lines.push({ id: 'create', text: `${plural(preview.createdTotal, 'new work item')}: ${parts.join(', ')}.`, tone: 'plain' });
+    lines.push({ id: 'create', text: `${plural(preview.createdTotal, 'new work item')}: ${createdBreakdown(preview)}.`, tone: 'plain' });
   }
 
   const excludedTotal = preview.excluded.direct + preview.excluded.viaAncestor;

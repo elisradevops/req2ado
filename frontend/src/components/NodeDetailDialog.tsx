@@ -20,6 +20,7 @@ import { ProposalReview } from './ProposalReview';
 import { useProposalReview } from '../hooks/useProposalReview';
 import { MoveToPicker, type MoveToPickerCandidate } from './MoveToPicker';
 import type { StructureFinding } from '../utils/itemIssues';
+import { CustomerLinksCard } from './CustomerLinksCard';
 import { DuplicateMatchCard, type DuplicateOverrideOptions } from './DuplicateMatchCard';
 import { cn } from '../lib/cn';
 import { canBeRoot, canNest } from '../lib/canNest';
@@ -125,6 +126,8 @@ export function NodeDetailDialog({
   onOverrideDuplicate,
   onUndoDuplicateOverride,
   onSetSkipApproval,
+  onChooseCustomerLink,
+  onSetCustomerIdFill,
   structureFindings,
   orgUrl,
   project,
@@ -214,6 +217,9 @@ export function NodeDetailDialog({
   onOverrideDuplicate?: (localId: string, options: DuplicateOverrideOptions) => Promise<void>;
   onUndoDuplicateOverride?: (localId: string) => Promise<void>;
   onSetSkipApproval?: (localId: string, approved: boolean) => Promise<void>;
+  // Which existing items a row's customer code links to (empty: none), and the opt-in to fill an existing item's empty Customer ID (null: take it back).
+  onChooseCustomerLink?: (localId: string, code: string, adoIds: number[]) => Promise<void>;
+  onSetCustomerIdFill?: (localId: string, value: string | null) => Promise<void>;
   // The integrity findings that list the open item, shown in its issues apart from quality (see NodeDetailPanel).
   structureFindings?: StructureFinding[];
   // The org and the job's team project, for the link to the matched item.
@@ -509,7 +515,17 @@ export function NodeDetailDialog({
       </>
     ) : undefined;
 
-  const duplicateSlot =
+  const customerLinksCard = (
+    <CustomerLinksCard
+      entry={{ ...entry, existingAdoId: entry.existingAdoId ?? null }}
+      orgUrl={orgUrl}
+      project={project}
+      canDecide={jobStatus === 'diff_ready' && !written}
+      onChoose={onChooseCustomerLink ? (code, adoIds) => onChooseCustomerLink(entry.localId, code, adoIds) : undefined}
+      onSetFill={onSetCustomerIdFill ? (value) => onSetCustomerIdFill(entry.localId, value) : undefined}
+    />
+  );
+  const duplicateCard =
     entry.action === 'dedup_skip' || entry.duplicateOf || (entry.action === 'reuse' && entry.changedSinceWritten) ? (
       <DuplicateMatchCard
         entry={{ ...entry, existingAdoId: entry.existingAdoId ?? null, similarity: entry.similarity ?? null }}
@@ -521,6 +537,13 @@ export function NodeDetailDialog({
         onApproveSkip={onSetSkipApproval ? (approved) => onSetSkipApproval(entry.localId, approved) : undefined}
       />
     ) : undefined;
+  // The item's matches with existing work items, then what it will do about the customer requirement it names (each draws nothing when it has nothing to say).
+  const duplicateSlot = (
+    <>
+      {duplicateCard}
+      {customerLinksCard}
+    </>
+  );
 
   // The Quality panel's read-only body folds into the strip's one closed "How this was scored" disclosure (DESIGN.md §11.4), so the
   // dialog is short by default; NodeDetailPanel keeps Re-check quality / Score this item outside it.

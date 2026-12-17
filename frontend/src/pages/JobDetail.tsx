@@ -19,6 +19,8 @@ import {
   overrideDuplicate,
   undoDuplicateOverride,
   setDuplicateSkipApproval,
+  chooseCustomerLink,
+  setCustomerIdFill,
   approveDuplicateSkips,
   setProposalAccepted,
   setImpact,
@@ -96,6 +98,8 @@ import {
   firstBlockedItem,
   openReviewRecordCount,
   UNAPPROVED_DUPLICATE_SKIP,
+  UNCHOSEN_CUSTOMER_LINK,
+  unchosenCustomerLinkIds,
   UNRESOLVED_ASSET,
   unapprovedSkipIds,
   unresolvedAssetCount,
@@ -2050,8 +2054,8 @@ export function JobDetail(): React.ReactElement {
       const entry = warningKindGroups.find((group) => group.kind === blocker.kind);
       const waiting = blockedSummary(writeGate);
       const pronoun = writeGate.openItems + writeGate.openConflicts === 1 ? 'it' : 'them';
-      if (blocker.kind === UNAPPROVED_DUPLICATE_SKIP) {
-        // Not a warning record: the skips are items of the diff, shown in the tree like any other blocker's items.
+      if (blocker.kind === UNAPPROVED_DUPLICATE_SKIP || blocker.kind === UNCHOSEN_CUSTOMER_LINK) {
+        // Not a warning record: the skips and the links to choose are items of the diff, shown in the tree like any other blocker's items.
         handleFocusKind(blocker.kind, blocker.nodeIds, blocker.title);
         setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing ${pronoun}.`);
         goAndFocus('proposed-tree');
@@ -2272,6 +2276,15 @@ export function JobDetail(): React.ReactElement {
 
   async function handleSetSkipApproval(localId: string, approved: boolean): Promise<void> {
     await changeDuplicateChoice(() => setDuplicateSkipApproval(id!, localId, approved));
+  }
+
+  // Which existing items a row's customer code links to, and the opt-in to fill an existing item's empty Customer ID. Serialized with the other diff changes.
+  async function handleChooseCustomerLink(localId: string, code: string, adoIds: number[]): Promise<void> {
+    await changeDuplicateChoice(() => chooseCustomerLink(id!, localId, code, adoIds));
+  }
+
+  async function handleSetCustomerIdFill(localId: string, value: string | null): Promise<void> {
+    await changeDuplicateChoice(() => setCustomerIdFill(id!, localId, value));
   }
 
   async function handleApproveAllSkips(localIds: string[]): Promise<void> {
@@ -2877,6 +2890,13 @@ export function JobDetail(): React.ReactElement {
     const cache = new Map<string, boolean>();
     return unapprovedSkipIds(diff, (entry) => isExcludedWithAncestors(entry, byId, cache));
   }, [diff]);
+  // Items to create whose customer code several existing items carry and the reviewer has not chosen between: they block the write the same way
+  // (the server applies the same rule).
+  const linksToChoose = useMemo(() => {
+    const byId = new Map(diff.map((entry) => [entry.localId, entry]));
+    const cache = new Map<string, boolean>();
+    return unchosenCustomerLinkIds(diff, (entry) => isExcludedWithAncestors(entry, byId, cache));
+  }, [diff]);
   const writeGate = useMemo(
     () =>
       computeWriteGate(
@@ -2886,8 +2906,9 @@ export function JobDetail(): React.ReactElement {
         leftOutIds,
         // Figures and tables no item carries that still need a decision (the server holds Write to the same count).
         status === 'diff_ready' ? unresolvedAssetCount(warnings) : 0,
+        status === 'diff_ready' ? linksToChoose : [],
       ),
-    [status, warningKindGroups, handledIds, skipsToApprove, leftOutIds, warnings],
+    [status, warningKindGroups, handledIds, skipsToApprove, leftOutIds, warnings, linksToChoose],
   );
   // The blocking count comes from the gate (an item the reviewer decided on is not open, whatever its record says), so the dialog
   // and the Write button never disagree.
@@ -2902,7 +2923,10 @@ export function JobDetail(): React.ReactElement {
   const focusGroup = focusWarning
     ? (warningKindGroups.find((entry) => entry.kind === focusWarning.kind)?.group ?? kindMeta(focusWarning.kind).group)
     : null;
-  const focusReviewable = !!focusWarning && focusGroup !== 'info';
+  // The skips and the links to choose block the write until they are decided, however often the reviewer has looked at them: being "reviewed"
+  // neither hides them from the tree nor shows as done (the reviewer pressed Fix to reach exactly these).
+  const focusIsWriteBlocker = !!focusWarning && (focusWarning.kind === UNAPPROVED_DUPLICATE_SKIP || focusWarning.kind === UNCHOSEN_CUSTOMER_LINK);
+  const focusReviewable = !!focusWarning && focusGroup !== 'info' && !focusIsWriteBlocker;
 
   // The focused warning's items still to be shown: its own set, minus the
   // ones already reviewed while "hide reviewed" is on. Drives the tree, the
@@ -2983,14 +3007,18 @@ export function JobDetail(): React.ReactElement {
     if (!focusWarning) return undefined;
     const meta = kindMeta(focusWarning.kind);
     const result: Record<string, { chip: string; tip: string; group: ReasonTone }> = {};
+    // A link to choose or a skip to approve stops blocking the write once it is decided: its chip then says so, instead of still asking.
+    const stillBlocking = new Set(writeGate.blockers.flatMap((blocker) => blocker.nodeIds));
     for (const localId of focusWarning.nodeIds) {
       result[localId] =
         focusReviewable && reviewedIds.has(localId)
           ? { chip: 'Reviewed', tip: 'You marked this reviewed.', group: 'done' }
-          : { chip: meta.chip, tip: meta.means, group: meta.group };
+          : focusIsWriteBlocker && !stillBlocking.has(localId)
+            ? { chip: 'Decided', tip: 'This no longer blocks the write.', group: 'done' }
+            : { chip: meta.chip, tip: meta.means, group: meta.group };
     }
     return result;
-  }, [focusWarning, focusReviewable, reviewedIds]);
+  }, [focusWarning, focusReviewable, focusIsWriteBlocker, reviewedIds, writeGate]);
 
   // The clean items "Approve clean items" would mark reviewed, and the sample to look at first. BASELINE carries no scores (its text
   // is verbatim), so there clean means no warning only; the dialog says so (DESIGN.md §11.6).
@@ -3826,6 +3854,8 @@ export function JobDetail(): React.ReactElement {
                 onOverrideDuplicate={handleOverrideDuplicate}
                 onUndoDuplicateOverride={handleUndoDuplicateOverride}
                 onSetSkipApproval={status === 'diff_ready' ? handleSetSkipApproval : undefined}
+                onChooseCustomerLink={status === 'diff_ready' ? handleChooseCustomerLink : undefined}
+                onSetCustomerIdFill={status === 'diff_ready' ? handleSetCustomerIdFill : undefined}
                 orgUrl={orgUrl}
                 project={teamProject}
                 onAddDiscussion={handleAddDiscussion}
@@ -4210,6 +4240,7 @@ export function JobDetail(): React.ReactElement {
         variant="irreversible"
         cancelVariant="outline"
         restoreFocus={!writeHandOver}
+        maxWidthClassName="max-w-[920px]"
       >
         <WriteSummary
           state={writeSummary}

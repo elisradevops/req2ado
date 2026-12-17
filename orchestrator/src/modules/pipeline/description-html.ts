@@ -143,10 +143,20 @@ export function composeAdoDescriptionHtml(entry: { description: string; proposal
 /** The notice every item req2ado writes carries (owner decision 2026-12-14: this exact English text, no other language). */
 export const AI_LABEL_TEXT = 'AI-generated content may be incorrect';
 // Last in the description, after any accepted criteria: what was written still starts with the item's own text, which the "changed since
-// written" check relies on (dry-run.service.ts). Marked like the generated sections, so readers of an item's text can take it off exactly.
-export const AI_LABEL_HTML = `<p data-r2a="ai-label">${AI_LABEL_TEXT}</p>`;
-// ADO re-serializes what it stores (normalizeAdoStoredHtml): a space may be added before `</p>`, and a leading newline may separate it.
-const AI_LABEL_PATTERN = /\s*<p data-r2a="ai-label">\s*AI-generated content may be incorrect\s*<\/p>\s*$/;
+// written" check relies on (dry-run.service.ts). Set apart from the item's text by a rule, in small grey italics, so it reads as a notice and not as
+// part of the description (owner finding 2026-12-17). Marked like the generated sections, so readers of an item's text can take it off exactly.
+export const AI_LABEL_HTML = `<div data-r2a="ai-label"><hr><p style="color:#6b7280;font-size:12px;"><em>${AI_LABEL_TEXT}</em></p></div>`;
+// ADO re-serializes what it stores (normalizeAdoStoredHtml): a space may be added before a closing tag, and a leading newline may separate it.
+// Recognised in three forms, so the label comes off whichever way Azure DevOps keeps it: as written (the marked block), with the marker and the
+// inline style stripped (a rule, then the notice, whatever wraps it), and as written before 2026-12-17 (a plain marked paragraph).
+const NOTICE = 'AI-generated content may be incorrect';
+const AI_LABEL_PATTERN = new RegExp(
+  '\\s*(?:' +
+    `<div data-r2a="ai-label">[\\s\\S]*?${NOTICE}[\\s\\S]*?<\\/div>` +
+    `|(?:<div[^>]*>\\s*)?<hr\\s*\\/?>\\s*<p[^>]*>\\s*(?:<(?:em|i)>\\s*)?${NOTICE}\\s*(?:<\\/(?:em|i)>\\s*)?<\\/p>(?:\\s*<\\/div>)?` +
+    `|<p data-r2a="ai-label">\\s*${NOTICE}\\s*<\\/p>` +
+    ')\\s*$',
+);
 
 /** A stored description without the AI label, for anything that reads an item's own text (duplicate matching, "changed since written"). */
 export function withoutAiLabel(html: string): string {
@@ -170,35 +180,6 @@ export function composeAdoDiscussionHtml(entries: DiscussionEntry[]): string {
       return `<div>${parts.join('')}</div>`;
     })
     .join('');
-}
-
-/**
- * The req2ado review note for an item graded by its knowledge-base conditions, for its ADO Discussion (System.History): one line per
- * category with an unmet condition, its grade (met / judged, as a percentage) and each unmet condition with the documents it comes from,
- * e.g. "req2ado review — Traceable? 67% (2 of 3): missing 'refers to its source' (from Traceability.pptx)". Null when nothing is unmet,
- * when the item was not graded by checks, or when its grade judged an earlier text (stale). Text is escaped.
- */
-export function composeAdoReviewNoteHtml(entry: {
-  qualityCategoryScores?: Record<string, number> | null;
-  qualityChecks?: { category: string; question: string; verdict: string; condition?: string; source?: string }[] | null;
-  qualityFailedCategories?: string[] | null;
-  qualityStale?: boolean;
-}): string | null {
-  if (entry.qualityStale || !entry.qualityChecks?.length || !entry.qualityFailedCategories?.length) return null;
-  const lines = entry.qualityFailedCategories.flatMap((category) => {
-    const rows = entry.qualityChecks!.filter((row) => row.category === category);
-    const met = rows.filter((row) => row.verdict === 'pass').length;
-    const unmet = rows.filter((row) => row.verdict === 'fail');
-    const judged = met + unmet.length;
-    if (unmet.length === 0) return [];
-    const stored = entry.qualityCategoryScores?.[category];
-    const percent = typeof stored === 'number' && Number.isFinite(stored) ? Math.round(stored) : Math.round((100 * met) / judged);
-    const missing = unmet
-      .map((row) => `missing '${(row.condition || row.question).trim()}'${row.source ? ` (from ${row.source})` : ''}`)
-      .join('; ');
-    return [`<p>${escapeHtml(`req2ado review — ${category} ${percent}% (${met} of ${judged}): ${missing}`)}</p>`];
-  });
-  return lines.length ? `<div>${lines.join('')}</div>` : null;
 }
 
 /**
