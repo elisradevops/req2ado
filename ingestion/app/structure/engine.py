@@ -1536,7 +1536,8 @@ def _assert_accounted(s: Structure) -> None:
 
 def _check(s: Structure) -> None:
     """Every unit that opens with one of the document's own code shapes (learned from the codes the model returned, one shape per
-    code family: "men_3" and "men_3.a" are two) and that holds no requirement start is a finding that blocks write-back."""
+    code family: "men_3" and "men_3.a" are two) and that holds no requirement start is a finding that blocks write-back, also when the
+    model left it out (F-HF4: a coded requirement put in a left-out range was dropped without any finding)."""
     from app.leveling.code_shape import CodeShape, token_shape
 
     families: dict[str, list[str]] = {}
@@ -1549,11 +1550,6 @@ def _check(s: Structure) -> None:
         if (shape := CodeShape.from_examples(codes)) is not None
     ]
     starts = {r.unit for r in s.requirements}
-    left = {sp.unit for sp in s.left_out}
     for u in s.units:
-        if (
-            u.id not in starts
-            and u.id not in left
-            and any(shape.leading(u.text) for shape in shapes)
-        ):
+        if u.id not in starts and any(shape.leading(u.text) for shape in shapes):
             s.findings.append(Finding("coded_unit_not_a_requirement", u.id, True))
