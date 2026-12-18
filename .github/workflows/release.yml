@@ -9,12 +9,20 @@ name: '🚀 publish'
 # request for publish exists") and nothing re-ran them.
 #
 # How it works now:
-#  1. wait for CI on the trigger commit (once);
-#  2. `detect` works out which packages have changes since their last
+#  1. publish starts when the CI workflow finishes on main (`workflow_run`), and
+#     only if it passed. It used to start on the push and poll for CI with a
+#     10-minute cap; once CI grew past 10 minutes the poll gave up on runs that
+#     then passed (3200a164, 2026-12-18). Starting from CI's own completion has no
+#     timer to outgrow. A re-run CI that passes starts publish too;
+#  2. `gate` publishes only for the newest commit on main: if CI passed on an
+#     older one, the newer commit's own CI run will publish both (step 3), so an
+#     older run never builds code whose CI has not passed yet;
+#  3. `detect` works out which packages have changes since their last
 #     "CI: bumps <package> version to ..." commit, not which ones this push touched.
 #     So if GitHub still drops a queued run, the run that survives publishes
-#     whatever is behind: nothing is lost and nothing needs a manual re-run;
-#  3. the changed packages publish one after another in a fixed order (backend
+#     whatever is behind: nothing is lost and nothing needs a manual re-run. A CI
+#     run on a push that changed no package publishes nothing;
+#  4. the changed packages publish one after another in a fixed order (backend
 #     first, UI last). A failed package does not skip the ones after it; the run
 #     still ends red.
 #
@@ -23,18 +31,15 @@ name: '🚀 publish'
 #             (ingestion,orchestrator,mcp-ado-server,frontend); empty = automatic
 #   dry-run:  true = do everything except changing the branch, tagging and pushing
 #             images (use it to try this workflow from a branch)
+#   A manual run still needs CI to have passed on the branch's newest commit; it
+#   waits for that run if it is still going.
 #
-# No trigger on this file itself -- editing CI config alone should not force a
-# version bump + republish.
+# Version-bump commits carry [skip ci], so they start no CI run and no publish.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'ingestion/**'
-      - 'orchestrator/**'
-      - 'mcp-ado-server/**'
-      - 'frontend/**'
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       packages:
@@ -59,60 +64,88 @@ env:
   DRY_RUN: ${{ github.event.inputs.dry-run == 'true' && 'true' || 'false' }}
 
 jobs:
-  wait-ci:
-    name: ⏳ wait for CI
+  gate:
+    name: ✅ CI passed on the newest commit
+    # A CI run that failed or was cancelled ends here (skipped, not red: CI itself
+    # is the red run). Pull-request CI runs are not publishes.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.gate.outputs.go }}
     steps:
-      # Blocks until the CI workflow run for THIS commit has completed
-      # successfully; anything else aborts before anything is bumped or built.
-      # A [skip ci] commit (this repo's automated version bumps) never gets a CI
-      # run, so walk back to its parent first -- a manual run can start on one.
-      - name: Wait for the CI run on the trigger commit
+      - name: Check CI on the newest commit
+        id: gate
         env:
           GH_TOKEN: ${{ secrets.ELISRADEVOPS_ACCESS_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          SHA="${{ github.sha }}"
+          # The newest commit on the branch that CI runs on: version-bump commits
+          # are [skip ci] and never get a CI run, so walk back past them.
+          SHA=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
           for i in $(seq 1 10); do
             # Written to a file: a raw commit object can carry content (for
             # example a GPG signature block) that breaks `echo "$VAR" | jq`.
-            gh api "repos/${{ github.repository }}/commits/$SHA" > /tmp/commit.json
+            gh api "repos/$REPO/commits/$SHA" > /tmp/commit.json
             COMMIT_MSG=$(jq -r '.commit.message' /tmp/commit.json)
             if echo "$COMMIT_MSG" | grep -qiE '\[skip ci\]|\[ci skip\]'; then
               PARENT_SHA=$(jq -r '.parents[0].sha' /tmp/commit.json)
-              echo "$SHA is a [skip ci] commit ('$COMMIT_MSG') -- walking back to parent $PARENT_SHA"
+              echo "$SHA is a [skip ci] commit -- walking back to parent $PARENT_SHA"
               SHA="$PARENT_SHA"
               continue
             fi
             break
           done
+
+          if [ "$EVENT" = "workflow_run" ]; then
+            if [ "$SHA" != "$CI_SHA" ]; then
+              echo "CI passed on $CI_SHA, but $BRANCH has moved on to $SHA."
+              echo "That commit's own CI run will publish everything behind it -- nothing to do here."
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "CI passed on $SHA, the newest commit on $BRANCH."
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Manual run: CI must pass on the newest commit. Wait for it if it is
+          # still running; the cap sits well above CI's own job timeouts.
           echo "Waiting for the 'CI' workflow to complete on $SHA..."
-          for i in $(seq 1 40); do
-            RUN_JSON=$(gh api "repos/${{ github.repository }}/actions/runs?head_sha=$SHA" --jq '[.workflow_runs[] | select(.name=="CI")][0]')
+          for i in $(seq 1 180); do
+            RUN_JSON=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA" --jq '[.workflow_runs[] | select(.name=="CI")][0]')
             if [ -z "$RUN_JSON" ] || [ "$RUN_JSON" = "null" ]; then
               echo "No CI run found yet for $SHA -- waiting..."
-              sleep 15
+              sleep 20
               continue
             fi
             RUN_STATUS=$(echo "$RUN_JSON" | jq -r '.status')
             if [ "$RUN_STATUS" != "completed" ]; then
               echo "CI run status: $RUN_STATUS -- waiting..."
-              sleep 15
+              sleep 20
               continue
             fi
             RUN_CONCLUSION=$(echo "$RUN_JSON" | jq -r '.conclusion')
             echo "CI run completed with conclusion: $RUN_CONCLUSION"
             if [ "$RUN_CONCLUSION" = "success" ]; then
+              echo "go=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "CI did not succeed for $SHA (conclusion: $RUN_CONCLUSION) -- aborting publish."
             exit 1
           done
-          echo "Timed out waiting for CI to complete for $SHA."
+          echo "Timed out after an hour waiting for CI to complete for $SHA."
           exit 1
 
   detect:
     name: 🔎 detect what to publish
-    needs: wait-ci
+    needs: gate
+    if: ${{ needs.gate.outputs.go == 'true' }}
     runs-on: ubuntu-latest
     outputs:
       ingestion: ${{ steps.detect.outputs.ingestion }}

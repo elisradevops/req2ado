@@ -3,6 +3,10 @@
 For whoever deploys this release with the Helm chart (`deploy/helm/req2ado`). It covers what changes in the cluster, what to set (nothing new), in what
 order, how to name the first administrator and add more, how to check it, and how to go back.
 
+**This release ships together with PR #81** (`docs/deployment-handoff-2026-12-18-customer-links.md`). Both merged to `main` within a minute
+of each other, so the next published images carry both. Follow the combined order in that file's "Order of the release"; the steps below are
+this release's part of it.
+
 ## What this release changes
 
 | Change | Who notices | Effect |
@@ -20,8 +24,9 @@ order, how to name the first administrator and add more, how to check it, and ho
 | `req2ado-frontend` | the Administrators section in Settings | orchestrator (an older orchestrator has no `/admins` routes; the section then stays hidden) |
 | `req2ado-ingestion` | the left-out requirement warning (F-HF4) | – |
 
-`req2ado-mcp-ado-server`, `req2ado-postgres` and `req2ado-valkey` do not change. The branch is `feature/…`, so CI bumps each changed image a minor
-version on merge to `main`. Set those tags in the release's override file.
+`req2ado-postgres` and `req2ado-valkey` do not change. #80 alone does not change `req2ado-mcp-ado-server`, but #81 does, so the joint release
+ships all four images. CI bumps each a patch version. The bump is chosen from the commit messages, not the branch name; see #81's hand-off for the
+expected tags. Set the tags CI actually publishes in the release's override file.
 
 ## Database migration
 
@@ -50,9 +55,9 @@ If production already sets either older list, the deployment already has an admi
 
 ## Order of the release
 
-1. Merge to `main`. CI bumps and publishes the three images.
+1. CI passes on `main`, and publish bumps and publishes the images (all four, with #81).
 2. Transfer the images to the target registry as usual.
-3. Set the three image tags in the release's override file. Nothing else in the values changes.
+3. Set the image tags in the release's override file. From this release nothing else in the values changes; #81 adds `GRADING_TRACE`.
 4. `helm upgrade <release> deploy/helm/req2ado -f <overrides>`. Check the migrate hook:
    `kubectl logs -l app=<fullname>-migrate --tail=20` ends with "All migrations have been successfully applied".
 5. Wait for the rollouts: `kubectl rollout status deploy/<fullname>-app` and `kubectl rollout status deploy/<fullname>-ingestion`
