@@ -72,19 +72,24 @@ const abortAfter = (ms: number): AbortSignal => {
   return controller.signal;
 };
 
+// Each abort test allows the call 10 s and then the connection 5 s more (`eventually`), and the listener test waits out a 3.5 s
+// poll deadline plus its last poll, so Jest's own limit must sit above all of them.
+// Under Jest's 5 s default a slow CI runner failed the test on Jest's timer while it was still inside its own bounds (main, 08039900).
+const ABORT_TEST_TIMEOUT_MS = 20_000;
+
 describe('Open WebUI file calls can be stopped', () => {
   it('uploadFile: an abort ends the call and closes the connection', async () => {
     const started = Date.now();
     await expect(clientFor().uploadFile(Buffer.from('x'), 'x.docx', abortAfter(150))).rejects.toBeDefined();
     expect(Date.now() - started).toBeLessThan(10_000); // far below the 30 s request timeout: it ended because of the abort
     expect(await eventually(() => closedPaths.some((p) => p.includes('/api/v1/files/')))).toBe(true);
-  });
+  }, ABORT_TEST_TIMEOUT_MS);
 
   it('pollFileProcessed: an abort ends the wait at once, long before its own timeout', async () => {
     const started = Date.now();
     await expect(clientFor().pollFileProcessed('f1', 60_000, abortAfter(200))).rejects.toBeDefined();
     expect(Date.now() - started).toBeLessThan(10_000); // its own deadline is 60 s
-  });
+  }, ABORT_TEST_TIMEOUT_MS);
 
   it('chatWithFullFileContext: an abort ends the call, is not retried, and closes the connection', async () => {
     const started = Date.now();
@@ -92,7 +97,7 @@ describe('Open WebUI file calls can be stopped', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(await eventually(() => closedPaths.some((p) => p.includes('/api/chat/completions')))).toBe(true);
     expect(seen.filter((s) => s.includes('/api/chat/completions'))).toHaveLength(1); // an abort is never retried
-  });
+  }, ABORT_TEST_TIMEOUT_MS);
 
   it('pollFileProcessed does not pile up abort listeners while it polls', async () => {
     // fetch itself (undici) adds its own listeners to a signal it is given, so it is replaced here: only this client's are counted.
@@ -105,7 +110,7 @@ describe('Open WebUI file calls can be stopped', () => {
     const removedAbort = removed.mock.calls.filter(([type]) => type === 'abort').length;
     expect(addedAbort).toBeGreaterThanOrEqual(3);
     expect(removedAbort).toBe(addedAbort); // every sleep took its listener away again
-  });
+  }, ABORT_TEST_TIMEOUT_MS);
 
   it('without a signal the calls behave as before (a quick answer still resolves)', async () => {
     await expect(clientFor().pollFileProcessed('f1', 50)).resolves.toBe(false); // pending until its own short timeout
