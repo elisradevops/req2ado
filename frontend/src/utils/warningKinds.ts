@@ -314,6 +314,18 @@ export const KIND_META: Record<string, KindMeta> = {
     unit: ['item', 'items'],
     actionLabel: 'Compare',
   },
+  // Not a warning ingestion sends: an item to create whose customer code several existing items carry. Counted from the diff (utils/writeGate.ts
+  // unchosenCustomerLinkIds); only choosing the items to link, or none, decides it.
+  customer_link_unchosen: {
+    title: 'Choose the customer requirement to link',
+    group: 'fix',
+    short: 'These items name a customer requirement that more than one existing work item carries.',
+    means: 'Linking to the wrong one is worse than not linking, so nothing is linked by guess. Until you choose, Write waits.',
+    todo: 'Open each item, tick the existing requirements it should Affect, or choose not to link.',
+    chip: 'Choose a link',
+    unit: ['item', 'items'],
+    actionLabel: 'Choose',
+  },
   conflict_judgment_skipped: {
     title: 'Near-duplicates not checked for conflicts',
     group: 'review',
@@ -442,14 +454,32 @@ export const KIND_META: Record<string, KindMeta> = {
     chip: 'Impact not written',
     unit: ['requirement', 'requirements'],
   },
-  review_note_not_written: {
-    title: 'Review note not written',
+  customer_code_not_found: {
+    title: 'Customer requirement not found',
     group: 'review',
-    short: 'Azure DevOps refused the review note when the item was created.',
-    means: "The item was created without req2ado's review note in its Discussion. Its unmet conditions are still shown in this review.",
-    todo: 'Add the note to the Discussion in Azure DevOps by hand if the team needs it there.',
-    chip: 'Note not written',
-    unit: ['item', 'items'],
+    short: 'A customer code names a requirement that Azure DevOps does not have.',
+    means: 'These requirements name a customer code that no item in the project carries in its Customer ID, so they are created without an Affects link.',
+    todo: 'Check the code in the file, or add the customer requirement in Azure DevOps and start the job again.',
+    chip: 'Code not found',
+    unit: ['requirement', 'requirements'],
+  },
+  customer_lookup_failed: {
+    title: 'Customer lookup failed',
+    group: 'review',
+    short: 'The customer requirement could not be looked up in Azure DevOps.',
+    means: 'The search for the customer requirement failed, so these requirements are created without an Affects link.',
+    todo: 'Start the job again when Azure DevOps answers, or link them by hand after writing.',
+    chip: 'Lookup failed',
+    unit: ['requirement', 'requirements'],
+  },
+  customer_code_missing: {
+    title: 'No customer code',
+    group: 'info',
+    short: 'These rows name no customer requirement.',
+    means: 'The column the customer code is read from holds no code in these rows, so they are created without an Affects link.',
+    todo: 'Nothing to do unless a row should name a customer requirement: then add the code to the file and start the job again.',
+    chip: 'No code',
+    unit: ['requirement', 'requirements'],
   },
   other: {
     title: 'Other analysis notices',

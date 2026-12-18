@@ -61,6 +61,23 @@ export class AdoController {
     return { catalog, labels };
   }
 
+  /**
+   * Whether this Azure DevOps has the Affects link type (CMMI-based processes do; Agile and Scrum do not): the new-job page switches the customer
+   * requirement links off with a reason when it is missing. `available: null` says it could not be read, and the page does not claim either way.
+   */
+  @Get('affects-link')
+  async getAffectsLink(@CurrentUser() user: SessionUser, @Query('project') project: string | undefined): Promise<{ available: boolean | null }> {
+    if (!project) return { available: null };
+    const credential = await this.adoCredentialResolver.resolve(user.userId);
+    if (!credential) return { available: null };
+    try {
+      const types = await this.mcpClient.discoverLinkTypes(project, credential);
+      return { available: types.some((t) => t.referenceName.endsWith('Affects-Forward')) };
+    } catch {
+      return { available: null };
+    }
+  }
+
   // Cheap check for the shell's connection status -- reuses discoverProjects
   // (already the lightest real ADO call this controller makes) rather than
   // adding a dedicated ping tool. A rejected credential (401/403, read from

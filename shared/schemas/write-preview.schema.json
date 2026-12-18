@@ -18,30 +18,53 @@
     "figuresToAttach",
     "figuresUnavailable",
     "hasWork",
-    "figuresOnly"
+    "figuresOnly",
+    "existingItemsChanged",
+    "existingChanges"
   ],
   "properties": {
-    "createdTotal": { "type": "integer", "minimum": 0 },
+    "createdTotal": {
+      "type": "integer",
+      "minimum": 0
+    },
     "createdLocalIds": {
       "type": "array",
-      "items": { "type": "string" },
+      "items": {
+        "type": "string"
+      },
       "description": "The local ids of the items that will be created, so a caller can relate its own per-item facts (such as how each was reviewed) to the write."
     },
     "createdByType": {
       "type": "object",
-      "additionalProperties": { "type": "integer", "minimum": 0 }
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
     },
     "excluded": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["direct", "viaAncestor"],
+      "required": [
+        "direct",
+        "viaAncestor"
+      ],
       "description": "Entries the reviewer excluded, and entries dropped because an ancestor was excluded.",
       "properties": {
-        "direct": { "type": "integer", "minimum": 0 },
-        "viaAncestor": { "type": "integer", "minimum": 0 }
+        "direct": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "viaAncestor": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
-    "parentLinks": { "type": "integer", "minimum": 0, "description": "New parent links that will be written." },
+    "parentLinks": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "New parent links that will be written."
+    },
     "existingGettingChildren": {
       "type": "integer",
       "minimum": 0,
@@ -55,11 +78,20 @@
     "traceLinks": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["planned", "skipped"],
+      "required": [
+        "planned",
+        "skipped"
+      ],
       "description": "Trace links: written, and declared but not written (target excluded, not created, or unresolved).",
       "properties": {
-        "planned": { "type": "integer", "minimum": 0 },
-        "skipped": { "type": "integer", "minimum": 0 }
+        "planned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "alreadyWritten": {
@@ -84,6 +116,65 @@
     "figuresOnly": {
       "type": "boolean",
       "description": "Only figures are left: nothing is created and no link is added, but figures are still attached to their items. Computed by the server."
+    },
+    "existingItemsChanged": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Distinct existing items this write changes: those that get new children, those a link is added to, and those whose empty Customer ID is filled."
+    },
+    "existingChanges": {
+      "type": "array",
+      "description": "The existing items a customer link or a Customer ID fill changes, one entry per item, in id order: where each new link comes from, and the Customer ID that will be filled in if the field is still empty.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "adoId",
+          "title",
+          "links",
+          "fillCustomerId"
+        ],
+        "properties": {
+          "adoId": {
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "fromLocalId",
+                "fromTitle",
+                "referenceName"
+              ],
+              "properties": {
+                "fromLocalId": {
+                  "type": "string"
+                },
+                "fromTitle": {
+                  "type": "string"
+                },
+                "referenceName": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "fillCustomerId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
     }
   }
 }

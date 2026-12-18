@@ -161,4 +161,22 @@ describe('Dialog body', () => {
     expect(classes).toContain('focus-visible:outline-2');
     expect(classes).toContain('focus-visible:outline-solid');
   });
+  it('a side panel\'s body takes the height left, so its footer stays at the bottom edge instead of under the last line', () => {
+    render(
+      <Dialog open onOpenChange={() => undefined} title="Side" placement="right" footer={<button>Done</button>}>
+        <button>Inside</button>
+      </Dialog>,
+    );
+    expect(screen.getByRole('button', { name: 'Inside' }).parentElement?.className).toContain('flex-1');
+    // A centred dialog is sized by its content: its body does not stretch.
+  });
+
+  it('a centred dialog\'s body does not stretch', () => {
+    render(
+      <Dialog open onOpenChange={() => undefined} title="Centre" footer={<button>Done</button>}>
+        <button>Inside</button>
+      </Dialog>,
+    );
+    expect(screen.getByRole('button', { name: 'Inside' }).parentElement?.className).not.toContain('flex-1');
+  });
 });

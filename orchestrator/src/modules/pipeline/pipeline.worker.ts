@@ -1,5 +1,6 @@
 import { dropNoticeIdsFromMissingIdWarning, excludeBoilerplate } from './document-boilerplate';
 import { classifyFailure, describeFailure } from './failure-reason';
+import { attachCustomerLinks, customerLinkWarnings, customerTraceLinks, existingItemLinks, lookupCustomerCodes, releaseDuplicatesOfOwnTarget, stampCustomerIdField } from './customer-links';
 import { joinContexts } from './document-profile';
 import { JobResultCache, fileHashOf, hashCatalog, isDegradedResult, kbVersionFor, type CachedResult } from './result-cache';
 import { DEFAULT_PRIMER_OPTIONS, OVERVIEW_REUSED_KIND, runPrimerStep, type PrimerCache, type PrimerStepOptions } from './primer.step';
@@ -28,6 +29,7 @@ import { DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES } from '../../config/customer-id-f
 import type { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import type { SettingsService } from '../settings/settings.service';
 import { splitProposal, type DiffProposal } from './description-html';
+import { isCustomerCodeOnly, withCustomerCode, type CustomerCodeRule } from './customer-code-rule';
 
 // A full area-path WIQL scan + batch fetch + embed + upsert (see
 // BackfillService.backfillAreaPath) is real cost that shouldn't repeat on
@@ -459,6 +461,8 @@ interface LeveledNode {
   identity_hash_v2?: string | null;
   content_hash?: string | null;
   customer_id: string | null;
+  // The customer requirements this row names (the file's customer-code rule); absent on an older ingestion.
+  customer_codes?: string[] | null;
   // The canonical reading (structure engine): the verbatim statement, its notes and trace references. Absent on the legacy path.
   statement?: string | null;
   statement_notes?: string[];
@@ -850,6 +854,13 @@ export async function runPipelineJob(
     // reused here, BEFORE the result-cache key below is made (its hash is part of the key). A failed study never fails the job; a cancelled one ends it.
     let fileRulebook = job.fileRulebook ?? null;
     let fileRulebookHash = job.fileRulebookHash ?? null;
+    // The customer code the wizard chose can arrive alone (a job with no stored rulebook, SSE included): the file is still studied, and the choice
+    // is put on what the study learned, over any rule it proposed.
+    const chosenCustomerCode = isCustomerCodeOnly(fileRulebook) ? (fileRulebook!.customer_code as CustomerCodeRule) : null;
+    if (chosenCustomerCode) {
+      fileRulebook = null;
+      fileRulebookHash = null;
+    }
     if (!fileRulebook && deps.fileRulebooks && job.userId) {
       const userId = job.userId;
       try {
@@ -863,6 +874,12 @@ export async function runPipelineJob(
         // eslint-disable-next-line no-console -- worker process logging
         console.warn(`Job ${job.id}: the file's conventions could not be studied (${error instanceof Error ? error.name : 'error'}); building from the recognised ones`);
       }
+    }
+
+    if (chosenCustomerCode) {
+      const merged = withCustomerCode(fileRulebook, fileRulebookHash, chosenCustomerCode);
+      fileRulebook = merged.rulebook;
+      fileRulebookHash = merged.hash;
     }
 
     // An identical earlier SURVEY job (same file, user, model, knowledge base, release) already has its document and tree
@@ -1226,6 +1243,8 @@ export async function runPipelineJob(
       kb_citations?: { source_file: string; similarity: number; relevance: string; inclusion?: string; scope?: string | null }[];
       kb_coverage?: { files_available: number; files_cited: number } | null;
       trace_links?: LeveledTraceLink[];
+      // The pattern that reads the file's customer code (ingestion builds it); null or absent when the file has no such rule.
+      customer_code_pattern?: string | null;
       excluded_figure_ids?: string[];
       excluded_table_ids?: string[];
     };
@@ -1441,7 +1460,9 @@ export async function runPipelineJob(
     let resolvedCustomerIdField: string | null = null;
     // A canonical reading's items are also looked up by Customer ID (reconcileByCustomerId), so the field is resolved for them too.
     const canonicalReading = tree.nodes.some((n) => !!n.statement);
-    if ((tree.trace_links ?? []).some((l) => l.target_kind === 'crossJob') || canonicalReading) {
+    // Rows that name a customer code (the file's customer-code rule) are linked to the item carrying it, found by that field.
+    const namesCustomerCodes = !!tree.customer_code_pattern && tree.nodes.some((n) => (n.customer_codes ?? []).length > 0);
+    if ((tree.trace_links ?? []).some((l) => l.target_kind === 'crossJob') || canonicalReading || namesCustomerCodes) {
       const realRequirementType = await deps.mcpClient
         .discoverWorkItemTypeCategories(project, credential)
         .then((categories) => categories.Requirement)
@@ -1691,8 +1712,37 @@ export async function runPipelineJob(
             })),
           )
         : verifiedDiff;
+    // The customer requirements the rows name (owner decision 2026-12-17): each distinct code is looked up in the whole project, and each row
+    // gets an Affects link per code, resolved, to choose between, or unresolved (customer-links.ts). Best effort: a lookup that fails leaves the
+    // job as it was, with those links unresolved.
+    const affectsType = linkTypeCatalog.find((t) => t.referenceName.endsWith('Affects-Forward'));
+    let resolvedDiffWithCustomerLinks = resolvedDiffBeforeNotices;
+    let customerWarnings: WarningRecord[] = [];
+    // On whenever the file has a customer-code rule that is switched on; the project has no Affects type, or the job no project: nothing is linked.
+    if (tree.customer_code_pattern && affectsType && project) {
+      const affects = { referenceName: affectsType.referenceName, displayName: 'Affects' };
+      const customerLinks = [];
+      let lookups: Awaited<ReturnType<typeof lookupCustomerCodes>> = new Map();
+      if (namesCustomerCodes && resolvedCustomerIdField !== null) {
+        const codeNodes = tree.nodes.filter((n) => (n.customer_codes ?? []).length > 0);
+        lookups = await lookupCustomerCodes({
+          codes: codeNodes.flatMap((n) => n.customer_codes ?? []),
+          pattern: tree.customer_code_pattern,
+          customerIdField: resolvedCustomerIdField,
+          project,
+          queryIds: (fieldMatch) => deps.mcpClient.queryIds(fieldMatch, project, credential),
+          getItems: (ids) => deps.mcpClient.getWorkItemsBatch(ids, credential),
+        });
+        customerLinks.push(...customerTraceLinks({ nodes: codeNodes, lookups, affects }));
+      }
+      customerWarnings = customerLinkWarnings({ nodes: tree.nodes, lookups }) as WarningRecord[];
+      // An item that already exists keeps its parent: the new Feature above it is joined to it instead.
+      customerLinks.push(...existingItemLinks(resolvedDiffBeforeNotices, affects));
+      resolvedDiffWithCustomerLinks = releaseDuplicatesOfOwnTarget(attachCustomerLinks(resolvedDiffBeforeNotices, customerLinks));
+      if (resolvedCustomerIdField !== null) resolvedDiffWithCustomerLinks = stampCustomerIdField(resolvedDiffWithCustomerLinks, resolvedCustomerIdField);
+    }
     // SURVEY drafts a document's own notices (a disclaimer, a revision table) as Requirements; they are left out by default, with one Info warning.
-    const { diff: resolvedDiff, warning: boilerplateWarning } = excludeBoilerplate(resolvedDiffBeforeNotices, job.mode);
+    const { diff: resolvedDiff, warning: boilerplateWarning } = excludeBoilerplate(resolvedDiffWithCustomerLinks, job.mode);
 
     // Third and final cooperative-cancellation checkpoint. The two earlier
     // checkpoints (before ingest(), right after level()) do not cover the
@@ -1731,6 +1781,7 @@ export async function runPipelineJob(
           ...primerWarnings,
           ...studyWarnings,
           ...(boilerplateWarning ? [boilerplateWarning] : []),
+          ...customerWarnings,
         ] as any,
         kbCitations: (tree.kb_citations ?? []).map((c) => ({
           sourceFile: c.source_file,

@@ -77,7 +77,7 @@ export function WriteBar({
       .filter(Boolean)
       .join(' ') || undefined;
   // One button that names the next step (owner decision, 2026-11-25): "Fix 1 item" while something blocks the write -- plain, not the yellow
-  // control, because it does not write; it takes the reviewer to the first blocker -- then "Write 156 items", the one yellow control. Its
+  // control, because it does not write (a neutral outline, not the black primary: owner-approved 2026-12-17); it takes the reviewer to the first blocker -- then "Write 156 items", the one yellow control. Its
   // accessible name says where the items go; the visible words stay part of it (WCAG 2.5.3).
   const total = includedCount !== undefined ? includedCount + leftOutCount : undefined;
   const writeLabel =
@@ -86,7 +86,7 @@ export function WriteBar({
       : `Write ${includedCount === total ? total.toLocaleString() : `${includedCount.toLocaleString()} of ${total.toLocaleString()}`} ${total === 1 ? 'item' : 'items'}`;
   const writeButton = blocked ? (
     <span className="max-md:flex-1">
-      <Button variant="primary" onClick={onWrite} aria-describedby={describedBy} disabled={busy} className="max-md:min-h-11 max-md:w-full">
+      <Button variant="outline" onClick={onWrite} aria-describedby={describedBy} disabled={busy} className="max-md:min-h-11 max-md:w-full">
         {buttonText}
       </Button>
     </span>
@@ -191,7 +191,7 @@ export function WriteBar({
         </div>
       )}
       <div className="flex items-center gap-2 max-md:w-full">
-        <Button variant="danger" onClick={onReject} disabled={busy} className="max-md:min-h-11">
+        <Button variant="dangerGhost" onClick={onReject} disabled={busy} className="max-md:min-h-11">
           <X className="h-3.5 w-3.5" />
           Reject
         </Button>

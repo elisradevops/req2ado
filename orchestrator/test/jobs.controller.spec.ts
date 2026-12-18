@@ -867,6 +867,23 @@ describe('JobsController.previewStudy', () => {
   });
 });
 
+describe('JobsController.previewCustomerCode', () => {
+  const upload = { buffer: Buffer.from('x'), originalname: 'x.docx', size: 1 } as Express.Multer.File;
+  const make = (fileRulebooks?: object) =>
+    new JobsController({} as any, {} as any, { isModelHidden: () => false } as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024, undefined, undefined, undefined, undefined, undefined, fileRulebooks as any);
+
+  it('answers the study of the file, read by code with no model asked', async () => {
+    const answer = { rule: null, details: { columns: [], selected: null } };
+    const customerCode = jest.fn().mockResolvedValue(answer);
+    await expect(make({ customerCode }).previewCustomerCode(upload)).resolves.toEqual(answer);
+    expect(customerCode).toHaveBeenCalledWith(expect.objectContaining({ filename: 'x.docx', signal: expect.any(AbortSignal) }));
+  });
+
+  it('is refused with a reason when the study is not wired', async () => {
+    await expect(make().previewCustomerCode(upload)).rejects.toThrow(/not available/);
+  });
+});
+
 describe('JobsController.readFigureFileInternal', () => {
   const make = (jobsService: object) => new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
 
@@ -2055,6 +2072,37 @@ describe('JobsController.submit: the job takes exactly the previewed structure r
     expect(jobsService.submit.mock.calls[1][0]).not.toHaveProperty('structureReading');
   });
 
+  describe('the customer code the wizard chose', () => {
+    const choice = JSON.stringify({
+      column: 'Status/owner',
+      segments: [{ kind: 'letters', min: 1, max: 1, case: 'upper' }, { kind: 'separator', text: '-' }, { kind: 'digits', min: 1, max: 4 }],
+      example: 'X-1',
+      enabled: true,
+    });
+    const submitChoice = (controller: JobsController, raw: string | undefined) =>
+      controller.submit(file, TEST_USER, 'Project\\A', 'Project', 'baseline', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, raw);
+
+    it('rides on an SSE job alone, which still studies the file when it runs', async () => {
+      const { controller, jobsService } = build(ingestionMocks());
+      await submitChoice(controller, choice);
+      const sent = jobsService.submit.mock.calls[0][0];
+      expect(sent.fileRulebook).toEqual({ version: 1, tables: {}, document: null, customer_code: JSON.parse(choice) });
+      expect(sent.fileRulebookHash).toBeNull();
+    });
+
+    it('is not on a job that was not given one', async () => {
+      const { controller, jobsService } = build(ingestionMocks());
+      await submitChoice(controller, undefined);
+      expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('fileRulebook');
+    });
+
+    it('refuses a rule that does not fit, saying why, before any job exists', async () => {
+      const { controller, jobsService } = build(ingestionMocks());
+      await expect(submitChoice(controller, JSON.stringify({ ...JSON.parse(choice), pattern: '.*' }))).rejects.toMatchObject({ status: 400 });
+      expect(jobsService.submit).not.toHaveBeenCalled();
+    });
+  });
+
   it('never takes the legacy pre-study rulebook into an SSE job', async () => {
     const ingestion = ingestionMocks();
     const { controller, jobsService } = build(ingestion);
@@ -2082,10 +2130,10 @@ describe('SSE as the default engine: resubmit, the wizard status line and the ac
     return { controller: new JobsController(jobsService as any, ingestion as any, factory as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024), jobsService };
   };
 
-  it('refuses a resubmit where SSE applies: it reads the structure again in a new job', async () => {
+  it('resubmits where SSE applies: the new job reads the structure itself, so no New job is needed (finding 2026-12-17)', async () => {
     const { controller, jobsService } = make(status('sse'));
-    await expect(controller.resubmit('job-1', TEST_USER)).rejects.toMatchObject({ response: expect.objectContaining({ code: 'structure_reading_required' }) });
-    expect(jobsService.resubmit).not.toHaveBeenCalled();
+    await expect(controller.resubmit('job-1', TEST_USER)).resolves.toEqual({ jobId: 'job-2' });
+    expect(jobsService.resubmit).toHaveBeenCalledWith('job-1', { readsStructure: true });
   });
 
   it('never rebuilds an SSE job through the legacy engine, even on the rollback', async () => {
@@ -2223,5 +2271,55 @@ describe('JobsController.submit: the target profile and the business-impact fiel
     await submit(controller, 'baseline');
     expect(resolve).not.toHaveBeenCalled();
     expect(jobsService.submit.mock.calls[0][0]).not.toHaveProperty('targetProfile');
+  });
+});
+
+describe('JobsController customer link choice route', () => {
+  const USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const build = () => {
+    const jobsService = { chooseCustomerLink: jest.fn().mockResolvedValue([{ localId: 'n1' }]), getJobOrThrow: jest.fn() };
+    const controller = new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    jest.spyOn(controller as any, 'ownedJob').mockResolvedValue({ writtenLocalIds: new Set<string>() });
+    return { controller, jobsService };
+  };
+
+  it('passes the code and the chosen items on', async () => {
+    const { controller, jobsService } = build();
+    await controller.chooseCustomerLink('job-1', 'n1', USER, 'X-ABC-124', [500, 731]);
+    expect(jobsService.chooseCustomerLink).toHaveBeenCalledWith('job-1', 'n1', 'X-ABC-124', [500, 731]);
+  });
+
+  it('refuses a body that is not a code and a list of whole numbers (an empty list means do not link)', async () => {
+    const { controller, jobsService } = build();
+    await expect(controller.chooseCustomerLink('job-1', 'n1', USER, '', [])).rejects.toThrow(/code/);
+    await expect(controller.chooseCustomerLink('job-1', 'n1', USER, 'X-ABC-124', 'all' as any)).rejects.toThrow(/adoIds/);
+    await expect(controller.chooseCustomerLink('job-1', 'n1', USER, 'X-ABC-124', [1.5] as any)).rejects.toThrow(/adoIds/);
+    expect(jobsService.chooseCustomerLink).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('JobsController customer ID fill route', () => {
+  const USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const build = () => {
+    const jobsService = { setCustomerIdFill: jest.fn().mockResolvedValue([{ localId: 'n1' }]), getJobOrThrow: jest.fn() };
+    const controller = new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024);
+    jest.spyOn(controller as any, 'ownedJob').mockResolvedValue({ writtenLocalIds: new Set<string>() });
+    return { controller, jobsService };
+  };
+
+  it('passes the value, and null to take the choice back', async () => {
+    const { controller, jobsService } = build();
+    await controller.setCustomerIdFill('job-1', 'n1', USER, '004.2-02');
+    await controller.setCustomerIdFill('job-1', 'n1', USER, null);
+    expect(jobsService.setCustomerIdFill).toHaveBeenNthCalledWith(1, 'job-1', 'n1', '004.2-02');
+    expect(jobsService.setCustomerIdFill).toHaveBeenNthCalledWith(2, 'job-1', 'n1', null);
+  });
+
+  it('refuses a value that is neither text nor null', async () => {
+    const { controller, jobsService } = build();
+    await expect(controller.setCustomerIdFill('job-1', 'n1', USER, 5 as any)).rejects.toThrow(/value/);
+    await expect(controller.setCustomerIdFill('job-1', 'n1', USER, undefined as any)).rejects.toThrow(/value/);
+    expect(jobsService.setCustomerIdFill).not.toHaveBeenCalled();
   });
 });

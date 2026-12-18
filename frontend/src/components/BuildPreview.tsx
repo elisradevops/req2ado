@@ -1,9 +1,11 @@
+import { Link2 } from 'lucide-react';
 import { WorkItemTypeBadge } from './WorkItemTypeBadge';
 import { SectionCard } from '../ui/SectionCard';
 import type { FileReading, ProposalDecision, StructureOutline } from '../api/jobs';
 import type { WorkItemTypeCatalogEntry } from '../api/ado';
 import { applyDecisions } from '../utils/buildPreview';
 import { plural } from '../utils/plural';
+import { noLinkSentence } from '../utils/customerCode';
 
 /** The confirmed existing parent the tree goes under (owner, 2026-12-14): the same "#ID · Title" as the destination and the job. */
 function UnderParent({ parent }: { parent?: { id: number; title: string } }): React.ReactElement | null {
@@ -18,6 +20,22 @@ function UnderParent({ parent }: { parent?: { id: number; title: string } }): Re
   );
 }
 
+/** The customer requirement links the job will try to make (owner decision 2026-12-17): up to one per row with a code, found when the job runs. */
+export type CustomerLinkFigures = { withCode: number; withoutCode: number } | null | undefined;
+
+function CustomerLinksLine({ figures }: { figures: CustomerLinkFigures }): React.ReactElement | null {
+  if (!figures || figures.withCode === 0) return null;
+  return (
+    <div className="flex flex-col gap-0.5 border-t border-hairline pt-2 text-xs" data-testid="build-preview-customer-links">
+      <p className="flex items-center gap-1.5 text-ink-1">
+        <Link2 className="h-3.5 w-3.5 flex-none text-ink-3" aria-hidden="true" />
+        <span className="tabular-nums">Up to {plural(figures.withCode, 'Affects link')} to customer requirements</span>
+      </p>
+      {figures.withoutCode > 0 && <p className="pl-5 text-ink-3">{noLinkSentence(figures.withoutCode)}</p>}
+    </div>
+  );
+}
+
 // The new-job page's "What it will build" (the approved mockup, 2026-11-25): the Epics and Features the job will build, with their
 // requirement counts, with the study's proposals applied unless the user undid them (owner rule R4, 2026-11-26). The one place the tree is previewed ("About this file" has no copy).
 
@@ -29,12 +47,14 @@ export function BuildPreview({
   typeCatalog,
   categoryLabels,
   parent,
+  customerLinks,
 }: {
   reading: FileReading;
   decisions: Record<string, ProposalDecision | undefined>;
   typeCatalog?: Record<string, WorkItemTypeCatalogEntry>;
   categoryLabels?: Record<'Epic' | 'Feature' | 'Requirement', string>;
   parent?: { id: number; title: string };
+  customerLinks?: CustomerLinkFigures;
 }): React.ReactElement {
   const { rows, removed } = applyDecisions(reading.outline, reading.decisions, decisions);
   const epics = rows.filter((r) => r.type === 'Epic').length;
@@ -67,6 +87,7 @@ export function BuildPreview({
           <br />
           {removed.length > 0 && `Removed level: ${removed.join(', ')}. `}Numbers are requirements. Updates as you undo or apply a change.
         </p>
+        <CustomerLinksLine figures={customerLinks} />
       </div>
     </SectionCard>
   );
@@ -84,6 +105,7 @@ export function ReadingBuildPreview({
   typeCatalog,
   categoryLabels,
   parent,
+  customerLinks,
 }: {
   outline?: StructureOutline;
   reading: boolean;
@@ -93,6 +115,7 @@ export function ReadingBuildPreview({
   categoryLabels?: Record<'Epic' | 'Feature' | 'Requirement', string>;
   /** A confirmed existing parent: named above the tree (and above the counts while reading). */
   parent?: { id: number; title: string };
+  customerLinks?: CustomerLinkFigures;
 }): React.ReactElement | null {
   if (reading) {
     return (
@@ -149,6 +172,7 @@ export function ReadingBuildPreview({
           <br />
           Numbers are requirements under each item. Exactly what the job takes from this reading.
         </p>
+        <CustomerLinksLine figures={customerLinks} />
       </div>
     </SectionCard>
   );

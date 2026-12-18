@@ -50,6 +50,9 @@ beforeEach(() => {
   vi.spyOn(jobsApi, 'previewRules').mockResolvedValue({
     id: 'rb-default', source: 'model', hash: 'h-default', rules: [], warnings: [], rulebook: {}, reused: false, skipped: null, details: null,
   } as never);
+  // By default the file has no column a customer code could be read from (so the section is absent) and the link type is not known.
+  vi.spyOn(jobsApi, 'previewCustomerCode').mockResolvedValue({ rule: null, details: { columns: [], selected: null } });
+  vi.spyOn(adoApi, 'getAffectsLink').mockResolvedValue(null);
 });
 
 describe('NewJobWizard Step 1', () => {
@@ -1870,6 +1873,53 @@ describe('NewJobWizard: how the file is read (the pre-study)', () => {
     expect(screen.getByText('Model: Default')).toBeInTheDocument();
     await startJob();
     expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ mode: 'baseline', rulebookId: 'rb1' }));
+  });
+
+  describe('customer requirements (owner decision 2026-12-17)', () => {
+    const segments = [{ kind: 'letters', min: 1, max: 1, case: 'upper' }, { kind: 'separator', text: '-' }, { kind: 'digits', min: 1, max: 4 }] as never;
+    const owner = {
+      label: 'Status/owner', rows: 6, with_code: 4, identity_like: false,
+      shape: { signature: 'L-D', words: '1 letter, dash, 1 to 4 digits', example: 'X-123', count: 4, segments },
+      other_shapes: [], samples: [{ text: 'Revised input; see X-123', start: 19, end: 24 }], no_code: [{ row: 3, text: 'Mechanical\\Open' }], no_code_more: 0,
+    };
+    const proposed = { rule: { column: 'Status/owner', segments, example: 'X-123', enabled: true }, details: { columns: [owner], selected: { column: 'Status/owner', enabled: true } } };
+
+    it('shows the proposed column and sends the rule with the job', async () => {
+      vi.spyOn(jobsApi, 'previewCustomerCode').mockResolvedValue(proposed as never);
+      await toCheckAndStart();
+      expect(await screen.findByRole('heading', { name: 'Customer requirements' })).toBeInTheDocument();
+      expect(screen.getByRole('checkbox', { name: /link rows to the customer requirement they name/i })).toBeChecked();
+      await startJob();
+      expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ customerCode: { column: 'Status/owner', segments, example: 'X-123', enabled: true } }));
+    });
+
+    it('sends the rule switched off when the box is cleared, so no link is made', async () => {
+      vi.spyOn(jobsApi, 'previewCustomerCode').mockResolvedValue(proposed as never);
+      await toCheckAndStart();
+      await userEvent.click(await screen.findByRole('checkbox', { name: /link rows to the customer requirement they name/i }));
+      expect(screen.queryByTestId('customer-code-card')).not.toBeInTheDocument();
+      await startJob();
+      expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ customerCode: expect.objectContaining({ enabled: false }) }));
+    });
+
+    it('has no section and sends nothing for a file with no column a code could be read from', async () => {
+      await toCheckAndStart();
+      await screen.findByText(/types are stated in column 'Kind'/i).catch(() => undefined);
+      expect(screen.queryByRole('heading', { name: 'Customer requirements' })).not.toBeInTheDocument();
+      await startJob();
+      expect(vi.mocked(jobsApi.submitJob).mock.calls[0][0]).not.toHaveProperty('customerCode');
+    });
+
+    it('holds Start, with the reason, until the check is done', async () => {
+      let finish: (value: never) => void = () => undefined;
+      vi.spyOn(jobsApi, 'previewCustomerCode').mockReturnValue(new Promise((resolve) => { finish = resolve as never; }));
+      await toCheckAndStart();
+      const start = await screen.findByRole('button', { name: /^checking…$/i });
+      expect(start).toBeDisabled();
+      expect(screen.getByTestId('start-checking-codes')).toBeInTheDocument();
+      await act(async () => finish(proposed as never));
+      await waitFor(() => expect(screen.getByRole('button', { name: /^start analysis$/i })).not.toBeDisabled());
+    });
   });
 
   it('a switch to BASELINE after a SURVEY model read the file does not read again by itself: the card says so, and reading again sends no model', async () => {

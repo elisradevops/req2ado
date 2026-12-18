@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import axios from 'axios';
 import { httpClient } from './httpClient';
-import { overrideDuplicate, undoDuplicateOverride, explainScore, listJobs, submitJob, confirmJob, editDiffEntry, addDiscussionEntry, removeDiscussionEntry, setDiffEntryExcluded, setProposalAccepted, setDiffEntriesReviewed, setWarningsAcknowledged, retryEnhancement, addDiffEntry, rescoreDiffEntry, getFigureFile, attachFigureToAdo, moveFigure, retryTraceLinkWrite, validateCreatedTree, previewSummary, getCachedResult, getEntrySource } from './jobs';
+import { overrideDuplicate, undoDuplicateOverride, explainScore, listJobs, submitJob, confirmJob, editDiffEntry, addDiscussionEntry, removeDiscussionEntry, setDiffEntryExcluded, setProposalAccepted, setDiffEntriesReviewed, setWarningsAcknowledged, retryEnhancement, addDiffEntry, rescoreDiffEntry, getFigureFile, attachFigureToAdo, moveFigure, retryTraceLinkWrite, validateCreatedTree, previewSummary, getCachedResult, getEntrySource, chooseCustomerLink, setCustomerIdFill } from './jobs';
 
 vi.mock('./httpClient');
 vi.mock('./config', () => ({ loadRuntimeConfig: vi.fn().mockResolvedValue({ apiBaseUrl: '/api' }) }));
@@ -186,6 +186,22 @@ describe('jobs api', () => {
   });
 
   // The overview the wizard made from the parsed document is submitted with the job (SURVEY only).
+  it('chooseCustomerLink posts the customer code and the chosen items (empty means do not link)', async () => {
+    (httpClient.post as any).mockResolvedValue({ data: { dryRunDiff: [] } });
+    await chooseCustomerLink('job-1', 'n1', 'X-ABC-124', [500, 731]);
+    expect(httpClient.post).toHaveBeenCalledWith('/jobs/job-1/diff/n1/customer-link', { code: 'X-ABC-124', adoIds: [500, 731] });
+    await chooseCustomerLink('job-1', 'n1', 'X-ABC-124', []);
+    expect(httpClient.post).toHaveBeenLastCalledWith('/jobs/job-1/diff/n1/customer-link', { code: 'X-ABC-124', adoIds: [] });
+  });
+
+  it('setCustomerIdFill puts the value to write, or null to take it back', async () => {
+    (httpClient.put as any).mockResolvedValue({ data: { dryRunDiff: [] } });
+    await setCustomerIdFill('job-1', 'n1', '004.2-02');
+    expect(httpClient.put).toHaveBeenCalledWith('/jobs/job-1/diff/n1/customer-id-fill', { value: '004.2-02' });
+    await setCustomerIdFill('job-1', 'n1', null);
+    expect(httpClient.put).toHaveBeenLastCalledWith('/jobs/job-1/diff/n1/customer-id-fill', { value: null });
+  });
+
   describe('previewSummary', () => {
     it('posts the prepared input (and the chosen model) and returns the summary text', async () => {
       (httpClient.post as any).mockResolvedValue({ data: { summary: 'A summary.' } });

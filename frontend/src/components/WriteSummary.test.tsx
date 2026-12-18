@@ -15,6 +15,8 @@ const preview: WritePreview = {
   traceLinks: { planned: 0, skipped: 0 },
   alreadyWritten: 0,
   figuresToAttach: 0,
+  existingItemsChanged: 0,
+  existingChanges: [],
   figuresUnavailable: 0,
   hasWork: true,
   figuresOnly: false,
@@ -79,13 +81,96 @@ describe('WriteSummary', () => {
     expect(screen.getByTestId('write-ai-label')).toHaveTextContent('Each item’s description ends with “AI-generated content may be incorrect”.');
   });
 
-  it('shows the breakdown once, and lists the exclusions apart, once, with their count', () => {
+  it('shows what is created, linked and changed as three numbers, each said once', () => {
     render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
-    expect(screen.getByTestId('write-breakdown')).toHaveTextContent('3 new work items: 1 Feature, 2 Requirements.');
+    const created = screen.getByTestId('write-tile-created');
+    expect(within(created).getByText('3')).toBeInTheDocument();
+    expect(within(created).getByText('created')).toBeInTheDocument();
+    expect(within(created).getByText('1 Feature, 2 Requirements')).toBeInTheDocument();
+    expect(within(screen.getByTestId('write-tile-links')).getByText('2')).toBeInTheDocument();
+    expect(within(screen.getByTestId('write-tile-links')).getByText('2 parent links')).toBeInTheDocument();
+    expect(within(screen.getByTestId('write-tile-changed')).getByText('No existing item touched')).toBeInTheDocument();
+    // The sentences the numbers replace are not said a second time.
+    expect(screen.queryByText(/new work item/)).toBeNull();
+    expect(screen.queryByText(/parent links will be added/)).toBeNull();
+  });
+
+  it('lists the exclusions apart, once, with their count, and keeps the review line', () => {
+    render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
     expect(screen.getByText('Review: 3 approved one by one.')).toBeInTheDocument();
     expect(screen.getByTestId('write-breakdown')).not.toHaveTextContent(/left out|excluded/);
     expect(screen.getByTestId('write-check-excluded')).toHaveTextContent('1 excluded (1 by you)');
-    expect(screen.getAllByText(/new work item/)).toHaveLength(1);
+  });
+
+  it('names the existing items that change in their own block, and draws none when none change', () => {
+    const { rerender } = render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
+    expect(screen.queryByTestId('write-existing')).toBeNull();
+    rerender(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, existingGettingChildren: 2, existingItemsChanged: 2, existingWithoutNewParentLink: 1 }, review }} />);
+    const block = screen.getByTestId('write-existing');
+    expect(within(block).getByRole('heading', { name: 'Existing items that change' })).toBeInTheDocument();
+    expect(block).toHaveTextContent('2 existing items will get new children.');
+    expect(block).toHaveTextContent('1 existing item keeps their current parent: no parent link is added to it.');
+    expect(within(screen.getByTestId('write-tile-changed')).getByText('2')).toBeInTheDocument();
+    expect(screen.getByTestId('write-breakdown')).not.toHaveTextContent(/existing item/);
+  });
+
+  it('lists each existing item that changes, with where each new link comes from and any Customer ID to fill', () => {
+    const AFFECTS = 'Microsoft.VSTS.Common.Affects-Forward';
+    const existingChanges = [
+      { adoId: 500, title: 'Triangle Properties', links: [{ fromLocalId: 'r1', fromTitle: 'The housing shall withstand 20 G shock.', referenceName: AFFECTS }], fillCustomerId: null },
+      { adoId: 612, title: 'External envelope', links: [{ fromLocalId: 'f', fromTitle: '4.2 Dimensions', referenceName: AFFECTS }], fillCustomerId: '004.2-02' },
+    ];
+    render(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, existingItemsChanged: 2, existingChanges }, review }} />);
+    const block = screen.getByTestId('write-existing');
+    expect(within(block).getByRole('heading', { name: 'Existing items that change' })).toBeInTheDocument();
+    const first = within(block).getByTestId('write-existing-500');
+    expect(first).toHaveTextContent('#500');
+    expect(first).toHaveTextContent('Triangle Properties');
+    expect(first).toHaveTextContent('New “Affected by” link from The housing shall withstand 20 G shock.');
+    const second = within(block).getByTestId('write-existing-612');
+    expect(second).toHaveTextContent('New “Affected by” link from 4.2 Dimensions');
+    expect(second).toHaveTextContent('Customer ID filled with 004.2-02 (empty now)');
+    expect(within(screen.getByTestId('write-tile-changed')).getByText('2')).toBeInTheDocument();
+  });
+
+  it('puts each change to an existing item on its own row, a link or a fill with its own icon', () => {
+    const AFFECTS = 'Microsoft.VSTS.Common.Affects-Forward';
+    const existingChanges = [
+      {
+        adoId: 500, title: 'Triangle Properties', fillCustomerId: '004.1-01',
+        links: [{ fromLocalId: 'a', fromTitle: 'The housing shall withstand 20 G shock.', referenceName: AFFECTS }, { fromLocalId: 'b', fromTitle: 'The pins shall hold alignment.', referenceName: AFFECTS }],
+      },
+    ];
+    render(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, existingItemsChanged: 1, existingChanges }, review }} />);
+    const rows = within(screen.getByTestId('write-existing-500')).getAllByRole('listitem');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent('New “Affected by” link from The housing shall withstand 20 G shock.');
+    expect(rows[1]).toHaveTextContent('New “Affected by” link from The pins shall hold alignment.');
+    expect(rows[2]).toHaveTextContent('Customer ID filled with 004.1-01 (empty now)');
+    for (const row of rows) expect(row.querySelector('svg')).not.toBeNull();
+    for (const row of rows.slice(1)) expect(row.className).toMatch(/border-t/);
+  });
+
+  it('keeps the children sentence beside the list when existing items also get children', () => {
+    const existingChanges = [{ adoId: 500, title: 'T', links: [{ fromLocalId: 'r', fromTitle: 'R', referenceName: 'k' }], fillCustomerId: null }];
+    render(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, existingGettingChildren: 1, existingItemsChanged: 2, existingChanges }, review }} />);
+    const block = screen.getByTestId('write-existing');
+    expect(block).toHaveTextContent('1 existing item will get new children.');
+    expect(within(block).getByTestId('write-existing-500')).toBeInTheDocument();
+  });
+
+  it('shows a figures number only when figures are to be attached', () => {
+    const { rerender } = render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
+    expect(screen.queryByTestId('write-tile-figures')).toBeNull();
+    rerender(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, figuresToAttach: 4 }, review }} />);
+    expect(within(screen.getByTestId('write-tile-figures')).getByText('4')).toBeInTheDocument();
+  });
+
+  it('says a retry with nothing new to create in one line, beside zero created', () => {
+    const retry = { ...preview, createdTotal: 0, createdLocalIds: [], createdByType: {}, parentLinks: 3, alreadyWritten: 4 };
+    render(<WriteSummary {...props} state={{ status: 'ready', preview: retry, review }} />);
+    expect(within(screen.getByTestId('write-tile-created')).getByText('4 items already written')).toBeInTheDocument();
+    expect(screen.getByTestId('write-breakdown')).toHaveTextContent('Nothing new to create; 3 parent links remain. 4 items are already written.');
   });
 
   // Finding 2026-12-14: where the items land, as two readable rows, in the summary itself.
@@ -120,23 +205,80 @@ describe('WriteSummary', () => {
     expect(within(screen.getByTestId('write-destination')).getByText('Parent').nextElementSibling).toHaveTextContent(/^None/);
     expect(screen.getByTestId('write-check-generated')).toHaveTextContent('2 generated Features: not sections of the document');
     expect(screen.getByTestId('write-check-trace-skipped')).toHaveTextContent('1 trace link skipped');
-    expect(screen.getByTestId('write-breakdown')).toHaveTextContent('2 trace links will be added.');
+    expect(within(screen.getByTestId('write-tile-links')).getByText('2 parent links, 2 trace links')).toBeInTheDocument();
     expect(screen.getByTestId('write-breakdown')).not.toHaveTextContent(/will not be added/);
   });
 
-  it('shows N figures will be attached', () => {
+  it('shows the number of figures once, as a tile, and keeps the advice to check them by position', () => {
     render(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, figuresToAttach: 4 }, review }} />);
-    expect(screen.getByText('4 figures will be attached.')).toBeInTheDocument();
+    expect(within(screen.getByTestId('write-tile-figures')).getByText('4')).toBeInTheDocument();
+    expect(within(screen.getByTestId('write-tile-figures')).getByText('figures')).toBeInTheDocument();
+    expect(screen.queryByText('4 figures will be attached.')).not.toBeInTheDocument();
+    expect(screen.getByText('Figures are attached by position. Check each one next to its item before you write.')).toBeInTheDocument();
   });
 
-  it('says 1 figure will be attached in the singular', () => {
+  it('says 1 figure in the singular', () => {
     render(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, figuresToAttach: 1 }, review }} />);
-    expect(screen.getByText('1 figure will be attached.')).toBeInTheDocument();
+    expect(within(screen.getByTestId('write-tile-figures')).getByText('figure')).toBeInTheDocument();
   });
 
-  it('shows no figures line when there are none', () => {
+  it('shows no figures tile and no figures advice when there are none', () => {
     render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
-    expect(screen.queryByText(/will be attached/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('write-tile-figures')).toBeNull();
+    expect(screen.queryByText(/attached by position/)).not.toBeInTheDocument();
+  });
+
+  it('gives each number its own icon, as the app draws a count', () => {
+    render(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, figuresToAttach: 2, existingGettingChildren: 1 }, review }} />);
+    for (const id of ['created', 'links', 'changed', 'figures']) {
+      expect(screen.getByTestId(`write-tile-${id}`).querySelector('svg')).not.toBeNull();
+    }
+  });
+
+  it('heads where the items land and what to check with an icon and a name', () => {
+    render(
+      <WriteSummary
+        {...props}
+        warnings={{ open: { fix: 1, review: 0, info: 0 }, handled: 0 }}
+        state={{ status: 'ready', preview, review }}
+        destination={{ areaPath: 'Compliance\\Auth', parent: null }}
+      />,
+    );
+    const landing = screen.getByRole('heading', { name: 'Where it lands' });
+    expect(landing.querySelector('svg')).not.toBeNull();
+    expect(screen.getByTestId('write-destination')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Check before writing' }).querySelector('svg')).not.toBeNull();
+  });
+
+  it('divides the summary into named parts, each a region with its own heading', () => {
+    render(
+      <WriteSummary
+        {...props}
+        warnings={{ open: { fix: 1, review: 0, info: 0 }, handled: 0 }}
+        state={{ status: 'ready', preview: { ...preview, existingGettingChildren: 1, existingItemsChanged: 1 }, review }}
+        destination={{ areaPath: 'Compliance\\Auth', parent: null }}
+      />,
+    );
+    for (const name of ['Where it lands', 'What will be written', 'Existing items that change', 'Notes', 'Check before writing']) {
+      const heading = screen.getByRole('heading', { name });
+      expect(heading.closest('section')).not.toBeNull();
+    }
+    // Every part after the first starts with its own divider line.
+    const parts = screen.getAllByRole('region');
+    expect(parts.length).toBeGreaterThanOrEqual(4);
+    for (const part of parts.slice(1)) expect(part.className).toMatch(/\bborder(-t)?\b/);
+  });
+
+  it('has no notes heading when there are no notes', () => {
+    render(<WriteSummary {...props} state={{ status: 'loading' }} />);
+    expect(screen.queryByRole('heading', { name: 'Notes' })).toBeNull();
+  });
+
+  it('keeps the three numbers in one row, and puts figures in a two-by-two block only when there are figures', () => {
+    const { rerender } = render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
+    expect(screen.getByTestId('write-tiles')).toHaveClass('grid-cols-3');
+    rerender(<WriteSummary {...props} state={{ status: 'ready', preview: { ...preview, figuresToAttach: 2 }, review }} />);
+    expect(screen.getByTestId('write-tiles')).toHaveClass('grid-cols-2');
   });
 
   it('says to fix blocking warnings before writing, and does not say the write is allowed', () => {
@@ -210,5 +352,23 @@ describe('WriteSummary', () => {
   it('no longer has a back-to-the-tree link', () => {
     render(<WriteSummary {...props} state={{ status: 'ready', preview, review }} />);
     expect(screen.queryByRole('button', { name: 'Back to the tree' })).toBeNull();
+  });
+  it('sets the summary in two columns so the dialog is wide, not tall: where it lands, the figures and the notes beside what changes in existing items and what to check', () => {
+    const existingChanges = [{ adoId: 4514, title: 'Shock survivability', links: [{ fromLocalId: 'a', fromTitle: 'Housing', referenceName: 'Microsoft.VSTS.Common.Affects-Forward' }], fillCustomerId: null }];
+    render(
+      <WriteSummary
+        {...props}
+        destination={{ areaPath: 'P\\Area', parent: null }}
+        warnings={{ open: { fix: 0, review: 1, info: 0 }, handled: 0 }}
+        state={{ status: 'ready', preview: { ...preview, existingItemsChanged: 1, existingChanges }, review: { ...review, notReviewed: 3 } }}
+      />,
+    );
+    const main = screen.getByTestId('write-column-main');
+    const changes = screen.getByTestId('write-column-changes');
+    expect(within(main).getByTestId('write-destination')).toBeInTheDocument();
+    expect(within(main).getByTestId('write-tiles')).toBeInTheDocument();
+    expect(within(main).getByTestId('write-breakdown')).toBeInTheDocument();
+    expect(within(changes).getByTestId('write-existing-4514')).toBeInTheDocument();
+    expect(within(changes).getByTestId('write-checks')).toBeInTheDocument();
   });
 });

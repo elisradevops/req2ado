@@ -1194,6 +1194,37 @@ export function NodeDetailPanel({
         </div>
       )}
       {mappingNote}
+      {/* Real markdown, not whitespace-pre-line plain text -- descriptions
+          are now authored (via Edit/chat) as markdown (**bold**, lists,
+          ~~strikethrough~~) and written to Azure DevOps as real HTML via the same
+          conversion (see orchestrator's description-html.ts) -- this
+          preview should show a reviewer the same structure that lands in
+          ADO, not the raw ** and - characters. Max-width measure preserved
+          for readability on a dense multi-sentence requirement. */}
+      {/* The 68ch measure sits on each block, not the wrapper, so a right-to-left
+          block (:dir(rtl), resolved from dir="auto") can anchor to the pane's
+          right edge instead of the right edge of a 68ch box. */}
+      {sourceSlot ? (
+        <div className="grid min-w-0 gap-4 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] @4xl:gap-6">
+          <section aria-labelledby={reviewSlot ? undefined : `proposed-${entry.localId}`} className="flex min-w-0 flex-col gap-3">
+            {reviewSlot ?? (
+              <h3 id={`proposed-${entry.localId}`} className={cn(LABEL_MICRO, 'text-ink-2')}>
+                Proposed
+              </h3>
+            )}
+            {reviewSlot ? null : proposedBody}
+            {figuresBlock}
+          </section>
+          {sourceSlot}
+        </div>
+      ) : (
+        (reviewSlot ?? proposedBody)
+      )}
+      {/* What decides the item comes first: a Requirement's quality line right under its text; an Epic's or Feature's items (what will be
+          written under it) and its place, before notes and the section text (owner finding 2026-12-13). */}
+      {entry.type === 'Requirement' && evidenceBlock}
+      {/* After the text (owner, 2026-12-17: the requirement is what is being reviewed, so it comes first): the item's quality line, a skip or
+          customer-ID decision, and the read-only notes. */}
       <IssuesList issues={issues} onAsk={onAskAssistant} onReview={onReviewSuggestion} onShowQuality={onShowQuality} showWhenClean={!isParentEntry && canEdit && (entry.qualityScore != null || checkGraded)} />
       {duplicateSlot}
       {/* 'excluded' has no message of its own here -- the dialog header
@@ -1244,35 +1275,6 @@ export function NodeDetailPanel({
             </span>
           </div>
         )}
-      {/* Real markdown, not whitespace-pre-line plain text -- descriptions
-          are now authored (via Edit/chat) as markdown (**bold**, lists,
-          ~~strikethrough~~) and written to Azure DevOps as real HTML via the same
-          conversion (see orchestrator's description-html.ts) -- this
-          preview should show a reviewer the same structure that lands in
-          ADO, not the raw ** and - characters. Max-width measure preserved
-          for readability on a dense multi-sentence requirement. */}
-      {/* The 68ch measure sits on each block, not the wrapper, so a right-to-left
-          block (:dir(rtl), resolved from dir="auto") can anchor to the pane's
-          right edge instead of the right edge of a 68ch box. */}
-      {sourceSlot ? (
-        <div className="grid min-w-0 gap-4 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] @4xl:gap-6">
-          <section aria-labelledby={reviewSlot ? undefined : `proposed-${entry.localId}`} className="flex min-w-0 flex-col gap-3">
-            {reviewSlot ?? (
-              <h3 id={`proposed-${entry.localId}`} className={cn(LABEL_MICRO, 'text-ink-2')}>
-                Proposed
-              </h3>
-            )}
-            {reviewSlot ? null : proposedBody}
-            {figuresBlock}
-          </section>
-          {sourceSlot}
-        </div>
-      ) : (
-        (reviewSlot ?? proposedBody)
-      )}
-      {/* What decides the item comes first: a Requirement's quality line right under its text; an Epic's or Feature's items (what will be
-          written under it) and its place, before notes and the section text (owner finding 2026-12-13). */}
-      {entry.type === 'Requirement' && evidenceBlock}
       {isParentEntry && (parentSlot ?? <p className="text-sm text-ink-2">{coverageLine(entry.type, descendantCounts)}</p>)}
       {isParentEntry && moveSlot}
       {canDiscuss && (entry.discussion?.length ?? 0) === 0 && !noteOpen && (

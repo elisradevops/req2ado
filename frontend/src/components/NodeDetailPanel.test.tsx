@@ -196,6 +196,22 @@ describe('NodeDetailPanel', () => {
     expect(screen.getByText(/its position in this tree is also read-only in azure devops/i)).toBeInTheDocument();
   });
 
+  // Owner, 2026-12-17: the requirement is what is being reviewed, so its text comes first; the duplicate decision and the read-only notes follow it.
+  it('puts the requirement text before the duplicate card and the read-only note', () => {
+    renderPanel(
+      <NodeDetailPanel
+        entry={{ localId: 'e2', parentLocalId: null, type: 'Requirement', title: 'Req Title', description: 'The unit shall weigh under 5 kg.', action: 'dedup_skip', existingAdoId: 42, similarity: 0.93, customerId: null, tags: [] }}
+        duplicateSlot={<div>Already exists in Azure DevOps</div>}
+      />,
+    );
+
+    const text = screen.getByText('The unit shall weigh under 5 kg.');
+    const card = screen.getByText('Already exists in Azure DevOps');
+    const note = screen.getByText(/its position in this tree is also read-only/i);
+    expect(text.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(text.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('keeps the read-only note for an exact reuse, which has no duplicate card', () => {
     renderPanel(
       <NodeDetailPanel

@@ -1,6 +1,8 @@
+import type { CustomerCandidate } from '../api/jobs';
 import { plural } from '../utils/plural';
 import type { QualityCategoryStatus, QualityCheckResult } from './ConditionMeter';
 import { TreeQualityCell } from './TreeQualityCell';
+import { CustomerLinkMark } from './CustomerLinkMark';
 import { forwardRef, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 import {
@@ -249,8 +251,14 @@ export interface DryRunDiffEntry {
     targetLocalId?: string;
     targetCustomerId?: string;
     resolvedAdoId?: number;
-    resolutionStatus: 'resolved' | 'unresolved' | 'pending';
+    resolutionStatus: 'resolved' | 'unresolved' | 'pending' | 'needs_choice' | 'skipped';
+    origin?: 'customer_code' | 'existing_item';
+    candidates?: CustomerCandidate[];
+    lookup?: 'not_found' | 'failed';
   }[];
+  // An item that already exists: the Customer ID field this project holds, and the value the reviewer chose to write into it if it is empty.
+  customerIdField?: string;
+  customerIdFill?: { value: string };
   // Document provenance -- computed server-side (pipeline.worker.ts) and
   // shipped on every entry, but never rendered anywhere in the frontend
   // until now (see NodeDetailPanel's Sources block). null for manually-added
@@ -864,6 +872,19 @@ export function DiffTree({
   // ---------------------------------------------------------------------
 
   const byLocalId = useMemo(() => new Map(entries.map((entry) => [entry.localId, entry])), [entries]);
+  // A new Feature above an item that already exists is joined to it by an Affects link, which that existing item carries (owner decision 2026-12-17):
+  // the Feature's own row says so, by the item's number, so the link is visible where it will be written from.
+  const existingAffectsOf = useMemo(() => {
+    const map = new Map<string, number[]>();
+    for (const entry of entries) {
+      for (const link of entry.traceLinks ?? []) {
+        if (link.origin !== 'existing_item' || link.resolvedAdoId == null) continue;
+        const ids = map.get(link.sourceLocalId) ?? [];
+        if (!ids.includes(link.resolvedAdoId)) map.set(link.sourceLocalId, [...ids, link.resolvedAdoId]);
+      }
+    }
+    return map;
+  }, [entries]);
 
   // Shared with NodeDetailPanel's own keyboard-accessible "Move to..."
   // control (frontend/src/lib/moveValidation.ts) -- one validity rule for
@@ -1063,6 +1084,7 @@ export function DiffTree({
             // from the toggle that was just pressed.
             itemData={{
               rows,
+              existingAffectsOf,
               reasonByLocalId,
               narrow,
               rowIdPrefix: treeDomId,
@@ -1099,16 +1121,17 @@ export function DiffTree({
 
 // The rows' props, as DiffTree hands them to the list through itemData.
 type DiffTreeRowProps = React.ComponentProps<typeof DiffTreeRow>;
-type DiffTreeListData = Omit<DiffTreeRowProps, 'row' | 'reason' | 'style'> & {
+type DiffTreeListData = Omit<DiffTreeRowProps, 'row' | 'reason' | 'style' | 'existingAffects'> & {
   rows: FlatRow[];
+  existingAffectsOf: Map<string, number[]>;
   reasonByLocalId?: Record<string, DiffTreeRowProps['reason']>;
 };
 
 // Module-level on purpose: a stable component type keeps each row mounted across renders (see itemData above).
 function DiffTreeListRow({ index, style, data }: ListChildComponentProps<DiffTreeListData>): React.ReactElement {
-  const { rows, reasonByLocalId, ...rowProps } = data;
+  const { rows, reasonByLocalId, existingAffectsOf, ...rowProps } = data;
   const row = rows[index];
-  return <DiffTreeRow {...rowProps} row={row} reason={reasonByLocalId?.[row.entry.localId]} style={style} />;
+  return <DiffTreeRow {...rowProps} row={row} reason={reasonByLocalId?.[row.entry.localId]} existingAffects={existingAffectsOf.get(row.entry.localId)} style={style} />;
 }
 
 // Row chips by meaning (owner, 2026-12-16: informative colour): a decision still to make is amber (review), a decision made is green (done),
@@ -1129,6 +1152,7 @@ const REASON_CHIP_COLORS: Record<ReasonTone, { bg: string; color: string; border
 function DiffTreeRow({
   row,
   reason,
+  existingAffects,
   style,
   selectedId,
   onSelect,
@@ -1156,6 +1180,8 @@ function DiffTreeRow({
 }: {
   row: FlatRow;
   reason?: { chip: string; tip: string; group: ReasonTone };
+  // The existing items this (new Feature) row is joined to by an Affects link, which they carry.
+  existingAffects?: number[];
   style: React.CSSProperties;
   selectedId: string | null;
   onSelect: (localId: string) => void;
@@ -1424,6 +1450,9 @@ function DiffTreeRow({
   // TBD, Should, Will, No obligation: quiet words, read from the requirement's own text, for the filter chips above the tree. Never written.
   // Then the row's notes ("Spelling fixed", "Accepted without ID"): just as quiet.
   const rowWords = [...(entry.derivedMarks ?? []), ...(rowNotes?.[entry.localId] ?? [])];
+  // A customer link still to decide (several matches, none found, declined) leads the marks after the title: they wrap whole out of sight from the
+  // end, and an open decision is the last thing a row may lose (finding 2026-12-17: "Choose a link" was cut away behind the parent's name).
+  const customerDecisionOpen = (entry.traceLinks ?? []).some((link) => link.origin === 'customer_code' && link.resolutionStatus !== 'resolved');
   const marksEl = rowWords.length ? (
     <span className="flex-none text-xs text-ink-3" title="Read from the item's text or decided in this review. Never written to Azure DevOps." data-testid="row-marks">
       {rowWords.join(' · ')}
@@ -1621,6 +1650,7 @@ function DiffTreeRow({
                   then the rest. Whole chips wrap out of sight rather than being cut in half; the Details dialog has all of them. */}
               <span className="flex h-6 min-w-0 flex-wrap content-start items-center gap-x-1 overflow-hidden">
                 <ActionBadge action={entry.action} existingAdoId={entry.existingAdoId} matchedWi={entry.duplicateOf?.existingAdoId} linkTabIndex={controlTab} orgUrl={orgUrl} project={project} quiet />
+                {customerDecisionOpen && <CustomerLinkMark links={entry.traceLinks} alsoAffects={existingAffects} orgUrl={orgUrl} project={project} linkTabIndex={controlTab} />}
                 {sameTierPhoneEl}
                 {criteriaEl}
                 {reasonEl}
@@ -1629,6 +1659,7 @@ function DiffTreeRow({
                 {parentContextEl('min-w-16 flex-1 basis-0')}
                 {excludedEl}
                 {marksEl}
+                {!customerDecisionOpen && <CustomerLinkMark links={entry.traceLinks} alsoAffects={existingAffects} orgUrl={orgUrl} project={project} linkTabIndex={controlTab} />}
               </span>
             </div>
           </>
@@ -1664,6 +1695,7 @@ function DiffTreeRow({
               wrap away from, and it drops out whole. A pseudo item does not count for :empty, so the group still leaves layout when
               it has no marks. */}
           <span data-testid="title-trailing" className="flex max-h-6 min-w-0 flex-[0_1_auto] flex-wrap empty:hidden items-center justify-end gap-x-2 overflow-hidden before:h-6 before:w-0 before:flex-none before:-mr-2 before:content-['']">
+            {customerDecisionOpen && <CustomerLinkMark links={entry.traceLinks} alsoAffects={existingAffects} orgUrl={orgUrl} project={project} linkTabIndex={controlTab} />}
             {generatedEl}
             {sameTierEl}
             {reasonEl}
@@ -1673,6 +1705,7 @@ function DiffTreeRow({
             {impactEl}
             {lockEl}
             {marksEl}
+            {!customerDecisionOpen && <CustomerLinkMark links={entry.traceLinks} alsoAffects={existingAffects} orgUrl={orgUrl} project={project} linkTabIndex={controlTab} />}
           </span>
         </span>
         )}

@@ -1,4 +1,4 @@
-import { AI_LABEL_HTML, AI_LABEL_TEXT, canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeAdoReviewNoteHtml, composeImpactHtml, normalizeAdoStoredHtml, splitProposal, toAdoDescriptionHtml, withoutAiLabel } from '../src/modules/pipeline/description-html';
+import { AI_LABEL_HTML, AI_LABEL_TEXT, canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeImpactHtml, normalizeAdoStoredHtml, splitProposal, toAdoDescriptionHtml, withoutAiLabel } from '../src/modules/pipeline/description-html';
 
 // Every written description ends with the AI label (owner decision 2026-12-14).
 const written = (text: string): string => `${toAdoDescriptionHtml(text)}${AI_LABEL_HTML}`;
@@ -381,6 +381,30 @@ describe('the AI label on every written item (owner decision 2026-12-14)', () =>
   });
 });
 
+describe('the AI label is set apart from the description (owner finding 2026-12-17)', () => {
+  it('is its own block: a rule, then the notice in small grey italics, after the item\'s text', () => {
+    expect(AI_LABEL_HTML).toContain('<hr>');
+    expect(AI_LABEL_HTML).toMatch(/<p style="[^"]*color:#6b7280;[^"]*"><em>AI-generated content may be incorrect<\/em><\/p>/);
+    expect(composeAdoDescriptionHtml({ description: 'Text.' })).toBe(`${toAdoDescriptionHtml('Text.')}${AI_LABEL_HTML}`);
+  });
+
+  it('comes off as ADO stores it, and the old one-paragraph form written before is still recognised', () => {
+    const stored = normalizeAdoStoredHtml(`<p>The unit shall boot. </p>\n${AI_LABEL_HTML.replace('incorrect</em>', 'incorrect </em>')}`);
+    expect(withoutAiLabel(stored)).toBe('<p>The unit shall boot.</p>');
+    expect(withoutAiLabel('<p>Old.</p>\n<p data-r2a="ai-label">AI-generated content may be incorrect </p>')).toBe('<p>Old.</p>');
+  });
+
+  it('still comes off when Azure DevOps has stripped the marker and the inline style, keeping the rule-then-notice shape', () => {
+    expect(withoutAiLabel('<p>Text.</p>\n<div><hr><p><em>AI-generated content may be incorrect </em></p></div>')).toBe('<p>Text.</p>');
+    expect(withoutAiLabel('<p>Text.</p><hr /><p><i>AI-generated content may be incorrect</i></p>')).toBe('<p>Text.</p>');
+  });
+
+  it('leaves an author block that only says the same words', () => {
+    const own = `<div><p><em>${AI_LABEL_TEXT}</em></p></div>`; // no rule above it: an author's sentence, not the label
+    expect(withoutAiLabel(`<p>A</p>${own}`)).toBe(`<p>A</p>${own}`);
+  });
+});
+
 describe('composeAdoDiscussionHtml', () => {
   it('renders each entry as a "To be discussed" block with the proposed title and description', () => {
     const html = composeAdoDiscussionHtml([
@@ -403,59 +427,5 @@ describe('composeAdoDiscussionHtml', () => {
     expect(html).not.toContain('<b>x</b>');
     expect(html).toContain('&lt;script&gt;');
     expect(html).toContain('&amp;');
-  });
-});
-
-// The req2ado review note written to the item's ADO Discussion (plan step 4, owner 2026-12-16): each category with an unmet condition, its
-// percentage (met / judged), and the unmet conditions with the documents they come from. Nothing else of the item is touched.
-describe('composeAdoReviewNoteHtml', () => {
-  const row = (category: string, verdict: string, condition: string, source = 'Traceability.pptx') =>
-    ({ category, kind: 'judgment', question: `Does it ${condition}?`, codeId: null, verdict, evidence: '', conditionId: 'c', condition, source }) as const;
-
-  it('names the category, its percentage and "2 of 3", and the unmet condition with its source document', () => {
-    const html = composeAdoReviewNoteHtml({
-      qualityFailedCategories: ['Traceable?'],
-      qualityCategoryScores: { 'Traceable?': 67, 'Clear?': 100 },
-      qualityChecks: [row('Traceable?', 'pass', 'has an id'), row('Traceable?', 'pass', 'is unique'), row('Traceable?', 'fail', 'refers to its source'), row('Clear?', 'pass', 'one reading')],
-    });
-    expect(html).toContain("req2ado review — Traceable? 67% (2 of 3): missing 'refers to its source' (from Traceability.pptx)");
-    expect(html).not.toContain('Clear?');
-  });
-
-  it('lists every unmet condition of a category, and falls back to the question when a check has no condition text', () => {
-    const personWritten = { category: 'Testable?', kind: 'judgment', question: 'Can it be verified?', codeId: null, verdict: 'fail', evidence: '' };
-    const html = composeAdoReviewNoteHtml({
-      qualityFailedCategories: ['Testable?'],
-      qualityCategoryScores: { 'Testable?': 0 },
-      qualityChecks: [row('Testable?', 'fail', 'states a measurable value', 'Rules.docx'), personWritten],
-    })!;
-    expect(html).toContain("Testable? 0% (0 of 2): missing 'states a measurable value' (from Rules.docx); missing 'Can it be verified?'");
-  });
-
-  it('leaves not-applicable, unanswered and not-judged checks out of "N of M"', () => {
-    const html = composeAdoReviewNoteHtml({
-      qualityFailedCategories: ['Traceable?'],
-      qualityCategoryScores: { 'Traceable?': 50 },
-      qualityChecks: [row('Traceable?', 'pass', 'a'), row('Traceable?', 'fail', 'b'), row('Traceable?', 'not_applicable', 'c'), row('Traceable?', 'unanswered', 'd'), row('Traceable?', 'uncertain', 'e')],
-    });
-    expect(html).toContain('Traceable? 50% (1 of 2)');
-  });
-
-  it('escapes the text', () => {
-    const html = composeAdoReviewNoteHtml({
-      qualityFailedCategories: ['A<b>'],
-      qualityCategoryScores: { 'A<b>': 0 },
-      qualityChecks: [row('A<b>', 'fail', 'x & <y>', 'a"b.docx')],
-    })!;
-    expect(html).not.toContain('<b>A');
-    expect(html).toContain('A&lt;b&gt;');
-    expect(html).toContain('x &amp; &lt;y&gt;');
-  });
-
-  it('is null when every condition is met, when the item was not graded by checks, or when the grade is stale', () => {
-    const graded = { qualityFailedCategories: ['T'], qualityCategoryScores: { T: 0 }, qualityChecks: [row('T', 'fail', 'x')] };
-    expect(composeAdoReviewNoteHtml({ ...graded, qualityFailedCategories: [] })).toBeNull();
-    expect(composeAdoReviewNoteHtml({ qualityScore: 40, qualityCategoryScores: { clarity: 40 } } as never)).toBeNull();
-    expect(composeAdoReviewNoteHtml({ ...graded, qualityStale: true })).toBeNull();
   });
 });

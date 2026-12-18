@@ -34,6 +34,16 @@ export async function getWorkItemTypes(
   return response.data;
 }
 
+/** Whether this Azure DevOps has the Affects link type (CMMI-based processes do). `null`: it could not be read, so the page claims neither. */
+export async function getAffectsLink(project: string, signal?: AbortSignal): Promise<boolean | null> {
+  try {
+    const response = await httpClient.get<{ available: boolean | null }>('/ado/affects-link', { params: { project }, ...(signal ? { signal } : {}) });
+    return response.data.available;
+  } catch {
+    return null;
+  }
+}
+
 export async function getAreaPaths(depth: number, project?: string): Promise<AreaPathNode> {
   const response = await httpClient.get<AreaPathNode>('/ado/area-paths', {
     params: { depth, ...(project ? { project } : {}) },

@@ -3,6 +3,14 @@ import { Check, ChevronDown, ChevronRight, HelpCircle, Minus, X } from 'lucide-r
 import { cn } from '../lib/cn';
 import { categoryLabel } from '../utils/qualityCategories';
 
+/** One thing a condition asks for, as the model read it. `needed` is false for a part the condition's own wording ("where needed") leaves out
+ * for this item; `quote` is "" when no words of the item show it. */
+export interface CheckPart {
+  asks: string;
+  quote: string;
+  needed: boolean;
+}
+
 /** One result of grading by the rubric's checks (ingestion app.leveling.checks.grading): one per knowledge-base condition, with the words it
  * rests on. Every check is a question the AI model answers (owner rule, 2026-12-16): no reviewer, nothing pending in Azure DevOps. */
 export interface QualityCheckResult {
@@ -15,6 +23,8 @@ export interface QualityCheckResult {
   source?: string;
   verdict: 'pass' | 'fail' | 'not_applicable' | 'uncertain' | 'unanswered';
   evidence: string;
+  // Absent on checks graded before parts were kept.
+  parts?: CheckPart[];
 }
 
 /** A category assessed without a grade (ingestion QualityCategoryStatus). */
@@ -129,22 +139,39 @@ function StatusIcon({ kind }: { kind: PillKind }): React.ReactElement {
   );
 }
 
+// What a Not met condition lacks and what it shows, for a condition asking for several things (a one-thing condition is its own text).
+// A part this item does not need is not listed: there is nothing to fix there.
+function partsOf(check: QualityCheckResult): { missing: CheckPart[]; shown: CheckPart[] } | null {
+  const all = check.parts ?? [];
+  if (check.verdict !== 'fail' || all.length < 2) return null;
+  const needed = all.filter((p) => p.needed);
+  return { missing: needed.filter((p) => !p.quote), shown: needed.filter((p) => p.quote) };
+}
+
 function ConditionRow({ check, index, showSource }: { check: QualityCheckResult; index: number; showSource: boolean }): React.ReactElement {
   const { kind, label } = pillOf(check.verdict);
-  const detail =
-    kind === 'met' && check.evidence
-      ? `“${check.evidence}”`
-      : kind === 'not_met'
-        ? check.evidence
-          ? `“${check.evidence}”`
-          : 'Not found in the text'
-        : null;
+  const detail = (kind === 'met' || kind === 'not_met') && check.evidence ? `“${check.evidence}”` : null;
+  const parts = partsOf(check);
   return (
     <li aria-label={`Condition ${index + 1}`} className="flex items-start gap-2.5 border-b border-hairline py-2 last:border-b-0">
       <StatusIcon kind={kind} />
       <span dir="auto" className="min-w-0 flex-1 text-sm leading-snug text-ink-1 [overflow-wrap:anywhere]">
         {check.condition || check.question}
         {detail && <span className="block text-xs text-ink-3">{detail}</span>}
+        {parts && (parts.missing.length > 0 || parts.shown.length > 0) && (
+          <span className="mt-0.5 flex flex-col gap-0.5 text-xs text-ink-3">
+            {parts.missing.length > 0 && (
+              <span>
+                <span className="font-semibold text-ink-2">Missing:</span> {parts.missing.map((p) => p.asks).join(', ')}
+              </span>
+            )}
+            {parts.shown.length > 0 && (
+              <span>
+                <span className="font-semibold text-ink-2">Shown:</span> {parts.shown.map((p) => `${p.asks} “${p.quote}”`).join(' · ')}
+              </span>
+            )}
+          </span>
+        )}
         {showSource && check.source && <span className="block text-xs text-ink-3">from {check.source}</span>}
       </span>
       <Pill kind={kind}>{label}</Pill>

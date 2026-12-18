@@ -146,6 +146,15 @@ export class MockAdoBackend implements AdoBackend {
     this.db.prepare('UPDATE work_items SET fields = ? WHERE id = ?').run(JSON.stringify(merged), id);
   }
 
+  async setFieldIfEmpty(id: number, field: string, value: string): Promise<'filled' | 'already_set' | 'conflict'> {
+    const existing = this.db.prepare('SELECT fields FROM work_items WHERE id = ?').get(id) as { fields: string } | undefined;
+    if (!existing) throw new Error(`work item ${id} not found`);
+    const fields = JSON.parse(existing.fields) as Record<string, string>;
+    if ((fields[field] ?? '').trim() !== '') return 'already_set';
+    this.db.prepare('UPDATE work_items SET fields = ? WHERE id = ?').run(JSON.stringify({ ...fields, [field]: value }), id);
+    return 'filled';
+  }
+
   async discoverFields(_workItemType: string, _project?: string): Promise<string[]> {
     // Hardcoded, realistic field set for off-network dev/tests — good enough
     // to exercise the Customer ID candidate-matching logic without a real

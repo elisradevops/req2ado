@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildKindGroups } from './warningKinds';
-import { blockedSummary, firstBlockedItem, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds } from './writeGate';
+import { blockedSummary, firstBlockedItem, computeWriteGate, openReviewRecordCount, UNAPPROVED_DUPLICATE_SKIP, unapprovedSkipIds, UNCHOSEN_CUSTOMER_LINK, unchosenCustomerLinkIds } from './writeGate';
 import type { WarningRecord } from './warnings';
 
 function warning(overrides: Partial<WarningRecord> & Pick<WarningRecord, 'kind' | 'severity' | 'raw'>): WarningRecord {
@@ -225,5 +225,36 @@ describe('firstBlockedItem (#7)', () => {
     expect(firstBlockedItem(gate(null), () => 'x')).toBeNull();
     expect(firstBlockedItem(gate({ kind: 'k', title: 'T', ackPolicy: 'kind_counted', nodeIds: [], remaining: 3, total: 3 }), () => 'x')).toBeNull();
     expect(firstBlockedItem(gate({ kind: 'k', title: 'T', ackPolicy: 'per_item', nodeIds: ['gone'], remaining: 1, total: 1 }), () => undefined)).toBeNull();
+  });
+});
+
+
+describe('a customer code several existing items carry (the server holds the write to the same rule)', () => {
+  const choose = { resolutionStatus: 'needs_choice' };
+  const entry = (localId: string, extra: Record<string, unknown> = {}) => ({ localId, action: 'create', traceLinks: [choose], ...extra });
+
+  it('lists the items to create that still need a choice, left-out and existing ones excepted', () => {
+    const diff = [
+      entry('a'),
+      entry('b', { traceLinks: [{ resolutionStatus: 'resolved' }] }),
+      entry('c', { traceLinks: [{ resolutionStatus: 'skipped' }] }),
+      entry('d', { excluded: true }),
+      entry('e', { action: 'reuse' }),
+      entry('f', { action: 'dedup_skip' }),
+      { localId: 'g', action: 'create' },
+    ];
+    expect(unchosenCustomerLinkIds(diff, (e) => !!(e as { excluded?: boolean }).excluded)).toEqual(['a']);
+  });
+
+  it('blocks the write, counting items, with its own title', () => {
+    const gate = computeWriteGate(buildKindGroups([]), none, [], none, 0, ['a', 'b']);
+    expect(gate.blocked).toBe(true);
+    expect(gate.blockers).toEqual([expect.objectContaining({ kind: UNCHOSEN_CUSTOMER_LINK, remaining: 2, nodeIds: ['a', 'b'] })]);
+    expect(gate.openItems).toBe(2);
+    expect(gate.firstBlocker?.title).toMatch(/customer requirement/i);
+  });
+
+  it('is open when none is left', () => {
+    expect(computeWriteGate(buildKindGroups([]), none, [], none, 0, []).blocked).toBe(false);
   });
 });

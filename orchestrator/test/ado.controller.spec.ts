@@ -190,3 +190,26 @@ describe('AdoController work-item types', () => {
     expect(await broken.getWorkItemTypes({ userId: 'u1', displayName: 'U' }, 'Vireo')).toEqual(empty);
   });
 });
+
+describe('AdoController.getAffectsLink', () => {
+  const types = (...names: string[]) => names.map((referenceName) => ({ referenceName, name: referenceName }));
+
+  it('says whether the link type that joins a requirement to the customer\'s exists, read with the user\'s own credential', async () => {
+    const mcpClient = { discoverLinkTypes: jest.fn().mockResolvedValue(types('System.LinkTypes.Related', 'Microsoft.VSTS.Common.Affects-Forward')) };
+    const controller = new AdoController(mcpClient as any, fakeResolver() as any);
+    expect(await controller.getAffectsLink(TEST_USER, 'Vireo')).toEqual({ available: true });
+    expect(mcpClient.discoverLinkTypes).toHaveBeenCalledWith('Vireo', TEST_CREDENTIAL);
+  });
+
+  it('says it is missing for a process without Affects (a Scrum or Agile project)', async () => {
+    const mcpClient = { discoverLinkTypes: jest.fn().mockResolvedValue(types('System.LinkTypes.Related')) };
+    expect(await new AdoController(mcpClient as any, fakeResolver() as any).getAffectsLink(TEST_USER, 'Vireo')).toEqual({ available: false });
+  });
+
+  it('does not claim either way when it cannot be read: no credential, or a failed read', async () => {
+    const mcpClient = { discoverLinkTypes: jest.fn().mockRejectedValue(new Error('down')) };
+    expect(await new AdoController(mcpClient as any, fakeResolver() as any).getAffectsLink(TEST_USER, 'Vireo')).toEqual({ available: null });
+    expect(await new AdoController(mcpClient as any, fakeResolver(undefined, false) as any).getAffectsLink(TEST_USER, 'Vireo')).toEqual({ available: null });
+    expect(await new AdoController(mcpClient as any, fakeResolver() as any).getAffectsLink(TEST_USER, undefined)).toEqual({ available: null });
+  });
+});

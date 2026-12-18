@@ -68,3 +68,15 @@ export function reviewHeadline(status: string | null): string {
 export function phaseRailOrientation(status: string | null): 'vertical' | 'horizontal' {
   return status === 'pending' || status === 'running' || status === 'writing' ? 'vertical' : 'horizontal';
 }
+
+/** Once the write is approved the job's process is the page's focus (owner, 2026-12-17): the item tree folds behind a disclosure, closed by
+ * default, while the write runs and after it finished. A job waiting for review, partly written ones included, keeps its tree open: there the
+ * tree is the work. */
+export function shouldFoldTree(status: string | null): boolean {
+  return status === 'writing' || status === 'succeeded';
+}
+
+/** What the folded items are called: the same words as the tab inside (a written item is never called a proposal, DESIGN.md §0). */
+export function treeFoldTitle(status: string | null): string {
+  return status === 'writing' ? 'Items being written' : 'Written items';
+}

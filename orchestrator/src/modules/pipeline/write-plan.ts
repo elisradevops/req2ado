@@ -12,7 +12,13 @@ export interface WritePlanTraceLink {
   targetLocalId?: string;
   targetCustomerId?: string;
   resolvedAdoId?: number;
-  resolutionStatus: 'resolved' | 'unresolved' | 'pending';
+  resolutionStatus: 'resolved' | 'unresolved' | 'pending' | 'needs_choice' | 'skipped';
+  // Customer links (customer-links.ts). 'customer_code': from the item the row becomes to the customer's item its code names; written only when this
+  // job creates that item. 'existing_item': from a new parent to an item that already exists under it; carried by that existing item, so leaving it out
+  // drops the link, and dropped too when the reviewer creates it as a new item instead.
+  origin?: 'customer_code' | 'existing_item';
+  // Customer links: the items that carry the code, so a preview can name the one a link goes to.
+  candidates?: { adoId: number; title: string }[];
 }
 
 export interface WritePlanEntry extends DiffEntryForExclusion {
@@ -23,6 +29,9 @@ export interface WritePlanEntry extends DiffEntryForExclusion {
   // The reviewer created this item although it matched an existing one; `linkTree: false` leaves it out of this job's parent/child links.
   duplicateOverride?: { linkTree: boolean };
   traceLinks?: WritePlanTraceLink[];
+  // An existing item the reviewer opted in to fill the empty Customer ID of (the field, and the value to write).
+  customerIdField?: string;
+  customerIdFill?: { value: string };
   // Figures cited by this entry, attached to its work item after the write.
   figureIds?: string[];
   // Figures without a caption, and the subset of them judged decorative. Uncaptioned figures that are not insignificant are attached too.
@@ -37,6 +46,9 @@ export interface PlannedTraceLink {
   targetAdoId: number;
   referenceName: string;
   sourceLocalId: string;
+  // Customer links only: what the preview says about where the link goes.
+  origin?: 'customer_code' | 'existing_item';
+  targetTitle?: string | null;
 }
 
 // Split the diff into entries that need a real create and entries that already resolve to an ADO id (reuse and dedup_skip).
@@ -176,6 +188,10 @@ export function traceLinkTally<T extends WritePlanEntry>(
   for (const entry of diff) {
     if (isExcluded(entry)) continue;
     for (const link of entry.traceLinks ?? []) {
+      // A customer link is the item's own, so an item that already exists has none to write (and none that is "skipped"); the link to an item
+      // that exists is the parent's, and is void once that item is created anew.
+      if (link.origin === 'customer_code' && entry.action !== 'create') continue;
+      if (link.origin === 'existing_item' && entry.action === 'create') continue;
       declared += 1;
       const sourceAdoId = adoIdByLocalId.get(link.sourceLocalId);
       if (sourceAdoId === undefined) continue;
@@ -187,7 +203,18 @@ export function traceLinkTally<T extends WritePlanEntry>(
       }
       if (targetAdoId === undefined) continue;
       const list = bySource.get(sourceAdoId) ?? [];
-      list.push({ targetAdoId, referenceName: link.referenceName, sourceLocalId: link.sourceLocalId });
+      list.push({
+        targetAdoId,
+        referenceName: link.referenceName,
+        sourceLocalId: link.sourceLocalId,
+        ...(link.origin
+          ? {
+              origin: link.origin,
+              // The item's title as Azure DevOps has it, when the lookup carried it; else what the document calls the row.
+              targetTitle: link.candidates?.find((candidate) => candidate.adoId === targetAdoId)?.title ?? entry.title ?? null,
+            }
+          : {}),
+      });
       bySource.set(sourceAdoId, list);
       planned += 1;
     }
@@ -263,11 +290,48 @@ export function existingParentsGettingChildren<T extends WritePlanEntry>(
   linked: T[],
   resolvedAdoIdByLocalId: Map<string, number>,
 ): number {
-  const existingParents = new Set<string>();
+  return existingParentIdsGettingChildren(linked, resolvedAdoIdByLocalId).size;
+}
+
+// The same parents by their Azure DevOps id, so an item that also gets a link is counted once.
+export function existingParentIdsGettingChildren<T extends WritePlanEntry>(linked: T[], resolvedAdoIdByLocalId: Map<string, number>): Set<number> {
+  const ids = new Set<number>();
   for (const entry of linked) {
-    if (resolvedAdoIdByLocalId.has(entry.parentLocalId as string)) existingParents.add(entry.parentLocalId as string);
+    const adoId = resolvedAdoIdByLocalId.get(entry.parentLocalId as string);
+    if (adoId !== undefined) ids.add(adoId);
   }
-  return existingParents.size;
+  return ids;
+}
+
+// The existing items a customer link or a Customer ID fill changes, one per item in id order (owner decision 2026-12-17). Only what the reviewer
+// can name: links with an origin, and fills they opted in to. The same plan confirm() follows, so the list cannot say more or less than the write does.
+export function existingItemChanges<T extends WritePlanEntry>(
+  diff: T[],
+  isExcluded: (entry: T) => boolean,
+  bySource: Map<number, PlannedTraceLink[]>,
+): NonNullable<WritePreview['existingChanges']> {
+  const titleOf = new Map(diff.map((entry) => [entry.localId, entry.title ?? '']));
+  const changes = new Map<number, { adoId: number; title: string | null; links: { fromLocalId: string; fromTitle: string; referenceName: string }[]; fillCustomerId: string | null }>();
+  const at = (adoId: number, title: string | null) => {
+    const found = changes.get(adoId) ?? { adoId, title, links: [], fillCustomerId: null };
+    if (found.title === null && title !== null) found.title = title;
+    changes.set(adoId, found);
+    return found;
+  };
+  for (const links of bySource.values()) {
+    for (const link of links) {
+      if (!link.origin) continue;
+      at(link.targetAdoId, link.targetTitle ?? null).links.push({ fromLocalId: link.sourceLocalId, fromTitle: titleOf.get(link.sourceLocalId) ?? '', referenceName: link.referenceName });
+    }
+  }
+  for (const entry of diff) {
+    if (!entry.customerIdFill || !entry.customerIdField || entry.existingAdoId === null || isExcluded(entry)) continue;
+    if (entry.action !== 'reuse' && entry.action !== 'dedup_skip') continue;
+    at(entry.existingAdoId, entry.title ?? null).fillCustomerId = entry.customerIdFill.value;
+  }
+  const order = new Map(diff.map((entry, index) => [entry.localId, index]));
+  for (const change of changes.values()) change.links.sort((a, b) => (order.get(a.fromLocalId) ?? 0) - (order.get(b.fromLocalId) ?? 0));
+  return [...changes.values()].sort((a, b) => a.adoId - b.adoId);
 }
 
 // Non-excluded entries that resolved to an existing ADO id AND have a parent. A root existing entry is not counted.
@@ -334,7 +398,9 @@ export function buildWritePreview<T extends WritePlanEntry>(
     resume.externalParentAdoId,
     selectedLocalIds,
   );
-  const { planned, declared } = traceLinkTally(diff, isExcluded, adoIdByLocalId);
+  const { planned, declared, bySource } = traceLinkTally(diff, isExcluded, adoIdByLocalId);
+  const existingChanges = existingItemChanges(diff, isExcluded, bySource);
+  const existingItemsChanged = new Set<number>([...existingParentIdsGettingChildren(links, resolvedAdoIdByLocalId), ...existingChanges.map((change) => change.adoId)]).size;
 
   let alreadyWritten = 0;
   for (const entry of diff) {
@@ -363,6 +429,8 @@ export function buildWritePreview<T extends WritePlanEntry>(
     existingGettingChildren: existingParentsGettingChildren(links, resolvedAdoIdByLocalId),
     existingWithoutNewParentLink: existingWithoutNewParentLink(diff, isExcluded, resolvedAdoIdByLocalId),
     traceLinks: { planned, skipped: declared - planned },
+    existingItemsChanged,
+    existingChanges,
     alreadyWritten,
     figuresToAttach,
     figuresUnavailable,

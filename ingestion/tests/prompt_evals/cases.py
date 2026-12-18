@@ -2392,3 +2392,69 @@ CASES.append(
         [_parts_reply("derived from SYS-REQ-12", "yes")],
     )
 )
+
+
+# --- judge_requirement_checks v5: a part the question's own wording leaves out is not "needed" (2026-12-17) --------------------------
+# On 51 graded items the model answered "no" to "trigger, response, conditions, thresholds and exceptions where needed" with every quote
+# empty, for a requirement that is one mass limit. A part is needed unless the question limits it and the item has no use for it; a part the
+# item lacks is still needed, so an item that really lacks what an unconditional question asks for must still fail.
+
+_NEEDED_MASS = "Total dry mass of the Line Replaceable Unit shall not exceed 14.5 kg."
+_NEEDED_WHERE = "Does it state its trigger, response, conditions, thresholds and exceptions where needed?"
+_NEEDED_VAGUE = "The unit shall be robust."
+_NEEDED_UNCONDITIONAL = "Does it state a measurable threshold?"
+
+
+def _graded_needed(client) -> dict:
+    from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
+    from app.leveling.checks.model import CheckSpec
+
+    items = {"r1": (_NEEDED_MASS, _NEEDED_WHERE), "r2": (_NEEDED_VAGUE, _NEEDED_UNCONDITIONAL)}
+    answers = client.judge_requirement_checks(
+        {rid: {"text": text, "parents": [], "children": [], "questions": {"q1": question}} for rid, (text, question) in items.items()}
+    )
+    out: dict = {}
+    for rid, (text, question) in items.items():
+        sets = [CategoryCheckSet("Complete?", (CheckSpec(question=question),))]
+        plan = plan_item(sets)
+        grade = grade_item(sets, plan, {plan.asked["0.0"]: (answers.get(rid) or {}).get("q1")}, text)
+        out[rid] = grade.checks[0]
+    return out
+
+
+def _check_needed(result: object) -> Checks:
+    graded = result or {}
+    mass, vague = graded.get("r1"), graded.get("r2")
+    return {
+        "a_limit_is_not_failed_for_parts_it_does_not_need": (getattr(mass, "verdict", None) == "pass", f"mass limit -> {getattr(mass, 'verdict', None)}, want pass"),
+        "the_threshold_it_shows_is_quoted": ("14.5 kg" in getattr(mass, "evidence", ""), f"evidence {getattr(mass, 'evidence', '')!r}"),
+        "a_part_the_question_requires_still_fails_when_missing": (getattr(vague, "verdict", None) == "fail", f"vague item -> {getattr(vague, 'verdict', None)}, want fail"),
+    }
+
+
+def _needed_reply(mass_parts: list[dict], mass_answer: str) -> str:
+    return _j({"items": [
+        {"id": "r1", "answers": [{"id": "q1", "answer": mass_answer, "quote": "", "parts": mass_parts}]},
+        {"id": "r2", "answers": [{"id": "q1", "answer": "no", "quote": "", "parts": [{"asks": "measurable threshold", "quote": "", "needed": True}]}]},
+    ]})
+
+
+_MASS_NOT_NEEDED = [
+    {"asks": "trigger", "quote": "", "needed": False},
+    {"asks": "response", "quote": "", "needed": False},
+    {"asks": "conditions", "quote": "", "needed": False},
+    {"asks": "thresholds", "quote": "shall not exceed 14.5 kg", "needed": True},
+    {"asks": "exceptions", "quote": "", "needed": False},
+]
+
+CASES.append(
+    Case(
+        "judge_requirement_checks",
+        "a_part_not_needed_is_not_a_failure",
+        _graded_needed,
+        _check_needed,
+        [_needed_reply(_MASS_NOT_NEEDED, "yes")],
+        # What prompt v4 gave: every part mandatory, every quote empty, the limit failed.
+        [_needed_reply([{**p, "quote": "", "needed": True} for p in _MASS_NOT_NEEDED], "no")],
+    )
+)

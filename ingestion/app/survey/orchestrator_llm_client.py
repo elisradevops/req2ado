@@ -33,7 +33,7 @@ from app.language_policy import (
     script_name,
     writes_in_script,
 )
-from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
+from app.leveling.checks.grading import TRACE_LOGGER, CategoryCheckSet, grade_item, plan_item
 from app.leveling.checks.model import valid_weight
 from app.leveling.live_context import current_stage_counter, live_emitter_for, notice
 from app.leveling.live_stream import DraftingDisplay
@@ -111,6 +111,23 @@ from app.survey.llm_cache import LlmResponseCache, payload_key
 from app.workitem.model import MODEL_KEY, PROMPT_KEY, SINGLE_VOTE_KEY, RequirementTag
 
 logger = logging.getLogger(__name__)
+_grading_trace = logging.getLogger(TRACE_LOGGER)
+
+
+def _trace_unread_parts(entry: dict, asked: dict, item_id: str) -> None:
+    """Grading trace (GRADING_TRACE): how many of the model's parts for an item could not be read (dropped: not an object, or "asks" or
+    "quote" not text) and how many carry no real true/false "needed" (counted as needed). Written only when either is not zero."""
+    dropped = not_given = 0
+    for a in entry.get("answers") or []:
+        if not (isinstance(a, dict) and a.get("id") in asked):
+            continue
+        for p in a.get("parts") or []:
+            if not (isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)):
+                dropped += 1
+            elif not isinstance(p.get("needed"), bool):
+                not_given += 1
+    if dropped or not_given:
+        _grading_trace.info("grading answers item=%s parts_dropped=%d needed_not_given=%d", item_id, dropped, not_given)
 _tracer = get_tracer()
 
 _NATIVE_ADO_LINK_PREFIXES = ("System.", "Microsoft.VSTS.")
@@ -1490,7 +1507,10 @@ class OrchestratorLlmClient:
                 answered = None
             else:
                 answered = answers.get(node_id, {})
-            grade = grade_item(sets, plans[node_id], answered, descriptions.get(node_id, ""), relatives[node_id])
+            grade = grade_item(
+                sets, plans[node_id], answered, descriptions.get(node_id, ""), relatives[node_id],
+                trace_item=node_id if settings.grading_trace else None,
+            )
             completeness = (entry.get("categoryScores") or {}).get(COMPLETENESS)
             scores = {**grade.category_scores, **({COMPLETENESS: completeness} if completeness is not None else {})}
             status = {
@@ -1510,7 +1530,11 @@ class OrchestratorLlmClient:
 
     # Questions per checks call: each answer is ~15 tokens, so a call stays well inside every output budget.
     _CHECK_QUESTIONS_PER_CALL = 120
-    CHECKS_PASS_VERSION = 1
+    # 2: answers cached before 2026-12-17 may hold a run that said "no" to everything (replayed on every later run of the same file).
+    CHECKS_PASS_VERSION = 3
+    # An item with at least this many answers and not one "yes" is asked once more on its own: a model that says "no" to all of a long
+    # batch is often not reading each item (seen live 2026-12-17: the same file graded 16-39% by one run and 0% by two others).
+    _SUSPECT_ALL_NO_MIN_QUESTIONS = 8
 
     def judge_requirement_checks(
         self, items: dict[str, dict], rubric: str | None = None, user_id: str | None = None
@@ -1558,6 +1582,26 @@ class OrchestratorLlmClient:
                 count = 0
             chunks[-1][item_id] = item
             count += size
+        def answers_of(entry: dict, asked: dict, item_id: str) -> dict[str, dict]:
+            if settings.grading_trace:
+                _trace_unread_parts(entry, asked, item_id)
+            return {
+                a["id"]: {
+                    "answer": a["answer"],
+                    "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
+                    "parts": [
+                        {"asks": p["asks"], "quote": p["quote"], "needed": p.get("needed") is not False}
+                        for p in a.get("parts") or []
+                        if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
+                    ],
+                }
+                for a in entry.get("answers") or []
+                if isinstance(a, dict) and a.get("id") in asked and a.get("answer") in ("yes", "no", "not_applicable", "uncertain")
+            }
+
+        def suspect(answers: dict[str, dict]) -> bool:
+            return len(answers) >= self._SUSPECT_ALL_NO_MIN_QUESTIONS and not any(a["answer"] == "yes" for a in answers.values())
+
         for chunk in (c for c in chunks if c):
             with model_call_pass("quality checks"):
                 entries = run_keyed(send, chunk, spec, model=self._model)
@@ -1565,22 +1609,25 @@ class OrchestratorLlmClient:
                 if item_id not in chunk or not isinstance(entry, dict):
                     continue
                 asked = chunk[item_id]["questions"]
-                answers = {
-                    a["id"]: {
-                        "answer": a["answer"],
-                        "quote": a.get("quote") if isinstance(a.get("quote"), str) else "",
-                        "parts": [
-                            {"asks": p["asks"], "quote": p["quote"]}
-                            for p in a.get("parts") or []
-                            if isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)
-                        ],
-                    }
-                    for a in entry.get("answers") or []
-                    if isinstance(a, dict) and a.get("id") in asked and a.get("answer") in ("yes", "no", "not_applicable", "uncertain")
-                }
+                answers = answers_of(entry, asked, item_id)
+                doubted = suspect(answers)
+                if doubted and len(chunk) > 1:
+                    # Asked again on its own, once: a run that answered "no" to everything in a batch is not trusted, and not remembered.
+                    try:
+                        with model_call_pass("quality checks (again)"):
+                            again = dict(run_keyed(send, {item_id: chunk[item_id]}, spec, model=self._model)).get(item_id)
+                        if isinstance(again, dict):
+                            retried = answers_of(again, asked, item_id)
+                            if len(retried) >= len(answers):
+                                answers, doubted = retried, suspect(retried)
+                    except JobCancelled:
+                        raise
+                    except Exception:  # noqa: BLE001 - the first answer stands; the grade is never lost to a failed second look
+                        logger.warning("judge_requirement_checks: the second look at %s failed; its first answer stands", item_id, exc_info=True)
                 out[item_id] = answers
-                # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run.
-                if self._cache is not None and user_id and len(answers) == len(asked):
+                # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run. An answer with no "yes"
+                # at all is never reused: the same file would then be graded 0% again by a run that may have simply not read it.
+                if self._cache is not None and user_id and len(answers) == len(asked) and not doubted:
                     self._cache.set(key(chunk[item_id]), answers)
         return out
 

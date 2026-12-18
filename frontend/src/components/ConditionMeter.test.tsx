@@ -144,9 +144,45 @@ describe('ConditionMeters', () => {
     expect(rows).toHaveLength(3);
     expect(rows[0]).toHaveTextContent('Each requirement refers to its source requirement.');
     expect(within(rows[0]).getByText('Not met')).toBeInTheDocument();
-    expect(rows[0]).toHaveTextContent('Not found in the text');
+    // A "Not met" row never says "Not found in the text": that repeated the pill and gave no reason (owner, 2026-12-17).
+    expect(rows[0]).not.toHaveTextContent('Not found in the text');
     expect(within(rows[1]).getByText('Met')).toBeInTheDocument();
     expect(rows[1]).toHaveTextContent('“PWR-010”');
+  });
+
+  // Owner, 2026-12-17: "Not found in the text" is no reason. A condition asking for several things says which of them the item shows and
+  // which it lacks; a part this item does not need is not listed.
+  it('says what a Not met condition lacks and what it shows, leaving out the parts this item does not need', () => {
+    const parts = [
+      { asks: 'thresholds', quote: 'shall not exceed 14.5 kg', needed: true },
+      { asks: 'trigger', quote: '', needed: true },
+      { asks: 'response', quote: '', needed: true },
+      { asks: 'exceptions', quote: '', needed: false },
+    ];
+    render(<ConditionMeters checks={[check({ category: 'Complete?', condition: 'States trigger, response and thresholds where needed.', verdict: 'fail', evidence: '', parts })]} categoryScores={{ 'Complete?': 0 }} categoryStatus={null} />);
+    const [row] = within(meter('Complete?')).getAllByRole('listitem', { name: /^Condition/ });
+    expect(within(row).getByText('Missing:').parentElement).toHaveTextContent('Missing: trigger, response');
+    expect(within(row).getByText('Shown:').parentElement).toHaveTextContent('Shown: thresholds “shall not exceed 14.5 kg”');
+    expect(row).not.toHaveTextContent('exceptions');
+    expect(row).not.toHaveTextContent('Not found in the text');
+  });
+
+  it('adds nothing under a Not met condition that asks for one thing, or that has no parts (an older job)', () => {
+    const one = [{ asks: 'a requirement must not conflict', quote: '', needed: true }];
+    render(
+      <ConditionMeters
+        checks={[
+          check({ category: 'Complete?', conditionId: 'a', condition: 'One thing.', verdict: 'fail', evidence: '', parts: one }),
+          check({ category: 'Complete?', conditionId: 'b', condition: 'No parts stored.', verdict: 'fail', evidence: '' }),
+        ]}
+        categoryScores={{ 'Complete?': 0 }}
+        categoryStatus={null}
+      />,
+    );
+    const rows = within(meter('Complete?')).getAllByRole('listitem', { name: /^Condition/ });
+    for (const row of rows) {
+      expect(row).not.toHaveTextContent(/Missing:|Shown:|Not found in the text/);
+    }
   });
 
   // Owner, 2026-12-16 ("too cluttered"): only the lowest-graded category opens by itself; the source is named once for the whole card.

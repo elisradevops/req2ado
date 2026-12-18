@@ -29,6 +29,7 @@ export function ConfirmDialog({
   cancelVariant = 'ghost',
   restoreFocus,
   returnFocusRef,
+  maxWidthClassName,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -48,6 +49,8 @@ export function ConfirmDialog({
   // Forwarded to Dialog: false when a button in the body takes the reader somewhere and focus must not jump back to the opener.
   restoreFocus?: boolean;
   returnFocusRef?: React.RefObject<HTMLElement | null>;
+  // Forwarded to Dialog: a wider box for a body that lays itself out in columns (the write summary).
+  maxWidthClassName?: string;
 }): React.ReactElement {
   const [acknowledged, setAcknowledged] = useState(false);
   const reasonId = useId();
@@ -67,7 +70,7 @@ export function ConfirmDialog({
   const showTickHint = needsAcknowledgement && !acknowledged && !isConfirming && !confirmDisabled;
   const reasonShown = !!confirmDisabled && !!confirmDisabledReason;
   const describedBy = [reasonShown ? reasonId : null, showTickHint ? hintId : null].filter(Boolean).join(' ') || undefined;
-  const buttonVariant = variant === 'destructive' ? 'danger' : variant === 'irreversible' ? 'cta' : 'primary';
+  const buttonVariant = variant === 'destructive' ? 'dangerSolid' : variant === 'irreversible' ? 'cta' : 'primary';
   const consequenceCallout =
     variant === 'destructive' && description ? (
       <div id={consequenceId} className="flex items-start gap-2 rounded-md border border-danger-border bg-danger-soft p-2.5 text-sm text-danger-ink">
@@ -95,6 +98,7 @@ export function ConfirmDialog({
       returnFocusRef={returnFocusRef}
       // On a short screen the body scrolls and the buttons stay in view.
       maxHeightClassName="max-h-[calc(100dvh-2rem)]"
+      {...(maxWidthClassName ? { maxWidthClassName } : {})}
       title={title}
       describedById={consequenceCallout ? consequenceId : undefined}
       // destructive's description moves into its own tinted consequence

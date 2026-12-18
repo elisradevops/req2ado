@@ -127,6 +127,12 @@ export class FileRulebookService {
     return { rulebook: view.rulebook, hash: view.hash };
   }
 
+  /** The customer-code pass of the study for a file: parsed, then read by code (no model, no stored rulebook, no connection needed). */
+  async customerCode(input: { file: Buffer; filename: string; signal?: AbortSignal }): Promise<{ rule: Record<string, unknown> | null; details: Record<string, unknown> }> {
+    const doc = await this.ingestion.ingest(input.file, input.filename, true, 'baseline', undefined, undefined, this.ocrLanguages(), undefined, undefined, undefined, input.signal);
+    return this.ingestion.customerCodeStudy(doc, input.signal ? { signal: input.signal } : {});
+  }
+
   /** The configured OCR languages, or undefined (not sent: ingestion's own default) when none are set, as the job does. */
   private ocrLanguages(): string | undefined {
     return this.options.ocrLanguages || undefined;

@@ -772,8 +772,9 @@ def test_repeated_mid_table_header_in_requirement_table_is_not_written_as_stray_
     by_id = {n.local_id: n for n in tree.nodes}
     assert by_id["c_r1"].customer_id == "004.1-01"
     assert by_id["c_r2"].customer_id == "004.1-02"
-    # The row's other columns are the requirement's own (owner decision 2026-12-13: "Column: value" lines after the requirement cell).
-    assert by_id["c_r1"].description == "The housing shall withstand 20 G shock.\n\nStatus/owner: Approved / Mech Lead"
+    # The row's other columns follow the requirement as "Column: value" lines (owner decision 2026-12-13), except a workflow column such as Status/owner,
+    # which is not description (owner decision 2026-12-17): it stays in the source row the item points at.
+    assert by_id["c_r1"].description == "The housing shall withstand 20 G shock."
     assert "<table>" not in by_id["c_s41"].description
     assert "T1" not in by_id["c_s41"].table_ids
 

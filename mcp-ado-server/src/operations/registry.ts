@@ -82,6 +82,15 @@ export const adoOperations: AdoOperation[] = [
       callBackend(() => backend.setFields(id, fields)).then(() => ({ ok: true })),
   },
   {
+    name: 'ado_set_field_if_empty',
+    title: 'Fill one field on an existing ADO work item, only if it is empty',
+    description:
+      "Writes the value only when the item has nothing in that field, and only if the item has not changed since it was read; never overwrites. Answers 'filled', 'already_set' (left as it was) or 'conflict' (the item kept changing, nothing written).",
+    inputSchema: { id: z.number(), field: z.string(), value: z.string() },
+    handler: (backend, { id, field, value }: { id: number; field: string; value: string }) =>
+      callBackend(() => backend.setFieldIfEmpty(id, field, value)).then((result) => ({ result })),
+  },
+  {
     name: 'ado_query_ids',
     title: 'Query work item ids by exact field match',
     description:

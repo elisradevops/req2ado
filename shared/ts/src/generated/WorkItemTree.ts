@@ -20,6 +20,10 @@ export interface WorkItemTree {
   kb_coverage?: KbCoverage | null;
   trace_links?: TraceLink[];
   /**
+   * The pattern that reads this document's customer code, built in code from the shape the rulebook states. The orchestrator reads the same code out of Azure DevOps values with it. Null when the file has no customer-code rule or it is switched off.
+   */
+  customer_code_pattern?: string | null;
+  /**
    * Doc-wide (never per-node): figures SURVEY's figure/table mapping stage judged structurally irrelevant to every work item, or could not place because the mapping call failed. Never present in any node's figure_ids. Always [] for BASELINE.
    */
   excluded_figure_ids?: string[];
@@ -35,6 +39,10 @@ export interface WorkItemNode {
   title: string;
   description: string;
   customer_id?: string | null;
+  /**
+   * The customer requirements this table row names, read from the column and shape the file's rulebook states. Not this item's identity (customer_id stays its own). Each is looked up in Azure DevOps to link the item to the customer's requirement. An empty array: the row was read and names none. Null: not a row the rule reads (a requirement in running text, or the rule is off).
+   */
+  customer_codes?: string[] | null;
   /**
    * Manually-entered forward reference to a Systems Engineering requirements-layer artifact this Requirement is a basis for coverage of. Requirement-only, like customer_id. NEVER auto-populated/inferred by ingestion -- always null out of ingestion, reviewer-supplied only before confirm. No matching/linking logic exists for this field; it is a hook to hold a future reference, not a resolved relation.
    */

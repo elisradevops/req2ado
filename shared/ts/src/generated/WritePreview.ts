@@ -62,4 +62,21 @@ export interface WritePreview {
    * Only figures are left: nothing is created and no link is added, but figures are still attached to their items. Computed by the server.
    */
   figuresOnly: boolean;
+  /**
+   * Distinct existing items this write changes: those that get new children, those a link is added to, and those whose empty Customer ID is filled.
+   */
+  existingItemsChanged: number;
+  /**
+   * The existing items a customer link or a Customer ID fill changes, one entry per item, in id order: where each new link comes from, and the Customer ID that will be filled in if the field is still empty.
+   */
+  existingChanges: {
+    adoId: number;
+    title: string | null;
+    links: {
+      fromLocalId: string;
+      fromTitle: string;
+      referenceName: string;
+    }[];
+    fillCustomerId: string | null;
+  }[];
 }

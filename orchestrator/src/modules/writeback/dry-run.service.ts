@@ -56,6 +56,9 @@ export interface QualityCheckResult {
   conditionId?: string | null;
   condition?: string;
   source?: string;
+  // Each thing the condition asks for, as the model read it; `needed` is false for a part the condition's own wording leaves out for this
+  // item, `quote` is "" when no words of the item show it. Absent on checks graded before parts were kept.
+  parts?: { asks: string; quote: string; needed: boolean }[];
 }
 
 // Mirrors ingestion's quality_category_checklist (app.workitem.model) --
@@ -76,7 +79,15 @@ export interface TraceLink {
   targetLocalId?: string;
   targetCustomerId?: string;
   resolvedAdoId?: number;
-  resolutionStatus: 'resolved' | 'unresolved' | 'pending';
+  // 'needs_choice': a customer code several existing items carry; the reviewer picks (see `candidates`), and nothing is written until then.
+  // 'skipped': the reviewer chose not to link a customer code that had several candidates.
+  resolutionStatus: 'resolved' | 'unresolved' | 'pending' | 'needs_choice' | 'skipped';
+  origin?: 'customer_code' | 'existing_item';
+  // The entry that carries the link when that is not its source: a new Feature's link to an existing item under it is carried by that item.
+  carrierLocalId?: string;
+  // Customer-code links only (modules/pipeline/customer-links.ts): the existing items that carry the code, and why a link stayed unresolved.
+  candidates?: { adoId: number; type: string; title: string; areaPath: string; parentId: number | null; customerId: string }[];
+  lookup?: 'not_found' | 'failed';
 }
 
 // The canonical fields an entry keeps from its node (only when the node has them: the legacy path's entries are unchanged).
@@ -326,6 +337,10 @@ export type DiscussionEntry = {
 
 export interface DryRunDiffEntry {
   localId: string;
+  // An item that already exists: the Customer ID field this project holds (named at dry run), and the value the reviewer chose to write into it
+  // if it is empty. Written only then, and never over a value.
+  customerIdField?: string;
+  customerIdFill?: { value: string };
   parentLocalId: string | null;
   type: string;
   title: string;

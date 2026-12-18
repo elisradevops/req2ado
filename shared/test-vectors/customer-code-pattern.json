@@ -1,0 +1,106 @@
+{
+ "description": "Customer code patterns built by ingestion (app/leveling/customer_code_pattern.py) and the codes they find, in order. Both the Python and the TypeScript reader must give exactly these.",
+ "vectors": [
+  {
+   "pattern": "(?<![A-Za-z0-9])(?<![A-Za-z0-9][-_./])[A-Z]{1}\\-[A-Z]{3}\\-\\d{1,4}(?![A-Za-z0-9])(?![-_./][A-Za-z0-9])",
+   "cases": [
+    {
+     "text": "Revised input; see X-ABC-123",
+     "note": "one code inside words",
+     "codes": [
+      "X-ABC-123"
+     ]
+    },
+    {
+     "text": "X-ABC-123#",
+     "note": "a trailing mark is not part of the code",
+     "codes": [
+      "X-ABC-123"
+     ]
+    },
+    {
+     "text": "(X-ABC-123)",
+     "note": "brackets are not part of the code",
+     "codes": [
+      "X-ABC-123"
+     ]
+    },
+    {
+     "text": "X-ABC-1234",
+     "note": "a longer number is another code",
+     "codes": [
+      "X-ABC-1234"
+     ]
+    },
+    {
+     "text": "X-ABC-12345",
+     "note": "longer than any code seen is no code",
+     "codes": []
+    },
+    {
+     "text": "X-ABC-123.4",
+     "note": "a tail makes it a different word",
+     "codes": []
+    },
+    {
+     "text": "Ref: X-ABC-123, X-ABC-124 and X-ABC-123",
+     "note": "each distinct code once, in order",
+     "codes": [
+      "X-ABC-123",
+      "X-ABC-124"
+     ]
+    },
+    {
+     "text": "Mechanical\\Open",
+     "note": "no code",
+     "codes": []
+    },
+    {
+     "text": "x-abc-123",
+     "note": "the case seen is the case required",
+     "codes": []
+    },
+    {
+     "text": "AX-ABC-123",
+     "note": "not the middle of a longer word",
+     "codes": []
+    },
+    {
+     "text": "X-ABC-123-4",
+     "note": "a further segment makes it another word",
+     "codes": []
+    },
+    {
+     "text": "",
+     "note": "",
+     "codes": []
+    }
+   ]
+  },
+  {
+   "pattern": "(?<![A-Za-z0-9])(?<![A-Za-z0-9][-_./])\\d{3}\\.\\d{1}\\-\\d{2}(?![A-Za-z0-9])(?![-_./][A-Za-z0-9])",
+   "cases": [
+    {
+     "text": "004.1-01",
+     "note": "a whole-cell code",
+     "codes": [
+      "004.1-01"
+     ]
+    },
+    {
+     "text": "004.1-011",
+     "note": "one digit too many",
+     "codes": []
+    },
+    {
+     "text": "see 004.2-02 and 004.2-03",
+     "note": "two codes in text",
+     "codes": [
+      "004.2-02",
+      "004.2-03"
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -163,3 +163,23 @@ describe('WriteBar: external parent destination summary and blocker', () => {
     expect(onWrite).toHaveBeenCalledTimes(1);
   });
 });
+
+// Owner-approved colour table, 2026-12-17: one yellow control (Write). A blocked Write is a neutral outline, never the black primary; Reject is a
+// red-text ghost, not a red outline beside the yellow button.
+describe('WriteBar colours', () => {
+  it('draws a blocked "Fix N items" as a neutral outline, not the black primary and not the yellow control', () => {
+    renderBar({ blockedCount: 2 });
+    const c = screen.getByRole('button', { name: 'Fix 2 items' }).className;
+    expect(c).toContain('border-field-border');
+    expect(c).not.toContain('bg-action');
+    expect(c).not.toContain('bg-signal');
+  });
+
+  it('draws Reject as red text with no border, beside the yellow Write', () => {
+    renderBar({});
+    const c = screen.getByRole('button', { name: /^Reject/ }).className;
+    expect(c).toContain('text-danger-ink');
+    expect(c).not.toMatch(/(^| )border-danger/);
+  });
+});
+

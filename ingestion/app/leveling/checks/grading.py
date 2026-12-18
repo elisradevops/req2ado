@@ -15,6 +15,8 @@ score_levels.overall_of_graded_categories)."""
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -29,6 +31,11 @@ UNANSWERED = "unanswered"
 ANSWERS = ("yes", "no", "not_applicable", "uncertain")
 _VERDICT_OF_ANSWER = {"yes": PASS, "no": FAIL, "not_applicable": NOT_APPLICABLE, "uncertain": UNCERTAIN}
 MAX_EVIDENCE_CHARS = 300
+# Grading trace (GRADING_TRACE, owner 2026-12-17: prompt v5 is tested live): one INFO line per condition with parts and one per item, with
+# ids, verdicts, the deciding rule and per-part flags; never the item's text or a quote, so the lines can leave production after review.
+TRACE_LOGGER = "app.grading_trace"
+_trace = logging.getLogger(TRACE_LOGGER)
+_TRACE_ASKS_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,9 @@ class CheckResult:
     condition_id: str | None = None
     condition: str = ""
     source: str = ""
+    # Each thing the question asks for, as the model read it: {"asks", "quote" (only words the item or its relatives contain), "needed"}.
+    # "needed" is false for a part the condition's own qualifier ("where needed", "applicable") leaves out for this item. Empty without parts.
+    parts: tuple[dict, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -93,6 +103,7 @@ class CheckResult:
             "source": self.source,
             "verdict": self.verdict,
             "evidence": self.evidence,
+            "parts": [dict(p) for p in self.parts],
         }
 
 
@@ -107,21 +118,38 @@ class ItemGrade:
     failed_categories: list[str] = field(default_factory=list)
 
 
+def _read_parts(raw: object, flat: str) -> tuple[list[dict], list[bool]]:
+    """The model's parts as kept on a result, and whether the model gave words for each. A kept quote is one the item or its relatives
+    contain (`flat`, casefolded); a part is needed unless the model said, with a real false, that the condition leaves it out here."""
+    parts: list[dict] = []
+    stated: list[bool] = []
+    for part in raw if isinstance(raw, list) else []:
+        if not isinstance(part, Mapping):
+            continue
+        quote = " ".join(str(part.get("quote") or "").split())[:MAX_EVIDENCE_CHARS]
+        stated.append(bool(quote))
+        parts.append({"asks": str(part.get("asks") or ""), "quote": quote if quote and quote.casefold() in flat else "", "needed": part.get("needed") is not False})
+    return parts, stated
+
+
 def grade_item(
     sets: Sequence[CategoryCheckSet],
     plan: ItemPlan,
     answers: Mapping[str, object] | None,
     text: str = "",
     relatives: Mapping[str, object] | None = None,
+    trace_item: str | None = None,
 ) -> ItemGrade:
     """`answers`: the model's answers by question id (None or a missing id: unanswered). A quote that neither the text nor its parents and
     children (`relatives`) contain is dropped; a "yes" left without one is "uncertain" (a "no" keeps its verdict). A category none of whose
-    checks could be decided is left out of both maps: it was not assessed, and the caller says so."""
+    checks could be decided is left out of both maps: it was not assessed, and the caller says so. `trace_item`: the item's id, given only
+    when the grading trace is on (TRACE_LOGGER); the grade is the same either way."""
     flat = " ".join(f"{text} {relatives_text(relatives)}".split()).casefold()
     scores: dict[str, int] = {}
     status: dict[str, str] = {}
     results: list[CheckResult] = []
     failed: list[str] = []
+    traced = {"checks_with_parts": 0, "parts": 0, "parts_not_needed": 0, "no_to_met": 0, "to_not_applicable": 0}
     for ci, check_set in enumerate(sets):
         conditions = {c.id: c for c in check_set.conditions}
         verdicts: list[str] = []
@@ -131,21 +159,29 @@ def grade_item(
             verdict = _VERDICT_OF_ANSWER.get(raw, UNANSWERED) if isinstance(raw, str) else UNANSWERED
             quote = " ".join(str(answer.get("quote") or "").split()) if isinstance(answer, dict) else ""
             evidence = quote[:MAX_EVIDENCE_CHARS] if quote and quote.casefold() in flat else ""
-            parts = answer.get("parts") if isinstance(answer, dict) else None
-            if verdict == PASS and isinstance(parts, list) and parts:
-                # A question asking for several things passes only when every one is shown (owner finding 2026-12-17): a part the
+            parts, stated = _read_parts(answer.get("parts") if isinstance(answer, dict) else None, flat)
+            needed = [i for i, p in enumerate(parts) if p["needed"]]
+            model_verdict, rule = verdict, "model_answer_kept"
+            # A "yes" is judged by the needed parts alone; so is a "no" once the model has said some part is not needed (that "no" rested
+            # on parts the condition does not ask for). A "no" whose parts are all needed stands as the model gave it.
+            if parts and (verdict == PASS or (verdict == FAIL and len(needed) < len(parts))):
+                # A question asking for several things passes only when every needed one is shown (owner finding 2026-12-17): a part the
                 # model found no words for is a "no"; a part quoting words the item and its relatives lack rests on nothing.
-                shown = [" ".join(str(p.get("quote") or "").split()) for p in parts if isinstance(p, dict)]
-                if any(not q for q in shown):
-                    verdict = FAIL
-                elif any(q.casefold() not in flat for q in shown):
-                    verdict, evidence = UNCERTAIN, ""
+                if not needed:
+                    verdict, evidence, rule = NOT_APPLICABLE, "", "no_part_needed"
+                elif any(not stated[i] for i in needed):
+                    verdict, evidence, rule = FAIL, "", "needed_part_without_words"
+                elif any(not parts[i]["quote"] for i in needed):
+                    verdict, evidence, rule = UNCERTAIN, "", "needed_part_words_not_in_item"
                 else:
-                    evidence = " · ".join(dict.fromkeys(shown))[:MAX_EVIDENCE_CHARS]
+                    verdict, rule = PASS, "passed_on_needed_parts"
+                    evidence = " · ".join(dict.fromkeys(str(parts[i]["quote"]) for i in needed))[:MAX_EVIDENCE_CHARS]
             if verdict == PASS and not evidence:
                 verdict = UNCERTAIN  # a "yes" that shows no words rests on nothing
             verdicts.append(verdict)
             condition = conditions.get(check.condition_id or "")
+            if trace_item is not None and parts:
+                _trace_check(traced, trace_item, check_set.name, f"{ci}.{ki}", condition, raw, model_verdict, verdict, rule, parts, stated)
             results.append(
                 CheckResult(
                     check_set.name,
@@ -156,6 +192,7 @@ def grade_item(
                     condition.id if condition else None,
                     condition.text if condition else "",
                     ", ".join(dict.fromkeys(q.source for q in condition.quotes)) if condition else "",
+                    tuple(parts),
                 )
             )
         applicable = [v for v in verdicts if v in (PASS, FAIL)]
@@ -168,4 +205,43 @@ def grade_item(
         elif any(v == UNCERTAIN for v in verdicts):
             status[check_set.name] = "insufficient_evidence"
         # else: unanswered -> not assessed
+    if trace_item is not None:
+        _trace.info("grading item item=%s %s", trace_item, " ".join(f"{k}={v}" for k, v in traced.items()))
     return ItemGrade(scores, status, results, set(), failed)
+
+
+def _trace_check(
+    traced: dict[str, int],
+    item: str,
+    category: str,
+    position: str,
+    condition: Condition | None,
+    raw: object,
+    model_verdict: str,
+    verdict: str,
+    rule: str,
+    parts: list[dict],
+    stated: list[bool],
+) -> None:
+    """One trace line for a condition with parts, and its share of the item's counts. Per part: what it asks (a few words), whether the
+    model called it needed, whether the model gave words for it, and whether those words are in the item or its relatives."""
+    flags = [
+        {"asks": str(p["asks"])[:_TRACE_ASKS_CHARS], "needed": bool(p["needed"]), "words": stated[i], "in_item": bool(p["quote"])}
+        for i, p in enumerate(parts)
+    ]
+    traced["checks_with_parts"] += 1
+    traced["parts"] += len(parts)
+    traced["parts_not_needed"] += sum(1 for p in parts if not p["needed"])
+    traced["no_to_met"] += model_verdict == FAIL and verdict == PASS
+    traced["to_not_applicable"] += rule == "no_part_needed"
+    _trace.info(
+        "grading check item=%s category=%s check=%s condition=%s answer=%s verdict=%s rule=%s parts=%s",
+        item,
+        "_".join(category.split()) or "-",
+        position,
+        condition.id if condition else "-",
+        raw if isinstance(raw, str) and raw in ANSWERS else "none",
+        verdict,
+        rule,
+        json.dumps(flags, ensure_ascii=False),
+    )

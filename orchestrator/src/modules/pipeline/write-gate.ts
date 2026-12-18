@@ -35,6 +35,8 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'duplicate_skip_unapproved',
   // A figure or table of a canonical reading that no item carries and the reviewer has not decided (UNRESOLVED_ASSET below).
   'asset_unresolved',
+  // An item to create whose customer code several existing items carry, not yet chosen (UNCHOSEN_CUSTOMER_LINK above).
+  'customer_link_unchosen',
 ]);
 
 export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_reference']);
@@ -48,6 +50,10 @@ export const ACKNOWLEDGE_ONLY_KINDS: ReadonlySet<string> = new Set(['near_duplic
 // it needs an explicit decision -- approve the skip, create the item anyway, or leave it out -- and marking the item reviewed is not one.
 // Counted from the diff itself (openFixItems), so a job whose warnings predate this rule is held to it too.
 export const UNAPPROVED_DUPLICATE_SKIP = 'duplicate_skip_unapproved';
+
+// Not a warning record either: an item to create whose customer code several existing items carry (a link with status 'needs_choice'). Linking to
+// the wrong one is worse than not linking, so the reviewer chooses which (or none) before the write. Counted from the diff itself.
+export const UNCHOSEN_CUSTOMER_LINK = 'customer_link_unchosen';
 
 // Not a warning record either: a figure or table listed in an 'assets_unattached' record (a canonical reading's asset no item contains)
 // that may hold requirement content and has no reviewer decision yet. Each needs one -- attach it to an item, or mark it not needed --
@@ -93,6 +99,7 @@ interface GateEntry {
   skipApproved?: boolean;
   changedSinceWritten?: boolean;
   statement?: string | null;
+  traceLinks?: { resolutionStatus: string }[];
 }
 
 /**
@@ -166,6 +173,11 @@ export function openFixItems(
   // decision about it.
   const unapprovedSkips = diff.filter((entry) => needsSkipApproval(entry) && entry.skipApproved !== true && !isExcluded(entry)).length;
   if (unapprovedSkips > 0) blockers.push({ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: unapprovedSkips });
+  // A customer link is written from an item this job creates, so only a created item that is written is held to it.
+  const unchosenLinks = diff.filter(
+    (entry) => entry.action === 'create' && !isLeftOut(entry.localId) && (entry.traceLinks ?? []).some((link) => link.resolutionStatus === 'needs_choice'),
+  ).length;
+  if (unchosenLinks > 0) blockers.push({ kind: UNCHOSEN_CUSTOMER_LINK, remaining: unchosenLinks });
   // The selection is not consulted either: an asset no item carries is decided on its own, whatever is written.
   const unresolvedAssets = warnings.reduce(
     (sum, warning) => sum + (typeof warning !== 'string' && warning.kind === UNATTACHED_ASSETS_KIND ? unresolvedAssetIds(warning).length : 0),

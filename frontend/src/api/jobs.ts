@@ -285,6 +285,58 @@ export async function previewRules(file: File, model?: string, relearn = false, 
   return response.data;
 }
 
+/** One part of a customer code's shape, in the form a rule is stored in: runs of letters or digits with a length range, and separators. */
+export type CustomerCodeSegment =
+  | { kind: 'letters'; min: number; max: number; case?: string }
+  | { kind: 'digits'; min: number; max: number }
+  | { kind: 'separator'; text: string };
+
+/** Where a row names the customer's requirement and what its code looks like. Sent with the job; `enabled: false` is the user's "no links". */
+export interface CustomerCodeRule {
+  column: string;
+  segments: CustomerCodeSegment[];
+  example: string;
+  enabled: boolean;
+}
+
+export interface CustomerCodeShape {
+  signature: string;
+  /** In plain words: "1 letter, dash, 3 letters, dash, 3 digits". */
+  words: string;
+  example: string;
+  count: number;
+  segments: CustomerCodeSegment[];
+}
+
+/** One column of the file that could hold the customer's code, with what the study found in it. */
+export interface CustomerCodeColumn {
+  label: string;
+  rows: number;
+  with_code: number;
+  /** Every code is the whole cell: the row's own ID, never a reference to the customer's requirement. */
+  identity_like: boolean;
+  shape: CustomerCodeShape;
+  other_shapes: CustomerCodeShape[];
+  /** Real cells, with the part that matched (offsets into `text`). */
+  samples: { text: string; start: number; end: number }[];
+  /** The first rows with no code: they are created without a link. */
+  no_code: { row: number; text: string }[];
+  no_code_more: number;
+}
+
+/** The customer-code pass of the study (by code, no model): the proposal and every candidate column. */
+export interface CustomerCodeStudy {
+  rule: CustomerCodeRule | null;
+  details: { columns: CustomerCodeColumn[]; selected: { column: string; enabled: boolean } | null };
+}
+
+export async function previewCustomerCode(file: File, signal?: AbortSignal): Promise<CustomerCodeStudy> {
+  const form = new FormData();
+  form.append('file', file);
+  const response = await httpClient.post<CustomerCodeStudy>('/jobs/preview/customer-code', form, signal ? { signal } : undefined);
+  return response.data;
+}
+
 /** The Study of a document (ingestion's /study): what the job's later steps are given as context. Display only in the wizard. */
 export interface DocumentStudy {
   orientation: { document_type: string; purpose: string; system: string; conventions: string };
@@ -393,6 +445,8 @@ export interface SubmitJobParams {
   areaPath: string;
   // SURVEY: the field the business impact goes to, when the project's Requirement type offers more than one (orchestrator target-profile.ts).
   businessImpactField?: string;
+  // The customer-code rule the wizard's study proposed and the user confirmed (or switched off): sent for every engine. Absent: the file has none.
+  customerCode?: CustomerCodeRule;
   // The ADO project this job writes into -- optional at this layer (a
   // non-ADO-session mock context has no project to send), but the backend
   // validates it against areaPath's own project segment when both are
@@ -583,6 +637,7 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.readingSessionId) form.append('readingSessionId', params.readingSessionId);
   if (params.parentWorkItemId != null) form.append('parentWorkItemId', String(params.parentWorkItemId));
   if (params.businessImpactField) form.append('businessImpactField', params.businessImpactField);
+  if (params.customerCode) form.append('customerCode', JSON.stringify(params.customerCode));
   const response = await httpClient.post('/jobs', form);
   return response.data;
 }
@@ -735,6 +790,36 @@ export async function overrideDuplicate(jobId: string, localId: string, options:
 }
 
 // A proposed near-duplicate skip holds only once approved; until then the write is blocked (here and on the server).
+// The existing items that carry a customer code a row names (orchestrator customer-links.ts): what the reviewer needs to tell them apart.
+export interface CustomerCandidate {
+  adoId: number;
+  type: string;
+  title: string;
+  areaPath: string;
+  parentId: number | null;
+  // The field as Azure DevOps holds it ("SHAPE-023#"), so the reviewer sees what matched.
+  customerId: string;
+}
+
+// What a customer link adds to a trace link: where it came from, who carries the code, and why a link stayed unresolved.
+export interface CustomerLinkFields {
+  origin?: 'customer_code' | 'existing_item';
+  candidates?: CustomerCandidate[];
+  lookup?: 'not_found' | 'failed';
+}
+
+// Chooses which existing items a row's customer code links to (several carry it), or none (an empty list). An unchosen code blocks the write.
+export async function chooseCustomerLink(jobId: string, localId: string, code: string, adoIds: number[]): Promise<{ dryRunDiff: unknown }> {
+  const response = await httpClient.post(`/jobs/${jobId}/diff/${localId}/customer-link`, { code, adoIds });
+  return response.data;
+}
+
+// Opts in to filling an existing item's empty Customer ID with `value` (null takes it back); written at the write, only if still empty.
+export async function setCustomerIdFill(jobId: string, localId: string, value: string | null): Promise<{ dryRunDiff: unknown }> {
+  const response = await httpClient.put(`/jobs/${jobId}/diff/${localId}/customer-id-fill`, { value });
+  return response.data;
+}
+
 export async function setDuplicateSkipApproval(jobId: string, localId: string, approved: boolean): Promise<{ dryRunDiff: unknown; changed: number }> {
   const response = await httpClient.patch(`/jobs/${jobId}/diff/${localId}/skip-approval`, { approved });
   return response.data;
@@ -967,6 +1052,9 @@ export interface WritePreview {
   parentLinks: number;
   existingGettingChildren: number;
   existingWithoutNewParentLink: number;
+  // Distinct existing items the write changes (children, links, a Customer ID fill), and what changes in each.
+  existingItemsChanged: number;
+  existingChanges: { adoId: number; title: string | null; links: { fromLocalId: string; fromTitle: string; referenceName: string }[]; fillCustomerId: string | null }[];
   traceLinks: { planned: number; skipped: number };
   alreadyWritten: number;
   // Figure attachments still to upload; counts as work.

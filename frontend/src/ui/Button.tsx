@@ -2,14 +2,20 @@ import { forwardRef, type ButtonHTMLAttributes } from 'react';
 import { cn } from '../lib/cn';
 import { Spinner } from './Spinner';
 
-export type ButtonVariant = 'primary' | 'outline' | 'ghost' | 'danger' | 'cta';
+export type ButtonVariant = 'primary' | 'outline' | 'ghost' | 'outlineAccent' | 'danger' | 'dangerGhost' | 'dangerSolid' | 'cta';
 export type ButtonSize = 'sm' | 'md';
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary: 'bg-action text-action-ink hover:bg-action-hover',
   outline: 'bg-surface text-action border border-field-border hover:bg-accent-soft hover:border-accent hover:text-accent-ink',
+  // The page's one guided secondary action (owner-approved 2026-12-17): accent outline, so it reads as the way into the work and not as a minor control.
+  outlineAccent: 'bg-surface text-accent-ink border border-accent hover:bg-accent-soft',
   ghost: 'bg-transparent text-ink-2 hover:bg-canvas hover:text-ink-1',
   danger: 'bg-surface text-danger border border-danger-border hover:bg-danger-soft',
+  // DESIGN.md §2 (owner-approved 2026-12-17, Carbon): a destructive option beside the main action is red text only; the filled red is the confirm
+  // button of the required destructive step, inside its dialog. Neither is ever drawn beside the yellow control as a second loud colour.
+  dangerGhost: 'bg-transparent text-danger-ink hover:bg-danger-soft',
+  dangerSolid: 'bg-danger text-white hover:bg-danger-hover',
   cta: 'bg-signal text-signal-ink border border-signal-border font-semibold shadow-cta hover:bg-signal-hover hover:shadow-cta-attention',
 };
 

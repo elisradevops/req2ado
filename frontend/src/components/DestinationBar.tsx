@@ -146,8 +146,11 @@ export function DestinationBar({
   writeState,
   dedupScope,
   parentWorkItem,
+  action,
 }: {
   label?: string;
+  // An action on the destination itself (the job page's "change where items land"), drawn at the end of the row it changes.
+  action?: React.ReactNode;
   // The job page (DESIGN.md §2 job states): whether the items are still proposed for this destination, partly written or written. Replaces
   // the label with words and the state's icon.
   writeState?: 'proposed' | 'partial' | 'written';
@@ -240,6 +243,7 @@ export function DestinationBar({
             {dedupScope === 'project' ? 'Duplicates checked across the whole project' : 'Duplicates checked in this area path'}
           </span>
         )}
+        {action && <span className="ml-auto flex-none">{action}</span>}
       </div>
     </div>
   );

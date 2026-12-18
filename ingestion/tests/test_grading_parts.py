@@ -65,4 +65,87 @@ def test_the_client_passes_each_part_through() -> None:
     client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="t")
     client._transport = httpx.MockTransport(handler)
     out = client.judge_requirement_checks({"r1": {"text": "x", "questions": {"q1": QUESTION}}})
-    assert out["r1"]["q1"]["parts"] == [{"asks": "source", "quote": "x"}, {"asks": "rationale", "quote": ""}]
+    assert out["r1"]["q1"]["parts"] == [{"asks": "source", "quote": "x", "needed": True}, {"asks": "rationale", "quote": "", "needed": True}]
+
+
+# --- "needed" parts (owner finding 2026-12-17): "where needed" / "applicable" conditions -------------------------------------------------
+# Prompt v4 made every part mandatory, so a mass limit failed "trigger, response, conditions, thresholds, exceptions present where needed"
+# with every quote empty. A part the condition's own qualifier leaves out for this item is flagged "needed": false by the model; grading
+# judges the answer by the needed parts only, and keeps the parts so the screen can say what is shown and what is missing.
+
+MASS = "Total dry mass of the Line Replaceable Unit shall not exceed 14.5 kg."
+WHERE_NEEDED = "Does it state trigger, response, conditions, thresholds and exceptions where needed?"
+MASS_SETS = [CategoryCheckSet("Complete?", (CheckSpec(question=WHERE_NEEDED),))]
+
+
+def _grade_mass(answer: dict):
+    plan = plan_item(MASS_SETS)
+    return grade_item(MASS_SETS, plan, {plan.asked["0.0"]: answer}, MASS)
+
+
+def _part(asks: str, quote: str = "", needed: bool = True) -> dict:
+    return {"asks": asks, "quote": quote, "needed": needed}
+
+
+def test_a_no_whose_empty_parts_are_all_not_needed_passes_on_the_needed_parts() -> None:
+    grade = _grade_mass({"answer": "no", "quote": "", "parts": [
+        _part("trigger", needed=False), _part("response", needed=False), _part("conditions", needed=False),
+        _part("thresholds", "shall not exceed 14.5 kg"), _part("exceptions", needed=False)]})
+    [check] = grade.checks
+    assert check.verdict == "pass" and check.evidence == "shall not exceed 14.5 kg"
+    assert grade.category_scores == {"Complete?": 100} and grade.failed_categories == []
+
+
+def test_a_yes_ignores_a_part_that_is_not_needed() -> None:
+    grade = _grade_mass({"answer": "yes", "quote": "", "parts": [
+        _part("thresholds", "shall not exceed 14.5 kg"), _part("exceptions", needed=False)]})
+    assert grade.checks[0].verdict == "pass"
+
+
+def test_a_no_with_a_needed_part_that_has_no_words_stays_a_no() -> None:
+    grade = _grade_mass({"answer": "no", "quote": "", "parts": [
+        _part("thresholds", "shall not exceed 14.5 kg"), _part("trigger"), _part("exceptions", needed=False)]})
+    [check] = grade.checks
+    assert check.verdict == "fail" and grade.category_scores == {"Complete?": 0}
+
+
+def test_when_no_part_is_needed_the_check_does_not_apply() -> None:
+    grade = _grade_mass({"answer": "no", "quote": "", "parts": [_part("trigger", needed=False), _part("exceptions", needed=False)]})
+    assert grade.checks[0].verdict == "not_applicable" and grade.category_status == {"Complete?": "not_applicable"}
+
+
+def test_a_no_resting_on_words_the_item_does_not_contain_is_uncertain_not_a_pass() -> None:
+    grade = _grade_mass({"answer": "no", "quote": "", "parts": [_part("thresholds", "shall not exceed 20 kg"), _part("trigger", needed=False)]})
+    assert grade.checks[0].verdict == "uncertain"
+
+
+def test_a_part_without_a_needed_flag_counts_as_needed() -> None:
+    grade = _grade_mass({"answer": "no", "quote": "", "parts": [{"asks": "trigger", "quote": ""}, {"asks": "thresholds", "quote": "not exceed 14.5 kg"}]})
+    assert grade.checks[0].verdict == "fail"
+
+
+def test_every_result_keeps_its_parts_with_only_real_quotes() -> None:
+    grade = _grade_mass({"answer": "no", "quote": "", "parts": [
+        _part("thresholds", "shall not exceed 14.5 kg"), _part("trigger", "when the unit is powered"), _part("exceptions", needed=False)]})
+    assert grade.checks[0].as_dict()["parts"] == [
+        {"asks": "thresholds", "quote": "shall not exceed 14.5 kg", "needed": True},
+        {"asks": "trigger", "quote": "", "needed": True},  # the quote is not in the item: nothing shows it
+        {"asks": "exceptions", "quote": "", "needed": False},
+    ]
+
+
+def test_an_answer_without_parts_keeps_an_empty_parts_list() -> None:
+    assert _grade_mass({"answer": "no", "quote": ""}).checks[0].as_dict()["parts"] == []
+
+
+def test_the_client_passes_needed_through_and_defaults_it_to_true() -> None:
+    answer = {"items": [{"id": "r1", "answers": [{"id": "q1", "answer": "no", "quote": "", "parts": [
+        {"asks": "trigger", "quote": "", "needed": False}, {"asks": "threshold", "quote": "x"}, {"asks": "units", "quote": "", "needed": "yes"}]}]}]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"content": json.dumps(answer)})
+
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="t")
+    client._transport = httpx.MockTransport(handler)
+    out = client.judge_requirement_checks({"r1": {"text": "x", "questions": {"q1": QUESTION}}})
+    assert [p["needed"] for p in out["r1"]["q1"]["parts"]] == [False, True, True]

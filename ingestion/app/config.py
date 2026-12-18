@@ -146,6 +146,9 @@ class Settings(BaseSettings):
     # uvicorn's own defaults produced. Named so it's configurable without a
     # code change per deployment (e.g. DEBUG locally, INFO/WARNING in prod).
     log_level: str = "INFO"
+    # GRADING_TRACE: one INFO line per graded condition with parts and one per item on the "app.grading_trace" logger (ids, verdicts, the
+    # deciding rule, per-part flags; no item text or quotes). Off by default; on while prompt v5 is tested live (owner, 2026-12-17).
+    grading_trace: bool = False
     # SURVEY's per-branch analysis loop (build_survey_tree) was fully
     # sequential -- one branch's analyze_section/title-tag/synthesis calls
     # complete before the next branch starts, even though branches are

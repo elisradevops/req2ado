@@ -261,11 +261,12 @@ class _Protected:
     parent_local_id: str | None
     statement: str | None
     customer_id: str | None
+    customer_codes: tuple[str, ...] | None = None
 
 
 def snapshot_canonical(nodes: list[WorkItemNode]) -> dict[str, _Protected]:
     """What enrichment may not change, per node, taken right after nodes_from_contract."""
-    return {n.local_id: _Protected(n.type, n.parent_local_id, n.statement, n.customer_id) for n in nodes}
+    return {n.local_id: _Protected(n.type, n.parent_local_id, n.statement, n.customer_id, None if n.customer_codes is None else tuple(n.customer_codes)) for n in nodes}
 
 
 def restore_canonical(nodes: list[WorkItemNode], snapshot: dict[str, _Protected]) -> tuple[list[WorkItemNode], list[str]]:
@@ -279,10 +280,11 @@ def restore_canonical(nodes: list[WorkItemNode], snapshot: dict[str, _Protected]
         if original is None:
             reverted.append(f"{node.local_id}: added by enrichment, removed")
             continue
-        for field in ("type", "parent_local_id", "statement", "customer_id"):
-            if getattr(node, field) != getattr(original, field):
+        for field in ("type", "parent_local_id", "statement", "customer_id", "customer_codes"):
+            now, was = getattr(node, field), getattr(original, field)
+            if (tuple(now) if field == "customer_codes" and now is not None else now) != was:
                 reverted.append(f"{node.local_id}: {field} changed by enrichment, restored")
-                setattr(node, field, getattr(original, field))
+                setattr(node, field, list(was) if field == "customer_codes" and was is not None else was)
         kept.append(node)
     present = {n.local_id for n in kept}
     reverted += [f"{local_id}: removed by enrichment" for local_id in snapshot if local_id not in present]

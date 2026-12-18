@@ -3,6 +3,8 @@ import {
   buildWritePreview,
   checkExternalParentRoots,
   countExclusions,
+  existingItemChanges,
+  existingParentIdsGettingChildren,
   existingParentsGettingChildren,
   existingWithoutNewParentLink,
   findOrphanedSelections,
@@ -666,7 +668,7 @@ describe('buildWritePreview figuresToAttach and planHasWork', () => {
   it('planHasWork is true when any of created, parent links, planned trace links or figures is positive', () => {
     const base: Omit<WritePreview, 'hasWork' | 'figuresOnly'> = {
       createdTotal: 0, createdLocalIds: [], createdByType: {}, excluded: { direct: 0, viaAncestor: 0 }, parentLinks: 0,
-      existingGettingChildren: 0, existingWithoutNewParentLink: 0, traceLinks: { planned: 0, skipped: 0 }, alreadyWritten: 0, figuresToAttach: 0, figuresUnavailable: 0,
+      existingGettingChildren: 0, existingWithoutNewParentLink: 0, traceLinks: { planned: 0, skipped: 0 }, existingItemsChanged: 0, existingChanges: [], alreadyWritten: 0, figuresToAttach: 0, figuresUnavailable: 0,
     };
     expect(planHasWork(base)).toBe(false);
     expect(planHasWork({ ...base, createdTotal: 1 })).toBe(true);
@@ -818,6 +820,8 @@ describe('buildWritePreview full parity with confirm()', () => {
       existingGettingChildren: existingParentsGettingChildren(toLink, resolvedAdoIdByLocalId),
       existingWithoutNewParentLink: existingWithoutNewParentLink(diff, isExcluded, resolvedAdoIdByLocalId),
       traceLinks: { planned, skipped: declared - planned },
+      existingItemsChanged: new Set([...existingParentIdsGettingChildren(toLink, resolvedAdoIdByLocalId), ...existingItemChanges(diff, isExcluded, bySource).map((c) => c.adoId)]).size,
+      existingChanges: existingItemChanges(diff, isExcluded, bySource),
       alreadyWritten: diff.filter((e) => !isExcluded(e) && resumedAdoIdByLocalId.has(e.localId)).length,
       figuresToAttach: figureCount,
       figuresUnavailable: unavailableCount,
@@ -929,5 +933,123 @@ describe('external parent attachment in write-plan', () => {
     expect(partial.createdTotal).toBe(0);
     expect(partial.parentLinks).toBe(1);
     expect(partial.hasWork).toBe(true);
+  });
+});
+
+describe('customer links (owner decision 2026-12-17)', () => {
+  const link = (over: Record<string, unknown>) => ({
+    sourceLocalId: 'row',
+    referenceName: 'Microsoft.VSTS.Common.Affects-Forward',
+    targetKind: 'crossJob' as const,
+    targetCustomerId: 'X-ABC-123',
+    resolvedAdoId: 500,
+    resolutionStatus: 'resolved' as const,
+    origin: 'customer_code' as const,
+    ...over,
+  });
+  const ids = new Map([['row', 801], ['feature', 800]]);
+
+  it('writes a customer link from an item this job creates', () => {
+    const diff = [entry({ localId: 'row', traceLinks: [link({})] })];
+    const tally = traceLinkTally(diff, buildExclusionChecker(diff), ids);
+    expect(tally.bySource.get(801)).toEqual([{ targetAdoId: 500, referenceName: 'Microsoft.VSTS.Common.Affects-Forward', sourceLocalId: 'row', origin: 'customer_code', targetTitle: null }]);
+    expect([tally.planned, tally.declared]).toEqual([1, 1]);
+  });
+
+  it('never writes a customer link from an item that already exists, and does not count it as skipped', () => {
+    for (const action of ['reuse', 'dedup_skip']) {
+      const diff = [entry({ localId: 'row', action, existingAdoId: 612, traceLinks: [link({})] })];
+      const tally = traceLinkTally(diff, buildExclusionChecker(diff), new Map([['row', 612]]));
+      expect(tally.bySource.size).toBe(0);
+      expect([tally.planned, tally.declared]).toEqual([0, 0]);
+    }
+  });
+
+  it('writes the Feature link to an existing item from the Feature, carried by the existing item so excluding it drops the link', () => {
+    const existingLink = link({ sourceLocalId: 'feature', resolvedAdoId: 612, targetCustomerId: undefined, origin: 'existing_item' });
+    const make = (excluded: boolean) => [
+      entry({ localId: 'feature', type: 'Feature' }),
+      entry({ localId: 'row', parentLocalId: 'feature', action: 'dedup_skip', existingAdoId: 612, excluded, traceLinks: [existingLink] }),
+    ];
+    const ids612 = new Map([['feature', 800], ['row', 612]]);
+    const kept = make(false);
+    expect(traceLinkTally(kept, buildExclusionChecker(kept), ids612).bySource.get(800)).toEqual([
+      { targetAdoId: 612, referenceName: 'Microsoft.VSTS.Common.Affects-Forward', sourceLocalId: 'feature', origin: 'existing_item', targetTitle: null },
+    ]);
+    const dropped = make(true);
+    expect(traceLinkTally(dropped, buildExclusionChecker(dropped), ids612).bySource.size).toBe(0);
+  });
+
+  it('drops the Feature link when the reviewer created the existing item as a new one', () => {
+    const diff = [
+      entry({ localId: 'feature', type: 'Feature' }),
+      entry({ localId: 'row', parentLocalId: 'feature', action: 'create', traceLinks: [link({ sourceLocalId: 'feature', resolvedAdoId: 612, origin: 'existing_item' })] }),
+    ];
+    expect(traceLinkTally(diff, buildExclusionChecker(diff), new Map([['feature', 800], ['row', 801]])).planned).toBe(0);
+  });
+
+  it('writes nothing for a link still to choose or declined', () => {
+    for (const resolutionStatus of ['needs_choice', 'skipped', 'unresolved'] as const) {
+      const diff = [entry({ localId: 'row', traceLinks: [link({ resolutionStatus, resolvedAdoId: undefined })] })];
+      expect(traceLinkTally(diff, buildExclusionChecker(diff), ids).planned).toBe(0);
+    }
+  });
+});
+
+describe('buildWritePreview: existing items that change (customer links and fills)', () => {
+  const AFFECTS = 'Microsoft.VSTS.Common.Affects-Forward';
+  const cand = (adoId: number, title: string) => ({ adoId, type: 'Requirement', title, areaPath: 'Customer\\Shapes', parentId: null, customerId: 'X' });
+  const customer = (sourceLocalId: string, adoId: number) => ({
+    sourceLocalId, referenceName: AFFECTS, targetKind: 'crossJob' as const, targetCustomerId: 'X-ABC-123', resolvedAdoId: adoId,
+    resolutionStatus: 'resolved' as const, origin: 'customer_code' as const, candidates: [cand(adoId, 'Triangle Properties')],
+  });
+  const make = (over: { fill?: boolean; excludeExisting?: boolean } = {}) => [
+    entry({ localId: 'f', type: 'Feature', title: '4.2 Dimensions' }),
+    entry({ localId: 'r1', parentLocalId: 'f', title: 'The housing shall withstand 20 G shock.', traceLinks: [customer('r1', 500)] }),
+    entry({ localId: 'r3', parentLocalId: 'f', title: 'The pins shall hold alignment.', traceLinks: [customer('r3', 500)] }),
+    entry({
+      localId: 'r2', parentLocalId: 'f', action: 'dedup_skip', existingAdoId: 612, title: 'External envelope', excluded: over.excludeExisting,
+      traceLinks: [{ sourceLocalId: 'f', referenceName: AFFECTS, targetKind: 'crossJob', resolvedAdoId: 612, resolutionStatus: 'resolved', origin: 'existing_item' }],
+      ...(over.fill ? { customerIdField: 'Custom.CustomerId', customerIdFill: { value: '004.2-02' } } : {}),
+    } as Partial<WritePlanEntry> & { localId: string }),
+  ];
+
+  it('lists each existing item the write touches, with the new items its links come from', () => {
+    const preview = buildWritePreview(make());
+    expect(preview.existingChanges).toEqual([
+      { adoId: 500, title: 'Triangle Properties', links: [
+        { fromLocalId: 'r1', fromTitle: 'The housing shall withstand 20 G shock.', referenceName: AFFECTS },
+        { fromLocalId: 'r3', fromTitle: 'The pins shall hold alignment.', referenceName: AFFECTS },
+      ], fillCustomerId: null },
+      { adoId: 612, title: 'External envelope', links: [{ fromLocalId: 'f', fromTitle: '4.2 Dimensions', referenceName: AFFECTS }], fillCustomerId: null },
+    ]);
+    expect(preview.existingItemsChanged).toBe(2);
+  });
+
+  it('adds the Customer ID the reviewer opted in to fill, on the item it is for', () => {
+    const changes = buildWritePreview(make({ fill: true })).existingChanges!;
+    expect(changes.find((c) => c.adoId === 612)?.fillCustomerId).toBe('004.2-02');
+  });
+
+  it('leaves out an existing item that is excluded, with its link and its fill', () => {
+    const preview = buildWritePreview(make({ fill: true, excludeExisting: true }));
+    expect(preview.existingChanges?.map((c) => c.adoId)).toEqual([500]);
+    expect(preview.existingItemsChanged).toBe(1);
+  });
+
+  it('counts an existing item once when it both gets children and is linked to', () => {
+    const diff = [
+      entry({ localId: 'p', action: 'reuse', existingAdoId: 612, title: 'Existing parent' }),
+      entry({ localId: 'c', parentLocalId: 'p', title: 'New child', traceLinks: [customer('c', 612)] }),
+    ];
+    const preview = buildWritePreview(diff);
+    expect(preview.existingGettingChildren).toBe(1);
+    expect(preview.existingItemsChanged).toBe(1);
+  });
+
+  it('has none for a job with no customer links', () => {
+    const preview = buildWritePreview([entry({ localId: 'a' }), entry({ localId: 'b', parentLocalId: 'a' })]);
+    expect(preview.existingChanges).toEqual([]);
+    expect(preview.existingItemsChanged).toBe(0);
   });
 });

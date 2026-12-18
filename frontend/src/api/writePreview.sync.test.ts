@@ -19,6 +19,8 @@ const FULL = {
   existingGettingChildren: 0,
   existingWithoutNewParentLink: 0,
   traceLinks: { planned: 0, skipped: 0 },
+  existingItemsChanged: 0,
+  existingChanges: [],
   alreadyWritten: 0,
   figuresToAttach: 0,
   figuresUnavailable: 0,

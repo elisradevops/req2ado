@@ -133,6 +133,26 @@ def test_an_item_graded_by_checks_gives_the_assistant_every_result_its_words_and
     assert quality_checks_note(ITEM) is None
 
 
+def test_a_failed_check_tells_the_assistant_which_needed_parts_are_missing_and_what_is_shown() -> None:
+    from app.chat.chat_service import quality_checks_note
+
+    item = {**CHECKED, "qualityChecks": [{
+        "category": "Complete", "kind": "judgment", "question": "Does it state trigger and thresholds where needed?", "verdict": "fail", "evidence": "",
+        "parts": [
+            {"asks": "thresholds", "quote": "shall not exceed 14.5 kg", "needed": True},
+            {"asks": "trigger", "quote": "", "needed": True},
+            {"asks": "exceptions", "quote": "", "needed": False},
+        ],
+    }]}
+    note = quality_checks_note(item)
+    assert note is not None
+    assert 'shown: thresholds ("shall not exceed 14.5 kg")' in note
+    assert "missing: trigger" in note
+    assert "exceptions" not in note  # not needed for this item: nothing to fix
+    # A passed check, or an older result without parts, adds nothing.
+    assert "missing" not in quality_checks_note(CHECKED)
+
+
 def test_the_check_results_are_a_data_block_and_the_instruction_says_to_ask_not_invent() -> None:
     from app.chat.chat_service import quality_checks_note
 
