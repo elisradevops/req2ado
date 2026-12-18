@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { DedupDecisionsController } from '../src/modules/pipeline/dedup-decisions.controller';
+import { AdminService } from '../src/modules/admins/admin.service';
 
 const ROW = {
   id: '1', jobId: 'job-1', localId: 'n1', itemType: 'Requirement', areaPath: 'P\\A', scope: 'area_path', candidateTitle: 'T', candidateText: 'text', matchedAdoId: 5,
@@ -11,11 +12,12 @@ const ROW = {
 const ADMIN = { userId: 'admin-1', displayName: 'Admin' } as never;
 const USER_B = { userId: 'user-b', displayName: 'B' } as never;
 
-function build(rows: unknown[] = [ROW], admins: string | null = 'admin-1, other-admin') {
+function build(rows: unknown[] = [ROW], admins: string | null = 'admin-1, other-admin', pickedAdmin: string | null = null) {
   const findMany = jest.fn().mockResolvedValue(rows);
   const jobFindMany = jest.fn().mockResolvedValue([{ id: 'job-2' }, { id: 'job-3' }]);
   const config = { get: jest.fn((key: string) => (key === 'REQ2ADO_ADMIN_USER_IDS' ? (admins ?? undefined) : undefined)) };
-  const controller = new DedupDecisionsController({ dedupDecisionLog: { findMany }, job: { findMany: jobFindMany } } as any, config as any);
+  const picked = { appUser: { findUnique: jest.fn(async ({ where }: any) => (where.userId === pickedAdmin ? { isAdmin: true } : null)), count: jest.fn(async () => (pickedAdmin ? 1 : 0)) } };
+  const controller = new DedupDecisionsController({ dedupDecisionLog: { findMany }, job: { findMany: jobFindMany } } as any, new AdminService(picked as any, config as any));
   const res = { type: jest.fn(), setHeader: jest.fn() };
   return { controller, findMany, jobFindMany, res };
 }
@@ -95,6 +97,15 @@ describe('GET /dedup/decisions: who sees which rows (SEC-02)', () => {
     const { controller, findMany, jobFindMany, res } = build();
 
     await controller.list(ADMIN, {}, res as any);
+
+    expect(jobFindMany).not.toHaveBeenCalled();
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: {} }));
+  });
+
+  it("lets someone picked as administrator in the app see everyone's rows (owner 2026-12-18)", async () => {
+    const { controller, findMany, jobFindMany, res } = build([ROW], null, 'user-b');
+
+    await controller.list(USER_B, {}, res as any);
 
     expect(jobFindMany).not.toHaveBeenCalled();
     expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: {} }));

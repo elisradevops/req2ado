@@ -2,7 +2,8 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException, 
 import { ConfigService } from '@nestjs/config';
 import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import type { SessionUser } from '../auth/session.service';
-import { KbAdminRequiredException, isKbAdmin, kbAdminEmails, orgKbEnabled, orgKbScope, type KbOwner } from './kb-scope';
+import { KbAdminRequiredException, orgKbEnabled, orgKbScope, type KbOwner } from './kb-scope';
+import { AdminService } from '../admins/admin.service';
 
 export type KbAccess = 'read' | 'write';
 
@@ -10,7 +11,7 @@ export type KbAccess = 'read' | 'write';
 export interface KbScopesView {
   /** The organisation knowledge base is switched on (ORG_KB_ENABLED) and the user's organisation is known. */
   organisationEnabled: boolean;
-  /** The user may change it (their email is on REQ2ADO_KB_ADMIN_EMAILS). */
+  /** The user may change it: they are an administrator (AdminService). */
   isAdmin: boolean;
 }
 
@@ -23,15 +24,16 @@ export interface KbScopesView {
 export class KbScopeService {
   constructor(
     private readonly credentials: AdoCredentialResolver,
-    @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly config: ConfigService | undefined,
+    private readonly admins: AdminService,
   ) {}
 
   private enabled(): boolean {
     return orgKbEnabled(this.config?.get('ORG_KB_ENABLED'));
   }
 
-  isAdmin(user: SessionUser): boolean {
-    return isKbAdmin(user.email, kbAdminEmails(this.config?.get<string>('REQ2ADO_KB_ADMIN_EMAILS')));
+  isAdmin(user: SessionUser): Promise<boolean> {
+    return this.admins.isAdmin(user);
   }
 
   private async orgScopeOf(userId: string): Promise<string | null> {
@@ -42,7 +44,7 @@ export class KbScopeService {
   async view(user: SessionUser): Promise<KbScopesView> {
     if (!this.enabled()) return { organisationEnabled: false, isAdmin: false };
     const known = (await this.orgScopeOf(user.userId)) !== null;
-    return { organisationEnabled: known, isAdmin: known && this.isAdmin(user) };
+    return { organisationEnabled: known, isAdmin: known && (await this.isAdmin(user)) };
   }
 
   /** The user's organisation knowledge base's scope when it is on and their organisation is known, else null: what their own tab's folder
@@ -63,7 +65,7 @@ export class KbScopeService {
         message: 'req2ado does not know your Azure DevOps organisation yet. Sign in again, then reopen the knowledge base.',
       });
     }
-    if (access === 'write' && !this.isAdmin(user)) throw new KbAdminRequiredException();
+    if (access === 'write' && !(await this.isAdmin(user))) throw new KbAdminRequiredException();
     return { scopeKey, actorId: user.userId };
   }
 

@@ -18,9 +18,10 @@ import { LlmConfigResolver } from '../auth/llm-config.resolver';
 import { Queue } from 'bullmq';
 import { logQueueErrors } from '../../common/queue-errors';
 import { KB_PROFILE_QUEUE, KbProfileScheduler } from './kb-profile.scheduler';
+import { AdminsModule } from '../admins/admins.module';
 
 @Module({
-  imports: [ConfigModule, AuthModule],
+  imports: [ConfigModule, AuthModule, AdminsModule],
   controllers: [KbController, KbIngestBatchController],
   providers: [
     { provide: PrismaClient, useValue: new PrismaClient() },

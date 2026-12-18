@@ -163,9 +163,8 @@ export const configSchema = z.object({
     .enum(['true', 'false'])
     .default('true')
     .transform((v) => v === 'true'),
-  // Who may change the duplicate threshold in Settings: user ids, comma-separated, exactly as the app knows them (Profile > Technical ID). Empty or
-  // unset = every signed-in user may, as before this setting existed. The app has no roles; this is the one place that tells people apart.
-  // The same ids, and only they, read every user's duplicate decisions (DedupDecisionsController, SEC-02); there empty means nobody.
+  // Optional, older: user ids (exact) that are always administrators. Administrators are picked in the app (modules/admins/admin.service.ts);
+  // nobody needs to be listed here (owner 2026-12-18: no people in deployment files).
   REQ2ADO_ADMIN_USER_IDS: z.string().optional(),
   // The organisation knowledge base beside each user's own (modules/kb/kb-scope.ts). Off (the default): only each user's own, as before.
   // Must match ingestion's ORG_KB_ENABLED.
@@ -173,8 +172,7 @@ export const configSchema = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((v) => v === 'true'),
-  // Who may change the organisation knowledge base: emails, comma-separated, any case, as ADO knows them (Profile shows yours). Empty or
-  // unset = nobody may (fail-closed); unlike REQ2ADO_ADMIN_USER_IDS, which is open when empty.
+  // Optional, older: emails (any case) that are always administrators, the same role as above (AdminService).
   REQ2ADO_KB_ADMIN_EMAILS: z.string().optional(),
   EMBED_PATH: z.string().default('/api/embed'),
   // Embedding request-size limits (modules/llm/embed-batching.ts). Unset: the limits come from the model-family table, then

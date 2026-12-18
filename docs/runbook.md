@@ -97,8 +97,8 @@ skipped" (confirmed with the skip left alone) or "created anyway" ("Create as ne
   at most the 500 closest matches of a job are kept.
 - **How long:** 30 days by default, `DEDUP_DECISION_LOG_RETENTION_MS` in `.env`. A sweep every 6 hours removes older rows. The log has no link to the job,
   so deleting a job does not delete it, and it does not keep a job alive.
-- **Who can read it:** each signed-in user sees the decisions of the jobs they own. Only the user ids in `REQ2ADO_ADMIN_USER_IDS` see everyone's
-  (needed to check the threshold across all jobs). With no administrators set, nobody sees everyone's: the rows hold uploaded text that may never
+- **Who can read it:** each signed-in user sees the decisions of the jobs they own. Only administrators (see "Administrators" below) see everyone's
+  (needed to check the threshold across all jobs). With no administrator, nobody sees everyone's: the rows hold uploaded text that may never
   have been written to Azure DevOps (SEC-02, 2026-12-18). Rows of a deleted job are seen only by administrators.
   `GET /api/dedup/decisions` takes `since`, `until` (dates), `jobId`, `outcome` (`kept_skipped`, `created_anyway`, `undecided`), `limit` (default 200, at
   most 1,000) and `format=json|csv`.
@@ -118,20 +118,30 @@ skipped" (confirmed with the skip left alone) or "created anyway" ("Create as ne
 ### The organisation knowledge base
 
 Each Azure DevOps organisation can have one knowledge base that every user's jobs read beside their own. Set `ORG_KB_ENABLED=true` in `.env` and
-recreate `orchestrator`, `pipeline-worker` and `ingestion`. Then list who may change it in `REQ2ADO_KB_ADMIN_EMAILS` (emails, comma-separated, any
-case); with no one listed nobody can add or remove files, and the Knowledge Base page's Organisation tab is read-only for everyone. Its text is used
-for every user, including people without SharePoint access to its files.
+recreate `orchestrator`, `pipeline-worker` and `ingestion`. Administrators (see "Administrators" below) may change it; with no administrator nobody
+can add or remove files, and the Knowledge Base page's Organisation tab is read-only for everyone. Its text is used for every user, including people
+without SharePoint access to its files.
 
 When the organisation's rubric and a user's own disagree, the organisation's wins: the user sees each conflict on their own tab and as a warning on
 the job. Switching `ORG_KB_ENABLED` off restores the previous behaviour; the organisation's files stay stored until an administrator removes them.
 
-### Who can change the duplicate threshold
+### Administrators
 
-By default every signed-in user can change the similarity threshold in Settings (the app has no roles). To limit it, set `REQ2ADO_ADMIN_USER_IDS` in
-`.env` to a comma-separated list of user ids and recreate `orchestrator`. Each person's id is under Profile & Connections > Technical ID (copy the full
-value; it is long and contains a semicolon and an at sign). Everyone not on the list sees the threshold read-only with the reason, and a save from them is
-refused (HTTP 403, code `settings_forbidden`). Unset or empty means everyone, as before. Match is exact, so a mistyped id locks that person out until fixed.
-The same list decides who reads every user's duplicate decisions (`GET /api/dedup/decisions`, above); for that one, unset or empty means nobody.
+Administrators are picked in the app, under Profile and connections > Administrators; nobody's email or id goes into `.env` or the Helm values.
+An administrator may change the duplicate threshold, read every user's duplicate decisions (above) and change the organisation knowledge base.
+
+- **The first administrator.** While there is none, the orchestrator writes a line to its log at start:
+  `req2ado has no administrator yet. Sign in, open Profile and connections, and enter this code under Administrators: XXXX-XXXX-XXXX`.
+  Read it with `docker compose logs orchestrator` (or `kubectl logs` on the orchestrator pod), sign in, and enter the code in the Administrators
+  section. The code comes from `CREDENTIAL_ENC_KEY`, so it is the same on every start, and it works only while no administrator exists.
+  Treat it like a password until it is used.
+- **Everyone after.** An administrator switches others on or off in the same section. Everyone who has signed in is listed (the first release seeds
+  the list from the stored sessions); someone who has never signed in appears after their first sign-in. The last administrator cannot be switched
+  off. Each change is stored in the `AdminChange` table (who, for whom, when).
+- **The duplicate threshold** stays open to every signed-in user until the deployment has its first administrator, as before; after that a save
+  from anyone else is refused (HTTP 403, code `settings_forbidden`) and the page shows the threshold read-only with the reason.
+- **Older settings.** `REQ2ADO_ADMIN_USER_IDS` (user ids, exact) and `REQ2ADO_KB_ADMIN_EMAILS` (emails, any case) still make their people
+  administrators where a deployment already sets them; the app shows those as "Set by the server" and cannot change them. Nothing needs them.
 The Helm chart does not pass this variable yet.
 
 ### Local development: bge-m3

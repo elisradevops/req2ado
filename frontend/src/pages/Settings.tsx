@@ -15,6 +15,7 @@ import { useToast } from '../components/ToastProvider';
 import { formatSharePointExpiry } from '../utils/sharePointStatus';
 import { adoConnectionRow, type HealthState } from '../utils/connectionHealth';
 import { ProfileCard } from '../components/ProfileCard';
+import { AdministratorsSection } from '../components/AdministratorsSection';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { PageHeader } from '../ui/PageHeader';
 import { SectionCard } from '../ui/SectionCard';
@@ -542,7 +543,7 @@ export function Settings(): React.ReactElement {
                     <span>(set by whoever runs this system)</span>
                   </p>
                 )}
-                {!canEditThreshold && <p className="text-xs text-ink-3">Only an administrator can change this. Ask whoever runs this system.</p>}
+                {!canEditThreshold && <p className="text-xs text-ink-3">Only an administrator can change this. Ask one of them.</p>}
                 {thresholdError && <p className="text-sm text-danger">{thresholdError}</p>}
                 <div className="flex justify-end">
                   <Button
@@ -557,6 +558,8 @@ export function Settings(): React.ReactElement {
               </div>
             )}
           </SectionCard>
+
+          <AdministratorsSection currentUserId={userId} onBecameAdmin={() => setCanEditThreshold(true)} />
         </div>
       </div>
 

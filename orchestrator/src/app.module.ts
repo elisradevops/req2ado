@@ -11,6 +11,7 @@ import { ChatModule } from './modules/chat/chat.module';
 import { KbModule } from './modules/kb/kb.module';
 import { WikiModule } from './modules/wiki/wiki.module';
 import { SettingsModule } from './modules/settings/settings.module';
+import { AdminsModule } from './modules/admins/admins.module';
 
 @Module({
   imports: [
@@ -28,6 +29,7 @@ import { SettingsModule } from './modules/settings/settings.module';
     KbModule,
     WikiModule,
     SettingsModule,
+    AdminsModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

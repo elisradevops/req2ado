@@ -15,6 +15,7 @@ vi.mock('../api/httpClient', () => ({ httpClient: { post: vi.fn() } }));
 vi.mock('../api/kb');
 vi.mock('../api/settings');
 vi.mock('../api/llmConnection');
+vi.mock('../api/admins', () => ({ getAdminStatus: vi.fn().mockResolvedValue({ isAdmin: false, claimOpen: false }), listAdminUsers: vi.fn(), setAdmin: vi.fn(), claimAdmin: vi.fn() }));
 
 function renderPage(state?: { llmGate?: boolean }): void {
   useAuthStore.getState().login('https://ado.example', 'Jane Doe', 'user-descriptor-1');

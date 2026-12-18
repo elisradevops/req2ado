@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { KbAdminRequiredException, isKbAdmin, kbAdminEmails, orgKbScope, orgScopeResolver, ownerOf } from '../src/modules/kb/kb-scope';
+import { AdminService } from '../src/modules/admins/admin.service';
+import { KbAdminRequiredException, orgKbScope, orgScopeResolver, ownerOf } from '../src/modules/kb/kb-scope';
 import { KbScopeService } from '../src/modules/kb/kb-scope.service';
 import { KbService } from '../src/modules/kb/kb.service';
 import { KbProfileScheduler, profileJobId } from '../src/modules/kb/kb-profile.scheduler';
@@ -18,6 +19,10 @@ const ORG = orgKbScope(ORG_URL);
 const ADMIN = { userId: 'admin-1', displayName: 'Admin', email: 'Admin@Contoso.com' };
 const MEMBER = { userId: 'member-1', displayName: 'Member', email: 'member@contoso.com' };
 
+// Nobody picked in the app: only the deployment's lists count (an empty database).
+const noPicked = { appUser: { findUnique: jest.fn(async () => null), count: jest.fn(async () => 0) } };
+const adminsOf = (cfg: unknown, prisma: unknown = noPicked) => new AdminService(prisma as never, cfg as never);
+
 function config(values: Record<string, unknown>) {
   return { get: (key: string) => values[key] } as never;
 }
@@ -35,15 +40,6 @@ describe('the organisation scope', () => {
     expect(ownerOf({ scopeKey: ORG, actorId: 'u1' })).toEqual({ scopeKey: ORG, actorId: 'u1' });
   });
 
-  it('administrators are listed by email, any case; an empty list or a missing email means nobody', () => {
-    const admins = kbAdminEmails(' admin@contoso.com, ,Other@contoso.com ');
-    expect(isKbAdmin('ADMIN@contoso.com', admins)).toBe(true);
-    expect(isKbAdmin('member@contoso.com', admins)).toBe(false);
-    expect(isKbAdmin(undefined, admins)).toBe(false);
-    expect(isKbAdmin('admin@contoso.com', kbAdminEmails(''))).toBe(false);
-    expect(isKbAdmin('admin@contoso.com', kbAdminEmails(undefined))).toBe(false);
-  });
-
   it('is resolved from the signed-in organisation only when switched on, and never for an organisation scope itself', async () => {
     expect(await orgScopeResolver(false, credentials(ORG_URL))('u1')).toBeNull();
     expect(await orgScopeResolver(true, credentials(null))('u1')).toBeNull();
@@ -54,7 +50,7 @@ describe('the organisation scope', () => {
 
 describe('KbScopeService', () => {
   const service = (values: Record<string, unknown>, orgUrl: string | null = ORG_URL) =>
-    new KbScopeService(credentials(orgUrl) as never, config(values));
+    new KbScopeService(credentials(orgUrl) as never, config(values), adminsOf(config(values)));
   const on = { ORG_KB_ENABLED: true, REQ2ADO_KB_ADMIN_EMAILS: 'admin@contoso.com' };
 
   it("is the user's own knowledge base without a scope, exactly as before", async () => {
@@ -67,6 +63,13 @@ describe('KbScopeService', () => {
     await expect(service(on).owner(MEMBER, 'organisation', 'write')).rejects.toBeInstanceOf(KbAdminRequiredException);
     await expect(service(on).owner(MEMBER, 'organisation', 'write')).rejects.toBeInstanceOf(ForbiddenException);
     expect(await service(on).owner(ADMIN, 'organisation', 'write')).toEqual({ scopeKey: ORG, actorId: 'admin-1' });
+  });
+
+  it('lets someone picked as administrator in the app change it (owner 2026-12-18)', async () => {
+    const picked = { appUser: { findUnique: jest.fn(async ({ where }: any) => (where.userId === 'member-1' ? { isAdmin: true } : null)), count: jest.fn(async () => 1) } };
+    const scopes = new KbScopeService(credentials(ORG_URL) as never, config({ ORG_KB_ENABLED: true }), adminsOf(config({ ORG_KB_ENABLED: true }), picked));
+    expect(await scopes.owner(MEMBER, 'organisation', 'write')).toEqual({ scopeKey: ORG, actorId: 'member-1' });
+    expect(await scopes.view(MEMBER)).toEqual({ organisationEnabled: true, isAdmin: true });
   });
 
   it('refuses every change with no administrators listed (fail-closed)', async () => {
@@ -91,9 +94,9 @@ describe("the user's own folder browser beside the organisation knowledge base",
   const on = { ORG_KB_ENABLED: true, REQ2ADO_KB_ADMIN_EMAILS: 'admin@contoso.com' };
 
   it("names the user's organisation scope only when it is on and known", async () => {
-    expect(await new KbScopeService(credentials(ORG_URL) as never, config(on)).organisationOf(MEMBER)).toBe(ORG);
-    expect(await new KbScopeService(credentials(ORG_URL) as never, config({})).organisationOf(MEMBER)).toBeNull();
-    expect(await new KbScopeService(credentials(null) as never, config(on)).organisationOf(MEMBER)).toBeNull();
+    expect(await new KbScopeService(credentials(ORG_URL) as never, config(on), adminsOf(config(on))).organisationOf(MEMBER)).toBe(ORG);
+    expect(await new KbScopeService(credentials(ORG_URL) as never, config({}), adminsOf(config({}))).organisationOf(MEMBER)).toBeNull();
+    expect(await new KbScopeService(credentials(null) as never, config(on), adminsOf(config(on))).organisationOf(MEMBER)).toBeNull();
   });
 
   it("marks each file the organisation's knowledge base holds, by its SharePoint identity", async () => {

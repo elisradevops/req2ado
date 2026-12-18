@@ -1,10 +1,10 @@
-import { BadRequestException, Controller, Get, Optional, Query, Res } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { BadRequestException, Controller, Get, Query, Res } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import type { Response } from 'express';
 import { listDecisions, toCsv, type DecisionQuery } from './dedup-decision-log';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
+import { AdminService } from '../admins/admin.service';
 
 const OUTCOMES = ['kept_skipped', 'created_anyway', 'undecided'] as const;
 const FORMATS = ['json', 'csv'] as const;
@@ -27,23 +27,15 @@ function parseDate(name: string, value: string | undefined): Date | undefined {
 
 // Why items were (or were nearly) skipped as duplicates, kept for DEDUP_DECISION_LOG_RETENTION_MS. The rows hold uploaded text that may never
 // have been written to Azure DevOps (rejected or deleted jobs, skipped items), so (SEC-02, 2026-12-18) each user sees the decisions of the
-// jobs they own; only the ids in REQ2ADO_ADMIN_USER_IDS see everyone's, for threshold tuning (docs/runbook.md). Fail-closed: with no
-// administrators set nobody sees everyone's (unlike the threshold setting, which is open when the list is empty). Thin: the query is
-// checked here, the work is in dedup-decision-log.ts.
+// jobs they own; only administrators (AdminService) see everyone's, for threshold tuning (docs/runbook.md). Fail-closed: with no
+// administrator nobody sees everyone's (unlike the threshold setting, which is open until there is one). Thin: the query is checked here,
+// the work is in dedup-decision-log.ts.
 @Controller('dedup/decisions')
 export class DedupDecisionsController {
   constructor(
     private readonly prisma: PrismaClient,
-    @Optional() private readonly config?: ConfigService,
+    private readonly admins: AdminService,
   ) {}
-
-  private seesEveryone(userId: string): boolean {
-    const admins = (this.config?.get<string>('REQ2ADO_ADMIN_USER_IDS') ?? '')
-      .split(',')
-      .map((id) => id.trim())
-      .filter((id) => id.length > 0);
-    return admins.includes(userId);
-  }
 
   @Get()
   async list(@CurrentUser() user: SessionUser, @Query() query: DecisionsQuery, @Res({ passthrough: true }) res: Response): Promise<unknown> {
@@ -64,7 +56,7 @@ export class DedupDecisionsController {
       outcome: query.outcome as DecisionQuery['outcome'],
       limit,
     };
-    if (!this.seesEveryone(user.userId)) {
+    if (!(await this.admins.isAdmin(user))) {
       const owned = await this.prisma.job.findMany({ where: { userId: user.userId }, select: { id: true } });
       decisionQuery.jobIds = owned.map((j) => j.id);
     }

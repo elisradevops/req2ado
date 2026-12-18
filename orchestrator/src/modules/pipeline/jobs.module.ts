@@ -37,12 +37,13 @@ import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import { BatchController } from '../batch/batch.controller';
 import { BatchService } from '../batch/batch.service';
 import { BatchPumpService } from '../batch/batch-pump.service';
+import { AdminsModule } from '../admins/admins.module';
 
 /** DI token of the JobResultCache JobsService.delete() uses to remove a deleted job's cached results. */
 const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
 
 @Module({
-  imports: [ConfigModule, LlmModule, AuthModule],
+  imports: [ConfigModule, LlmModule, AuthModule, AdminsModule],
   controllers: [JobsController, AdoController, JobEventsController, BackfillController, BatchController, DedupDecisionsController],
   providers: [
     { provide: PrismaClient, useValue: new PrismaClient() },
