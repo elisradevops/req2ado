@@ -552,6 +552,32 @@ model IdempotencyMapping {
 // model, no separate uniqueness mechanism needed. New fields for future
 // settings belong here, nullable/defaulted the same way every other
 // additive column in this schema is.
+// Everyone who has signed in, and who of them is an administrator (owner 2026-12-18: administrators are picked in the app, never listed in
+// deployment files). userId is the ADO identity descriptor, the same key as Session.userId. Filled at sign-in; the migration seeded it from
+// the sessions that existed. An administrator may change the duplicate threshold, read every user's duplicate decisions and change the
+// organisation knowledge base (modules/admins/admin.service.ts).
+model AppUser {
+  userId        String   @id
+  displayName   String
+  email         String?
+  isAdmin       Boolean  @default(false)
+  firstSeenAt   DateTime @default(now())
+  lastSignInAt  DateTime @default(now())
+}
+
+// Each change of who is an administrator: who made it, for whom, and how ("settings": picked by an administrator; "claim": the first
+// administrator, with the claim code from the orchestrator's log).
+model AdminChange {
+  id           String   @id @default(uuid())
+  actorUserId  String
+  targetUserId String
+  granted      Boolean
+  via          String
+  createdAt    DateTime @default(now())
+
+  @@index([targetUserId])
+}
+
 model AppSettings {
   id             String   @id @default("singleton")
   // Dedup near-duplicate similarity threshold (see check_for_duplicates.py),

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Post, Req, Res, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Logger, Optional, Post, Req, Res, UnauthorizedException } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { AdoPatProvider, type AdoIdentity } from './ado-pat.provider';
@@ -8,6 +8,7 @@ import { Public } from './public.decorator';
 import { CurrentUser } from './current-user.decorator';
 import { CredentialVaultService, userOwnerKey } from './credential-vault.service';
 import { SESSION_COOKIE_NAME, SESSION_TTL_MS } from './session.constants';
+import { AdminService } from '../admins/admin.service';
 
 // `Secure` behind a config flag -- this deploys over plain HTTP on-prem
 // (see docs/architecture.md), so hardcoding Secure would break every
@@ -29,7 +30,11 @@ export class AuthController {
     private readonly adoPatProvider: AdoPatProvider,
     private readonly sessionService: SessionService,
     private readonly credentialVault: CredentialVaultService,
+    // Records each sign-in for the Administrators list (owner 2026-12-18).
+    @Optional() private readonly admins?: AdminService,
   ) {}
+
+  private readonly logger = new Logger(AuthController.name);
 
   /**
    * The ADO org URL + PAT are still the identity source (AdoPatProvider,
@@ -76,6 +81,11 @@ export class AuthController {
       const ownerKey = userOwnerKey(identity.identity);
       await this.credentialVault.set(ownerKey, 'ado_pat', JSON.stringify({ orgUrl: body.adoOrgUrl, pat: body.pat }));
       res.cookie(SESSION_COOKIE_NAME, token, cookieOptions());
+      // Best-effort: the person then appears on the Administrators list. A failure is logged and never refuses the sign-in; the next sign-in
+      // records them.
+      await this.admins
+        ?.recordSignIn({ userId: identity.identity, displayName: identity.displayName, ...(email ? { email } : {}) })
+        .catch((err) => this.logger.warn(`could not record the sign-in for the Administrators list: ${err}`));
       return { displayName: identity.displayName, userId: identity.identity, ...(email ? { email } : {}), ...(accountName ? { accountName } : {}) };
     } catch (err) {
       // The PAT was proven valid above -- a failure here is an internal

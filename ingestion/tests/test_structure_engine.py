@@ -198,6 +198,23 @@ def test_a_dropped_coded_requirement_is_a_finding_that_blocks_write_back(units) 
     assert "men_4" not in {r.code for r in st.requirements}  # never invented back
 
 
+def test_a_coded_requirement_the_model_left_out_is_a_finding_too(units) -> None:
+    # F-HF4 (2026-12-02, ported 2026-12-18): a coded requirement put in a left-out range was dropped without any finding.
+    ask = oracle_ask(units["tv_twin"], truth_of("tv_twin"))
+
+    def leaving_out(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        answer, usage = ask(system, user, schema)
+        dropped = [r for r in answer["requirements"] if r["code"] == "men_4"]
+        answer["requirements"] = [r for r in answer["requirements"] if r["code"] != "men_4"]
+        answer["attachments"] = [a for a in answer["attachments"] if any(a["owner"] == r["key"] for r in answer["requirements"])]
+        answer["left_out"] += [{"from_unit": r["unit"], "to_unit": r.get("end_unit", r["unit"])} for r in dropped]
+        return answer, usage
+
+    st = E.read_structure(units["tv_twin"], leaving_out)
+    assert ("coded_unit_not_a_requirement", True) in [(f.code, f.blocks_write) for f in st.findings]
+    assert "men_4" not in {r.code for r in st.requirements}  # never invented back
+
+
 def test_an_invalid_answer_is_asked_once_more_then_stops_the_reading(units) -> None:
     calls: list[int] = []
 

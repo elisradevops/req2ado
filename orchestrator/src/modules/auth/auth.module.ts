@@ -9,6 +9,7 @@ import { AuthGuard } from './auth.guard';
 import { CredentialVaultService } from './credential-vault.service';
 import { AdoCredentialResolver } from './ado-credential.resolver';
 import { LlmConfigResolver } from './llm-config.resolver';
+import { AdminsModule } from '../admins/admins.module';
 
 /**
  * Real server sessions (Session table, httpOnly cookie) layered on top of
@@ -21,7 +22,7 @@ import { LlmConfigResolver } from './llm-config.resolver';
  * circular import back through this module's own controller.
  */
 @Module({
-  imports: [ConfigModule],
+  imports: [ConfigModule, AdminsModule],
   controllers: [AuthController],
   providers: [
     { provide: PrismaClient, useValue: new PrismaClient() },

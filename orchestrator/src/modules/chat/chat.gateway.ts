@@ -103,6 +103,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       client.close(1008, 'jobId and localId are required');
       return;
     }
+    // SEC-01: only the job's owner hears its chat (the replies stream here); another user's socket is closed before it joins the room.
+    if (!(await this.chatService.ownsJob(jobId, user.userId))) {
+      client.close(1008, 'Job not found');
+      return;
+    }
     client.jobId = jobId;
     client.localId = localId;
     const channel = `chat:${jobId}:${localId}`;

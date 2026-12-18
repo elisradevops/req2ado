@@ -35,8 +35,10 @@ export class ChatController {
     return { models: visible.map((m) => m.id) };
   }
 
+  // SEC-01: every chat route passes the signed-in user; ChatService answers 404 for a job that is not theirs.
   @Post('jobs/:jobId/diff/:localId/chat')
   async sendTurn(
+    @CurrentUser() user: SessionUser,
     @Param('jobId') jobId: string,
     @Param('localId') localId: string,
     @Body() rawBody: unknown,
@@ -46,22 +48,23 @@ export class ChatController {
       throw new BadRequestException('Invalid request body: message is required');
     }
     const body = parseResult.data;
-    await this.chatService.sendTurn(jobId, localId, body.message, body.model);
+    await this.chatService.sendTurn(jobId, localId, body.message, body.model, user.userId);
     this.chatGateway.startTurnTimeout(jobId, localId);
     return { status: 'started' };
   }
 
   @Get('jobs/:jobId/diff/:localId/chat')
   async getHistory(
+    @CurrentUser() user: SessionUser,
     @Param('jobId') jobId: string,
     @Param('localId') localId: string,
   ): Promise<{ messages: Awaited<ReturnType<ChatService['getHistory']>> }> {
-    return { messages: await this.chatService.getHistory(jobId, localId) };
+    return { messages: await this.chatService.getHistory(jobId, localId, user.userId) };
   }
 
   @Post('jobs/:jobId/diff/:localId/chat/stop')
-  async stop(@Param('jobId') jobId: string, @Param('localId') localId: string): Promise<{ status: string }> {
-    await this.chatService.stopTurn(jobId, localId);
+  async stop(@CurrentUser() user: SessionUser, @Param('jobId') jobId: string, @Param('localId') localId: string): Promise<{ status: string }> {
+    await this.chatService.stopTurn(jobId, localId, user.userId);
     return { status: 'stopping' };
   }
 }

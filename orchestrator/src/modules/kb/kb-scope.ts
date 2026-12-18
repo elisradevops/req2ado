@@ -6,8 +6,8 @@ import { ForbiddenException } from '@nestjs/common';
  *
  * A knowledge base is addressed by a scope key: a user's own is their user id, as it always was; the organisation's is `org:<hash>` of the
  * ADO organisation URL the user signed in with, so two organisations on one deployment never share one. Every req2ado user's jobs read
- * their organisation's (switch ORG_KB_ENABLED); only administrators, listed by email in REQ2ADO_KB_ADMIN_EMAILS, change it. An empty list,
- * or a user whose ADO profile has no email, means nobody may change it (fail-closed).
+ * their organisation's (switch ORG_KB_ENABLED); only administrators (modules/admins, picked in the app) change it. With no administrator,
+ * nobody may change it (fail-closed).
  *
  * Its files are stored under the organisation's scope, but read from SharePoint with the acting administrator's token and embedded with
  * their model connection: `actorId`. A user's own knowledge base is the same shape with both equal.
@@ -35,21 +35,6 @@ export function isOrgScope(scopeKey: string): boolean {
 export function orgKbScope(orgUrl: string): string {
   const normal = orgUrl.trim().toLowerCase().replace(/\/+$/, '');
   return `${ORG_SCOPE_PREFIX}${createHash('sha256').update(normal).digest('hex').slice(0, 16)}`;
-}
-
-/** The administrators' emails from the comma-separated setting, compared without case. */
-export function kbAdminEmails(setting: string | undefined): Set<string> {
-  return new Set(
-    (setting ?? '')
-      .split(',')
-      .map((email) => email.trim().toLowerCase())
-      .filter((email) => email.length > 0),
-  );
-}
-
-/** Whether this user may change the organisation's knowledge base: their email is on the list. No list, or no email: nobody may. */
-export function isKbAdmin(email: string | undefined, admins: Set<string>): boolean {
-  return !!email && admins.has(email.trim().toLowerCase());
 }
 
 export function orgKbEnabled(setting: unknown): boolean {

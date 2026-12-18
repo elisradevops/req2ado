@@ -48,9 +48,20 @@ export class ChatService implements OnModuleDestroy {
     this.redis.disconnect();
   }
 
-  async sendTurn(jobId: string, localId: string, message: string, model: string | undefined): Promise<void> {
+  // SEC-01: an item's chat belongs to the job's owner. Another user gets the same 404 as for a missing job (JobsController.ownedJob); a job
+  // with no owner is nobody's.
+  async ownsJob(jobId: string, userId: string): Promise<boolean> {
+    const job = await this.prisma.job.findUnique({ where: { id: jobId }, select: { userId: true } });
+    return Boolean(job && userId && job.userId === userId);
+  }
+
+  private async assertOwned(jobId: string, userId: string): Promise<void> {
+    if (!(await this.ownsJob(jobId, userId))) throw new NotFoundException(`Job ${jobId} not found`);
+  }
+
+  async sendTurn(jobId: string, localId: string, message: string, model: string | undefined, userId: string): Promise<void> {
     const job = await this.prisma.job.findUnique({ where: { id: jobId } });
-    if (!job) throw new NotFoundException(`Job ${jobId} not found`);
+    if (!job || !userId || job.userId !== userId) throw new NotFoundException(`Job ${jobId} not found`);
     if (job.status !== 'diff_ready') {
       throw new ConflictException(`Job ${jobId} is not in diff_ready status`);
     }
@@ -112,7 +123,8 @@ export class ChatService implements OnModuleDestroy {
       .catch((err) => this.logger.error(`ingestion chat turn call failed: ${err}`));
   }
 
-  async getHistory(jobId: string, localId: string): Promise<ChatMessageDto[]> {
+  async getHistory(jobId: string, localId: string, userId: string): Promise<ChatMessageDto[]> {
+    await this.assertOwned(jobId, userId);
     const rows = await this.prisma.chatMessage.findMany({
       where: { jobId, localId },
       orderBy: { createdAt: 'asc' },
@@ -129,7 +141,8 @@ export class ChatService implements OnModuleDestroy {
     }));
   }
 
-  async stopTurn(jobId: string, localId: string): Promise<void> {
+  async stopTurn(jobId: string, localId: string, userId: string): Promise<void> {
+    await this.assertOwned(jobId, userId);
     await this.redis.set(`chat:abort:${jobId}:${localId}`, '1', 'EX', 30);
   }
 

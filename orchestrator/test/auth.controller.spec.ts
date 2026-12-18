@@ -57,6 +57,26 @@ describe('AuthController.updateAdoCredential', () => {
 });
 
 describe('AuthController.login', () => {
+  it('records the person for the Administrators list (owner 2026-12-18)', async () => {
+    const adoPatProvider = { validateAndIdentify: jest.fn().mockResolvedValue({ identity: TEST_USER.userId, displayName: 'Jane Doe', email: 'jane@corp.example' }) };
+    const admins = { recordSignIn: jest.fn().mockResolvedValue(undefined) };
+    const controller = new AuthController(adoPatProvider as any, { create: jest.fn().mockResolvedValue('t') } as any, { set: jest.fn() } as any, admins as any);
+
+    await controller.login({ adoOrgUrl: 'https://tfs.internal/tfs/Collection', pat: 'fresh-pat' }, makeRes() as any);
+
+    expect(admins.recordSignIn).toHaveBeenCalledWith({ userId: TEST_USER.userId, displayName: 'Jane Doe', email: 'jane@corp.example' });
+  });
+
+  it('still signs the person in when recording them fails (best-effort)', async () => {
+    const adoPatProvider = { validateAndIdentify: jest.fn().mockResolvedValue({ identity: TEST_USER.userId, displayName: 'Jane Doe' }) };
+    const admins = { recordSignIn: jest.fn().mockRejectedValue(new Error('db down')) };
+    const controller = new AuthController(adoPatProvider as any, { create: jest.fn().mockResolvedValue('t') } as any, { set: jest.fn() } as any, admins as any);
+    const res = makeRes();
+
+    await expect(controller.login({ adoOrgUrl: 'https://tfs.internal/tfs/Collection', pat: 'fresh-pat' }, res as any)).resolves.toMatchObject({ userId: TEST_USER.userId });
+    expect(res.cookie).toHaveBeenCalled();
+  });
+
   it('vaults the PAT (keyed to the identified user) alongside issuing the session cookie', async () => {
     const adoPatProvider = {
       validateAndIdentify: jest.fn().mockResolvedValue({ identity: TEST_USER.userId, displayName: 'Jane Doe' }),
