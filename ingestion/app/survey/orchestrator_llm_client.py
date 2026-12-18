@@ -33,7 +33,7 @@ from app.language_policy import (
     script_name,
     writes_in_script,
 )
-from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
+from app.leveling.checks.grading import TRACE_LOGGER, CategoryCheckSet, grade_item, plan_item
 from app.leveling.checks.model import valid_weight
 from app.leveling.live_context import current_stage_counter, live_emitter_for, notice
 from app.leveling.live_stream import DraftingDisplay
@@ -111,6 +111,23 @@ from app.survey.llm_cache import LlmResponseCache, payload_key
 from app.workitem.model import MODEL_KEY, PROMPT_KEY, SINGLE_VOTE_KEY, RequirementTag
 
 logger = logging.getLogger(__name__)
+_grading_trace = logging.getLogger(TRACE_LOGGER)
+
+
+def _trace_unread_parts(entry: dict, asked: dict, item_id: str) -> None:
+    """Grading trace (GRADING_TRACE): how many of the model's parts for an item could not be read (dropped: not an object, or "asks" or
+    "quote" not text) and how many carry no real true/false "needed" (counted as needed). Written only when either is not zero."""
+    dropped = not_given = 0
+    for a in entry.get("answers") or []:
+        if not (isinstance(a, dict) and a.get("id") in asked):
+            continue
+        for p in a.get("parts") or []:
+            if not (isinstance(p, dict) and isinstance(p.get("asks"), str) and isinstance(p.get("quote"), str)):
+                dropped += 1
+            elif not isinstance(p.get("needed"), bool):
+                not_given += 1
+    if dropped or not_given:
+        _grading_trace.info("grading answers item=%s parts_dropped=%d needed_not_given=%d", item_id, dropped, not_given)
 _tracer = get_tracer()
 
 _NATIVE_ADO_LINK_PREFIXES = ("System.", "Microsoft.VSTS.")
@@ -1490,7 +1507,10 @@ class OrchestratorLlmClient:
                 answered = None
             else:
                 answered = answers.get(node_id, {})
-            grade = grade_item(sets, plans[node_id], answered, descriptions.get(node_id, ""), relatives[node_id])
+            grade = grade_item(
+                sets, plans[node_id], answered, descriptions.get(node_id, ""), relatives[node_id],
+                trace_item=node_id if settings.grading_trace else None,
+            )
             completeness = (entry.get("categoryScores") or {}).get(COMPLETENESS)
             scores = {**grade.category_scores, **({COMPLETENESS: completeness} if completeness is not None else {})}
             status = {
@@ -1562,7 +1582,9 @@ class OrchestratorLlmClient:
                 count = 0
             chunks[-1][item_id] = item
             count += size
-        def answers_of(entry: dict, asked: dict) -> dict[str, dict]:
+        def answers_of(entry: dict, asked: dict, item_id: str) -> dict[str, dict]:
+            if settings.grading_trace:
+                _trace_unread_parts(entry, asked, item_id)
             return {
                 a["id"]: {
                     "answer": a["answer"],
@@ -1587,7 +1609,7 @@ class OrchestratorLlmClient:
                 if item_id not in chunk or not isinstance(entry, dict):
                     continue
                 asked = chunk[item_id]["questions"]
-                answers = answers_of(entry, asked)
+                answers = answers_of(entry, asked, item_id)
                 doubted = suspect(answers)
                 if doubted and len(chunk) > 1:
                     # Asked again on its own, once: a run that answered "no" to everything in a batch is not trusted, and not remembered.
@@ -1595,7 +1617,7 @@ class OrchestratorLlmClient:
                         with model_call_pass("quality checks (again)"):
                             again = dict(run_keyed(send, {item_id: chunk[item_id]}, spec, model=self._model)).get(item_id)
                         if isinstance(again, dict):
-                            retried = answers_of(again, asked)
+                            retried = answers_of(again, asked, item_id)
                             if len(retried) >= len(answers):
                                 answers, doubted = retried, suspect(retried)
                     except JobCancelled:
