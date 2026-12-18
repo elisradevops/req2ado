@@ -97,7 +97,9 @@ skipped" (confirmed with the skip left alone) or "created anyway" ("Create as ne
   at most the 500 closest matches of a job are kept.
 - **How long:** 30 days by default, `DEDUP_DECISION_LOG_RETENTION_MS` in `.env`. A sweep every 6 hours removes older rows. The log has no link to the job,
   so deleting a job does not delete it, and it does not keep a job alive.
-- **Who can read it:** every signed-in user, like the job results (the texts are the same ones anyone with access to Azure DevOps can read).
+- **Who can read it:** each signed-in user sees the decisions of the jobs they own. Only the user ids in `REQ2ADO_ADMIN_USER_IDS` see everyone's
+  (needed to check the threshold across all jobs). With no administrators set, nobody sees everyone's: the rows hold uploaded text that may never
+  have been written to Azure DevOps (SEC-02, 2026-12-18). Rows of a deleted job are seen only by administrators.
   `GET /api/dedup/decisions` takes `since`, `until` (dates), `jobId`, `outcome` (`kept_skipped`, `created_anyway`, `undecided`), `limit` (default 200, at
   most 1,000) and `format=json|csv`.
 - **Best-effort:** a failure to write it is logged and never fails a job or a review action.
@@ -129,6 +131,7 @@ By default every signed-in user can change the similarity threshold in Settings 
 `.env` to a comma-separated list of user ids and recreate `orchestrator`. Each person's id is under Profile & Connections > Technical ID (copy the full
 value; it is long and contains a semicolon and an at sign). Everyone not on the list sees the threshold read-only with the reason, and a save from them is
 refused (HTTP 403, code `settings_forbidden`). Unset or empty means everyone, as before. Match is exact, so a mistyped id locks that person out until fixed.
+The same list decides who reads every user's duplicate decisions (`GET /api/dedup/decisions`, above); for that one, unset or empty means nobody.
 The Helm chart does not pass this variable yet.
 
 ### Local development: bge-m3

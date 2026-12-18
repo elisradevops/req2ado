@@ -117,6 +117,8 @@ export interface DecisionQuery {
   // 'undecided' = the reviewer has not decided yet.
   outcome?: DedupReviewerOutcome | 'undecided';
   limit?: number;
+  // Only rows of these jobs (SEC-02: a user who is not an administrator sees their own jobs' decisions). Undefined: every row.
+  jobIds?: string[];
 }
 
 export async function listDecisions(prisma: Pick<PrismaClient, 'dedupDecisionLog'>, query: DecisionQuery) {
@@ -127,6 +129,7 @@ export async function listDecisions(prisma: Pick<PrismaClient, 'dedupDecisionLog
       ...(createdAt ? { createdAt } : {}),
       ...(query.jobId ? { jobId: query.jobId } : {}),
       ...(query.outcome === 'undecided' ? { reviewerOutcome: null } : query.outcome ? { reviewerOutcome: query.outcome } : {}),
+      ...(query.jobIds ? { AND: [{ jobId: { in: query.jobIds } }] } : {}),
     },
     orderBy: { createdAt: 'desc' },
     take,

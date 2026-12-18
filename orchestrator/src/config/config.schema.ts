@@ -165,6 +165,7 @@ export const configSchema = z.object({
     .transform((v) => v === 'true'),
   // Who may change the duplicate threshold in Settings: user ids, comma-separated, exactly as the app knows them (Profile > Technical ID). Empty or
   // unset = every signed-in user may, as before this setting existed. The app has no roles; this is the one place that tells people apart.
+  // The same ids, and only they, read every user's duplicate decisions (DedupDecisionsController, SEC-02); there empty means nobody.
   REQ2ADO_ADMIN_USER_IDS: z.string().optional(),
   // The organisation knowledge base beside each user's own (modules/kb/kb-scope.ts). Off (the default): only each user's own, as before.
   // Must match ingestion's ORG_KB_ENABLED.

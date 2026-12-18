@@ -10,14 +10,14 @@ function makeSocket() {
 describe('ChatGateway', () => {
   it('subscribes to chat:* on construction', async () => {
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn() };
-    new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn() } as any, fakeSessionService as any);
+    new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     expect(subscriber.psubscribe).toHaveBeenCalledWith('chat:*');
   });
 
   it('relays a pmessage only to sockets in the matching room', async () => {
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn() } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
 
     const socketA = makeSocket();
     const socketB = makeSocket();
@@ -32,7 +32,7 @@ describe('ChatGateway', () => {
 
   it('closes a connection missing jobId/localId query params', async () => {
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn() };
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn() } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
 
     await gateway.handleConnection(socket as any, { url: '/chat', headers: AUTHED_HEADERS } as any);
@@ -43,7 +43,7 @@ describe('ChatGateway', () => {
   it('removes a disconnected socket from its room so a later relay no longer reaches it', async () => {
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn() } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
@@ -57,7 +57,7 @@ describe('ChatGateway', () => {
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
     const persistAssistantTurn = jest.fn().mockResolvedValue(undefined);
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn, ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
@@ -71,7 +71,7 @@ describe('ChatGateway', () => {
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
     const persistAssistantTurn = jest.fn();
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn, ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
@@ -85,7 +85,7 @@ describe('ChatGateway', () => {
     jest.useFakeTimers();
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn() } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
@@ -100,7 +100,7 @@ describe('ChatGateway', () => {
     jest.useFakeTimers();
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn().mockResolvedValue(undefined) } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn().mockResolvedValue(undefined), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
@@ -118,7 +118,7 @@ describe('ChatGateway', () => {
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
     const persistAssistantTurn = jest.fn().mockResolvedValue(undefined);
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn, ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
@@ -144,7 +144,7 @@ describe('ChatGateway', () => {
     const handlers: Record<string, (...args: any[]) => void> = {};
     const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn((event, cb) => (handlers[event] = cb)) };
     const persistAssistantTurn = jest.fn().mockResolvedValue(undefined);
-    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn } as any, fakeSessionService as any);
+    const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn, ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
     const socket = makeSocket();
     await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
 
