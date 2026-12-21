@@ -79,71 +79,66 @@ export function CustomerCodePanel({ open, onOpenChange, study, rule, onUse }: Pr
             const selected = picked === column.label;
             const sample = column.samples[0];
             return (
-              <label
+              <div
                 key={column.label}
                 data-testid={`customer-code-option-${column.label}`}
                 className={cn(
-                  'flex items-start gap-3 rounded-md border px-3.5 py-3',
-                  'cursor-pointer',
+                  'flex flex-col gap-1.5 rounded-md border px-3.5 py-3',
                   selected ? 'border-accent-soft-border bg-accent-soft' : 'border-hairline-strong bg-surface hover:border-ink-3',
                 )}
               >
-                <input
-                  type="radio"
-                  name="customer-code-column"
-                  checked={selected}
-                  onChange={() => {
-                    setPicked(column.label);
-                    setRowsOpen(false);
-                    setShapePicked(0);
-                  }}
-                  className="mt-0.5 accent-accent"
-                />
-                <span className="flex min-w-0 flex-1 flex-col gap-1.5">
-                  <span className="flex items-baseline justify-between gap-3">
-                    <span dir="auto" className="font-semibold text-ink-1">
-                      {column.label}
+                {/* The label holds the column's own radio only: a label around the shape radios too would hand every click on them to this one. */}
+                <label className="flex cursor-pointer items-start gap-3">
+                  <input
+                    type="radio"
+                    name="customer-code-column"
+                    checked={selected}
+                    onChange={() => {
+                      setPicked(column.label);
+                      setRowsOpen(false);
+                      setShapePicked(0);
+                    }}
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+                    <span className="flex items-baseline justify-between gap-3">
+                      <span dir="auto" className="font-semibold text-ink-1">
+                        {column.label}
+                      </span>
+                      <span className="flex-none tabular-nums text-ink-3">
+                        {column.with_code} of {plural(column.rows, 'row')}
+                      </span>
                     </span>
-                    <span className="flex-none tabular-nums text-ink-3">
-                      {column.with_code} of {plural(column.rows, 'row')}
-                    </span>
+                    <span className="text-ink-2">{column.shape.words}</span>
+                    {sample && <Cell sample={sample} />}
+                    {ownId && (
+                      <span className="text-xs text-ink-3">
+                        The code is the whole cell, so this is probably each row’s own ID. Choose it only if these are the customer’s codes.
+                      </span>
+                    )}
                   </span>
-                  <span className="text-ink-2">{column.shape.words}</span>
-                  {sample && <Cell sample={sample} />}
-                  {selected && column.other_shapes.length > 0 && (
-                    <span role="radiogroup" aria-label="Which shape to read" className="mt-1 flex flex-col gap-1 border-t border-hairline pt-2 text-xs text-ink-2">
-                      <span className="font-semibold">Codes in this column take more than one shape. Read:</span>
-                      {shapesOf(column).map((shape, index) => (
-                        <span
-                          key={shape.signature + index}
-                          className="flex cursor-pointer items-center gap-2"
-                          onClick={(event) => {
-                            event.preventDefault();
-                            setShapePicked(index);
-                          }}
-                        >
-                          <input
-                            type="radio"
-                            name={`customer-code-shape-${column.label}`}
-                            aria-label={shape.words}
-                            checked={shapePicked === index}
-                            onChange={() => setShapePicked(index)}
-                            className="accent-accent"
-                          />
-                          <span>{shape.words}</span>
-                          <span className="font-mono text-ink-3">e.g. {shape.example}</span>
-                          <span className="tabular-nums text-ink-3">({shape.count})</span>
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                  {ownId && (
-                    <span className="text-xs text-ink-3">
-                      The code is the whole cell, so this is probably each row’s own ID. Choose it only if these are the customer’s codes.
-                    </span>
-                  )}
-                </span>
-              </label>
+                </label>
+                {selected && column.other_shapes.length > 0 && (
+                  <div role="radiogroup" aria-label="Which shape to read" className="ml-7 flex flex-col gap-1 border-t border-hairline pt-2 text-xs text-ink-2">
+                    <span className="font-semibold">Codes in this column take more than one shape. Read:</span>
+                    {shapesOf(column).map((shape, index) => (
+                      <label key={shape.signature + index} className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="radio"
+                          name={`customer-code-shape-${column.label}`}
+                          aria-label={shape.words}
+                          checked={shapePicked === index}
+                          onChange={() => setShapePicked(index)}
+                          className="accent-accent"
+                        />
+                        <span>{shape.words}</span>
+                        <span className="font-mono text-ink-3">e.g. {shape.example}</span>
+                        <span className="tabular-nums text-ink-3">({shape.count})</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>

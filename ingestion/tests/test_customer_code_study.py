@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.canonical.model import SourceRef, Table, TableCell
 from app.leveling.customer_code_pattern import Segment
 from app.study.customer_code import check_customer_code, customer_code_details, propose_customer_code, with_proposed_customer_code
 from app.study.rulebook import CustomerCodeRule, FileRulebook
@@ -154,3 +155,33 @@ def test_the_code_only_study_has_no_rule_when_no_column_fits() -> None:
     doc.tables[0].cells[3][2].text = "Open"
     body = _client.post("/customer-code/study", json={"doc": doc.model_dump(mode="json")}).json()
     assert body["rule"] is None and body["details"]["selected"] is None
+
+
+def _revision_history() -> Table:
+    """A table that is not a requirements list, with code-shaped cells in an "ID" and a "Date" column."""
+    rows = [["ID", "Date", "Change"], ["A-1", "2026-01-01", "First issue"], ["B-2", "2026-02-01", "Added power"], ["C-3", "2026-03-01", "Fixed typo"]]
+    cells = [[TableCell(text=t, is_header=(r == 0)) for t in row] for r, row in enumerate(rows)]
+    return Table(id="T2", cells=cells, source_ref=SourceRef(document_path="sub.docx", start_offset=90, end_offset=95, page=2))
+
+
+def test_only_the_requirement_tables_columns_are_offered_not_the_revision_history_s() -> None:
+    doc = _doc()
+    doc.tables.append(_revision_history())
+    labels = [c["label"] for c in customer_code_details(doc, None)["columns"]]
+    assert "Status/owner" in labels and "Requirement ID" in labels
+    assert "ID" not in labels and "Date" not in labels
+    assert propose_customer_code(doc).column == "Status/owner"
+
+
+def test_a_column_only_a_non_requirement_table_has_is_refused_as_a_customer_code() -> None:
+    doc = _doc()
+    doc.tables.append(_revision_history())
+    segments = (Segment("letters", min=1, max=1, case="upper"), Segment("separator", text="-"), Segment("digits", min=1, max=1))
+    assert check_customer_code(doc, CustomerCodeRule("ID", segments)) is not None
+
+
+def test_a_file_with_no_recognised_requirement_table_still_offers_every_table() -> None:
+    doc = _doc()
+    doc.tables = [_revision_history()]
+    labels = [c["label"] for c in customer_code_details(doc, None)["columns"]]
+    assert "ID" in labels

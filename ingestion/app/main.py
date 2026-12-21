@@ -2734,7 +2734,7 @@ def _prestudy_response(
     # The new-job page's verdict, decisions and outline, for every file type (app.study.reading): a plain sheet is read with the job's own
     # sheet study, so the page shows the tree the job builds.
     reading = file_reading(doc, rulebook, sheet_client, user_id)
-    customer_code = customer_code_details(doc, rulebook.customer_code)
+    customer_code = customer_code_details(doc, rulebook.customer_code, rulebook)
     details = {"approximate": document_part is not None, "tables": tables, "document": document_part, "reading": reading, "customer_code": customer_code}
     return PrestudyResponse(
         rulebook=rulebook_to_json(rulebook),

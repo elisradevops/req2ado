@@ -282,3 +282,22 @@ describe('the ingestion client', () => {
     for (const [, options] of fetchMock.mock.calls) expect(options.headers['X-Req2Ado-Kb-Org-Scope']).toBeUndefined();
   });
 });
+
+// Built by Nest, as the published image does (the cases above construct the service by hand, which skips the injection that broke): the
+// `ConfigService | undefined` parameter emitted `Object` as its design type, so it was injected as undefined and the tab stayed hidden.
+describe('KbScopeService, built by Nest', () => {
+  it('receives the ConfigService, so ORG_KB_ENABLED switches the organisation tab on', async () => {
+    const { Test } = await import('@nestjs/testing');
+    const { ConfigModule } = await import('@nestjs/config');
+    const { AdoCredentialResolver } = await import('../src/modules/auth/ado-credential.resolver');
+    const module = await Test.createTestingModule({
+      imports: [ConfigModule.forRoot({ ignoreEnvFile: true, load: [() => ({ ORG_KB_ENABLED: 'true' })] })],
+      providers: [
+        KbScopeService,
+        { provide: AdoCredentialResolver, useValue: credentials(ORG_URL) },
+        { provide: AdminService, useValue: { isAdmin: jest.fn(async () => false) } },
+      ],
+    }).compile();
+    expect(await module.get(KbScopeService).view(MEMBER)).toEqual({ organisationEnabled: true, isAdmin: false });
+  });
+});

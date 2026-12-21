@@ -119,6 +119,17 @@ def _gated_id_rows(table: Table) -> tuple[list[list[str]], int] | None:
     return rows, id_column
 
 
+def holds_requirements(table: Table) -> bool:
+    """The table lists requirements: its rows carry customer requirement codes (the gate `atomizable_requirement_rows` starts from), or most
+    of its rows state an obligation ("shall", "must") in some cell, as a file whose IDs are plain numbers does. A revision history or a
+    glossary does neither."""
+    if _gated_id_rows(table) is not None:
+        return True
+    rows = [row for row in plain_text_rows(table) if any(cell.strip() for cell in row)][1:]  # the first row is the heading, or data we may undercount
+    stating = sum(1 for row in rows if any(_OBLIGATION.search(cell) for cell in row))
+    return stating >= MIN_ID_ROWS and stating >= len(rows) * MIN_ID_ROW_FRACTION
+
+
 class AtomicRow(NamedTuple):
     code: str  # verbatim id-cell text, same as RequirementRowInfo.code
     cells: tuple[str, ...]  # every other non-empty cell, trimmed, in column order
@@ -126,6 +137,7 @@ class AtomicRow(NamedTuple):
 
 _NAME_CELL_MAX_WORDS = 8
 _STATEMENT_MODAL = re.compile(r"\b(?:shall|must|should|will)\b", re.IGNORECASE)
+_OBLIGATION = re.compile(r"\b(?:shall|must)\b", re.IGNORECASE)
 
 
 def _is_statement(cell: str) -> bool:
