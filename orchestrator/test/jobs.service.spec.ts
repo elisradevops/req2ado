@@ -8885,16 +8885,57 @@ describe('JobsService external parent linking, destination reconciliation, and D
     return { service, prisma, mcpClient };
   }
 
-  it('rejects confirm with zero writes when multiple top-level roots remain included with an external parent', async () => {
-    const createWorkItem = jest.fn();
+  it('links every top-level item to the external parent when several are included', async () => {
+    const idByTitle: Record<string, number> = { '1 Scope': 501, Mechanical_Requirements: 502, Mass: 503 };
+    const createWorkItem = jest.fn(async (_type: string, fields: Record<string, string>) => ({ id: idByTitle[fields['System.Title']] }));
+    const linkParentChild = jest.fn().mockResolvedValue(undefined);
     const { service } = makeConfirmService({
       diff: [
         { localId: 'e1', parentLocalId: null, type: 'Epic', title: '1 Scope', description: 's', action: 'create', existingAdoId: null, sourceHash: 'h1', customerId: null },
         { localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Mechanical_Requirements', description: 'm', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null },
+        { localId: 'r1', parentLocalId: 'e2', type: 'Requirement', title: 'Mass', description: 'Mass shall < 5 kg', action: 'create', existingAdoId: null, sourceHash: 'h3', customerId: 'M-1' },
       ],
       createWorkItem,
+      linkParentChild,
     });
-    await expect(service.confirm('job-1')).rejects.toThrow(/ambiguous/i);
+    const res = await service.confirm('job-1');
+    expect(res).toMatchObject({ status: 'succeeded', createdCount: 3 });
+    expect(linkParentChild).toHaveBeenCalledWith(501, 4210, undefined);
+    expect(linkParentChild).toHaveBeenCalledWith(502, 4210, undefined);
+    expect(linkParentChild).toHaveBeenCalledWith(503, 502, undefined);
+  });
+
+  it('refuses a Feature parent when an Epic is among the top-level items, with nothing written', async () => {
+    const createWorkItem = jest.fn();
+    const { service } = makeConfirmService({
+      diff: [
+        { localId: 'e1', parentLocalId: null, type: 'Epic', title: '1 Scope', description: 's', action: 'create', existingAdoId: null, sourceHash: 'h1', customerId: null },
+        { localId: 'f1', parentLocalId: null, type: 'Feature', title: 'Loose feature', description: 'f', action: 'create', existingAdoId: null, sourceHash: 'h2', customerId: null },
+      ],
+      workItemsById: {
+        4210: { id: 4210, type: 'Feature', fields: { 'System.Title': 'A feature', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+      },
+      createWorkItem,
+    });
+    await expect(service.confirm('job-1')).rejects.toThrow(/cannot be the parent/i);
+    expect(createWorkItem).not.toHaveBeenCalled();
+  });
+
+  it('refuses when one of several reused top-level items already sits under another parent, naming it', async () => {
+    const createWorkItem = jest.fn();
+    const { service } = makeConfirmService({
+      diff: [
+        { localId: 'e1', parentLocalId: null, type: 'Epic', title: 'Kept', description: 'k', action: 'reuse', existingAdoId: 11, sourceHash: 'h1', customerId: null },
+        { localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Elsewhere', description: 'e', action: 'reuse', existingAdoId: 12, sourceHash: 'h2', customerId: null },
+      ],
+      workItemsById: {
+        4210: { id: 4210, type: 'Epic', fields: { 'System.Title': '[SUBSYSTEM]', 'System.AreaPath': 'Proj\\Tech', 'System.TeamProject': 'Proj' }, parentId: null },
+        11: { id: 11, type: 'Epic', fields: { 'System.Title': 'Kept' }, parentId: 4210 },
+        12: { id: 12, type: 'Epic', fields: { 'System.Title': 'Elsewhere' }, parentId: 9999 },
+      },
+      createWorkItem,
+    });
+    await expect(service.confirm('job-1')).rejects.toThrow(/"Elsewhere" \(#12\) is already linked to parent #9999/);
     expect(createWorkItem).not.toHaveBeenCalled();
   });
 

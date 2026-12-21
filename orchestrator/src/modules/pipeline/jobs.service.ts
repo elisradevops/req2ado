@@ -3587,20 +3587,16 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       const targetProject = toConfirm.adoProject ?? toConfirm.areaPath.split('\\')[0];
       const preCheckExclusion = buildExclusionChecker(plannedDiff);
       const rootCheck = checkExternalParentRoots(plannedDiff, preCheckExclusion, toConfirm.parentWorkItemId, selectedLocalIds);
-      if (rootCheck.status === 'ambiguous_roots') {
-        throw new ConflictException({
-          statusCode: 409,
-          code: 'ambiguous_document_root',
-          message: `Multiple top-level items (${rootCheck.roots.length}: ${rootCheck.roots.map((r) => `"${r.title ?? r.localId}"`).join(', ')}) are included, so it is ambiguous which root attaches to parent #${toConfirm.parentWorkItemId}. Leave out other sections or group them under one root item before writing.`,
-        });
-      }
+      const roots = rootCheck.status === 'ok' ? rootCheck.roots : [];
+      const rootTypes = roots.map((root) => root.type);
       const parentCheck = await resolveExternalParentById(
         this.mcpClient,
         toConfirm.parentWorkItemId,
         targetProject,
         toConfirm.areaPath,
         credential,
-        rootCheck.status === 'ok' ? rootCheck.root.type : 'Epic',
+        // One check covers every root: an Epic root needs an Epic parent, any other root an Epic or a Feature, so an Epic among them decides.
+        rootTypes.includes('Epic') ? 'Epic' : (rootTypes[0] ?? 'Epic'),
       );
       if (!parentCheck.item || !parentCheck.item.eligible) {
         throw new ConflictException(
@@ -3609,17 +3605,20 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             `Parent work item #${toConfirm.parentWorkItemId} could not be verified.`,
         );
       }
-      if (
-        rootCheck.status === 'ok' &&
-        (rootCheck.root.action === 'reuse' || rootCheck.root.action === 'dedup_skip') &&
-        rootCheck.root.existingAdoId !== null
-      ) {
-        const existingItems = await this.mcpClient.getWorkItemsBatch([rootCheck.root.existingAdoId], credential);
-        const existingRoot = existingItems.find((item) => item.id === rootCheck.root.existingAdoId);
-        if (existingRoot && existingRoot.parentId !== null && existingRoot.parentId !== toConfirm.parentWorkItemId) {
-          throw new ConflictException(
-            `Existing root "${(rootCheck.root as { title?: string }).title ?? rootCheck.root.localId}" (#${rootCheck.root.existingAdoId}) is already linked to parent #${existingRoot.parentId}, not #${toConfirm.parentWorkItemId}.`,
-          );
+      // A reused top-level item already has a parent of its own in Azure DevOps: it must be this one, or the job would claim a link it cannot make.
+      const reusedRoots = roots.filter((root) => (root.action === 'reuse' || root.action === 'dedup_skip') && root.existingAdoId !== null);
+      if (reusedRoots.length > 0) {
+        const existingItems = await this.mcpClient.getWorkItemsBatch(
+          reusedRoots.map((root) => root.existingAdoId as number),
+          credential,
+        );
+        for (const root of reusedRoots) {
+          const existing = existingItems.find((item) => item.id === root.existingAdoId);
+          if (existing && existing.parentId !== null && existing.parentId !== toConfirm.parentWorkItemId) {
+            throw new ConflictException(
+              `Existing root "${(root as { title?: string }).title ?? root.localId}" (#${root.existingAdoId}) is already linked to parent #${existing.parentId}, not #${toConfirm.parentWorkItemId}.`,
+            );
+          }
         }
       }
     }

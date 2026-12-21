@@ -898,7 +898,7 @@ describe('buildWritePreview figuresOnly', () => {
 });
 
 describe('external parent attachment in write-plan', () => {
-  it('links a single active created root to the external parent and flags multi-root ambiguity', () => {
+  it('links every active created root to the external parent, one or many', () => {
     const diff = [
       entry({ localId: 'e1', type: 'Epic', title: '1 Scope' }),
       entry({ localId: 'e2', type: 'Epic', title: '4 Mechanical_Requirements' }),
@@ -906,12 +906,23 @@ describe('external parent attachment in write-plan', () => {
     ];
 
     const multi = checkExternalParentRoots(diff, buildExclusionChecker(diff), 4210);
-    expect(multi.status).toBe('ambiguous_roots');
+    expect(multi.status).toBe('ok');
+    if (multi.status === 'ok') expect(multi.roots.map((r) => r.localId)).toEqual(['e1', 'e2']);
+    const bothIds = new Map([['e1', 500], ['e2', 501], ['f1', 502]]);
+    expect(selectEntriesToLink(diff, buildExclusionChecker(diff), bothIds, new Set(), 4210).map((e) => e.localId)).toEqual(['e1', 'e2', 'f1']);
+    expect(buildWritePreview(diff, { resumedAdoIdByLocalId: new Map(), alreadyLinkedLocalIds: new Set(), externalParentAdoId: 4210 }).parentLinks).toBe(3);
+    // A root linked in an earlier attempt is not linked again; an area-path job (no parent) links no root.
+    expect(selectEntriesToLink(diff, buildExclusionChecker(diff), bothIds, new Set(['e1']), 4210).map((e) => e.localId)).toEqual(['e2', 'f1']);
+    expect(selectEntriesToLink(diff, buildExclusionChecker(diff), bothIds, new Set(), null).map((e) => e.localId)).toEqual(['f1']);
+    // A reused root is never re-parented.
+    const withReused = [...diff, entry({ localId: 'e3', type: 'Epic', title: 'Existing', action: 'reuse', existingAdoId: 77 })];
+    const reusedIds = new Map([...bothIds, ['e3', 77]]);
+    expect(selectEntriesToLink(withReused, buildExclusionChecker(withReused), reusedIds, new Set(), 4210).map((e) => e.localId)).toEqual(['e1', 'e2', 'f1']);
 
     const scopedDiff = [{ ...diff[0], excluded: true }, diff[1], diff[2]];
     const single = checkExternalParentRoots(scopedDiff, buildExclusionChecker(scopedDiff), 4210);
     expect(single.status).toBe('ok');
-    if (single.status === 'ok') expect(single.root.localId).toBe('e2');
+    if (single.status === 'ok') expect(single.roots.map((r) => r.localId)).toEqual(['e2']);
 
     const adoIds = new Map([['e2', 501], ['f1', 502]]);
     const linked = selectEntriesToLink(scopedDiff, buildExclusionChecker(scopedDiff), adoIds, new Set(), 4210);
