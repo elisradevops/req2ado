@@ -1,5 +1,5 @@
 import { categoryLabel, weakestCategory } from '../utils/qualityCategories';
-import { failedCategoriesOf, isCheckGraded, isScoredType } from '../utils/diffFlagging';
+import { failedCategoriesOf, isCheckGraded, isNotCreated, isScoredType } from '../utils/diffFlagging';
 import type { DryRunDiffEntry } from './DiffTree';
 import { SourceProvenance } from './SourceProvenance';
 import { Disclosure } from '../ui/Disclosure';
@@ -86,7 +86,8 @@ export function EvidenceStrip({
   ) : null;
 
   // The Source column fetches the wording itself; fetching it here too would send every request twice.
-  // A Requirement in the dialog shows no quote (owner decision, 2026-12-13: file, section and pages only), so nothing is fetched for it.
+  // A Requirement in the dialog shows its quote in the Source column (owner decision, 2026-12-21, reversing 2026-12-13), which fetches it; the strip
+  // does not fetch it a second time.
   const source = useEntrySource(sourceInPane || (collapsible && isScoredType(entry.type)) ? undefined : jobId, entry);
   const sourceFade = useSkeletonCrossfade(source === undefined);
   let sourceLine: React.ReactNode = null;
@@ -142,13 +143,15 @@ export function EvidenceStrip({
         openRequest={openQualityRequest}
       />
     );
-    if (sourceInPane) return row;
+    // An item the write will not create (a skipped duplicate, a reused one) shows no quality: its wording is never written.
+    const shownRow = isNotCreated(entry) ? null : row;
+    if (sourceInPane) return shownRow;
     return (
       <>
         <section aria-label="Evidence" className="flex flex-col gap-2 text-sm">
           {entry.sourceRef ? <SourceProvenance sourceRef={entry.sourceRef} showScoringNote={false} /> : <p className="text-xs text-ink-3">No source location recorded.</p>}
         </section>
-        {row}
+        {shownRow}
       </>
     );
   }

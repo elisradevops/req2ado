@@ -243,6 +243,13 @@ describe('EvidenceStrip', () => {
         expect(row).not.toHaveTextContent(/\/100|of 100|Weakest/);
       });
 
+      it('shows no quality row for an item the write will not create, and shows it once the skip is taken back', () => {
+        const { rerender } = render(<EvidenceStrip entry={{ ...graded, action: 'dedup_skip' }} jobMode="survey" collapsible quality={<div>panel</div>} />);
+        expect(screen.queryByTestId('quality-row')).not.toBeInTheDocument();
+        rerender(<EvidenceStrip entry={{ ...graded, action: 'create' }} jobMode="survey" collapsible quality={<div>panel</div>} />);
+        expect(screen.getByTestId('quality-row')).toBeInTheDocument();
+      });
+
       it('never says every condition is met for an item graded before its failed categories were stored (job c06e2753, PWR-010)', () => {
         const { qualityFailedCategories: _stored, ...older } = graded;
         render(<EvidenceStrip entry={older} jobMode="survey" collapsible quality={<div>panel</div>} />);

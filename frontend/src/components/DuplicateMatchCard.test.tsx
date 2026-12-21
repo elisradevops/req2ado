@@ -208,9 +208,11 @@ describe('DuplicateMatchCard: a proposed skip needs the reviewer\'s approval', (
     expect(screen.queryByTestId('compare-metrics')).toBeNull();
   });
 
-  it('says the percentage is about meaning, not identical words', () => {
+  it('says the percentage is about meaning, not identical words, once "How this was matched" is opened', async () => {
     renderCard(skipped);
     expect(screen.getByText(/93% similar in meaning/i)).toBeInTheDocument();
+    expect(screen.queryByText(/not the share of identical words/i)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /how this was matched/i }));
     expect(screen.getByText(/not the share of identical words/i)).toBeInTheDocument();
   });
 });
@@ -242,6 +244,7 @@ describe('DuplicateMatchCard: an item held because its Customer ID is already in
   it('says it was matched by its Customer ID, and needs the same approval', async () => {
     const onApproveSkip = vi.fn().mockResolvedValue(undefined);
     renderCard({ ...skipped, similarity: null, matchedBy: 'customer_id', matchedCandidates: 2 }, { onApproveSkip });
+    await userEvent.click(screen.getByRole('button', { name: /how this was matched/i }));
     expect(screen.getByTestId('matched-by-customer-id')).toHaveTextContent('Matched by its Customer ID: 2 items in Azure DevOps carry it.');
     await userEvent.click(screen.getByRole('button', { name: 'Approve skip' }));
     expect(onApproveSkip).toHaveBeenCalledWith(true);
@@ -256,6 +259,7 @@ describe('DuplicateMatchCard: an item held because its exact text is already in 
   ] as const)('says how the text matched (%s), and needs the same approval', async (relation, text) => {
     const onApproveSkip = vi.fn().mockResolvedValue(undefined);
     renderCard({ ...skipped, matchedBy: 'content', contentRelation: relation }, { onApproveSkip });
+    await userEvent.click(screen.getByRole('button', { name: /how this was matched/i }));
     expect(screen.getByTestId('matched-by-content')).toHaveTextContent(new RegExp(text, 'i'));
     await userEvent.click(screen.getByRole('button', { name: 'Approve skip' }));
     expect(onApproveSkip).toHaveBeenCalledWith(true);

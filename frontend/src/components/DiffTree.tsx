@@ -27,13 +27,14 @@ import {
   GripVertical,
   EyeOff,
   Lock,
+  Check,
 } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { moveValidationReason as sharedMoveValidationReason } from '../lib/moveValidation';
 import { actionLabel } from '../utils/labels';
 import { matchesDiffFilter } from '../utils/diffFilterMatch';
 import { groupByParent } from '../utils/diffTreeOrder';
-import { flaggedDiffEntryReason, isFlaggedDiffEntry } from '../utils/diffFlagging';
+import { flaggedDiffEntryReason, isFlaggedDiffEntry, isNotCreated } from '../utils/diffFlagging';
 import { LABEL_MICRO } from '../utils/labelMicro';
 import { buildWorkItemUrl } from '../utils/adoLinks';
 import { ActionBadge } from './ActionBadge';
@@ -551,6 +552,7 @@ export function DiffTree({
   writtenAdoIds,
   rowNotes,
   jumpRequest,
+  collapseRequest,
   treeElementRef,
 }: {
   entries: DryRunDiffEntry[];
@@ -560,6 +562,8 @@ export function DiffTree({
   rowNotes?: Record<string, string[]>;
   // Explicit jump trigger from outside the tree (scrolls and expands ancestors only when requested).
   jumpRequest?: { localId: string; seq: number } | null;
+  // "Expand all" / "Collapse all" from outside the tree (the More menu). Acted on once per `seq`, like jumpRequest.
+  collapseRequest?: { mode: 'expand' | 'collapse'; seq: number } | null;
   // Exposes the focusable role="tree" container so closed dialogs can restore focus if the opener row virtualized out.
   treeElementRef?: React.RefObject<HTMLDivElement | null>;
   selectedId: string | null;
@@ -670,7 +674,7 @@ export function DiffTree({
     const query = filterText.trim().toLowerCase();
     return allRows.filter((row) => {
       if (!matchesDiffFilter({ action: row.entry.action, title: row.entry.title, index: row.index, customerId: row.entry.customerId }, filterAction, query)) return false;
-      if (filterFlaggedOnly && !isFlaggedDiffEntry(row.entry)) return false;
+      if (filterFlaggedOnly && (isNotCreated(row.entry) || !isFlaggedDiffEntry(row.entry))) return false;
       if (focusNodeIds && !focusNodeIds.has(row.entry.localId)) return false;
       // A search/filter in progress auto-expands -- hiding a real match
       // under a collapsed ancestor would look like the filter silently
@@ -732,6 +736,13 @@ export function DiffTree({
   // new selection.
   const lastScrolledIdRef = useRef<string | null>(null);
   const lastJumpSeqRef = useRef<number>(0);
+  // Every branch open, or every item that has children closed. Rows are virtualised, so this only changes which rows exist.
+  const lastCollapseSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!collapseRequest || collapseRequest.seq === lastCollapseSeqRef.current) return;
+    lastCollapseSeqRef.current = collapseRequest.seq;
+    setCollapsedIds(collapseRequest.mode === 'expand' ? new Set() : new Set(allRows.filter((row) => row.hasChildren).map((row) => row.entry.localId)));
+  }, [collapseRequest, allRows]);
   useEffect(() => {
     if (!jumpRequest || jumpRequest.seq === lastJumpSeqRef.current) return;
     lastJumpSeqRef.current = jumpRequest.seq;
@@ -1007,7 +1018,8 @@ export function DiffTree({
         style={{ gridTemplateColumns: GRID_TEMPLATE_COLUMNS }}
       >
         <span className={wideOnly(narrow)} />
-        <span />
+        {/* The box in each row means "will be written" (owner decision, 2026-11-25); said once here so it is not read as "approved". */}
+        <span className="text-center">Write</span>
         <span className={cn('text-right', wideOnly(narrow))}>Index</span>
         <span>Item</span>
         <span className={cn('flex items-center gap-1 overflow-hidden', wideOnly(narrow))}>
@@ -1249,7 +1261,10 @@ function DiffTreeRow({
     [setDragNodeRef, setDropNodeRef],
   );
 
-  const issueCount = entry.qualityIssues?.length ?? 0;
+  // An item the write will not create carries no Check flag and no quality issues in the tree (isNotCreated).
+  const notCreated = isNotCreated(entry);
+  const flagged = !notCreated && isFlaggedDiffEntry(entry);
+  const issueCount = notCreated ? 0 : (entry.qualityIssues?.length ?? 0);
   const traceLinkCount = entry.traceLinks?.length ?? 0;
   const tableCount = entry.tableIds?.length ?? 0;
   // ONE chip for figures total (captioned + uncaptioned combined), not two
@@ -1542,7 +1557,7 @@ function DiffTreeRow({
         'hoverable-row group grid items-center gap-2.5 px-3.5 max-md:grid-rows-1 max-md:gap-x-1.5',
         // Phone only: a whole-row tint promotes the rows that need a decision (needs-review).
         // (utilities outrank the component-layer selected fill, so the tint is simply not applied to the selected row)
-        entry.localId !== selectedId && ((isFlaggedDiffEntry(entry) || issueCount > 0) && 'max-md:bg-warning-soft max-md:hover:bg-surface-alt'),
+        entry.localId !== selectedId && ((flagged || issueCount > 0) && 'max-md:bg-warning-soft max-md:hover:bg-surface-alt'),
         canMove && 'select-none',
         canMove ? 'cursor-grab' : 'cursor-pointer',
         isDragging && 'opacity-40',
@@ -1640,7 +1655,7 @@ function DiffTreeRow({
                 </p>
                 {/* Needs-review triangle at the end of the title line: the same right edge on every row, so flagged rows line up down the list, and
                     it can never push the status off line 2. The tint and this glyph together carry it. */}
-                {(isFlaggedDiffEntry(entry) || issueCount > 0) && (
+                {(flagged || issueCount > 0) && (
                   <span data-testid="narrow-flag" role="img" aria-label="Check" title="Check: open Details for why" className="flex flex-none items-center text-warning-ink">
                     <TriangleAlert className="h-3.5 w-3.5" />
                   </span>
@@ -1759,9 +1774,16 @@ function DiffTreeRow({
         <TreeQualityCell entry={entry} />
       </span>
       <span className={cn('flex flex-none items-center justify-end gap-2 text-xs', wideOnly(narrow))}>
-        {isFlaggedDiffEntry(entry) && (
+        {entry.reviewed && (
+          // Reviewed is a state of the review, not of the write: said here for every reviewed row, whichever warning is in focus.
+          <span role="img" aria-label="Reviewed" className="flex items-center text-ok-ink" title="You marked this reviewed.">
+            <Check className="h-3.5 w-3.5" />
+          </span>
+        )}
+        {flagged && (
           // A flag, not the issue triangle: two different signals no longer share one glyph. Named for assistive tech; the reason is the tooltip.
-          <span role="img" aria-label="Check" className="flex items-center text-warning" title={flaggedDiffEntryReason(entry) ?? 'Check'}>
+          // Dimmed once the reviewer has looked at the item: the reason stays in the tooltip.
+          <span role="img" aria-label="Check" className={cn('flex items-center text-warning', entry.reviewed && 'opacity-50')} title={flaggedDiffEntryReason(entry) ?? 'Check'}>
             <Flag className="h-3.5 w-3.5" />
           </span>
         )}

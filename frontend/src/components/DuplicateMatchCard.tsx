@@ -5,6 +5,7 @@ import { Alert } from '../ui/Alert';
 import { Button } from '../ui/Button';
 import { Checkbox } from '../ui/Checkbox';
 import { Dialog } from '../ui/Dialog';
+import { Disclosure } from '../ui/Disclosure';
 import { Spinner } from '../ui/Spinner';
 import { ComparePair } from './liveRun/ComparePair';
 
@@ -159,22 +160,27 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
               ? ' You approved the skip: it will not be created, and the existing item is not changed.'
               : ' If you approve the skip, it will not be created, and the existing item is not changed. Until you decide, Write is blocked.'}
       </p>
-      {alike && <p className="text-xs text-ink-3">Similarity in meaning compares the title and text together; it is not the share of identical words.</p>}
-      {entry.matchedBy === 'customer_id' && (
-        <p className="text-xs text-ink-2" data-testid="matched-by-customer-id">
-          Matched by its Customer ID: {entry.matchedCandidates && entry.matchedCandidates > 1 ? `${entry.matchedCandidates} items in Azure DevOps carry it.` : 'an item in Azure DevOps carries it.'}{' '}
-          The document was read differently from when that item was written, so its identity could not be matched another way.
-        </p>
-      )}
-      {entry.matchedBy === 'content' && (
-        <p className="text-xs text-ink-2" data-testid="matched-by-content">
-          {entry.contentRelation === 'contained'
-            ? 'Matched by its exact text: the existing item contains this text together with other text, so it may have been written as part of a larger item.'
-            : entry.contentRelation === 'contains'
-              ? 'Matched by its exact text: the existing item is part of this text, so this item may combine it with others.'
-              : 'Matched by its exact text: the existing item says exactly this.'}{' '}
-          The document was read differently from when that item was written, so its identity could not be matched another way.
-        </p>
+      {(alike || entry.matchedBy === 'customer_id' || entry.matchedBy === 'content') && (
+        // How the match was made is for the reviewer who doubts it: the decision sentence above and the buttons below are what most need.
+        <Disclosure title="How this was matched" className="bg-surface">
+          {alike && <p className="text-xs text-ink-3">Similarity in meaning compares the title and text together; it is not the share of identical words.</p>}
+          {entry.matchedBy === 'customer_id' && (
+            <p className="text-xs text-ink-2" data-testid="matched-by-customer-id">
+              Matched by its Customer ID: {entry.matchedCandidates && entry.matchedCandidates > 1 ? `${entry.matchedCandidates} items in Azure DevOps carry it.` : 'an item in Azure DevOps carries it.'}{' '}
+              The document was read differently from when that item was written, so its identity could not be matched another way.
+            </p>
+          )}
+          {entry.matchedBy === 'content' && (
+            <p className="text-xs text-ink-2" data-testid="matched-by-content">
+              {entry.contentRelation === 'contained'
+                ? 'Matched by its exact text: the existing item contains this text together with other text, so it may have been written as part of a larger item.'
+                : entry.contentRelation === 'contains'
+                  ? 'Matched by its exact text: the existing item is part of this text, so this item may combine it with others.'
+                  : 'Matched by its exact text: the existing item says exactly this.'}{' '}
+              The document was read differently from when that item was written, so its identity could not be matched another way.
+            </p>
+          )}
+        </Disclosure>
       )}
 
       {proposedSkip && entry.matchedText != null && (
