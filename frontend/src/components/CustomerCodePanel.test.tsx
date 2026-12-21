@@ -89,6 +89,29 @@ describe('CustomerCodePanel', () => {
     expect(onUse).toHaveBeenCalledWith({ column: 'Status/owner', segments: second.segments, example: '123-45', enabled: true });
   });
 
+  it('lets the reviewer change the shape again and again, by the radio or its text, without leaving the column', async () => {
+    const second = { signature: 'D-D', words: '3 digits, dash, 2 digits', example: '123-45', count: 2, segments: [{ kind: 'digits', min: 3, max: 3 }, { kind: 'separator', text: '-' }, { kind: 'digits', min: 2, max: 2 }] } as CustomerCodeColumn['shape'];
+    const mixed = { ...owner, other_shapes: [second] };
+    const onUse = vi.fn();
+    render(<CustomerCodePanel {...base} study={study([mixed, ids])} rule={ruleFor(mixed)} onUse={onUse} />);
+    const group = screen.getByRole('radiogroup', { name: 'Which shape to read' });
+    const first = () => within(group).getByRole('radio', { name: shape.words });
+    const next = () => within(group).getByRole('radio', { name: second.words });
+    await userEvent.click(next());
+    expect(next()).toBeChecked();
+    await userEvent.click(first());
+    expect(first()).toBeChecked();
+    expect(next()).not.toBeChecked();
+    await userEvent.click(within(group).getByText(second.words));
+    expect(next()).toBeChecked();
+    expect(first()).not.toBeChecked();
+    await userEvent.click(within(group).getByText(shape.words));
+    expect(first()).toBeChecked();
+    expect(within(screen.getByTestId('customer-code-option-Status/owner')).getAllByRole('radio')[0]).toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: 'Use this column' }));
+    expect(onUse).toHaveBeenCalledWith(ruleFor(mixed, true, 0));
+  });
+
   it('offers no shape choice for a column with one shape', () => {
     render(<CustomerCodePanel {...base} />);
     expect(screen.queryByRole('radiogroup', { name: 'Which shape to read' })).not.toBeInTheDocument();

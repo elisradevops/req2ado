@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdoCredentialResolver } from '../auth/ado-credential.resolver';
 import type { SessionUser } from '../auth/session.service';
@@ -24,7 +24,8 @@ export interface KbScopesView {
 export class KbScopeService {
   constructor(
     private readonly credentials: AdoCredentialResolver,
-    @Optional() private readonly config: ConfigService | undefined,
+    // @Inject: a `ConfigService | undefined` union emits `Object` as the design type, so Nest would inject nothing and the tab would stay hidden.
+    @Optional() @Inject(ConfigService) private readonly config: ConfigService | undefined,
     private readonly admins: AdminService,
   ) {}
 

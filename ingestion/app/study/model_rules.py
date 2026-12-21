@@ -1282,7 +1282,7 @@ def check_rulebook(doc: CanonicalDoc, rulebook: FileRulebook) -> str | None:
     if rulebook.customer_code is not None:
         from app.study.customer_code import check_customer_code
 
-        reason = check_customer_code(doc, rulebook.customer_code)
+        reason = check_customer_code(doc, rulebook.customer_code, rulebook)
         if reason is not None:
             return reason
     if rulebook.document is not None:
