@@ -203,7 +203,7 @@ describe('JobDetail', () => {
       dryRunDiff: [row('e', 'Epic'), row('f', 'Feature'), row('r1', 'Requirement'), row('r2', 'Requirement'), row('r3', 'Requirement', { excluded: true })],
     } as any);
     renderAt('job-c');
-    expect(await screen.findByTestId('review-counts')).toHaveTextContent('Proposed: 1 Epic · 1 Feature · 2 Requirements (1 excluded)');
+    expect(await screen.findByTestId('review-counts')).toHaveTextContent('5 proposed: 4 to create (1 Epic · 1 Feature · 2 Requirements) · 1 left out');
   });
 
   // Owner, 2026-12-17 ("too crowded"): in review the counts are one line in the review header, and the action that changes where the items
@@ -704,7 +704,7 @@ describe('JobDetail', () => {
 
       await screen.findByRole('region', { name: /integrity warnings/i });
       expect(screen.queryByTestId('approval-gate')).not.toBeInTheDocument();
-      expect(screen.queryByText(/before you approve/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/before you write/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/fix before writing/i)).not.toBeInTheDocument();
       expect(screen.getByText('Flagged before writing (1)')).toBeInTheDocument();
     });
@@ -733,18 +733,18 @@ describe('JobDetail', () => {
       } as any);
       renderAt('job-62');
 
-      expect(await screen.findByTestId('approval-gate')).toHaveTextContent(/1 warning needs your attention before you approve/i);
+      expect(await screen.findByTestId('approval-gate')).toHaveTextContent(/1 warning needs your attention before you write/i);
       expect(screen.getByText('Fix before writing (1)')).toBeInTheDocument();
     });
 
-    it('says "before you approve" once, inside the Integrity warnings card, with no separate banner or jump button', async () => {
+    it('says "before you write" once, inside the Integrity warnings card, with no separate banner or jump button', async () => {
       mockJobWithWarnings();
       renderAt('job-60');
 
       const gate = await screen.findByTestId('approval-gate');
-      expect(gate).toHaveTextContent(/1 warning needs your attention before you approve/i);
+      expect(gate).toHaveTextContent(/1 warning needs your attention before you write/i);
       expect(within(screen.getByRole('region', { name: /integrity warnings/i })).getByTestId('approval-gate')).toBe(gate);
-      expect(screen.getAllByText(/before you approve/i)).toHaveLength(1);
+      expect(screen.getAllByText(/before you write/i)).toHaveLength(1);
       expect(screen.queryByRole('button', { name: /go to warnings/i })).not.toBeInTheDocument();
     });
 
@@ -871,7 +871,7 @@ describe('JobDetail', () => {
         // Hide reviewed is on by default: nothing is left to show.
         expect(screen.getByText('All 2 items reviewed.')).toBeInTheDocument();
         expect(screen.queryByText('Affected one')).not.toBeInTheDocument();
-        expect(screen.getByText('All warnings handled. You can approve the diff.')).toBeInTheDocument();
+        expect(screen.getByText('All warnings handled. You can write.')).toBeInTheDocument();
         expect(screen.queryByText(/need.* your attention/i)).not.toBeInTheDocument();
 
         await userEvent.click(await screen.findByRole('button', { name: 'Undo' }));
@@ -1105,7 +1105,7 @@ describe('JobDetail', () => {
 
         expect(jobsApi.setWarningsAcknowledged).toHaveBeenCalledWith('job-62', { kind: 'zero_nodes', raws: undefined, acknowledged: true });
         expect(screen.getByText('Done')).toBeInTheDocument();
-        expect(screen.getByText('All warnings handled. You can approve the diff.')).toBeInTheDocument();
+        expect(screen.getByText('All warnings handled. You can write.')).toBeInTheDocument();
       });
 
       it('reverts the acknowledgement when the server refuses it', async () => {
@@ -2194,7 +2194,7 @@ describe('JobDetail', () => {
   // stat tiles kept showing the stale pre-exclusion count until a full
   // remount. handleToggleExclude now refetches getSummary right after its
   // setDiff call succeeds, inside the same isDiffMutatingRef-guarded try.
-  it('refetches the summary after toggling an exclusion, so the stat tiles reflect the new post-exclusion count', async () => {
+  it('refetches the summary after toggling an exclusion, and the header counts follow the exclusion at once', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
       id: 'job-77',
       status: 'diff_ready',
@@ -2213,25 +2213,18 @@ describe('JobDetail', () => {
       ],
     } as any);
 
-    // "New" also matches a QualityBadge pill rendered elsewhere on the page
-    // -- narrow to the StatTile's own <p> label (its value is the previous
-    // sibling <p>, per StatTile.tsx's markup).
-    function newTileValue(): string | null | undefined {
-      // The counts are one summary line now (the closed "Run details" strip), not three tiles.
-      return /(\d+) new/.exec(screen.queryByTestId('review-header')?.textContent ?? '')?.[1];
-    }
+    // In review the header counts come from the diff as it stands (utils/reviewTotals), not from the server's run summary.
+    const headerCounts = () => screen.queryByTestId('review-counts')?.textContent;
 
     renderAt('job-77');
     await waitFor(() => expect(screen.getByText('Row one')).toBeInTheDocument());
-    // Pre-exclusion count from the mount-time fetch.
-    await waitFor(() => expect(newTileValue()).toBe('5'));
+    await waitFor(() => expect(headerCounts()).toBe('1 proposed: 1 to create (1 Requirement)'));
 
     const { default: userEvent } = await import('@testing-library/user-event');
     await clickUntilCalled(userEvent, () => screen.getByRole('checkbox', { name: /write row one/i }), jobsApi.setDiffEntryExcluded as never);
 
-    // Post-exclusion count from the refetch -- proves handleToggleExclude
-    // re-read getSummary rather than leaving the stale mount-time value.
-    await waitFor(() => expect(newTileValue()).toBe('2'));
+    await waitFor(() => expect(headerCounts()).toBe('1 proposed: 0 to create · 1 left out'));
+    // handleToggleExclude still re-reads getSummary (the other job states show the server's run summary).
     expect(jobsApi.getSummary).toHaveBeenCalledTimes(2);
   });
 
@@ -2948,7 +2941,7 @@ describe('JobDetail', () => {
         expect(found).not.toBeNull();
         return found as HTMLElement;
       });
-      expect(within(bar).getByText('2 included · 1 left out')).toBeInTheDocument();
+      expect(within(bar).getByText('2 to create · 1 left out')).toBeInTheDocument();
       expect(within(bar).getByText('Compliance\\Auth')).toBeInTheDocument();
     });
 
@@ -3563,7 +3556,7 @@ describe('JobDetail', () => {
       // gap where the tiles hadn't rendered yet, confirmed live (CI-only,
       // never reproduced locally): "New" matched only the Select option,
       // not yet the tile.
-      await waitFor(() => expect(screen.getByTestId('review-header')).toHaveTextContent(/new ·/));
+      await waitFor(() => expect(screen.getByTestId('review-header')).toHaveTextContent(/to create/));
       // ProgressBanner (the RunDetail panel) only ever renders for
       // running/writing -- diff_ready is a human decision point, not a
       // running process.
@@ -5138,7 +5131,7 @@ describe('JobDetail', () => {
 });
 
 describe('JobDetail: the nothing-written line (DESIGN.md §0)', () => {
-  const LINE = 'Nothing has been written to Azure DevOps. Writing only starts after you approve the diff.';
+  const LINE = 'Nothing has been written to Azure DevOps. Writing starts only when you confirm the write.';
 
   beforeEach(() => {
     // Same defaults the main describe sets: vi.mock('../api/jobs') above makes every export return undefined.
@@ -5454,8 +5447,47 @@ describe('JobDetail: the review state puts the task first (DESIGN.md §11.3.5, r
     await mountReview();
     const header = await screen.findByTestId('review-header');
     expect(header).toHaveTextContent('Review the proposed items');
-    expect(header).toHaveTextContent('17 new · 2 reused · 1 skipped as duplicate');
+    expect(header).toHaveTextContent('1 proposed: 1 to create (1 Epic)');
     expect(screen.queryByText('Duplicates skipped')).not.toBeInTheDocument();
+  });
+
+  it('starts the guided review from the heading, in risk order, and hides that start once the queue is open', async () => {
+    await mountReview();
+    const start = await screen.findByTestId('review-start');
+    expect(start).toHaveTextContent('1 still to review, riskiest first.');
+    expect(screen.getByTestId('review-header')).toContainElement(start);
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(within(start).getByRole('button', { name: 'Start review' }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.queryByTestId('review-start')).not.toBeInTheDocument();
+  });
+
+  it('offers Expand all and Collapse all in the More menu, and they open and close the tree', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getSummary').mockResolvedValue({ created: 3, reused: 0, dedupSkipped: 0, flagged: 0, warnings: [] });
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-ex', status: 'diff_ready', mode: 'survey', originalFilename: 'x.docx', createdAt: new Date().toISOString(),
+      dryRunDiff: [
+        { localId: 'e1', parentLocalId: null, type: 'Epic', title: 'Root epic', description: '', action: 'create', customerId: null, tags: [] },
+        { localId: 'f1', parentLocalId: 'e1', type: 'Feature', title: 'First feature', description: '', action: 'create', customerId: null, tags: [] },
+        { localId: 'r1', parentLocalId: 'f1', type: 'Requirement', title: 'Open req', description: '', action: 'create', customerId: null, tags: [] },
+        { localId: 'f2', parentLocalId: 'e1', type: 'Feature', title: 'Second feature', description: '', action: 'create', customerId: null, tags: [] },
+        { localId: 'r2', parentLocalId: 'f2', type: 'Requirement', title: 'Closed req', description: '', action: 'create', customerId: null, tags: [] },
+      ],
+    } as any);
+    renderAt('job-ex');
+    await screen.findByText('Root epic');
+    // Only the first Feature starts open, so its requirement is on screen; the list is virtualised, so the check stays within the first rows.
+    expect(await screen.findByText('Open req')).toBeInTheDocument();
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Collapse all' }));
+    await waitFor(() => expect(screen.queryByText('First feature')).not.toBeInTheDocument());
+    expect(screen.getByText('Root epic')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Expand all' }));
+    expect(await screen.findByText('First feature')).toBeInTheDocument();
+    expect(await screen.findByText('Open req')).toBeInTheDocument();
   });
 
   it('keeps the run log and the knowledge-base note behind "Run details" until asked; the phases live in the rail', async () => {

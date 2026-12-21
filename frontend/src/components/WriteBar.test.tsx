@@ -29,29 +29,29 @@ describe('WriteBar', () => {
     expect(screen.getByRole('region', { name: 'Review decision' }).className.split(/\s+/)).toContain('max-md:mx-0');
   });
 
-  it('says what will be written: how many items are in and how many are left out, and where they go', () => {
-    renderBar({ includedCount: 23, leftOutCount: 1, destination: 'elisradevops-project\\Customer Requirements' });
-    expect(screen.getByText('23 included · 1 left out')).toBeInTheDocument();
+  it('says what will be written: how many items are created, skipped as duplicates and left out, and where they go', () => {
+    renderBar({ toCreateCount: 21, skippedCount: 4, leftOutCount: 3, destination: 'elisradevops-project\\Customer Requirements' });
+    expect(screen.getByText('21 to create · 4 skipped · 3 left out')).toBeInTheDocument();
     expect(screen.getByText('elisradevops-project\\Customer Requirements')).toBeInTheDocument();
     expect(screen.getByText(/^to\b/)).toBeInTheDocument();
   });
 
   it('says only the count when nothing is left out, and nothing when there is no summary to give', () => {
-    const { unmount } = renderBar({ includedCount: 5, leftOutCount: 0 });
-    expect(screen.getByText('5 included')).toBeInTheDocument();
+    const { unmount } = renderBar({ toCreateCount: 5, leftOutCount: 0 });
+    expect(screen.getByText('5 to create')).toBeInTheDocument();
     unmount();
     renderBar();
-    expect(screen.queryByText(/included/)).toBeNull();
+    expect(screen.queryByText(/to create/)).toBeNull();
   });
 
   it('says how many of the items to review are reviewed, as plain text beside the summary', () => {
-    renderBar({ includedCount: 14, leftOutCount: 1, reviewedCount: 4, reviewableCount: 12 });
-    expect(screen.getByText('14 included · 1 left out')).toHaveTextContent('14 included · 1 left out · 4 of 12 reviewed');
+    renderBar({ toCreateCount: 14, leftOutCount: 1, reviewedCount: 4, reviewableCount: 12 });
+    expect(screen.getByText('14 to create · 1 left out')).toHaveTextContent('14 to create · 1 left out · 4 of 12 reviewed');
     expect(screen.getByText('· 4 of 12 reviewed', { exact: false })).toBeInTheDocument();
   });
 
   it('says nothing about review progress when nothing is left to review', () => {
-    renderBar({ includedCount: 3, reviewedCount: 0, reviewableCount: 0 });
+    renderBar({ toCreateCount: 3, reviewedCount: 0, reviewableCount: 0 });
     expect(screen.queryByText(/reviewed/)).toBeNull();
   });
 
@@ -86,7 +86,7 @@ describe('WriteBar', () => {
 
   it('says there is nothing left to write when no new item remains, and keeps Write available for the dialog to confirm', () => {
     const onWrite = vi.fn();
-    renderBar({ nothingToWrite: true, includedCount: 0, leftOutCount: 3, onWrite });
+    renderBar({ nothingToWrite: true, toCreateCount: 0, leftOutCount: 3, onWrite });
     const note = screen.getByText('Nothing left to write: every item is excluded or already exists.');
     const write = screen.getByRole('button', { name: /^Write\b.*Azure DevOps$/i });
     expect(write).toBeEnabled();
@@ -103,15 +103,18 @@ describe('WriteBar', () => {
     expect(screen.queryByText(/Nothing left to write/)).toBeNull();
   });
 
-  it('names the next step: "Fix N items" while blocked (not the yellow control), then the yellow "Write N items", "N of M" when some are left out', () => {
-    const { rerender } = renderBar({ blockedCount: 1, includedCount: 156 });
+  it('names the next step: "Fix N items" while blocked (not the yellow control), then the yellow "Write N items", the number it will create', () => {
+    const { rerender } = renderBar({ blockedCount: 1, toCreateCount: 156 });
     expect(screen.getByRole('button', { name: 'Fix 1 item' })).not.toHaveClass('bg-signal');
     expect(screen.queryByRole('button', { name: /^Write /i })).toBeNull();
-    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo includedCount={156} />);
+    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={156} />);
     const write = screen.getByRole('button', { name: 'Write 156 items to Azure DevOps' });
     expect(write).toHaveTextContent('Write 156 items');
-    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo includedCount={155} leftOutCount={1} />);
-    expect(screen.getByRole('button', { name: 'Write 155 of 156 items to Azure DevOps' })).toBeInTheDocument();
+    // Skipped duplicates and left-out items are not written, so they never change the number on the button.
+    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={21} skippedCount={4} leftOutCount={3} />);
+    expect(screen.getByRole('button', { name: 'Write 21 items to Azure DevOps' })).toBeInTheDocument();
+    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={1} />);
+    expect(screen.getByRole('button', { name: 'Write 1 item to Azure DevOps' })).toBeInTheDocument();
   });
 });
 
@@ -146,7 +149,7 @@ describe('WriteBar: external parent destination summary and blocker', () => {
   it('shows confirmed parent beside destination and blocks signal CTA when externalBlocker is active', () => {
     const onWrite = vi.fn();
     renderBar({
-      includedCount: 12,
+      toCreateCount: 12,
       destination: 'Proj\\Area',
       parentSummary: 'under #48 [SUBSYSTEM]',
       externalBlocker: {
@@ -166,14 +169,14 @@ describe('WriteBar: external parent destination summary and blocker', () => {
 
 describe('WriteBar: top-level items under a parent', () => {
   it('says how many top-level items go under the parent, apart from the destination so a long path cannot cut it off', () => {
-    renderBar({ includedCount: 28, destination: 'Proj\\A very long area path\\that goes on and on', parentSummary: 'under #48 [SUBSYSTEM]', topLevelCount: 2 });
+    renderBar({ toCreateCount: 28, destination: 'Proj\\A very long area path\\that goes on and on', parentSummary: 'under #48 [SUBSYSTEM]', topLevelCount: 2 });
     expect(screen.getByTestId('write-top-level-count')).toHaveTextContent('2 top-level items');
     expect(screen.getByTestId('write-top-level-count')).toHaveClass('flex-none');
     expect(screen.getByText(/under #48 \[SUBSYSTEM\]/)).toBeInTheDocument();
   });
 
   it('says nothing about a count for one top-level item', () => {
-    renderBar({ includedCount: 12, destination: 'Proj\\Area', parentSummary: 'under #48 [SUBSYSTEM]', topLevelCount: 1 });
+    renderBar({ toCreateCount: 12, destination: 'Proj\\Area', parentSummary: 'under #48 [SUBSYSTEM]', topLevelCount: 1 });
     expect(screen.queryByTestId('write-top-level-count')).not.toBeInTheDocument();
   });
 });

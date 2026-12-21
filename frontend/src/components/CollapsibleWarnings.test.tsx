@@ -454,6 +454,17 @@ describe('CollapsibleWarnings', () => {
       expect(screen.queryByText(/reviewed$/)).not.toBeInTheDocument();
     });
 
+    it('offers "Show in tree", not "Review in tree", once a kind is Done', () => {
+      renderWarnings([warning({ kind: 'low_grounding', severity: 'needs_review', raw: 'x', nodeIds: ids(3) })], {
+        reviewedIds: new Set(ids(3)),
+        onFocusKind: vi.fn(),
+      });
+
+      expect(screen.getByText('Done')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Show in tree' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Review in tree' })).not.toBeInTheDocument();
+    });
+
     it('never shows progress or Done for an informational kind', () => {
       renderWarnings([warning({ kind: 'enhancement_call_failed', severity: 'pipeline_issue', raw: 'x', nodeIds: ids(5) })], {
         reviewedIds: new Set(ids(5)),
@@ -607,13 +618,13 @@ describe('CollapsibleWarnings', () => {
     });
   });
 
-  describe('approval gate line (one place for the "before you approve" message)', () => {
+  describe('approval gate line (one place for the "before you write" message)', () => {
     const fix = warning({ kind: 'missing_acceptance_criteria', severity: 'warning', raw: 'a', nodeIds: ['n0'] });
 
     it('shows how many warnings need attention inside the card when gateCount is set', () => {
       renderWarnings([fix], { gateCount: 1 });
       const card = screen.getByRole('region', { name: /integrity warnings/i });
-      expect(within(card).getByTestId('approval-gate')).toHaveTextContent(/1 warning needs your attention before you approve/i);
+      expect(within(card).getByTestId('approval-gate')).toHaveTextContent(/1 warning needs your attention before you write/i);
     });
 
     it('is a live region with a warning icon, not bare text', () => {
@@ -625,7 +636,7 @@ describe('CollapsibleWarnings', () => {
 
     it('pluralises', () => {
       renderWarnings([fix], { gateCount: 3 });
-      expect(screen.getByTestId('approval-gate')).toHaveTextContent(/3 warnings need your attention before you approve/i);
+      expect(screen.getByTestId('approval-gate')).toHaveTextContent(/3 warnings need your attention before you write/i);
     });
 
     it('shows no gate line without a gateCount, or when it is zero', () => {
@@ -696,7 +707,7 @@ describe('CollapsibleWarnings foldable', () => {
     render(<CollapsibleWarnings warnings={warnings} foldable gateCount={2} />);
     const header = screen.getByRole('button', { name: /integrity warnings/i });
     expect(header).toHaveAttribute('aria-expanded', 'false');
-    expect(header).toHaveTextContent(/2 warnings need your attention before you approve/i);
+    expect(header).toHaveTextContent(/2 warnings need your attention before you write/i);
     expect(header).toHaveTextContent(/to review/i);
     expect(screen.queryByText('Low overlap.')).not.toBeInTheDocument();
   });
