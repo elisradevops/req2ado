@@ -1,4 +1,5 @@
 import { plural } from '../utils/plural';
+import { reviewTotals, reviewTotalsLine } from '../utils/reviewTotals';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { foldRepeatedEntries } from '../utils/foldRepeatedEntries';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -296,6 +297,7 @@ export function JobDetail(): React.ReactElement {
   const [warningsOpenRequest, setWarningsOpenRequest] = useState(0);
   const [assetsOpenRequest, setAssetsOpenRequest] = useState(0);
   const [treeJumpRequest, setTreeJumpRequest] = useState<{ localId: string; seq: number } | null>(null);
+  const [collapseRequest, setCollapseRequest] = useState<{ mode: 'expand' | 'collapse'; seq: number } | null>(null);
   const treeElementRef = useRef<HTMLDivElement | null>(null);
   // Populated directly from the SSE callback on 'chunk_warning' events --
   // docs/ui-progress-review.md item #3: previously a mid-run chunk failure
@@ -2801,17 +2803,8 @@ export function JobDetail(): React.ReactElement {
 
   // What the Write bar says the write is made of: the items in the job and the ones left out (themselves or under an excluded parent).
   // From the diff as it stands, so it is there before the Write dialog (whose server preview is not) and follows an Include or Exclude at once.
-  const writeCounts = useMemo(() => {
-    const byId = new Map(diff.map((entry) => [entry.localId, entry]));
-    const cache = new Map<string, boolean>();
-    let leftOut = 0;
-    let toCreate = 0;
-    for (const entry of diff) {
-      if (isExcludedWithAncestors(entry, byId, cache)) leftOut += 1;
-      else if (entry.action === 'create') toCreate += 1;
-    }
-    return { included: diff.length - leftOut, leftOut, nothingToWrite: toCreate === 0 };
-  }, [diff]);
+  const reviewTotalsOf = useMemo(() => reviewTotals(diff), [diff]);
+  const writeCounts = useMemo(() => ({ leftOut: reviewTotalsOf.leftOut, nothingToWrite: reviewTotalsOf.toCreate === 0 }), [reviewTotalsOf]);
   const activeExternalRoots = useMemo(
     () =>
       diff.filter(
@@ -2865,7 +2858,7 @@ export function JobDetail(): React.ReactElement {
       setIsDiffMutating(false);
     }
   }
-  // "N of M reviewed" in the Write bar: the new items still in the write (not writeCounts.included, which also counts reuse and
+  // "N of M reviewed" in the Write bar: the new items still in the write (not the written-only counts of the Write bar, which also count reuse and
   // near-duplicate entries), and how many of them are marked reviewed. The Jobs list shows the same count from the server.
   const reviewCounts = useMemo(() => reviewProgress(diff), [diff]);
 
@@ -3390,24 +3383,25 @@ export function JobDetail(): React.ReactElement {
           <h2 className="text-title">{reviewHeadline(status)}</h2>
           {/* One line of counts (owner, 2026-12-17: the header was too crowded): what the run did, then what it proposes by type. */}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm text-ink-2">
-            {showTiles && summary && <p>{`${summary.created} new · ${summary.reused} reused · ${summary.dedupSkipped} skipped as duplicate`}</p>}
-            {status === 'diff_ready' && diff.length > 0 && (
-              <>
-                {showTiles && summary && <span aria-hidden="true" className="h-3.5 w-px bg-hairline-strong" />}
-                {/* Plan S8: in review, what the job proposes, by type. */}
-                <p data-testid="review-counts">
-                  Proposed:{' '}
-                  {(['Epic', 'Feature', 'Requirement'] as const)
-                    .map((type) => {
-                      const n = diff.filter((entry) => entry.type === type && !entry.excluded).length;
-                      return `${n.toLocaleString()} ${type}${n === 1 ? '' : 's'}`;
-                    })
-                    .join(' · ')}
-                  {diff.some((entry) => entry.excluded) ? ` (${diff.filter((entry) => entry.excluded).length.toLocaleString()} excluded)` : ''}
-                </p>
-              </>
+            {/* In review the numbers are counted once from the diff as it stands (utils/reviewTotals), the same as the Write bar and button; the
+                server's run summary says the same thing about the run, so it is kept for the other states. */}
+            {status === 'diff_ready' && diff.length > 0 ? (
+              <p data-testid="review-counts">{reviewTotalsLine(reviewTotalsOf)}</p>
+            ) : (
+              showTiles && summary && <p>{`${summary.created} new · ${summary.reused} reused · ${summary.dedupSkipped} skipped as duplicate`}</p>
             )}
           </div>
+          {/* The guided way through the review is here, where the task is stated, not only in the tree toolbar below the panels. The toolbar
+              button stays: it names an active group and is where focus returns to when the item dialog closes. */}
+          {status === 'diff_ready' && reviewQueue.length > 0 && !queueMode && !activeReviewGroup && (
+            <div className="mt-2 flex flex-wrap items-center gap-3" data-testid="review-start">
+              <p className="text-sm text-ink-2">{`${reviewQueue.length.toLocaleString()} still to review, riskiest first.`}</p>
+              <Button size="sm" variant="outlineAccent" onClick={handleStartReviewQueue}>
+                <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
+                Start review
+              </Button>
+            </div>
+          )}
         </div>
       )}
       {!liveLayout && status && (
@@ -3534,7 +3528,7 @@ export function JobDetail(): React.ReactElement {
       )}
       {actionableWarningCount === 0 && trackableKinds.length > 0 && (
         <Alert severity="success" className="mb-4">
-          All warnings handled. You can approve the diff.
+          All warnings handled. You can write.
         </Alert>
       )}
       {status === 'pending' && !liveLayout && (
@@ -3807,6 +3801,8 @@ export function JobDetail(): React.ReactElement {
                             </Button>
                           }
                         >
+                          <DropdownMenuItem onSelect={() => setCollapseRequest((prev) => ({ mode: 'expand', seq: (prev?.seq ?? 0) + 1 }))}>Expand all</DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => setCollapseRequest((prev) => ({ mode: 'collapse', seq: (prev?.seq ?? 0) + 1 }))}>Collapse all</DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => void handleBulkExclude(true)}>
                             Exclude {filterAction || filterText || activeReviewGroup || focusWarning ? 'matching' : 'all'}
                           </DropdownMenuItem>
@@ -3850,6 +3846,7 @@ export function JobDetail(): React.ReactElement {
                     onMove={handleMoveEntry}
                     canMove={status === 'diff_ready'}
                     jumpRequest={treeJumpRequest}
+                    collapseRequest={collapseRequest}
                     treeElementRef={treeElementRef}
                   />
                 )}
@@ -4054,7 +4051,8 @@ export function JobDetail(): React.ReactElement {
         onReject={() => setRejectDialogOpen(true)}
         busy={isMutating}
         canWriteToAdo={canWriteToAdo}
-        includedCount={writeCounts.included}
+        toCreateCount={reviewTotalsOf.toCreate}
+        skippedCount={reviewTotalsOf.skipped}
         leftOutCount={writeCounts.leftOut}
         nothingToWrite={writeCounts.nothingToWrite}
         reviewedCount={reviewCounts.reviewed}

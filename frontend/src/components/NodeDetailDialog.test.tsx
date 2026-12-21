@@ -1372,7 +1372,10 @@ describe('NodeDetailDialog: the quality issue opens the quality details', () => 
       ],
     } as DryRunDiffEntry;
     renderDialog({ entry: graded, jobStatus: 'diff_ready' });
-    expect(screen.getByTestId('issue-quality-conditions')).toHaveTextContent('Quality 55% · 1 of 2 categories needs work.');
+    // The percentage is the quality row's, directly beneath; the issue line says only how many categories need work.
+    expect(screen.getByTestId('issue-quality-conditions')).toHaveTextContent('1 of 2 categories needs work.');
+    expect(screen.getByTestId('issue-quality-conditions')).not.toHaveTextContent('55%');
+    expect(screen.getByTestId('quality-row')).toHaveTextContent('55%');
     expect(screen.queryByText(/Traceable\? 0%/)).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Quality details' })).not.toBeInTheDocument();
     fireEvent.click(within(screen.getByTestId('issue-quality-conditions')).getByRole('button', { name: 'Show' }));

@@ -137,7 +137,7 @@ describe('itemIssues of a check-graded item', () => {
     { category: 'Measurable?', kind: 'judgment' as const, question: 'Tolerance?', condition: '', verdict: 'fail' as const, evidence: '' },
   ];
 
-  it('raises one askable issue with the overall % and how many graded categories need work, opening the details instead of a Why', () => {
+  it('raises one askable issue with how many graded categories need work (the overall % is the quality row\'s), opening the details instead of a Why', () => {
     const issues = itemIssues({
       type: 'Requirement',
       qualityScore: 33,
@@ -147,13 +147,20 @@ describe('itemIssues of a check-graded item', () => {
     });
     const quality = issues.filter((issue) => issue.id.startsWith('condition') || issue.id.startsWith('quality'));
     expect(quality).toHaveLength(1);
-    expect(quality[0]).toMatchObject({ id: 'quality-conditions', severity: 'review', askable: true, showsQuality: true, text: 'Quality 33% · 2 of 3 categories need work.' });
+    expect(quality[0]).toMatchObject({ id: 'quality-conditions', severity: 'review', askable: true, showsQuality: true, text: '2 of 3 categories need work.' });
     expect(quality[0].why).toBeUndefined();
   });
 
   it('says one category in the singular', () => {
     const [issue] = itemIssues({ type: 'Requirement', qualityScore: 67, qualityCategoryScores: { 'Traceable?': 67 }, qualityFailedCategories: ['Traceable?'], qualityChecks: checks.slice(0, 3) });
-    expect(issue.text).toBe('Quality 67% · 1 of 1 category needs work.');
+    expect(issue.text).toBe('1 of 1 category needs work.');
+  });
+
+  it('raises nothing about quality for an item the write will not create: a skipped duplicate or a reused item', () => {
+    for (const action of ['dedup_skip', 'reuse', 'create'] as const) {
+      const issues = itemIssues({ type: 'Requirement', action, qualityScore: 33, qualityCategoryScores: { 'Traceable?': 67 }, qualityFailedCategories: ['Traceable?'], qualityChecks: checks.slice(0, 3) });
+      expect(issues.some((issue) => issue.id === 'quality-conditions')).toBe(action === 'create');
+    }
   });
 
   it('raises nothing about quality when every judged condition is met', () => {

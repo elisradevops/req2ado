@@ -461,7 +461,7 @@ describe('DiffTree', () => {
     expect(screen.getByTitle(/low grounding/i)).toBeInTheDocument();
   });
 
-  it('renders BOTH the flagged icon and the full action badge text when a row is flagged and reuses an existing item -- neither clips the other', () => {
+  it('shows the full action badge on a reused row and no Check flag on it: its wording is never written', () => {
     // Regression guard, two bugs deep on this same cell:
     // 1. The flagged signal used to render as a right-aligned text chip
     //    ("⚠ Review") in the Status track, sharing it with ActionBadge --
@@ -500,19 +500,11 @@ describe('DiffTree', () => {
     // The flagged icon (title carries the reason) and the action badge's
     // full, untruncated text both present in the same row -- not a clipped
     // fragment of either.
-    const flagIcon = within(row).getByTitle(/low grounding/i);
-    const statusChip = within(row).getByText('Links to WI-12345');
-    expect(flagIcon).toBeInTheDocument();
-    expect(statusChip).toBeInTheDocument();
-    // The two are in DIFFERENT top-level grid cells (Status vs Flags) --
-    // sharing one is what forced the global Status-column-width regression
-    // above.
-    const cells = Array.from(row.children);
-    const statusCellIndex = cells.findIndex((c) => c.contains(statusChip));
-    const flagsCellIndex = cells.findIndex((c) => c.contains(flagIcon));
-    expect(statusCellIndex).toBeGreaterThanOrEqual(0);
-    expect(flagsCellIndex).toBeGreaterThanOrEqual(0);
-    expect(statusCellIndex).not.toBe(flagsCellIndex);
+    // The action badge is there in full; the Check flag (the reason is its tooltip) is not, because a reused item is not created. A flagged
+    // item that IS created keeps its flag (the test above).
+    expect(within(row).getByText('Links to WI-12345')).toBeInTheDocument();
+    expect(within(row).queryByTitle(/low grounding/i)).not.toBeInTheDocument();
+    expect(within(row).queryByRole('img', { name: 'Check' })).not.toBeInTheDocument();
   });
 
   it('shows a review chip on a low-confidence row with otherwise healthy scores', () => {
@@ -1540,6 +1532,62 @@ describe('DiffTree disclosure motion (DESIGN.md section 8.3)', () => {
     fireEvent.click(screen.getByLabelText('Collapse Feature 1'));
     expect(screen.queryByText('Opened req')).not.toBeInTheDocument();
     expect(document.querySelector('[role="treeitem"][class*="animate-"]')).toBeNull();
+  });
+});
+
+describe('DiffTree expand all / collapse all', () => {
+  const base = (localId: string, parentLocalId: string | null, type: string, title: string): DryRunDiffEntry => ({
+    localId, parentLocalId, type, title, description: '', action: 'create', customerId: null,
+  }) as DryRunDiffEntry;
+  const entries = [
+    base('e1', null, 'Epic', 'Epic 1'),
+    base('f1', 'e1', 'Feature', 'Feature 1'),
+    base('r0', 'f1', 'Requirement', 'Opened req'),
+    base('f2', 'e1', 'Feature', 'Feature 2'),
+    base('r1', 'f2', 'Requirement', 'Hidden req'),
+  ];
+  const tree = (collapseRequest: { mode: 'expand' | 'collapse'; seq: number } | null) => (
+    <DiffTree entries={entries} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} collapseRequest={collapseRequest} />
+  );
+
+  it('opens every branch on "expand all", and closes everything that has children on "collapse all", then again, once per request', () => {
+    const { rerender } = render(tree(null));
+    expect(screen.queryByText('Hidden req')).not.toBeInTheDocument(); // Feature 2 starts closed
+    rerender(tree({ mode: 'expand', seq: 1 }));
+    expect(screen.getByText('Hidden req')).toBeInTheDocument();
+    expect(screen.getByText('Opened req')).toBeInTheDocument();
+    rerender(tree({ mode: 'collapse', seq: 2 }));
+    expect(screen.getByText('Epic 1')).toBeInTheDocument();
+    expect(screen.queryByText('Feature 1')).not.toBeInTheDocument();
+    expect(screen.queryByText('Opened req')).not.toBeInTheDocument();
+    // A reviewer's own toggle after it is kept: the same request is not applied twice.
+    fireEvent.click(screen.getByLabelText('Expand Epic 1'));
+    rerender(tree({ mode: 'collapse', seq: 2 }));
+    expect(screen.getByText('Feature 1')).toBeInTheDocument();
+    rerender(tree({ mode: 'expand', seq: 3 }));
+    expect(screen.getByText('Hidden req')).toBeInTheDocument();
+  });
+});
+
+describe('DiffTree: what the box means, and which rows are reviewed', () => {
+  const row = (localId: string, over: Partial<DryRunDiffEntry> = {}): DryRunDiffEntry =>
+    ({ localId, parentLocalId: null, type: 'Requirement', title: `Req ${localId}`, description: '', action: 'create', customerId: null, qualityScore: 20, ...over }) as DryRunDiffEntry;
+  const renderRows = (entries: DryRunDiffEntry[]) =>
+    render(<DiffTree entries={entries} selectedId={null} onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
+
+  it('names the checkbox column "Write" in the header, so a checked box is not read as "approved"', () => {
+    renderRows([row('a')]);
+    expect(screen.getByText('Write', { selector: 'span' })).toBeInTheDocument();
+  });
+
+  it('marks a reviewed row with a Reviewed check and dims its Check flag, and leaves an unreviewed row as it was', () => {
+    renderRows([row('a', { reviewed: true }), row('b')]);
+    const reviewed = rowFor('Req a');
+    const open = rowFor('Req b');
+    expect(within(reviewed).getByRole('img', { name: 'Reviewed' })).toBeInTheDocument();
+    expect(within(reviewed).getByRole('img', { name: 'Check' })).toHaveClass('opacity-50');
+    expect(within(open).queryByRole('img', { name: 'Reviewed' })).not.toBeInTheDocument();
+    expect(within(open).getByRole('img', { name: 'Check' })).not.toHaveClass('opacity-50');
   });
 });
 

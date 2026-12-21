@@ -99,6 +99,16 @@ describe('TreeQualityCell: colour by grade, amber for Check', () => {
     expect(screen.getByRole('img')).toHaveClass('border-warning'); // still in Check: the border says so
   });
 
+  it('shows nothing for an item the write will not create, and the grade again once it is created', () => {
+    const entry = (action: string) => ({ type: 'Requirement', action, qualityScore: 31, qualityCategoryScores: { 'Traceable?': 0, 'Clear?': 100 }, qualityFailedCategories: ['Traceable?'] });
+    const { container, rerender } = render(<TreeQualityCell entry={entry('dedup_skip')} />);
+    expect(container).toBeEmptyDOMElement();
+    rerender(<TreeQualityCell entry={entry('reuse')} />);
+    expect(container).toBeEmptyDOMElement();
+    rerender(<TreeQualityCell entry={entry('create')} />);
+    expect(screen.getByRole('img')).toHaveTextContent('31%');
+  });
+
   it('gives an item in Check an amber border, not a red one', () => {
     render(failing(33));
     expect(screen.getByRole('img')).toHaveClass('border-warning');

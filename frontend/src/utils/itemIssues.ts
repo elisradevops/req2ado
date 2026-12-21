@@ -1,5 +1,5 @@
 import { categoryLabel, weakestCategory } from './qualityCategories';
-import { failedCategoriesOf, isCheckGraded, isLowQualityEntry, isScoredType, LOW_GROUNDING_THRESHOLD } from './diffFlagging';
+import { failedCategoriesOf, isCheckGraded, isLowQualityEntry, isNotCreated, isScoredType, LOW_GROUNDING_THRESHOLD } from './diffFlagging';
 import { COMPLETENESS, type QualityCheckResult } from '../components/ConditionMeter';
 import { missingValuesOf } from './proposal';
 import { kindProgress, type WarningKindGroup } from './warningKinds';
@@ -102,7 +102,8 @@ export function itemIssues(entry: IssueEntry): ItemIssue[] {
   }
 
   // Only Requirements are scored and checked against the source; an Epic or Feature never carries a score line or a "Check:" line.
-  if (isScoredType(entry.type)) {
+  // An item the write will not create (a skipped duplicate, a reused one) is not judged on quality: its wording is never written.
+  if (isScoredType(entry.type) && !isNotCreated(entry)) {
     if (entry.qualityStale) {
       issues.push({ id: 'stale', severity: 'review', text: 'Edited since it was scored. The score may be out of date.' });
     } else if (isCheckGraded(entry)) {
@@ -111,14 +112,14 @@ export function itemIssues(entry: IssueEntry): ItemIssue[] {
       const failed = failedCategoriesOf(entry);
       if (failed.length > 0) {
         const graded = Math.max(failed.length, Object.keys(entry.qualityCategoryScores ?? {}).filter((key) => key !== COMPLETENESS).length);
-        const overall = entry.qualityScore != null ? `Quality ${Math.round(entry.qualityScore)}% · ` : '';
         const needs = `${graded === 1 ? 'category' : 'categories'} ${failed.length === 1 ? 'needs' : 'need'} work`;
         issues.push({
           id: 'quality-conditions',
           severity: 'review',
           askable: true,
           showsQuality: true,
-          text: `${overall}${failed.length} of ${graded} ${needs}.`,
+          // The percentage is the quality row's, directly beneath: said once.
+          text: `${failed.length} of ${graded} ${needs}.`,
         });
       }
       if (entry.qualityConfidence === 'low') {

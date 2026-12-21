@@ -12,9 +12,9 @@ describe('SafetyLine', () => {
   it('says the §0 running-screen line verbatim', () => {
     render(<SafetyLine variant="running" />);
     expect(
-      screen.getByText('Nothing has been written to Azure DevOps. Writing only starts after you approve the diff.'),
+      screen.getByText('Nothing has been written to Azure DevOps. Writing starts only when you confirm the write.'),
     ).toBeInTheDocument();
-    expect(RUNNING_SAFETY_TEXT).toBe('Nothing has been written to Azure DevOps. Writing only starts after you approve the diff.');
+    expect(RUNNING_SAFETY_TEXT).toBe('Nothing has been written to Azure DevOps. Writing starts only when you confirm the write.');
   });
 
   it('hides its lock glyph from assistive technology and never uses the signal colour', () => {

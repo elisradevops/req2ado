@@ -163,7 +163,7 @@ export function CollapsibleWarnings({
           {gateCount != null && gateCount > 0 && (
             <span data-testid="approval-gate" role="status" className="flex items-center gap-1.5 text-sm font-medium text-warning-ink">
               <TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 flex-none" />
-              <span><AnimatedNumber value={gateCount} /> warning{gateCount === 1 ? '' : 's'} need{gateCount === 1 ? 's' : ''} your attention before you approve.</span>
+              <span><AnimatedNumber value={gateCount} /> warning{gateCount === 1 ? '' : 's'} need{gateCount === 1 ? 's' : ''} your attention before you write.</span>
             </span>
           )}
           <span className="ml-auto text-xs text-ink-3">{summary}</span>
@@ -174,7 +174,7 @@ export function CollapsibleWarnings({
         {gateCount != null && gateCount > 0 && (
           <p data-testid="approval-gate" role="status" className="flex items-center gap-1.5 text-sm font-medium text-warning-ink">
             <TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 flex-none" />
-            <span><AnimatedNumber value={gateCount} /> warning{gateCount === 1 ? '' : 's'} need{gateCount === 1 ? 's' : ''} your attention before you approve.</span>
+            <span><AnimatedNumber value={gateCount} /> warning{gateCount === 1 ? '' : 's'} need{gateCount === 1 ? 's' : ''} your attention before you write.</span>
           </p>
         )}
         <span className="ml-auto text-xs text-ink-3">{summary}</span>
@@ -284,8 +284,9 @@ function KindRow({
   const { meta } = entry;
   const { count, label } = kindGroupCount(entry);
   const canFocus = !!onFocusKind && entry.nodeIds.length > 0;
-  const actionLabel = readOnly ? 'Show in tree' : (meta.actionLabel ?? GROUP_META[entry.group].actionLabel);
   const progress = kindProgress(entry, reviewedIds, leftOutIds);
+  // A kind that is Done has nothing left to fix or review: the button only shows where its items are.
+  const actionLabel = readOnly || progress.complete ? 'Show in tree' : (meta.actionLabel ?? GROUP_META[entry.group].actionLabel);
   const showProgress = !readOnly && progress.trackable && progress.total > 1 && !progress.complete;
   const retryBatches = onRetryEnhancement ? retryableEnhancementBatches(entry) : [];
   const retrying = retryProgress?.kind === entry.kind ? retryProgress : null;

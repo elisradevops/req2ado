@@ -18,7 +18,8 @@ export function WriteBar({
   onReject,
   busy,
   canWriteToAdo,
-  includedCount,
+  toCreateCount,
+  skippedCount = 0,
   leftOutCount = 0,
   destination,
   parentSummary,
@@ -41,9 +42,10 @@ export function WriteBar({
   // A job-level mutation is in flight: both decisions wait for it.
   busy: boolean;
   canWriteToAdo: boolean;
-  // What the write is made of, from the job as it stands: items in, items left out (themselves or under an excluded parent), and the
-  // area path they go to. Omitted: no summary line.
-  includedCount?: number;
+  // What the write is made of, from the job as it stands: the new items it creates, the ones skipped as duplicates, the ones left out
+  // (themselves or under an excluded parent), and the area path they go to. Omitted: no summary line. The button says the first number.
+  toCreateCount?: number;
+  skippedCount?: number;
   leftOutCount?: number;
   destination?: string;
   parentSummary?: string;
@@ -82,11 +84,8 @@ export function WriteBar({
   // One button that names the next step (owner decision, 2026-11-25): "Fix 1 item" while something blocks the write -- plain, not the yellow
   // control, because it does not write (a neutral outline, not the black primary: owner-approved 2026-12-17); it takes the reviewer to the first blocker -- then "Write 156 items", the one yellow control. Its
   // accessible name says where the items go; the visible words stay part of it (WCAG 2.5.3).
-  const total = includedCount !== undefined ? includedCount + leftOutCount : undefined;
   const writeLabel =
-    includedCount === undefined || total === undefined
-      ? 'Write to Azure DevOps'
-      : `Write ${includedCount === total ? total.toLocaleString() : `${includedCount.toLocaleString()} of ${total.toLocaleString()}`} ${total === 1 ? 'item' : 'items'}`;
+    toCreateCount === undefined ? 'Write to Azure DevOps' : `Write ${toCreateCount.toLocaleString()} ${toCreateCount === 1 ? 'item' : 'items'}`;
   const writeButton = blocked ? (
     <span className="max-md:flex-1">
       <Button variant="outline" onClick={onWrite} aria-describedby={describedBy} disabled={busy} className="max-md:min-h-11 max-md:w-full">
@@ -133,12 +132,14 @@ export function WriteBar({
       data-dock
       className="sticky bottom-0 z-10 mx-2 flex flex-wrap items-center justify-end gap-x-3 gap-y-2 rounded-md border border-hairline-strong bg-surface px-3.5 py-2.5 shadow-dock max-md:mx-0 max-md:mb-[env(safe-area-inset-bottom)] max-md:flex-col max-md:items-stretch md:mx-4"
     >
-      {(includedCount !== undefined || blocked || !canWriteToAdo || showNothingToWrite) && (
+      {(toCreateCount !== undefined || blocked || !canWriteToAdo || showNothingToWrite) && (
         <div className="mr-auto flex min-w-0 flex-col gap-0.5 max-md:mr-0 max-md:w-full">
-          {includedCount !== undefined && (
+          {toCreateCount !== undefined && (
             <>
               <p className="text-xs font-semibold text-ink-1">
-                {includedCount.toLocaleString()} included{leftOutCount > 0 ? ` · ${leftOutCount.toLocaleString()} left out` : ''}
+                {toCreateCount.toLocaleString()} to create
+                {skippedCount > 0 ? ` · ${skippedCount.toLocaleString()} skipped` : ''}
+                {leftOutCount > 0 ? ` · ${leftOutCount.toLocaleString()} left out` : ''}
                 {reviewableCount > 0 && (
                   <span className="font-normal text-ink-2">{` · ${reviewedCount.toLocaleString()} of ${reviewableCount.toLocaleString()} reviewed`}</span>
                 )}

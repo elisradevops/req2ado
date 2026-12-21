@@ -1,5 +1,5 @@
 import { cn } from '../lib/cn';
-import { failedCategoriesOf, isCheckGraded, isScoredType } from '../utils/diffFlagging';
+import { failedCategoriesOf, isCheckGraded, isNotCreated, isScoredType } from '../utils/diffFlagging';
 import { categoryLabel } from '../utils/qualityCategories';
 import { COMPLETENESS } from './ConditionMeter';
 import { gradeTone } from '../utils/qualityBands';
@@ -31,6 +31,7 @@ export function TreeQualityCell({
 }: {
   entry: {
     type?: string;
+    action?: string;
     qualityScore?: number | null;
     qualityCategoryScores?: Record<string, number> | null;
     qualityFailedCategories?: string[] | null;
@@ -38,7 +39,8 @@ export function TreeQualityCell({
     qualityStale?: boolean;
   };
 }): React.ReactElement | null {
-  if (!isScoredType(entry.type) || !isCheckGraded(entry)) return null;
+  // An item the write will not create (a skipped duplicate, a reused one) has no grade to show: its wording is never written.
+  if (!isScoredType(entry.type) || !isCheckGraded(entry) || isNotCreated(entry)) return null;
   const failed = failedCategoriesOf(entry);
   const graded = Object.keys(entry.qualityCategoryScores ?? {}).filter((name) => name !== COMPLETENESS).length;
   const stale = entry.qualityStale ? ', graded before your last edit' : '';

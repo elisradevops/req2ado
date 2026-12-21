@@ -19,6 +19,11 @@ const LOW_CONFIDENCE = 'low';
 // Only Requirements are scored and checked against the source. An Epic or Feature is a summary the tool wrote, so a score, the model's
 // confidence in it and its word overlap with the source are never a reason to flag it (DESIGN.md §11.4.1, §11.4.5). Every flag below reads
 // this one rule, so the tree, the review queue, the dialog and the server's summary cannot disagree.
+/** An item the write will not create: a skipped duplicate or a reused item. Its wording is never written, so its quality is not the reviewer's to judge. */
+export function isNotCreated(entry: { action?: string }): boolean {
+  return entry.action === 'dedup_skip' || entry.action === 'reuse';
+}
+
 export function isScoredType(type?: string): boolean {
   return type !== 'Epic' && type !== 'Feature';
 }
