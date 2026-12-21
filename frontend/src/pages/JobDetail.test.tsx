@@ -5965,7 +5965,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
   });
 
   describe('UX stabilization: external parent gate, conflict stop, and post-write verify bar', () => {
-    it('blocks WriteBar with "Keep 1 root Epic" and shows parent summary when multiple top-level items exist', async () => {
+    it('lets several top-level items be written under the parent, and says how many', async () => {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
       vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
         id: 'ext-gate-1',
@@ -5984,10 +5984,11 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       } as any);
 
       renderAt('ext-gate-1');
-      const gateBtn = await screen.findByRole('button', { name: 'Keep 1 root Epic' });
-      expect(gateBtn).not.toHaveClass('bg-signal');
-      expect(screen.getByTestId('external-parent-gate-alert')).toHaveTextContent(/Multiple top-level items/i);
-      expect(screen.getByText(/under #48 \[SUBSYSTEM\]/i)).toBeInTheDocument();
+      expect(await screen.findByText(/under #48 \[SUBSYSTEM\]/i)).toBeInTheDocument();
+      expect(screen.getByTestId('write-top-level-count')).toHaveTextContent('2 top-level items');
+      expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: /keep 1 root epic|check parent epic/i })).not.toBeInTheDocument();
+      expect(screen.queryByTestId('external-parent-gate-alert')).not.toBeInTheDocument();
     });
 
     it('stops with a danger-toned recovery alert on destination parent conflict', async () => {

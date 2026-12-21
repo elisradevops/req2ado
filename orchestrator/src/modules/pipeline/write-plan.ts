@@ -109,13 +109,12 @@ export function findOrphanedSelections<T extends WritePlanEntry>(
 export type ExternalParentRootCheck<T extends WritePlanEntry> =
   | { status: 'none' }
   | { status: 'no_root' }
-  | { status: 'ok'; root: T }
-  | { status: 'ambiguous_roots'; roots: T[] };
+  | { status: 'ok'; roots: T[] };
 
-// Evaluates which top-level document root would attach to an external ADO parent.
-// Entries marked duplicateOverride.linkTree === false are standalone overrides and
-// are excluded from root attachment. When more than one non-excluded top-level root
-// is in scope, attachment is ambiguous and must be resolved before writing.
+// Evaluates which top-level document roots attach to an external ADO parent: every
+// non-excluded top-level item, one or many (owner, 2026-12-21: a parent work item takes
+// as many trees as an area path does). Entries marked duplicateOverride.linkTree === false
+// are standalone overrides and are excluded from root attachment.
 export function checkExternalParentRoots<T extends WritePlanEntry>(
   diff: T[],
   isExcluded: (entry: T) => boolean,
@@ -132,13 +131,12 @@ export function checkExternalParentRoots<T extends WritePlanEntry>(
     return true;
   });
   if (activeRoots.length === 0) return { status: 'no_root' };
-  if (activeRoots.length > 1) return { status: 'ambiguous_roots', roots: activeRoots };
-  return { status: 'ok', root: activeRoots[0] };
+  return { status: 'ok', roots: activeRoots };
 }
 
 // Entries that get a new parent link. Only a new child of a known parent is linked,
-// plus (when an external parent id is configured and the single active root is created
-// by this job) the external parent link for that root.
+// plus (when an external parent id is configured) the external parent link for every
+// active root this job creates.
 export function selectEntriesToLink<T extends WritePlanEntry>(
   diff: T[],
   isExcluded: (entry: T) => boolean,
@@ -151,17 +149,17 @@ export function selectEntriesToLink<T extends WritePlanEntry>(
   // link, and their children take no link to them.
   const standalone = new Set(diff.filter((entry) => entry.duplicateOverride?.linkTree === false).map((entry) => entry.localId));
   const rootCheck = checkExternalParentRoots(diff, isExcluded, externalParentAdoId, selectedLocalIds);
-  const externalRootLocalId =
-    rootCheck.status === 'ok' &&
-    rootCheck.root.action === 'create' &&
-    !alreadyLinkedLocalIds.has(rootCheck.root.localId) &&
-    adoIdByLocalId.has(rootCheck.root.localId)
-      ? rootCheck.root.localId
-      : null;
+  const externalRootLocalIds = new Set(
+    rootCheck.status === 'ok'
+      ? rootCheck.roots
+          .filter((root) => root.action === 'create' && !alreadyLinkedLocalIds.has(root.localId) && adoIdByLocalId.has(root.localId))
+          .map((root) => root.localId)
+      : [],
+  );
 
   return diff.filter((entry) => {
     if (entry.parentLocalId === null) {
-      return externalRootLocalId !== null && entry.localId === externalRootLocalId;
+      return externalRootLocalIds.has(entry.localId);
     }
     if (standalone.has(entry.localId) || standalone.has(entry.parentLocalId)) return false;
     if (isExcluded(entry)) return false;
@@ -356,7 +354,7 @@ export interface WritePreviewResume {
   alreadyLinkedLocalIds: Set<string>;
   // Figure ids whose file is still stored for the job. Omitted means none, so figuresToAttach is 0.
   pendingFigureIds?: Set<string>;
-  // Optional confirmed external parent ADO work item id (attaches the single active root when created).
+  // Optional confirmed external parent ADO work item id (attaches every active root the job creates).
   externalParentAdoId?: number | null;
 }
 

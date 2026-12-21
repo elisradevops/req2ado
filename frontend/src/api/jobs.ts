@@ -470,7 +470,7 @@ export interface SubmitJobParams {
   readingSessionId?: string;
   // Plan S1: the setup screen's key for this file; the same key again returns the same job.
   intakeKey?: string;
-  // Optional existing Azure DevOps parent work item id (links the document's single root item under this parent).
+  // Optional existing Azure DevOps parent work item id (links the document's top-level items, one or many, under this parent).
   parentWorkItemId?: number | null;
 }
 

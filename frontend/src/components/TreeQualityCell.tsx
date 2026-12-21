@@ -2,13 +2,16 @@ import { cn } from '../lib/cn';
 import { failedCategoriesOf, isCheckGraded, isScoredType } from '../utils/diffFlagging';
 import { categoryLabel } from '../utils/qualityCategories';
 import { COMPLETENESS } from './ConditionMeter';
+import { gradeTone } from '../utils/qualityBands';
 
-// The grade's colour (owner, 2026-12-16: informative colour): below 50 red, below 100 amber, 100 green; the border is amber when the item is
-// in Check, the colour Check has everywhere (the flag, the "Check" filter).
-type Band = 'failing' | 'partial' | 'met';
+// The grade's colour (owner, 2026-12-16: informative colour; the limits are the shared bands, 2026-12-21): below 50 red, 50-74 amber, 75 and
+// above green, the same limits as the words beside a grade (utils/qualityBands). The border is amber when the item is in Check, the colour
+// Check has everywhere (the flag, the "Check" filter).
+type Band = 'failing' | 'partial' | 'good' | 'met';
 const BAND: Record<Band, { text: string; fill: string }> = {
   failing: { text: 'text-danger-ink', fill: 'bg-danger' },
   partial: { text: 'text-warning-ink', fill: 'bg-warning' },
+  good: { text: 'text-ok-ink', fill: 'bg-ok' },
   met: { text: 'text-ok-ink', fill: 'bg-ok' },
 };
 
@@ -52,7 +55,7 @@ export function TreeQualityCell({
     );
   }
   const percent = Math.round(entry.qualityScore);
-  const band: Band = percent >= 100 && failed.length === 0 ? 'met' : percent < 50 ? 'failing' : 'partial';
+  const band: Band = percent >= 100 && failed.length === 0 ? 'met' : gradeTone(percent);
   const label =
     failed.length > 0
       ? `Overall quality ${percent}%, average of ${graded} graded ${graded === 1 ? 'category' : 'categories'}; ${names(failed)} ${

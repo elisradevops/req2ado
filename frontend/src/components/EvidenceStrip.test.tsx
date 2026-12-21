@@ -237,7 +237,7 @@ describe('EvidenceStrip', () => {
       it('says the overall in percent, coloured by grade, and how many categories need work without listing them (owner, 2026-12-16)', () => {
         render(<EvidenceStrip entry={graded} jobMode="survey" collapsible quality={<div>panel</div>} />);
         const row = screen.getByTestId('quality-row');
-        expect(screen.getByText('83%')).toHaveClass('text-warning-ink');
+        expect(screen.getByText('83%')).toHaveClass('text-ok-ink');
         expect(screen.getByText('1 of 2 categories needs work')).toHaveClass('text-ink-2');
         expect(row).not.toHaveTextContent(/Fails|Traceable\?/);
         expect(row).not.toHaveTextContent(/\/100|of 100|Weakest/);

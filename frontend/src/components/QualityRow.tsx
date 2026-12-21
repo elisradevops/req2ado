@@ -3,15 +3,18 @@ import { ChevronDown } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { InfoTip } from '../ui/Tooltip';
 import { cn } from '../lib/cn';
-import { clampScore, scoreBand } from './QualityGauge';
+import { clampScore } from './QualityGauge';
+import { gradeTone, scoreBand } from '../utils/qualityBands';
 
 // A Requirement's quality in the item dialog: one row under its text (owner decision, 2026-12-13: the boxed "How this was scored" disclosure and
 // the separate score line read as two things). The row says the score, its band in words (so it never rests on colour alone), and the weakest
 // area; the state that changes something (Score this item, Re-check, Try again) sits on the same row. Details opens the breakdown directly under
 // it, with no box around it. The bar is decoration: the numbers are in the text.
-// The grade's colour, on the number only (owner, 2026-12-16): below 50 red, below 100 amber, 100 green. The number itself says the grade.
+// The grade's colour, on the number only (owner, 2026-12-16): the shared bands (utils/qualityBands), the same limits as the word beside it:
+// below 50 red, 50-74 amber, 75 and above green. The number itself says the grade.
 function gradeInk(value: number): string {
-  return value >= 100 ? 'text-ok-ink' : value < 50 ? 'text-danger-ink' : 'text-warning-ink';
+  const tone = gradeTone(value);
+  return tone === 'good' ? 'text-ok-ink' : tone === 'failing' ? 'text-danger-ink' : 'text-warning-ink';
 }
 
 export function QualityRow({

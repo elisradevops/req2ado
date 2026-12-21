@@ -150,17 +150,31 @@ describe('WriteBar: external parent destination summary and blocker', () => {
       destination: 'Proj\\Area',
       parentSummary: 'under #48 [SUBSYSTEM]',
       externalBlocker: {
-        buttonLabel: 'Keep 1 root Epic',
-        reason: 'Multiple top-level items (2) are included.',
+        buttonLabel: 'Check parent Epic',
+        reason: 'Work item #48 is a Requirement, which cannot be the parent of a top-level Epic.',
       },
       onWrite,
     });
     expect(screen.getByText(/under #48 \[SUBSYSTEM\]/)).toBeInTheDocument();
-    const btn = screen.getByRole('button', { name: 'Keep 1 root Epic' });
+    const btn = screen.getByRole('button', { name: 'Check parent Epic' });
     expect(btn).not.toHaveClass('bg-signal');
     expect(btn.getAttribute('aria-describedby')).toContain('write-external-reason');
     btn.click();
     expect(onWrite).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WriteBar: top-level items under a parent', () => {
+  it('says how many top-level items go under the parent, apart from the destination so a long path cannot cut it off', () => {
+    renderBar({ includedCount: 28, destination: 'Proj\\A very long area path\\that goes on and on', parentSummary: 'under #48 [SUBSYSTEM]', topLevelCount: 2 });
+    expect(screen.getByTestId('write-top-level-count')).toHaveTextContent('2 top-level items');
+    expect(screen.getByTestId('write-top-level-count')).toHaveClass('flex-none');
+    expect(screen.getByText(/under #48 \[SUBSYSTEM\]/)).toBeInTheDocument();
+  });
+
+  it('says nothing about a count for one top-level item', () => {
+    renderBar({ includedCount: 12, destination: 'Proj\\Area', parentSummary: 'under #48 [SUBSYSTEM]', topLevelCount: 1 });
+    expect(screen.queryByTestId('write-top-level-count')).not.toBeInTheDocument();
   });
 });
 

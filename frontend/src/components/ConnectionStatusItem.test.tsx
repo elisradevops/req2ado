@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { ConnectionStatusItem } from './ConnectionStatusItem';
@@ -129,6 +129,55 @@ describe('ConnectionStatusItem', () => {
       await userEvent.click(within(dialog).getByRole('button', { name: /^check now$/i }));
 
       expect(refresh).toHaveBeenCalledWith();
+    });
+
+    it('shows the connection being checked as "Checking…" after "Check now", not the answer it had, and says when it is done', async () => {
+      const llmEntry = (inFlight: boolean) => ({ data: { status: 'unreachable' as const, latencyMs: null }, error: false, checkedAt: 1, inFlight });
+      // The store marks a connection in flight as soon as a check starts.
+      const refresh = vi.fn().mockImplementation(async () => {
+        useConnectionStatusStore.setState({ llm: llmEntry(true) });
+      });
+      seed({ llm: llmEntry(false), sharePoint: known({ status: 'valid' as const, expiresInSeconds: 3600 }) }, refresh);
+      renderItem();
+      const dialog = await open();
+
+      await userEvent.click(within(dialog).getByRole('button', { name: /^check now$/i }));
+
+      const llmRow = within(dialog).getByText('Open WebUI').closest('li') as HTMLElement;
+      expect(llmRow).toHaveTextContent('Checking…');
+      expect(llmRow).not.toHaveTextContent("Can't reach Open WebUI");
+      expect(within(dialog).getByText('SharePoint').closest('li')).not.toHaveTextContent('Checking…');
+      expect(within(dialog).getByRole('status')).toHaveTextContent('Checking connections…');
+
+      await act(async () => {
+        useConnectionStatusStore.setState({ llm: { ...llmEntry(false), data: { status: 'reachable' as const, latencyMs: 90 } } });
+      });
+      expect(llmRow).toHaveTextContent('Connected, 90ms');
+      expect(within(dialog).getByRole('status')).toHaveTextContent('Connection check finished.');
+    });
+
+    it('keeps the answers in view while the automatic check runs, so the rows do not flip every minute', async () => {
+      seed({ llm: { data: { status: 'reachable' as const, latencyMs: 42 }, error: false, checkedAt: 1, inFlight: true } });
+      renderItem();
+
+      const dialog = await open();
+
+      expect(within(dialog).getByText('Open WebUI').closest('li')).toHaveTextContent('Connected, 42ms');
+      expect(within(dialog).getByText('Open WebUI').closest('li')).not.toHaveTextContent('Checking…');
+    });
+
+    it('says "just now" for a check under a minute old, and the time after that', async () => {
+      const now = Date.now();
+      seed({ llm: { data: { status: 'reachable' as const, latencyMs: 40 }, error: false, checkedAt: now - 5_000, inFlight: false } });
+      const { unmount } = renderItem();
+      expect(within(await open()).getByText('Checked just now')).toBeInTheDocument();
+      unmount();
+
+      seed({ llm: { data: { status: 'reachable' as const, latencyMs: 40 }, error: false, checkedAt: now - 120_000, inFlight: false } });
+      renderItem();
+      const later = within(await open());
+      expect(later.queryByText('Checked just now')).not.toBeInTheDocument();
+      expect(later.getAllByText(/^Checked \d\d:\d\d$/).length).toBeGreaterThan(0);
     });
 
     it('cannot start another check while one runs', async () => {
