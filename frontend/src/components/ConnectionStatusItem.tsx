@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Popover } from 'radix-ui';
 import { CircleCheck, CircleX, Minus, TriangleAlert, type LucideIcon } from 'lucide-react';
@@ -24,6 +24,7 @@ const pad = (n: number): string => String(n).padStart(2, '0');
 
 function checkedText(checkedAt: number | null): string | null {
   if (checkedAt === null) return null;
+  if (Date.now() - checkedAt < 60_000) return 'Checked just now';
   const at = new Date(checkedAt);
   return `Checked ${pad(at.getHours())}:${pad(at.getMinutes())}`;
 }
@@ -34,20 +35,23 @@ function RowIcon({ state }: { state: HealthState }): React.ReactElement {
   return <Icon className={cn('h-4 w-4 flex-none', className)} aria-hidden="true" />;
 }
 
-function Row({ row }: { row: ConnectionRow }): React.ReactElement {
-  const flag = row.state === 'checking' ? null : STATE_ICON[row.state].word;
-  const checked = checkedText(row.checkedAt);
+// `checking`: this connection is being checked right now, so the row says so instead of the old answer (a check that gives the same answer
+// would otherwise look as if "Check now" had done nothing).
+function Row({ row, checking }: { row: ConnectionRow; checking: boolean }): React.ReactElement {
+  const state: HealthState = checking ? 'checking' : row.state;
+  const flag = state === 'checking' ? null : STATE_ICON[state].word;
+  const checked = checking ? null : checkedText(row.checkedAt);
   return (
     <li className="flex items-start gap-2.5 px-3.5 py-2.5 text-sm">
       <span className="mt-0.5">
-        <RowIcon state={row.state} />
+        <RowIcon state={state} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline gap-2">
           <span className="font-medium text-ink-1">{row.label}</span>
           {flag && <span className="text-xs font-medium text-ink-2">{flag}</span>}
         </span>
-        <span className="text-ink-2">{row.word}</span>
+        <span className="text-ink-2">{checking ? 'Checking…' : row.word}</span>
         {checked && <span className="text-xs text-ink-3">{checked}</span>}
       </span>
     </li>
@@ -60,10 +64,21 @@ export function ConnectionStatusItem({ collapsed }: { collapsed: boolean }): Rea
   const llm = useConnectionStatusStore((s) => s.llm);
   const refresh = useConnectionStatusStore((s) => s.refresh);
   const [open, setOpen] = useState(false);
+  // "Checking…" on a row is for a check the reader asked for. The automatic check every minute runs silently: a service that is down takes up to
+  // 11 s to answer, and the rows would otherwise flip to "Checking…" for that long every minute while the popover is open.
+  const [manual, setManual] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+  const manualRef = useRef(false);
 
   const rows = connectionRows({ ado, sharePoint, llm });
   const summary = summarizeConnections(rows);
   const checking = ado.inFlight || sharePoint.inFlight || llm.inFlight;
+  useEffect(() => {
+    if (checking || !manualRef.current) return;
+    manualRef.current = false;
+    setManual(false);
+    setAnnouncement('Connection check finished.');
+  }, [checking]);
   const anyDanger = rows.some((row) => row.state === 'danger');
   const sharePointRow = rows.find((row) => row.kind === 'sharePoint');
   const sharePointNeedsFixing = sharePointRow?.state === 'attention' || sharePointRow?.state === 'danger';
@@ -121,13 +136,26 @@ export function ConnectionStatusItem({ collapsed }: { collapsed: boolean }): Rea
             <h2 id="connection-status-title" className="border-b border-hairline px-3.5 py-2.5 text-sm font-semibold text-ink-1">
               Connections
             </h2>
+            <p role="status" className="sr-only">
+              {announcement}
+            </p>
             <ul className="divide-y divide-hairline">
               {rows.map((row) => (
-                <Row key={row.kind} row={row} />
+                <Row key={row.kind} row={row} checking={manual && { ado, sharePoint, llm }[row.kind].inFlight} />
               ))}
             </ul>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-hairline bg-canvas px-3.5 py-2.5">
-              <Button size="sm" variant="outline" onClick={() => void refresh()} disabled={checking}>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  manualRef.current = true;
+                  setManual(true);
+                  setAnnouncement('Checking connections…');
+                  void refresh();
+                }}
+                disabled={checking}
+              >
                 {checking ? 'Checking…' : 'Check now'}
               </Button>
               <span className="ml-auto flex flex-col items-end text-xs">

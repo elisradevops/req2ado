@@ -211,6 +211,38 @@ describe('startConnectionStatusPolling', () => {
     expect(kbApi.getSharePointStatus).toHaveBeenCalledTimes(5);
   });
 
+  it('checks a service that answered "unreachable" once more after 10 s, then goes back to 60 s', async () => {
+    vi.mocked(llmApi.getLlmStatus).mockResolvedValue({ status: 'unreachable', latencyMs: 5000 });
+    stop = startConnectionStatusPolling();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(1);
+    vi.mocked(llmApi.getLlmStatus).mockResolvedValue(OK_LLM); // the dropped request was a one-off
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(2);
+    expect(useConnectionStatusStore.getState().llm.data).toEqual(OK_LLM);
+
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not keep re-checking every 10 s while a service stays unreachable', async () => {
+    vi.mocked(llmApi.getLlmStatus).mockResolvedValue({ status: 'unreachable', latencyMs: 5000 });
+    stop = startConnectionStatusPolling();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10_000); // the quick recheck
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(llmApi.getLlmStatus).toHaveBeenCalledTimes(3);
+  });
+
   it('stops polling and removes its listeners when stopped', async () => {
     stop = startConnectionStatusPolling();
     await vi.advanceTimersByTimeAsync(0);

@@ -85,12 +85,20 @@ export const useConnectionStatusStore = create<ConnectionStatusState>((set) => {
 
 const POLL_INTERVAL_MS = 60_000;
 const BACKOFF_INTERVALS_MS = [120_000, 300_000];
+// A service that answered "unreachable" is checked once more soon: one dropped request would otherwise keep it flagged for a whole interval.
+const QUICK_RECHECK_MS = 10_000;
 // A tab brought back to the foreground re-checks only when what it shows is older than this.
 const STALE_AFTER_MS = 15_000;
 
 function anyFailed(): boolean {
   const { ado, sharePoint, llm } = useConnectionStatusStore.getState();
   return [ado, sharePoint, llm].some((entry) => entry.error);
+}
+
+// A check that got an answer, and the answer was "unreachable" (not a failed request: that backs off, below).
+function anyUnreachable(): boolean {
+  const { ado, sharePoint, llm } = useConnectionStatusStore.getState();
+  return [ado, sharePoint, llm].some((entry) => !entry.error && (entry.data as { status?: string } | null)?.status === 'unreachable');
 }
 
 function isStale(): boolean {
@@ -101,25 +109,38 @@ function isStale(): boolean {
 /**
  * Keeps the store fresh: a check now, then one every 60 s while the tab is visible, backing off to
  * 120 s and then 300 s while a check keeps failing (a down backend is not worth hammering), and
- * returning to 60 s once everything succeeds. A tab that was hidden or unfocused re-checks when it
+ * returning to 60 s once everything succeeds. A service that answers "unreachable" is checked once more after 10 s, so a single dropped request
+ * does not stay flagged for a minute. A tab that was hidden or unfocused re-checks when it
  * comes back, if its data is stale. Returns the function that stops it.
  */
 export function startConnectionStatusPolling(): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
   let stopped = false;
+  let quickRecheck = false; // the next check is the quick one after an "unreachable" answer
+  let quickRecheckUsed = false; // this run of "unreachable" answers has had its quick recheck
 
   function schedule(): void {
     if (stopped) return;
-    const delay = failures === 0 ? POLL_INTERVAL_MS : BACKOFF_INTERVALS_MS[Math.min(failures, BACKOFF_INTERVALS_MS.length) - 1];
+    const delay = quickRecheck
+      ? QUICK_RECHECK_MS
+      : failures === 0
+        ? POLL_INTERVAL_MS
+        : BACKOFF_INTERVALS_MS[Math.min(failures, BACKOFF_INTERVALS_MS.length) - 1];
     timer = setTimeout(() => void tick(), delay);
   }
 
   async function tick(): Promise<void> {
     if (stopped) return;
+    quickRecheck = false;
     if (document.visibilityState === 'visible') {
       await useConnectionStatusStore.getState().refresh();
       failures = anyFailed() ? failures + 1 : 0;
+      if (!anyUnreachable()) quickRecheckUsed = false;
+      else if (!quickRecheckUsed) {
+        quickRecheckUsed = true;
+        quickRecheck = true;
+      }
     }
     schedule();
   }
