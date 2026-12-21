@@ -22,6 +22,7 @@ export function WriteBar({
   leftOutCount = 0,
   destination,
   parentSummary,
+  topLevelCount,
   nothingToWrite = false,
   reviewedCount = 0,
   reviewableCount = 0,
@@ -33,7 +34,7 @@ export function WriteBar({
   blockedConflictItems?: number;
   // The item Write takes the reviewer to first, by its title, and why (#7). Shown only while an item blocks the write.
   nextItem?: { title: string; reason: string } | null;
-  // Blocker at the destination / external-parent boundary (e.g. multiple top-level Epics still included).
+  // Blocker at the destination / external-parent boundary (e.g. the parent work item is not eligible or could not be read).
   externalBlocker?: { buttonLabel: string; reason: string } | null;
   onWrite: () => void;
   onReject: () => void;
@@ -46,6 +47,8 @@ export function WriteBar({
   leftOutCount?: number;
   destination?: string;
   parentSummary?: string;
+  // How many top-level items are included under the parent, when more than one: said apart from the destination so a long area path never cuts it off.
+  topLevelCount?: number;
   // No new item is left to create (every one is excluded or already exists), from the diff as it stands. Said only when Write is otherwise
   // available. Write stays enabled: the Write dialog's server preview is the authority (it may still have links or figures to write).
   nothingToWrite?: boolean;
@@ -141,9 +144,19 @@ export function WriteBar({
                 )}
               </p>
               {destination && (
-                <p className="min-w-0 text-xs text-ink-2 max-md:break-words md:truncate" title={parentSummary ? `${destination} (${parentSummary})` : destination}>
-                  to <bdi>{destination}</bdi>
-                  {parentSummary && <span className="text-ink-3">{` · ${parentSummary}`}</span>}
+                <p
+                  className="flex min-w-0 gap-1 text-xs text-ink-2 max-md:flex-wrap max-md:break-words"
+                  title={`${parentSummary ? `${destination} (${parentSummary})` : destination}${topLevelCount && topLevelCount > 1 ? ` · ${topLevelCount} top-level items` : ''}`}
+                >
+                  <span className="min-w-0 md:truncate">
+                    to <bdi>{destination}</bdi>
+                    {parentSummary && <span className="text-ink-3">{` · ${parentSummary}`}</span>}
+                  </span>
+                  {topLevelCount !== undefined && topLevelCount > 1 && (
+                    <span className="flex-none whitespace-nowrap text-ink-3" data-testid="write-top-level-count">
+                      {`· ${topLevelCount} top-level items`}
+                    </span>
+                  )}
                 </p>
               )}
             </>

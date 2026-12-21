@@ -66,7 +66,7 @@ export function WriteSummary({
   // Directly excluded items that were left out by default as a document notice (worded apart from the reviewer's own exclusions).
   noticeCount?: number;
   // Where the items land: one row each, so a long area path and the parent's title stay readable.
-  destination?: { areaPath: string | null; parent: { id: number; title?: string | null } | null };
+  destination?: { areaPath: string | null; parent: { id: number; title?: string | null; linkedRoots?: number; existingRoots?: number } | null };
   // Features the hierarchy needed that are not sections of the document (marked Generated in the tree).
   generatedFeatures?: number;
   // Shortcuts that take the reviewer to the thing to deal with first; each shows only when it applies and its callback is given.
@@ -168,6 +168,16 @@ export function WriteSummary({
                 <>
                   {destination.parent.title ? <span className="font-medium">{destination.parent.title}</span> : null}
                   <span className={destination.parent.title ? 'ml-1.5 font-mono text-ink-2' : 'font-mono font-medium'}>#{destination.parent.id}</span>
+                  {(destination.parent.linkedRoots ?? 0) > 1 || (destination.parent.existingRoots ?? 0) > 0 ? (
+                    <span className="block text-xs text-ink-2" data-testid="write-linked-roots">
+                      {(destination.parent.linkedRoots ?? 0) > 0
+                        ? `${destination.parent.linkedRoots} new top-level ${destination.parent.linkedRoots === 1 ? 'item is' : 'items are'} linked under it`
+                        : 'No new top-level item is linked under it'}
+                      {(destination.parent.existingRoots ?? 0) > 0
+                        ? `. ${destination.parent.existingRoots} existing top-level ${destination.parent.existingRoots === 1 ? 'item stays' : 'items stay'} where ${destination.parent.existingRoots === 1 ? 'it is' : 'they are'}, not moved.`
+                        : ''}
+                    </span>
+                  ) : null}
                 </>
               ) : (
                 <span className="text-ink-2">None: the top items are created at the top of the area path</span>

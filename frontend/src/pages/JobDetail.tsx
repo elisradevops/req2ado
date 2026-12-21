@@ -2838,11 +2838,11 @@ export function JobDetail(): React.ReactElement {
     if (externalParent && !externalParent.eligible) {
       return externalParent.ineligibleReason ?? `Parent work item #${parentWorkItemId} is not eligible.`;
     }
-    if (activeExternalRoots.length > 1) {
-      return `Multiple top-level items (${activeExternalRoots.length}: ${activeExternalRoots.map((r) => `"${r.title}"`).join(', ')}) are included, so which root attaches to parent #${parentWorkItemId} is ambiguous. Exclude out-of-scope sections or group them under one root Epic before writing.`;
-    }
     return null;
-  }, [parentWorkItemId, externalParentError, externalParent, activeExternalRoots]);
+  }, [parentWorkItemId, externalParentError, externalParent]);
+  // Every included top-level item is linked under the parent (owner, 2026-12-21: one or many, as under an area path); a reused one is not re-parented.
+  const rootsLinkedUnderParent = useMemo(() => activeExternalRoots.filter((root) => root.action === 'create').length, [activeExternalRoots]);
+  const rootsLeftWhereTheyAre = activeExternalRoots.length - rootsLinkedUnderParent;
 
   async function handleApplyRequirementFields(): Promise<void> {
     if (!id || isDiffMutatingRef.current) return;
@@ -4060,6 +4060,7 @@ export function JobDetail(): React.ReactElement {
         reviewedCount={reviewCounts.reviewed}
         reviewableCount={reviewCounts.reviewable}
         destination={areaPath ?? teamProject ?? undefined}
+        topLevelCount={parentWorkItemId != null ? activeExternalRoots.length : undefined}
         parentSummary={
           parentWorkItemId != null
             ? externalParent?.title
@@ -4070,7 +4071,7 @@ export function JobDetail(): React.ReactElement {
         externalBlocker={
           externalParentBlockedReason
             ? {
-                buttonLabel: activeExternalRoots.length > 1 ? 'Keep 1 root Epic' : 'Check parent Epic',
+                buttonLabel: 'Check parent Epic',
                 reason: externalParentBlockedReason,
               }
             : null
@@ -4266,7 +4267,10 @@ export function JobDetail(): React.ReactElement {
           state={writeSummary}
           warnings={writeWarningCounts}
           noticeCount={noticeExcludedCount}
-          destination={{ areaPath, parent: parentWorkItemId != null ? { id: parentWorkItemId, title: externalParent?.title ?? null } : null }}
+          destination={{
+            areaPath,
+            parent: parentWorkItemId != null ? { id: parentWorkItemId, title: externalParent?.title ?? null, linkedRoots: rootsLinkedUnderParent, existingRoots: rootsLeftWhereTheyAre } : null,
+          }}
           generatedFeatures={figuresOnlyWrite ? 0 : generatedToWrite}
           onReviewUnreviewed={handleWriteReviewUnreviewed}
           onShowWarnings={handleWriteShowWarnings}

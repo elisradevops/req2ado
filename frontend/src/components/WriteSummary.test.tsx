@@ -187,6 +187,36 @@ describe('WriteSummary', () => {
     expect(within(rows).getByText('Parent').nextElementSibling).toHaveTextContent('Radar Subsystem#4021');
   });
 
+  it('says how many new top-level items are linked under the parent when there are several, and nothing extra for one', () => {
+    const { rerender } = render(
+      <WriteSummary
+        {...props}
+        state={{ status: 'ready', preview, review }}
+        destination={{ areaPath: 'Compliance\\Auth', parent: { id: 4021, title: 'Radar Subsystem', linkedRoots: 2 } }}
+      />,
+    );
+    expect(screen.getByTestId('write-linked-roots')).toHaveTextContent('2 new top-level items are linked under it');
+    rerender(
+      <WriteSummary
+        {...props}
+        state={{ status: 'ready', preview, review }}
+        destination={{ areaPath: 'Compliance\\Auth', parent: { id: 4021, title: 'Radar Subsystem', linkedRoots: 1 } }}
+      />,
+    );
+    expect(screen.queryByTestId('write-linked-roots')).not.toBeInTheDocument();
+  });
+
+  it('says which existing top-level items stay where they are, so a reused one is never silently skipped', () => {
+    render(
+      <WriteSummary
+        {...props}
+        state={{ status: 'ready', preview, review }}
+        destination={{ areaPath: 'Compliance\\Auth', parent: { id: 4021, title: 'Radar Subsystem', linkedRoots: 1, existingRoots: 1 } }}
+      />,
+    );
+    expect(screen.getByTestId('write-linked-roots')).toHaveTextContent('1 new top-level item is linked under it. 1 existing top-level item stays where it is, not moved.');
+  });
+
   it('keeps handled warnings out of the check list: a plain line in the summary when none is still open', () => {
     render(<WriteSummary {...props} warnings={{ open: { fix: 0, review: 0, info: 2 }, handled: 1 }} state={{ status: 'ready', preview, review }} />);
     expect(screen.queryByTestId('write-check-warnings')).toBeNull();
