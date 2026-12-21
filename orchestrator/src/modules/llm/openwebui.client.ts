@@ -240,6 +240,8 @@ async function withRouting<T>(request: Promise<T>): Promise<Routed<T>> {
 
 // The catalog's filter counts (see listSelectableModels).
 const modelCatalogLogger = new Logger('ModelCatalog');
+// The connection check's failed attempts (checkHealth): the status row only says "unreachable", this says why.
+const healthLogger = new Logger('OpenWebUiHealth');
 
 @Injectable()
 export class OpenWebUiClient implements LlmClient {
@@ -591,14 +593,25 @@ export class OpenWebUiClient implements LlmClient {
   // unreachable backend fails fast instead of leaving the UI's status dot
   // spinning for minutes. Reuses the lightest real call already available
   // (models.list) rather than adding a dedicated ping endpoint upstream.
+  // One more try after a short pause: a single dropped request (seen on the production network) used to report "unreachable" until the next
+  // poll. Safe to repeat because it is a read-only GET; the chat calls keep maxRetries 0. The latency is that of the call that answered; when
+  // both fail it is the whole time spent.
+  private healthRetryDelayMs = 1000;
+
   async checkHealth(): Promise<{ status: 'reachable' | 'unreachable'; latencyMs: number }> {
     const start = Date.now();
-    try {
-      await this.openai.models.list({ timeout: 5000 });
-      return { status: 'reachable', latencyMs: Date.now() - start };
-    } catch {
-      return { status: 'unreachable', latencyMs: Date.now() - start };
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const attemptStart = Date.now();
+      try {
+        await this.openai.models.list({ timeout: 5000 });
+        return { status: 'reachable', latencyMs: Date.now() - attemptStart };
+      } catch (error) {
+        const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        healthLogger.warn(`Open WebUI health check attempt ${attempt} of 2 failed: ${reason}`);
+        if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, this.healthRetryDelayMs));
+      }
     }
+    return { status: 'unreachable', latencyMs: Date.now() - start };
   }
 
   /** Whether this call carries prompt-cache breakpoints: only for a Claude model (another model may reject the field), when the request or

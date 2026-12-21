@@ -752,6 +752,8 @@ describe('OpenWebUiClient', () => {
 
   it('checkHealth reports unreachable, not a thrown error, when the backend call fails', async () => {
     const client = new OpenWebUiClient(config);
+    // @ts-expect-error -- the pause between the two attempts, shortened for the test
+    client.healthRetryDelayMs = 0;
     const fakeList = jest.fn().mockRejectedValue(new Error('connection refused'));
     // @ts-expect-error -- reaching into the private SDK client for a test double
     client.openai.models.list = fakeList;
@@ -760,6 +762,37 @@ describe('OpenWebUiClient', () => {
 
     expect(result.status).toBe('unreachable');
     expect(result.latencyMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it('checkHealth tries once more after a failure, so one dropped request is not reported as unreachable', async () => {
+    const client = new OpenWebUiClient(config);
+    // @ts-expect-error -- the pause between the two attempts, shortened for the test
+    client.healthRetryDelayMs = 0;
+    const fakeList = jest.fn().mockRejectedValueOnce(new Error('socket hang up')).mockResolvedValueOnce({ data: [] });
+    // @ts-expect-error -- reaching into the private SDK client for a test double
+    client.openai.models.list = fakeList;
+
+    const result = await client.checkHealth();
+
+    expect(result.status).toBe('reachable');
+    expect(fakeList).toHaveBeenCalledTimes(2);
+  });
+
+  it('checkHealth reports unreachable only when both attempts fail, and calls the backend once when the first succeeds', async () => {
+    const client = new OpenWebUiClient(config);
+    // @ts-expect-error -- the pause between the two attempts, shortened for the test
+    client.healthRetryDelayMs = 0;
+    const failing = jest.fn().mockRejectedValue(new Error('connection refused'));
+    // @ts-expect-error -- reaching into the private SDK client for a test double
+    client.openai.models.list = failing;
+    expect((await client.checkHealth()).status).toBe('unreachable');
+    expect(failing).toHaveBeenCalledTimes(2);
+
+    const working = jest.fn().mockResolvedValue({ data: [] });
+    // @ts-expect-error -- reaching into the private SDK client for a test double
+    client.openai.models.list = working;
+    expect((await client.checkHealth()).status).toBe('reachable');
+    expect(working).toHaveBeenCalledTimes(1);
   });
 
   it('passes an explicit model through when provided, overriding LLM_CHAT_MODEL', async () => {
