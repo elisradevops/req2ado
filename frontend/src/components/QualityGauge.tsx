@@ -4,25 +4,10 @@ import { InfoTip } from '../ui/Tooltip';
 import { cn } from '../lib/cn';
 import { qualityIssueLabel } from '../utils/labels';
 import { categoryForIssueCode, categoryLabel } from '../utils/qualityCategories';
+import { BANDS, bandFor, scoreBand } from '../utils/qualityBands';
 
-// These three bands are req2ado's own display thresholds over the overall
-// quality_score, not an ADO- or LLM-defined scale, so they're labeled as our
-// judgment call, not a fact about the requirement.
-const BANDS = [
-  { min: 0, max: 49, label: 'Needs rework', color: 'var(--color-danger)' },
-  { min: 50, max: 74, label: 'Needs review', color: 'var(--color-warning)' },
-  { min: 75, max: 100, label: 'Solid', color: 'var(--color-ok)' },
-] as const;
-
-function bandFor(score: number): (typeof BANDS)[number] {
-  return BANDS.find((band) => score <= band.max) ?? BANDS[BANDS.length - 1];
-}
-
-/** The band a score falls in (its words and colour), for other places that show the same score (QualityRow). */
-export function scoreBand(score: number): { label: string; color: string } {
-  const band = bandFor(score);
-  return { label: band.label, color: band.color };
-}
+// Kept here for the callers that already import it from the gauge.
+export { scoreBand };
 
 // A NaN/Infinity score (a malformed API response) previously passed
 // through Math.max(0, Math.min(100, value)) unchanged -- Math.min/max

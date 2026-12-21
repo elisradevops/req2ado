@@ -68,7 +68,7 @@ describe('TreeQualityCell: graded by conditions before failed categories were st
   });
 });
 
-// Owner, 2026-12-16 (informative colour): the grade's colour says how far it is (below 50 red, below 100 amber, 100 green) with a fill bar
+// Owner, 2026-12-16 (informative colour): the grade's colour says how far it is (below 50 red, 50-74 amber, 75 and above green) with a fill bar
 // to its level, and Check is amber everywhere (the flag, the "Check" filter): an unmet condition gives the cell an amber border.
 describe('TreeQualityCell: colour by grade, amber for Check', () => {
   const failing = (score: number) => (
@@ -85,6 +85,18 @@ describe('TreeQualityCell: colour by grade, amber for Check', () => {
     render(failing(55));
     expect(screen.getByRole('img')).toHaveAttribute('data-band', 'partial');
     expect(screen.getByTestId('quality-cell-fill')).toHaveStyle({ width: '55%' });
+  });
+
+  it('colours 75 and above green and 74 amber, the limits of the word beside a grade ("Solid" from 75), so 76% no longer looks like 50%', () => {
+    const cases: [number, string][] = [[49, 'failing'], [50, 'partial'], [74, 'partial'], [75, 'good'], [76, 'good']];
+    for (const [score, band] of cases) {
+      const { unmount } = render(failing(score));
+      expect(screen.getByRole('img')).toHaveAttribute('data-band', band);
+      unmount();
+    }
+    render(failing(76));
+    expect(screen.getByRole('img')).toHaveClass('text-ok-ink');
+    expect(screen.getByRole('img')).toHaveClass('border-warning'); // still in Check: the border says so
   });
 
   it('gives an item in Check an amber border, not a red one', () => {
