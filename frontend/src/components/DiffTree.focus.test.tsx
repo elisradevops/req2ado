@@ -52,6 +52,17 @@ describe('DiffTree keyboard focus', () => {
     expect(chevron).toHaveAttribute('tabindex', '-1');
     expect(chevron).not.toHaveAttribute('aria-expanded');
   });
+  // axe aria-required-children (critical): a tree may only own treeitems and groups, so the list's scrolling wrapper, the direct child of the
+  // tree, must be a group and not a bare div. Needs the real react-window: the stub in DiffTree.test.tsx has no such wrapper.
+  it('has only treeitems and groups directly inside the tree, so assistive tech reads a valid tree', () => {
+    const entries = [entry('e1', null, 'Epic', 'Epic 1'), entry('f1', 'e1', 'Feature', 'Feature 1'), entry('r1', 'f1', 'Requirement', 'Req 1')];
+    render(<DiffTree entries={entries} selectedId="f1" onSelect={() => {}} filterAction={null} filterText="" onToggleExclude={() => {}} />);
+    const owned = Array.from(screen.getByRole('tree').children).map((child) => `${child.tagName.toLowerCase()}:${child.getAttribute('role')}`);
+    expect(owned.length).toBeGreaterThan(0);
+    expect(owned).toEqual(owned.map(() => expect.stringMatching(/:(treeitem|group)$/)));
+    expect(screen.getAllByRole('treeitem').length).toBeGreaterThan(0);
+  });
+
   const treeEntries = [
     entry('e1', null, 'Epic', 'Epic 1'),
     entry('f1', 'e1', 'Feature', 'Feature 1'),

@@ -247,6 +247,11 @@ export async function openDiffReadyJob(page: Page, variant: WarningVariant = 'ma
       });
     }
     if (pathname === '/llm/connection') return json(route, { configured: true, chatModel: 'gemma4:26b' });
+    // The run summary the review page reads for its Write counts; the page needs real numbers (an empty object would break its render).
+    if (pathname === `/jobs/${JOB_ID}/summary`) {
+      const count = (action: string): number => ENTRIES.filter((entry) => entry.action === action).length;
+      return json(route, { created: count('create'), reused: count('reuse'), dedupSkipped: count('dedup_skip'), flagged: 0, warnings: [] });
+    }
     if (pathname.endsWith('/event-history') || pathname === '/jobs') return json(route, []);
     // The details dialog's chat pane reads these two; an empty object would crash it.
     if (pathname === '/chat/models') return json(route, { models: ['gemma4:26b'] });

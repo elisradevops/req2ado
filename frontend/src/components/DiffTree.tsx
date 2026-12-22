@@ -487,8 +487,10 @@ const columnsFor = (narrow: boolean): string => (narrow ? NARROW_TEMPLATE : `${W
 const wideOnly = (narrow: boolean): string => (narrow ? 'hidden' : WIDE_ONLY);
 // react-window's scrolling element. A browser makes a scrollable region a keyboard stop of its own; the tree container already is the one stop
 // (it moves the selection with the arrow keys and scrolls the list), so this one is taken out. Module level, so its identity never changes.
+// It is the direct child of the role="tree" container, and a tree may only own treeitems and groups (axe aria-required-children): it is the
+// group that holds the rows.
 const ListScroller = forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(function ListScroller(props, ref) {
-  return <div ref={ref} tabIndex={-1} {...props} />;
+  return <div ref={ref} role="group" tabIndex={-1} {...props} />;
 });
 // The DOM id of a row, which the tree names in aria-activedescendant (focus stays on the tree while the arrow keys move the selection).
 const rowDomId = (prefix: string, localId: string): string => `${prefix}-row-${encodeURIComponent(localId)}`;
