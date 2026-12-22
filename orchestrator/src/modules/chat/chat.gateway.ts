@@ -19,6 +19,27 @@ function readSessionCookie(cookieHeader: string | undefined): string | undefined
   return undefined;
 }
 
+// A browser always names the page that opens a WebSocket (Origin), and a WebSocket is not covered by CORS: without this check any page the
+// user has open could open a chat with their session cookie (cross-site WebSocket hijacking). Allowed: a page on the host this request came
+// to (host and port, or the host name alone when the proxy in front passed the Host on without its port), or the separately served dev
+// frontend (CORS_ORIGIN).
+// No Origin at all is not a browser, so it carries no ambient cookie of the user's and is left to the session check.
+export function originAllowed(origin: string | undefined, host: string | undefined, devOrigin: string | undefined): boolean {
+  if (!origin) return true;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (devOrigin && originUrl.origin === devOrigin) return true;
+  if (!host) return false;
+  const wanted = host.toLowerCase();
+  // A Host with a port must match host and port; one without (the proxy dropped it) must match the host name.
+  if (/:\d+$/.test(wanted)) return originUrl.host.toLowerCase() === wanted;
+  return originUrl.hostname.toLowerCase() === wanted;
+}
+
 // Must stay strictly greater than ingestion's own stream timeout
 // (_STREAM_REQUEST_TIMEOUT_SECONDS = 120s in chat_client.py) — otherwise a
 // legitimately slow (but still in-flight) reply gets force-timed-out here
@@ -88,6 +109,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     // The cookie is what makes this handshake authenticable at all -- a
     // WebSocket handshake can't carry a bearer header the way a normal
     // fetch can, but it does send cookies (same-origin, browser-native).
+    const header = (name: string): string | undefined => {
+      const value = request.headers?.[name];
+      return Array.isArray(value) ? value[0] : value;
+    };
+    if (!originAllowed(header('origin'), header('host'), process.env.CORS_ORIGIN)) {
+      client.close(1008, 'Origin not allowed');
+      return;
+    }
     const cookieHeader = request.headers?.cookie;
     const token = readSessionCookie(Array.isArray(cookieHeader) ? cookieHeader[0] : cookieHeader);
     const user = token ? await this.sessionService.validate(token) : null;

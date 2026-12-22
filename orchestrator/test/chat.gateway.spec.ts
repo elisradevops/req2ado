@@ -1,4 +1,4 @@
-import { ChatGateway } from '../src/modules/chat/chat.gateway';
+import { ChatGateway, originAllowed } from '../src/modules/chat/chat.gateway';
 
 const fakeSessionService = { validate: jest.fn().mockResolvedValue({ userId: 'test-user', displayName: 'Test User' }) };
 const AUTHED_HEADERS = { cookie: 'req2ado_session=test-token' };
@@ -161,5 +161,36 @@ describe('ChatGateway', () => {
     expect(socket.send).toHaveBeenCalledWith(JSON.stringify(donePayload));
     expect(persistAssistantTurn).toHaveBeenCalledWith('chat:job-1:n0', donePayload);
     jest.useRealTimers();
+  });
+  describe('Origin check', () => {
+    it.each([
+      ['https://req2ado.example.co.il', 'req2ado.example.co.il', true],
+      ['http://10.1.2.3:30100', '10.1.2.3', true],
+      ['http://localhost:4082', 'localhost:4082', true],
+      ['https://evil.example', 'req2ado.example.co.il', false],
+      ['https://req2ado.example.co.il.evil.example', 'req2ado.example.co.il', false],
+      ['not a url', 'req2ado.example.co.il', false],
+      [undefined, 'req2ado.example.co.il', true],
+    ])('origin %s on host %s -> %s', (origin, host, allowed) => {
+      expect(originAllowed(origin, host, undefined)).toBe(allowed);
+    });
+
+    it('allows the separately served dev frontend named in CORS_ORIGIN', () => {
+      expect(originAllowed('http://localhost:5173', 'localhost:3001', 'http://localhost:5173')).toBe(true);
+      expect(originAllowed('http://localhost:5174', 'localhost:3001', 'http://localhost:5173')).toBe(false);
+    });
+
+    it('closes a socket opened from another site before it reads the session', async () => {
+      const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn() };
+      const validate = jest.fn().mockResolvedValue({ userId: 'test-user' });
+      const gateway = new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, { validate } as any);
+      const socket = makeSocket();
+      await gateway.handleConnection(socket as any, {
+        url: '/chat?jobId=job-1&localId=n0',
+        headers: { ...AUTHED_HEADERS, origin: 'https://evil.example', host: 'req2ado.example.co.il' },
+      } as any);
+      expect(socket.close).toHaveBeenCalledWith(1008, 'Origin not allowed');
+      expect(validate).not.toHaveBeenCalled();
+    });
   });
 });
