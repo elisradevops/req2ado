@@ -333,6 +333,39 @@ describe('JobsController.getById', () => {
     expect(result.workItemTypeCatalog).toEqual({});
     expect(result.id).toBe('job-1'); // the job itself is still returned
   });
+
+  it("returns each unattached figure's suggested item as assetSuggestions", async () => {
+    const job = {
+      ...TEST_JOB,
+      areaPath: '',
+      dryRunDiff: [
+        { localId: 'n0', parentLocalId: null, type: 'Requirement', action: 'create', sourceRef: { blockId: 'b2', lastBlockId: 'b3' } },
+        { localId: 'n1', parentLocalId: null, type: 'Requirement', action: 'create', sourceRef: { blockId: 'b9', lastBlockId: null } },
+      ],
+      warnings: [
+        'a plain warning',
+        { kind: 'assets_unattached', detail: { figure_ids: ['f0', 'f1'], table_ids: ['t0'], figure_blocks: { f0: 'b5', f1: null } } },
+      ],
+    };
+    const controller = new JobsController(
+      { getById: jest.fn().mockResolvedValue(job) } as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024,
+    );
+
+    const result = await controller.getById('job-1', TEST_USER);
+
+    expect(result.assetSuggestions).toEqual({ f0: 'n0', f1: null, t0: null });
+  });
+
+  it('returns empty assetSuggestions when the job has no unattached-assets record', async () => {
+    const controller = new JobsController(
+      { getById: jest.fn().mockResolvedValue({ ...TEST_JOB, areaPath: '', warnings: ['a plain warning'] }) } as any,
+      {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024,
+    );
+
+    const result = await controller.getById('job-1', TEST_USER);
+
+    expect(result.assetSuggestions).toEqual({});
+  });
 });
 
 describe('JobsController.editDiffEntry', () => {

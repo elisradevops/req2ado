@@ -70,6 +70,8 @@ import type { WarningRecord } from '../writeback/dry-run.service';
 import { Public } from '../auth/public.decorator';
 import { VALID_REQUIREMENT_TAGS } from '../../config/requirement-type-fields';
 import { BusinessImpactChoiceError, chooseBusinessImpactField, type TargetProfile } from './target-profile';
+import { suggestAssetTargets } from './asset-suggestions';
+import { UNATTACHED_ASSETS_KIND } from './write-gate';
 
 // A DELIBERATE SUBSET of ingestion/app/dispatch.py's own _SUPPORTED_EXTENSIONS
 // (which also accepts .gif/.bmp/.webp -- used by the KB ingest path, where a
@@ -1150,6 +1152,9 @@ export class JobsController {
       requirementDisciplineField: { referenceName: string; allowedValues: string[] } | null;
       externalParent: ExternalParentSummary | null;
       externalParentError: string | null;
+      // Each figure or table no item carries -> the item its "Goes to" picker starts on (asset-suggestions.ts), null when none. Empty when
+      // the job has no 'assets_unattached' record.
+      assetSuggestions: Record<string, string | null>;
     }
   > {
     // userId is internal (ownership only) -- strip it before returning so
@@ -1211,7 +1216,17 @@ export class JobsController {
       requirementDisciplineField,
       externalParent,
       externalParentError,
+      assetSuggestions: this.assetSuggestions(job),
     };
+  }
+
+  private assetSuggestions(job: { warnings: (WarningRecord | string)[]; dryRunDiff: unknown }): Record<string, string | null> {
+    const diff = Array.isArray(job.dryRunDiff) ? (job.dryRunDiff as Parameters<typeof suggestAssetTargets>[1]) : [];
+    const suggestions: Record<string, string | null> = {};
+    for (const warning of job.warnings ?? []) {
+      if (typeof warning !== 'string' && warning.kind === UNATTACHED_ASSETS_KIND) Object.assign(suggestions, suggestAssetTargets(warning, diff));
+    }
+    return suggestions;
   }
 
   // Re-runs a failed optional enhancement pass for some of the items its

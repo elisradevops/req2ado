@@ -215,6 +215,7 @@ describe('JobsController (e2e)', () => {
       requirementDisciplineField: null,
       externalParent: null,
       externalParentError: null,
+      assetSuggestions: {}, // no 'assets_unattached' record
     });
   });
 

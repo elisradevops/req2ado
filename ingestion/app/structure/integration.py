@@ -390,7 +390,14 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
                     "figure_ids": figure_ids,
                     "table_ids": table_ids,
                     "where": reasons,
-                    "figure_blocks": {figure_id: block_of_figure.get(figure_id) for figure_id in figure_ids},
+                    # The block of each figure, for the review's suggested item (the nearest item before it). None for a figure the
+                    # loader could not place: numbered after the whole body, its block says nothing about where it belongs.
+                    "figure_blocks": {
+                        figure_id: None
+                        if (block_id := block_of_figure.get(figure_id)) in blocks and _position_unknown(doc, blocks[block_id])
+                        else block_id
+                        for figure_id in figure_ids
+                    },
                     "table_captions": {t: tables[t].caption for t in table_ids if tables[t].caption},
                     # Whether each one can matter to an item. "decorative" only for a figure the vision model judged not technical (a
                     # logo): listed, kept, never a Write blocker. Every other one is "uncertain": it may hold requirement content, so the
