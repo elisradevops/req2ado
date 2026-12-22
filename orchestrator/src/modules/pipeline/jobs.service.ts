@@ -210,6 +210,18 @@ export function decorateStoredDiff(diff: unknown, writtenLocalIds: Iterable<stri
   return Array.isArray(diff) ? decorateDiffForRead(diff as WritePlanEntry[], writtenLocalIds) : diff;
 }
 
+// An existing ADO item as the review's Compare shows it (Review wizard decision 12). A field ADO did not return is null, never guessed.
+export interface ExistingItem {
+  id: number;
+  title: string | null;
+  description: string | null;
+  customerId: string | null;
+  type: string | null;
+  areaPath: string | null;
+  parentId: number | null;
+  parentTitle: string | null;
+}
+
 export interface WriteResult {
   status: string;
   createdCount: number;
@@ -1341,6 +1353,51 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     throw new BadRequestException(alreadyWrittenMessage(first));
   }
 
+  // The fields of existing items a review compares with (Review wizard decision 12): one batch read for the items and, when any parent was not
+  // among them, one more for the parents' titles. Ids ADO does not return come back in `missing`. The Customer ID is read from the field the
+  // job's own run resolved (stamped as customerIdField on its existing-item entries, customer-links.ts); a job without one gets null. Read only.
+  async readExistingItems(
+    id: string,
+    adoIds: number[],
+    credential?: { orgUrl: string; pat: string },
+  ): Promise<{ items: ExistingItem[]; missing: number[] }> {
+    const job = await this.prisma.job.findUnique({ where: { id }, select: { dryRunDiff: true } });
+    if (!job) throw new NotFoundException(`Job ${id} not found`);
+    const diff = (job.dryRunDiff as { customerIdField?: unknown }[] | null) ?? [];
+    const stamped = diff.find((entry) => typeof entry.customerIdField === 'string' && entry.customerIdField.length > 0);
+    const customerIdField = stamped ? (stamped.customerIdField as string) : null;
+
+    const ids = [...new Set(adoIds)];
+    const read = await this.mcpClient.getWorkItemsBatch(ids, credential);
+    const byId = new Map(read.map((item) => [item.id, item]));
+    const parentIds = [...new Set(read.map((item) => item.parentId).filter((parentId): parentId is number => parentId != null && !byId.has(parentId)))];
+    const parents = parentIds.length > 0 ? await this.mcpClient.getWorkItemsBatch(parentIds, credential) : [];
+    const field = (fields: Record<string, unknown> | undefined, name: string): string | null => {
+      const value = fields?.[name];
+      return value === undefined || value === null ? null : String(value);
+    };
+    const titleById = new Map([...read, ...parents].map((item) => [item.id, field(item.fields, 'System.Title')]));
+
+    return {
+      items: ids.flatMap((adoId) => {
+        const item = byId.get(adoId);
+        if (!item) return [];
+        const parentId = item.parentId ?? null;
+        return [{
+          id: adoId,
+          title: field(item.fields, 'System.Title'),
+          description: field(item.fields, 'System.Description'),
+          customerId: customerIdField ? field(item.fields, customerIdField) : null,
+          type: item.type ?? null,
+          areaPath: field(item.fields, 'System.AreaPath'),
+          parentId,
+          parentTitle: parentId === null ? null : (titleById.get(parentId) ?? null),
+        }];
+      }),
+      missing: ids.filter((adoId) => !byId.has(adoId)),
+    };
+  }
+
   async setDiffEntryExcluded(id: string, localId: string, excluded: boolean): Promise<DryRunDiffEntry[]> {
     await this.assertNotWritten(id, localId);
     return this.mutateDiffVersioned(id, (diff) => excludeEntries(diff, [localId], excluded));
@@ -1947,8 +2004,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   }
 
   // A counted acceptance ("write these without a Customer ID") is a decision about many items at once, so it is on the audit trail: how many, and
-  // whether it was taken back. Best effort: the acknowledgement is already stored, and a missing audit line must not undo or fail it.
-  private async auditCountedAcceptance(id: string, kind: string, accepted: boolean, count: number): Promise<void> {
+  // whether it was taken back. Best effort: the acknowledgement is already stored, and a missing audit line must not undo or fail it. Public for the review-decisions service.
+  async auditCountedAcceptance(id: string, kind: string, accepted: boolean, count: number): Promise<void> {
     const label = COUNTED_ACK_KINDS.has(kind) ? COUNTED_ACCEPTANCE_LABELS[kind] : undefined;
     if (!label) return;
     const noun = count === 1 ? label.singular : label.plural;
@@ -1962,8 +2019,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  // An acknowledged conflict is a decision to write both items as they are: on the audit trail, like a counted acceptance. Best effort.
-  private async auditAcknowledgement(id: string, kind: string, acknowledged: boolean, count: number): Promise<void> {
+  // An acknowledged conflict is a decision to write both items as they are: on the audit trail, like a counted acceptance. Best effort. Public for the review-decisions service.
+  async auditAcknowledgement(id: string, kind: string, acknowledged: boolean, count: number): Promise<void> {
     const label = ACKNOWLEDGEMENT_LABELS[kind];
     if (!label) return;
     const noun = count === 1 ? label.singular : label.plural;

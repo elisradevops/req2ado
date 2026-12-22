@@ -2323,3 +2323,166 @@ describe('JobsController customer ID fill route', () => {
     expect(jobsService.setCustomerIdFill).not.toHaveBeenCalled();
   });
 });
+
+describe('JobsController.applyReviewDecision (POST :id/review-decisions)', () => {
+  const USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const JOB = { id: 'job-1', userId: 'user-1', status: 'diff_ready', writtenLocalIds: [] };
+  const RESULT = { decision: 'exclude', applied: 2, entries: [] };
+  const build = (job: unknown = JOB) => {
+    const jobsService = { getById: jest.fn().mockResolvedValue(job) };
+    const reviewDecisions = { applyReviewDecision: jest.fn().mockResolvedValue(RESULT) };
+    // reviewDecisions is the last (16th) constructor argument; the optional ones before it are absent.
+    const controller = new JobsController(jobsService as any, {} as any, {} as any, {} as any, {} as any, {} as any, 500 * 1024 * 1024,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, reviewDecisions as any);
+    return { controller, jobsService, reviewDecisions };
+  };
+
+  it.each([
+    ['exclude', { localIds: ['a', 'b'] }],
+    ['include', { localIds: ['a'] }],
+    ['reviewed', { localIds: ['a'] }],
+    ['unreviewed', { localIds: ['a'] }],
+    ['approve_skip', { localIds: ['a'] }],
+    ['unapprove_skip', { localIds: ['a'] }],
+    ['undo_create_as_new', { localIds: ['a'] }],
+    ['create_as_new', { localIds: ['a'], params: { linkTree: false, relateToExisting: true } }],
+    ['customer_link', { items: [{ localId: 'a', code: 'C-1', adoIds: [7] }, { localId: 'b', code: 'C-2', adoIds: [] }] }],
+    ['attach_asset', { items: [{ assetId: 'fig1', targetLocalId: 'a' }] }],
+    ['asset_not_needed', { assetIds: ['fig1'] }],
+    ['asset_undo', { assetIds: ['fig1', 'tbl2'] }],
+    ['acknowledge', { kind: 'near_duplicate_conflict', raws: ['r1'] }],
+  ])('%s: checks the job is the caller\'s, passes the request on and returns the result', async (decision, fields) => {
+    const { controller, jobsService, reviewDecisions } = build();
+    const body = { decision, expectedCount: 1, ...fields };
+
+    const result = await controller.applyReviewDecision('job-1', USER, body);
+
+    expect(jobsService.getById).toHaveBeenCalledWith('job-1');
+    expect(reviewDecisions.applyReviewDecision).toHaveBeenCalledWith('job-1', body);
+    expect(result).toBe(RESULT);
+  });
+
+  it('passes on only the fields of the decision, never anything else sent', async () => {
+    const { controller, reviewDecisions } = build();
+
+    await controller.applyReviewDecision('job-1', USER, {
+      decision: 'customer_link', expectedCount: 1, extra: 'x', localIds: ['z'],
+      items: [{ localId: 'a', code: 'C-1', adoIds: [7], note: 'y' }],
+    });
+
+    expect(reviewDecisions.applyReviewDecision).toHaveBeenCalledWith('job-1', { decision: 'customer_link', expectedCount: 1, items: [{ localId: 'a', code: 'C-1', adoIds: [7] }] });
+  });
+
+  it.each([
+    ['a body that is not an object', [1], 'the request must be a JSON object'],
+    ['no body', undefined, 'the request must be a JSON object'],
+    ['an unknown decision', { decision: 'delete', expectedCount: 1, localIds: ['a'] }, 'decision must be one of'],
+    ['a missing expectedCount', { decision: 'exclude', localIds: ['a'] }, 'expectedCount must be a whole number'],
+    ['a fractional expectedCount', { decision: 'exclude', expectedCount: 1.5, localIds: ['a'] }, 'expectedCount must be a whole number'],
+    ['a negative expectedCount', { decision: 'exclude', expectedCount: -1, localIds: ['a'] }, 'expectedCount must be a whole number'],
+    ['a text expectedCount', { decision: 'exclude', expectedCount: '1', localIds: ['a'] }, 'expectedCount must be a whole number'],
+    ['missing localIds', { decision: 'exclude', expectedCount: 1 }, 'localIds must be a non-empty list of item ids'],
+    ['empty localIds', { decision: 'reviewed', expectedCount: 0, localIds: [] }, 'localIds must be a non-empty list of item ids'],
+    ['an empty localId', { decision: 'approve_skip', expectedCount: 1, localIds: [''] }, 'localIds must be a non-empty list of item ids'],
+    ['a numeric localId', { decision: 'include', expectedCount: 1, localIds: [3] }, 'localIds must be a non-empty list of item ids'],
+    ['create_as_new without params', { decision: 'create_as_new', expectedCount: 1, localIds: ['a'] }, 'params.linkTree and params.relateToExisting must be true or false'],
+    ['create_as_new with a non-boolean param', { decision: 'create_as_new', expectedCount: 1, localIds: ['a'], params: { linkTree: 'yes', relateToExisting: false } }, 'params.linkTree and params.relateToExisting must be true or false'],
+    ['customer_link without items', { decision: 'customer_link', expectedCount: 0, items: [] }, 'items must be a non-empty list'],
+    ['customer_link with an item that is not an object', { decision: 'customer_link', expectedCount: 1, items: ['a'] }, 'each item must name its localId'],
+    ['customer_link without a localId', { decision: 'customer_link', expectedCount: 1, items: [{ code: 'C', adoIds: [] }] }, 'each item must name its localId'],
+    ['customer_link without a code', { decision: 'customer_link', expectedCount: 1, items: [{ localId: 'a', code: ' ', adoIds: [] }] }, 'code must be the customer code'],
+    ['customer_link without adoIds', { decision: 'customer_link', expectedCount: 1, items: [{ localId: 'a', code: 'C' }] }, 'adoIds must be a list of work item ids (empty to link none)'],
+    ['customer_link with a bad adoId', { decision: 'customer_link', expectedCount: 1, items: [{ localId: 'a', code: 'C', adoIds: [0] }] }, 'adoIds must be a list of work item ids (empty to link none)'],
+    ['customer_link with a fractional adoId', { decision: 'customer_link', expectedCount: 1, items: [{ localId: 'a', code: 'C', adoIds: [1.5] }] }, 'adoIds must be a list of work item ids (empty to link none)'],
+    ['attach_asset without items', { decision: 'attach_asset', expectedCount: 1 }, 'items must be a non-empty list'],
+    ['attach_asset without an assetId', { decision: 'attach_asset', expectedCount: 1, items: [{ targetLocalId: 'a' }] }, 'each item must name its assetId'],
+    ['attach_asset without a target', { decision: 'attach_asset', expectedCount: 1, items: [{ assetId: 'fig1', targetLocalId: '' }] }, 'targetLocalId must be an entry id to attach the asset to'],
+    ['asset_not_needed without assetIds', { decision: 'asset_not_needed', expectedCount: 1 }, 'assetIds must be a non-empty list of figure or table ids'],
+    ['asset_undo with an empty assetId', { decision: 'asset_undo', expectedCount: 1, assetIds: [''] }, 'assetIds must be a non-empty list of figure or table ids'],
+    ['acknowledge without a kind', { decision: 'acknowledge', expectedCount: 1, raws: ['r'] }, 'kind must be a non-empty string'],
+    ['acknowledge without raws', { decision: 'acknowledge', expectedCount: 1, kind: 'k' }, 'raws must be a non-empty list of strings'],
+    ['acknowledge with a numeric raw', { decision: 'acknowledge', expectedCount: 1, kind: 'k', raws: [1] }, 'raws must be a non-empty list of strings'],
+  ])('refuses %s with a 400 before touching the job', async (_label, body, message) => {
+    const { controller, jobsService, reviewDecisions } = build();
+
+    const error = await controller.applyReviewDecision('job-1', USER, body).catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(BadRequestException);
+    expect((error as Error).message).toContain(message);
+    expect(jobsService.getById).not.toHaveBeenCalled();
+    expect(reviewDecisions.applyReviewDecision).not.toHaveBeenCalled();
+  });
+
+  it('404s for a job that does not belong to the caller, deciding nothing', async () => {
+    const { controller, reviewDecisions } = build({ ...JOB, userId: 'someone-else' });
+
+    await expect(controller.applyReviewDecision('job-1', USER, { decision: 'exclude', expectedCount: 1, localIds: ['a'] })).rejects.toThrow('Job job-1 not found');
+    expect(reviewDecisions.applyReviewDecision).not.toHaveBeenCalled();
+  });
+});
+
+describe('JobsController.readExistingItems (POST :id/existing-items/read)', () => {
+  const USER = { userId: 'user-1', displayName: 'User One' } as any;
+  const JOB = { id: 'job-1', userId: 'user-1', status: 'diff_ready', writtenLocalIds: [] };
+  const RESULT = { items: [], missing: [7] };
+  const build = (credential: unknown, job: unknown = JOB) => {
+    const jobsService = { getById: jest.fn().mockResolvedValue(job), readExistingItems: jest.fn().mockResolvedValue(RESULT) };
+    const resolver = { resolve: jest.fn().mockResolvedValue(credential) };
+    const controller = new JobsController(jobsService as any, {} as any, {} as any, resolver as any, {} as any, {} as any, 500 * 1024 * 1024);
+    return { controller, jobsService, resolver };
+  };
+
+  it('reads with the caller\'s credential and returns the answer', async () => {
+    const credential = { orgUrl: 'https://ado.example/org', pat: 'p' };
+    const { controller, jobsService, resolver } = build(credential);
+
+    const result = await controller.readExistingItems('job-1', USER, [7, 8]);
+
+    expect(resolver.resolve).toHaveBeenCalledWith('user-1');
+    expect(jobsService.readExistingItems).toHaveBeenCalledWith('job-1', [7, 8], credential);
+    expect(result).toBe(RESULT);
+  });
+
+  it('with no stored credential, reads with the server default (no refusal), as every route does', async () => {
+    const { controller, jobsService } = build(undefined);
+
+    await controller.readExistingItems('job-1', USER, [7]);
+
+    expect(jobsService.readExistingItems).toHaveBeenCalledWith('job-1', [7], undefined);
+  });
+
+  it('accepts 200 ids', async () => {
+    const { controller, jobsService } = build(undefined);
+    const ids = Array.from({ length: 200 }, (_, i) => i + 1);
+
+    await controller.readExistingItems('job-1', USER, ids);
+
+    expect(jobsService.readExistingItems).toHaveBeenCalledWith('job-1', ids, undefined);
+  });
+
+  it.each([
+    ['no adoIds', undefined, 'adoIds must be a non-empty list of work item ids'],
+    ['an empty list', [], 'adoIds must be a non-empty list of work item ids'],
+    ['a zero id', [0], 'adoIds must be a non-empty list of work item ids'],
+    ['a negative id', [-3], 'adoIds must be a non-empty list of work item ids'],
+    ['a fractional id', [1.5], 'adoIds must be a non-empty list of work item ids'],
+    ['a text id', ['7'], 'adoIds must be a non-empty list of work item ids'],
+    ['201 ids', Array.from({ length: 201 }, (_, i) => i + 1), 'at most 200 work items can be read at once'],
+  ])('refuses %s with a 400 before touching the job', async (_label, adoIds, message) => {
+    const { controller, jobsService, resolver } = build(undefined);
+
+    const error = await controller.readExistingItems('job-1', USER, adoIds).catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(BadRequestException);
+    expect((error as Error).message).toBe(message);
+    expect(jobsService.getById).not.toHaveBeenCalled();
+    expect(resolver.resolve).not.toHaveBeenCalled();
+  });
+
+  it('404s for a job that does not belong to the caller, reading nothing', async () => {
+    const { controller, jobsService } = build(undefined, { ...JOB, userId: 'someone-else' });
+
+    await expect(controller.readExistingItems('job-1', USER, [7])).rejects.toThrow('Job job-1 not found');
+    expect(jobsService.readExistingItems).not.toHaveBeenCalled();
+  });
+});

@@ -23,6 +23,7 @@ import { CostEstimator, parseModelPrices } from './token-estimate';
 import { buildJobsService } from './jobs-service.factory';
 import { QueueWriteRunner } from './write-queue';
 import { JobsService } from './jobs.service';
+import { ReviewDecisionsService } from './review-decisions.service';
 import { McpClient } from './mcp.client';
 import { WorkItemTypeCatalogService } from './work-item-type-catalog.service';
 import { IngestionHttpClient } from './ingestion-http.client';
@@ -178,6 +179,12 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
             DISCIPLINE_FIELD_CANDIDATES: config.get<string>('DISCIPLINE_FIELD_CANDIDATES'),
           },
         ),
+    },
+    {
+      // The Review wizard's decisions over many items (POST :id/review-decisions): the same rules and versioned write as the per-item routes.
+      provide: ReviewDecisionsService,
+      inject: [PrismaClient, JobsService],
+      useFactory: (prisma: PrismaClient, jobsService: JobsService) => new ReviewDecisionsService(prisma, jobsService),
     },
     {
       // The wizard's pre-flight token and cost forecast. An invalid LLM_MODEL_PRICES stops the app at startup rather than silently showing no cost.
