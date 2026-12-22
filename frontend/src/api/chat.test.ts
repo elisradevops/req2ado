@@ -21,3 +21,14 @@ describe('checkRewrite', () => {
     expect(httpClient.post).toHaveBeenCalledWith('/jobs/job-1/diff/n0/rewrite-check', { proposedTitle: 'T', proposedDescription: 'New text.', warningsOnly: true });
   });
 });
+
+describe('checkRewrite: stopping a check', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('hands the abort signal to the HTTP call, so a check the reviewer left can be cancelled', async () => {
+    vi.mocked(httpClient.post).mockResolvedValue({ data: { warnings: [] } });
+    const controller = new AbortController();
+    await checkRewrite('job-1', 'n0', { proposedTitle: null, proposedDescription: 'New text.' }, controller.signal);
+    expect(httpClient.post).toHaveBeenCalledWith('/jobs/job-1/diff/n0/rewrite-check', { proposedTitle: null, proposedDescription: 'New text.' }, { signal: controller.signal });
+  });
+});

@@ -382,3 +382,36 @@ def test_both_texts_are_judged_with_the_items_parents_and_children(monkeypatch) 
 
     assert response.status_code == 200
     assert seen["relatives"] == {"parents": parents, "children": []}
+
+
+def test_a_caller_that_disconnects_stops_the_prediction_and_is_given_the_warnings_only(monkeypatch) -> None:
+    """The reviewer moved to another item, so nobody waits for the prediction: the run is cancelled (its in-flight model call is closed
+    by the token, and no further call is asked), and whatever finishes is not turned into a score."""
+    import asyncio
+    import time
+    from contextlib import asynccontextmanager
+
+    calls: list[int] = []
+    clear = {"Clear and unambiguous": 4, KEY: 4}
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        time.sleep(0.3)
+        return _scores(_entry(**clear, Testable=2), _entry(**clear, Testable=3))  # a run nobody left would give delta 13
+
+    @asynccontextmanager
+    async def caller_gone(request, token, poll_seconds=2.0):
+        asyncio.get_running_loop().call_later(0.05, token.cancel)  # the browser's connection closes while the model works
+        yield
+
+    _patch(monkeypatch, slow)
+    monkeypatch.setattr("app.main.REWRITE_PREDICTION_SECONDS", 5)
+    monkeypatch.setattr("app.main.job_cancel.watch_for_disconnect", caller_gone)
+    response = client.post("/rewrite/compare", json={**BODY, "proposed_description": "The receiver shall lock quickly."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["delta"] is None and body["before"]["score"] is None and body["after"]["score"] is None
+    assert "dropped_numbers" in {w["code"] for w in body["warnings"]}
+    time.sleep(0.6)
+    assert len(calls) == 1  # nothing more is asked after the caller left

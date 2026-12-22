@@ -37,6 +37,7 @@ describe('JobsController (e2e)', () => {
     getById: jest.fn(),
     confirm: jest.fn(),
     getLastWrite: jest.fn(),
+    checkRewrite: jest.fn(),
     reindexDedup: jest.fn(),
     reject: jest.fn(),
     cancel: jest.fn(),
@@ -227,6 +228,38 @@ describe('JobsController (e2e)', () => {
     fakeJobsService.getById.mockResolvedValue({ id: 'job-1', status: 'diff_ready', dryRunDiff: [], userId: 'someone-elses-descriptor' });
     const res = await authedRequest(app.getHttpServer()).get('/jobs/job-1');
     expect(res.status).toBe(404);
+  });
+
+  // The scored rewrite check is a model call that can take a minute: when the browser leaves (the reviewer moved to another item), the call to
+  // the service, and through it to ingestion, is stopped instead of running on.
+  it('POST /jobs/:id/diff/:localId/rewrite-check gives the service an abort signal, and leaves it alone once the answer has been sent', async () => {
+    let seen: AbortSignal | undefined;
+    fakeJobsService.checkRewrite.mockImplementation(async (_id: string, _localId: string, _proposal: unknown, signal?: AbortSignal) => {
+      seen = signal;
+      return { before: { score: 64 }, after: { score: 71 }, delta: 7, categoryDeltas: {}, warnings: [] };
+    });
+    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/diff/n0/rewrite-check').send({ proposedTitle: null, proposedDescription: 'New text.' });
+    expect(res.status).toBe(201);
+    expect(res.body.delta).toBe(7);
+    expect(fakeJobsService.checkRewrite).toHaveBeenCalledWith('job-1', 'n0', { proposedTitle: null, proposedDescription: 'New text.' }, expect.any(AbortSignal));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(seen?.aborted).toBe(false); // the connection closing after a finished answer is not "the browser left"
+  });
+
+  it('POST /jobs/:id/diff/:localId/rewrite-check aborts the service call when the browser goes away before the answer', async () => {
+    let seen: AbortSignal | undefined;
+    fakeJobsService.checkRewrite.mockImplementation((_id: string, _localId: string, _proposal: unknown, signal?: AbortSignal) => {
+      seen = signal;
+      return new Promise(() => undefined); // the model has not answered
+    });
+    const pending = authedRequest(app.getHttpServer()).post('/jobs/job-1/diff/n0/rewrite-check').send({ proposedTitle: null, proposedDescription: 'New text.' });
+    pending.end(() => undefined);
+    for (let i = 0; i < 50 && !seen; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(seen).toBeDefined();
+    expect(seen?.aborted).toBe(false);
+    pending.abort();
+    for (let i = 0; i < 50 && !seen?.aborted; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(seen?.aborted).toBe(true);
   });
 
   it('POST /jobs/:id/dedup/reindex returns the service result', async () => {

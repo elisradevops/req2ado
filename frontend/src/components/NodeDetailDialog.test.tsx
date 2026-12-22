@@ -8,6 +8,11 @@ import { useChatSocket } from '../hooks/useChatSocket';
 import * as jobsApi from '../api/jobs';
 
 vi.mock('../api/chat');
+// The pause before a suggestion's prediction is asked for has its own tests (hooks/useProposalReview.test.ts); here the dialog is tested without it.
+vi.mock('../hooks/useProposalReview', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../hooks/useProposalReview')>();
+  return { ...actual, useProposalReview: (jobId: string, localId: string, checkedKind: boolean) => actual.useProposalReview(jobId, localId, checkedKind, { scoreDwellMs: 0 }) };
+});
 vi.mock('../api/jobs');
 vi.mock('../hooks/useChatSocket', async () => {
   const actual = await vi.importActual<typeof import('../hooks/useChatSocket')>('../hooks/useChatSocket');

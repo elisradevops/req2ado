@@ -23,7 +23,7 @@ interface HarnessProps {
 
 // Stands in for the item dialog: the real hook, and the review it feeds.
 function Harness({ proposal, item = REQUIREMENT, localId = 'n0', onAccept = vi.fn(), onEditFirst = vi.fn(), onDiscuss, onReject = vi.fn(), originLabel }: HarnessProps): React.ReactElement {
-  const review = useProposalReview('job-1', localId, item.type === 'Requirement');
+  const review = useProposalReview('job-1', localId, item.type === 'Requirement', { scoreDwellMs: 0 }); // the pause before the prediction has its own tests
   useEffect(() => {
     review.setProposal(proposal);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -65,8 +65,8 @@ describe('ProposalReview: the grade', () => {
     render(<Harness proposal={proposal} onAccept={onAccept} />);
 
     expect(await screen.findByText(/predicted 64\s*→\s*71, up 7/i)).toBeInTheDocument();
-    expect(chatApi.checkRewrite).toHaveBeenCalledWith('job-1', 'n0', { ...proposal, warningsOnly: true });
-    expect(chatApi.checkRewrite).toHaveBeenCalledWith('job-1', 'n0', proposal);
+    expect(chatApi.checkRewrite).toHaveBeenCalledWith('job-1', 'n0', { ...proposal, warningsOnly: true }, expect.any(AbortSignal));
+    expect(chatApi.checkRewrite).toHaveBeenCalledWith('job-1', 'n0', proposal, expect.any(AbortSignal));
     await userEvent.setup().click(screen.getByRole('button', { name: /^accept$/i }));
     expect(onAccept).toHaveBeenCalledWith({ title: undefined, description: 'The receiver shall acquire lock.' });
   });

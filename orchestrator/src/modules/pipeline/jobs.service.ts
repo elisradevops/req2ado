@@ -2529,6 +2529,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     id: string,
     localId: string,
     proposal: { proposedTitle?: string | null; proposedDescription: string; warningsOnly?: boolean },
+    // Aborted when the browser leaves before the answer: the call to ingestion (a model call) is stopped with it.
+    signal?: AbortSignal,
   ): Promise<RewriteComparison> {
     const job = await this.prisma.job.findUnique({ where: { id } });
     if (!job) throw new NotFoundException(`Job ${id} not found`);
@@ -2558,7 +2560,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         this.resolveCategoryChecklist(diff, index),
         job.userId ?? undefined,
         job.model ?? undefined,
-        { ...(proposal.warningsOnly ? { warningsOnly: true } : {}), relatives: itemRelatives(diff, localId) },
+        { ...(proposal.warningsOnly ? { warningsOnly: true } : {}), relatives: itemRelatives(diff, localId), ...(signal ? { signal } : {}) },
       );
       // Only an answer that carries a score is kept: one without (the scorer did not answer) is worth asking again.
       if (!proposal.warningsOnly && result.delta !== null) this.rewriteChecks.set(cacheKey, result);

@@ -1699,13 +1699,31 @@ export class JobsController {
     @Param('localId') localId: string,
     @CurrentUser() user: SessionUser,
     @Body() body: { proposedTitle?: string | null; proposedDescription?: string; warningsOnly?: boolean },
+    @Res({ passthrough: true }) res: Response,
   ): Promise<RewriteComparison> {
     await this.ownedJob(id, user);
-    return this.jobsService.checkRewrite(id, localId, {
-      proposedTitle: body?.proposedTitle ?? null,
-      proposedDescription: typeof body?.proposedDescription === 'string' ? body.proposedDescription : '',
-      ...(body?.warningsOnly === true ? { warningsOnly: true } : {}),
+    // The scored check is a model call. When the browser leaves before the answer (the reviewer moved to another item) nobody is waiting: the
+    // call to ingestion is stopped, which stops the run there, instead of running on for up to a minute.
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
     });
+    try {
+      return await this.jobsService.checkRewrite(
+        id,
+        localId,
+        {
+          proposedTitle: body?.proposedTitle ?? null,
+          proposedDescription: typeof body?.proposedDescription === 'string' ? body.proposedDescription : '',
+          ...(body?.warningsOnly === true ? { warningsOnly: true } : {}),
+        },
+        abort.signal,
+      );
+    } catch (error) {
+      // Stopped because the browser left: there is nobody to answer, and that is not an error to report.
+      if (abort.signal.aborted) return undefined as unknown as RewriteComparison;
+      throw error;
+    }
   }
 
   /** Why an item got the scores it did, on demand (one short call). Read-only. Optional `categories` chooses which to explain. */

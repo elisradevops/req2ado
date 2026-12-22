@@ -897,12 +897,14 @@ export class IngestionHttpClient {
     model?: string | null,
     // warningsOnly: only the checks that need no model, answered at once (the prediction can take as long as a model call).
     // relatives: the item's parents and children, both texts are judged with them (owner rule, 2026-12-16).
-    options?: { warningsOnly?: boolean; relatives?: ItemRelatives },
+    // signal: the reviewer left the item, so nobody waits for the prediction; closing this request makes ingestion stop the run.
+    options?: { warningsOnly?: boolean; relatives?: ItemRelatives; signal?: AbortSignal },
   ): Promise<RewriteComparison> {
     const response = await fetch(`${this.baseUrl}/rewrite/compare`, {
       method: 'POST',
       // A model call behind it: the long-running dispatcher, so fetch's default 300 s header cut does not end it first.
       dispatcher: this.longRunningAgent,
+      ...(options?.signal ? { signal: options.signal } : {}),
       headers: { 'Content-Type': 'application/json', ...(await this.orgScopeHeader(userId)) },
       body: JSON.stringify({
         original_title: original.title,

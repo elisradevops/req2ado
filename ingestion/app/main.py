@@ -3271,7 +3271,7 @@ def _score_view(scored: tuple) -> dict:
 
 
 @app.post("/rewrite/compare")
-async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER)) -> dict:
+async def rewrite_compare(body: RewriteCompareRequest, request: Request, x_kb_org_scope: str | None = Header(default=None, alias=KB_ORG_SCOPE_HEADER)) -> dict:
     """Original and proposal scored in ONE call (one frame, one rubric, the profile's context), plus the deterministic checks of
     app.chat.rewrite_check. The delta is only meaningful because of that: two separate scorings were never comparable."""
     if not body.original_description.strip() or not body.proposed_description.strip():
@@ -3336,16 +3336,29 @@ async def rewrite_compare(body: RewriteCompareRequest, x_kb_org_scope: str | Non
         # The prediction waits for the model at most REWRITE_PREDICTION_SECONDS (a 429 retry or a slow model can take minutes); past that
         # the user gets the warnings and no score, and the run is cancelled so it asks no further.
         with job_cancel.cancellation_scope() as token:
-            try:
-                scored = await asyncio.wait_for(
-                    run_in_threadpool(_score), timeout=REWRITE_PREDICTION_SECONDS
-                )
-            except TimeoutError:
-                token.cancel()
-                logger.warning(
-                    "Rewrite prediction took longer than %ss; answering with the warnings only",
-                    REWRITE_PREDICTION_SECONDS,
-                )
+            # The reviewer moved to another item (the caller's connection closed): the run is cancelled, so its in-flight model call is
+            # closed and no further one is asked.
+            async with job_cancel.watch_for_disconnect(request, token):
+                try:
+                    scored = await asyncio.wait_for(
+                        run_in_threadpool(_score), timeout=REWRITE_PREDICTION_SECONDS
+                    )
+                except TimeoutError:
+                    token.cancel()
+                    logger.warning(
+                        "Rewrite prediction took longer than %ss; answering with the warnings only",
+                        REWRITE_PREDICTION_SECONDS,
+                    )
+                    return {
+                        "before": nothing,
+                        "after": nothing,
+                        "delta": None,
+                        "categoryDeltas": {},
+                        "warnings": warnings,
+                    }
+            if token.cancelled:
+                # Nobody is waiting for the answer any more: never a score from a run that was stopped.
+                logger.info("Rewrite prediction stopped: the caller went away")
                 return {
                     "before": nothing,
                     "after": nothing,

@@ -31,6 +31,11 @@ async function openTreeFold(): Promise<void> {
 
 vi.mock('../api/jobs');
 vi.mock('../api/chat');
+// The pause before a suggestion's prediction is asked for has its own tests (hooks/useProposalReview.test.ts); here the page is tested without it.
+vi.mock('../hooks/useProposalReview', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../hooks/useProposalReview')>();
+  return { ...actual, useProposalReview: (jobId: string, localId: string, checkedKind: boolean) => actual.useProposalReview(jobId, localId, checkedKind, { scoreDwellMs: 0 }) };
+});
 vi.mock('../api/events', async () => {
   // Real isValidNarrationEvent must survive the mock -- JobDetail.tsx's
   // event-history merge (mergedNarrations) calls it directly, and a
