@@ -20,4 +20,4 @@ data:
   # ingestion's LLM callback (ingestion/app/config.py's orchestrator_url)
   # -- was the orchestrator's own Service, now the consolidated app
   # Service (still routes to the same orchestrator container/port).
-  ORCHESTRATOR_URL: http://{{ include "req2ado.fullname" . }}-app:3001
+  ORCHESTRATOR_URL: http://{{ include "req2ado.fullname" . }}-orchestrator:3001

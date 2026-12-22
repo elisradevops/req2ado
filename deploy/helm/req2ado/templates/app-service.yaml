@@ -1,14 +1,7 @@
-# Single external entry point. Exposes both 80 (nginx, the browser/ADO
-# path) and 3001 (orchestrator, for ingestion's internal /llm/* callback
-# and any in-cluster caller) on one Service, matching how ORCHESTRATOR_URL
-# is wired in configmap.yaml.
-#
-# While service.type is NodePort (the transitional default -- see
-# values.yaml), Kubernetes auto-assigns an external nodePort to port 3001
-# as well as port 80, since every port on a NodePort-type Service gets one.
-# That's a transitional-only leak, not a real second entry point: flip
-# service.type to ClusterIP once the Ingress is validated (see README.md)
-# and both auto-assigned nodePorts disappear, leaving zero.
+# Single external entry point: port 80 only (nginx, the browser/ADO path; nginx proxies /api/ to the orchestrator over localhost).
+# The orchestrator's own port 3001 is NOT on this Service: on a NodePort Service every port gets a node port, which put the orchestrator
+# on the network directly, around nginx. In-cluster callers (ingestion's /llm/* callback, ORCHESTRATOR_URL in configmap.yaml) use the
+# ClusterIP-only Service in orchestrator-service.yaml instead.
 apiVersion: v1
 kind: Service
 metadata:
@@ -27,6 +20,3 @@ spec:
       {{- if and (eq .Values.service.type "NodePort") .Values.service.nodePort }}
       nodePort: {{ .Values.service.nodePort }}
       {{- end }}
-    - name: orchestrator
-      port: 3001
-      targetPort: 3001

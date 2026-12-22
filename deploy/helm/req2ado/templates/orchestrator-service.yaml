@@ -1,0 +1,17 @@
+# In-cluster only (ClusterIP, never a node port): the orchestrator's port 3001 for ingestion's /llm/* callback and any other in-cluster
+# caller (ORCHESTRATOR_URL in configmap.yaml). Browsers reach the orchestrator only through nginx on the app Service's port 80.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "req2ado.fullname" . }}-orchestrator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "req2ado.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ include "req2ado.fullname" . }}-app
+  ports:
+    - name: orchestrator
+      port: 3001
+      targetPort: 3001
