@@ -11,6 +11,11 @@ import { llmRequestLog } from './common/llm-request-log.middleware';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // The orchestrator is always reached through one proxy (nginx: same pod in k8s, the frontend container in compose), which appends the
+  // client's address to X-Forwarded-For. Trusting exactly that many hops makes req.ip the address the proxy saw, so the login rate limit
+  // counts per client instead of all users as one; a client cannot spoof it by sending its own header. TRUST_PROXY_HOPS=0 for a direct run.
+  const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+  app.set('trust proxy', Number.isInteger(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
   // Express's default json() body limit is 100kb -- POST /llm/vision sends a
   // base64-encoded embedded image (observed live: up to ~900kb base64 for a
   // real customer docx's largest diagram), which silently failed every such
