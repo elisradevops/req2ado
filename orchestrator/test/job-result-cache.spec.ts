@@ -239,3 +239,24 @@ describe('JobResultCache.forget', () => {
     await expect(new JobResultCache(broken, 'c').forget('job-1')).resolves.toBeUndefined();
   });
 });
+
+// BE-016 follow-up: the Redis client behind a cache is closed when the app shuts down, so a test (or a process) that closes the app can exit.
+describe('closing the store when the app shuts down', () => {
+  it('JobResultCache quits its store', async () => {
+    const quit = jest.fn().mockResolvedValue('OK');
+    await new JobResultCache({ ...memoryStore(), quit }, 'v1').onModuleDestroy();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('ResultCacheProbe quits the store of the cache it reads', async () => {
+    const quit = jest.fn().mockResolvedValue('OK');
+    await new ResultCacheProbe(new JobResultCache({ ...memoryStore(), quit }, 'v1'), async () => null, async () => null).onModuleDestroy();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('a store with no quit, or one that fails to quit, does not make the shutdown fail', async () => {
+    await expect(new JobResultCache(memoryStore(), 'v1').onModuleDestroy()).resolves.toBeUndefined();
+    const failing = { ...memoryStore(), quit: jest.fn().mockRejectedValue(new Error('Connection is closed')) };
+    await expect(new JobResultCache(failing, 'v1').onModuleDestroy()).resolves.toBeUndefined();
+  });
+});
