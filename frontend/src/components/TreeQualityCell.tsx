@@ -4,7 +4,7 @@ import { categoryLabel } from '../utils/qualityCategories';
 import { COMPLETENESS } from './ConditionMeter';
 import { gradeTone } from '../utils/qualityBands';
 
-// The grade's colour (owner, 2026-12-16: informative colour; the limits are the shared bands, 2026-12-21): below 50 red, 50-74 amber, 75 and
+// The grade's colour (owner, 2026-12-16: informative colour; the limits are the shared bands, 2026-12-21): below 50 red, 50-79 amber, 80 and
 // above green, the same limits as the words beside a grade (utils/qualityBands). The border is amber when the item is in Check, the colour
 // Check has everywhere (the flag, the "Check" filter).
 type Band = 'failing' | 'partial' | 'good' | 'met';

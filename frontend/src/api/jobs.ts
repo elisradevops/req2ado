@@ -1053,6 +1053,54 @@ export async function resolveAsset(
   return response.data;
 }
 
+// One review decision for many items in one write, all or none (orchestrator review-decisions.service.ts, POST jobs/:id/review-decisions).
+// `expectedCount` is the number of distinct items the reviewer was shown the decision for: the server refuses the decision (400) when the
+// request names a different number. A refusal (400 invalid, 404 unknown id, 409 changed by another request) reaches the caller as the
+// server sent it, status and message, like every other decision call here.
+type ByLocalIds = 'exclude' | 'include' | 'reviewed' | 'unreviewed' | 'approve_skip' | 'unapprove_skip' | 'undo_create_as_new';
+
+export type ReviewDecisionRequest = { expectedCount: number } & (
+  | { decision: ByLocalIds; localIds: string[] }
+  | { decision: 'create_as_new'; localIds: string[]; params: { linkTree: boolean; relateToExisting: boolean } }
+  | { decision: 'customer_link'; items: { localId: string; code: string; adoIds: number[] }[] }
+  | { decision: 'attach_asset'; items: { assetId: string; targetLocalId: string }[] }
+  | { decision: 'asset_not_needed' | 'asset_undo'; assetIds: string[] }
+  | { decision: 'acknowledge'; kind: string; raws: string[] }
+);
+
+export interface ReviewDecisionResult {
+  decision: ReviewDecisionRequest['decision'];
+  // How many distinct items the decision was applied to.
+  applied: number;
+  // Only the entries the decision changed, decorated as a job read decorates them; merge them into the diff by localId.
+  entries: Array<{ localId: string } & Record<string, unknown>>;
+  // The whole warnings list, only when the decision changed warnings (assets, acknowledgements).
+  warnings?: Array<WarningRecord | string>;
+}
+
+export async function applyReviewDecision(jobId: string, request: ReviewDecisionRequest): Promise<ReviewDecisionResult> {
+  const response = await httpClient.post(`/jobs/${jobId}/review-decisions`, request);
+  return response.data;
+}
+
+// An existing work item as Compare shows it (orchestrator JobsService.readExistingItems): a field Azure DevOps did not return is null.
+export interface ExistingItem {
+  id: number;
+  title: string | null;
+  description: string | null;
+  customerId: string | null;
+  type: string | null;
+  areaPath: string | null;
+  parentId: number | null;
+  parentTitle: string | null;
+}
+
+// Reads up to 200 existing items for Compare in one request; `missing` lists the ids Azure DevOps did not return, in the order asked.
+export async function readExistingItems(jobId: string, adoIds: number[]): Promise<{ items: ExistingItem[]; missing: number[] }> {
+  const response = await httpClient.post(`/jobs/${jobId}/existing-items/read`, { adoIds });
+  return response.data;
+}
+
 export async function rejectJob(id: string): Promise<{ status: string }> {
   const response = await httpClient.post(`/jobs/${id}/reject`);
   return response.data;
