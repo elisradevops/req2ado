@@ -687,12 +687,72 @@ export async function getJob(id: string): Promise<JobDetail> {
 // `startStateNotes`: one line per type whose workflow lacks the job's chosen state, so its items started in their own default state.
 // `reviewed` (plan S2): the versions of the write summary the person approved. The server refuses the write (409 review_changed or
 // destination_changed) when the plan changed since, so what is written is what was approved.
+// `queued`: the server handed the write to its worker and answered at once (status 'writing'); the result comes later, from
+// waitForQueuedWrite. Without it the answer is the finished write's own result.
+export interface ConfirmResult {
+  status: string;
+  createdCount: number;
+  linkedInsteadCount?: number;
+  startStateNotes?: string[];
+  queued?: boolean;
+}
+
 export async function confirmJob(
   id: string,
   reviewed: { diffVersion: number; destinationVersion: number },
-): Promise<{ status: string; createdCount: number; linkedInsteadCount?: number; startStateNotes?: string[] }> {
+): Promise<ConfirmResult> {
   const response = await httpClient.post(`/jobs/${id}/confirm`, { diffVersion: reviewed.diffVersion, destinationVersion: reviewed.destinationVersion });
   return response.data;
+}
+
+// The job's most recent write, read from its audit log: what a queued write's toast or error is built from.
+export interface LastWrite {
+  outcome: 'succeeded' | 'failed';
+  at: string;
+  createdCount?: number;
+  linkedInsteadCount?: number;
+  startStateNotes?: string[];
+  reason?: string;
+}
+
+export async function getLastWrite(id: string): Promise<LastWrite | null> {
+  const response = await httpClient.get<LastWrite | null>(`/jobs/${id}/last-write`);
+  return response.data ?? null;
+}
+
+// A queued write that ended without writing everything; `reason` is the server's own message, written for people.
+export class QueuedWriteFailedError extends Error {
+  constructor(readonly reason: string | null) {
+    super(reason ?? 'Write failed');
+    this.name = 'QueuedWriteFailedError';
+  }
+}
+
+export const QUEUED_WRITE_POLL_MS = 2000;
+
+// Waits for a queued write to end: reads the job every couple of seconds (one small request at a time, independent of the live stream,
+// so a dropped stream cannot leave the page waiting) until it is no longer 'writing', then reads how the write went. Returns the
+// finished write's result, throws QueuedWriteFailedError when it failed, and returns null when `isCancelled` says the page went away.
+export async function waitForQueuedWrite(
+  id: string,
+  isCancelled: () => boolean,
+  pollMs: number = QUEUED_WRITE_POLL_MS,
+): Promise<ConfirmResult | null> {
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    if (isCancelled()) return null;
+    const job = await getJob(id).catch(() => null);
+    if (isCancelled()) return null;
+    if (!job || job.status === 'writing') continue;
+    const last = await getLastWrite(id);
+    if (!last || last.outcome === 'failed') throw new QueuedWriteFailedError(last?.reason ?? null);
+    return {
+      status: job.status,
+      createdCount: last.createdCount ?? 0,
+      linkedInsteadCount: last.linkedInsteadCount,
+      startStateNotes: last.startStateNotes,
+    };
+  }
 }
 
 // Rebuilds this job's duplicate index from its own records (no Azure DevOps call); a repair for a confirm whose index update failed.

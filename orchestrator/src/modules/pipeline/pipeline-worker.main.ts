@@ -1,7 +1,13 @@
 import '../../tracing';
 import path from 'path';
-import { Worker } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import { configSchema } from '../../config/config.schema';
+import { PrismaClient } from '@prisma/client';
+import Redis from 'ioredis';
+import { WRITE_QUEUE } from './write-queue';
+import { recoverInterruptedWrite } from './write-recovery';
+import { reconcileInterruptedWrites, recoverTrackedWrites } from './write-reconcile';
+import { JobEventsPublisher } from './job-events.publisher';
 
 /**
  * BullMQ worker process entrypoint — runs as its own Node process (`node
@@ -113,6 +119,74 @@ worker.on('stalled', (jobId) => {
 
 // Backstop: Node 22 exits with code 1 on any unhandled rejection, which would
 // take this worker (and its in-flight job) down. Log it instead.
+// BE-016: the Write of a confirmed job (POST /jobs/:id/confirm answers at once and queues it). Its own queue and processor, so a Write
+// never waits for a pipeline slot. maxStalledCount 0: a Write whose lock lapsed is failed, never run a second time beside one that may still
+// be writing; the failed handler then puts the job back to diff_ready (safe to retry, see write-recovery.ts).
+const writeWorker = new Worker(
+  WRITE_QUEUE,
+  path.join(__dirname, 'write.processor.js'),
+  // autorun false: the write worker starts only after the start-up recovery below has put back the writes of a previous process.
+  { connection: { url: config.REDIS_URL } as any, concurrency: config.WRITE_WORKER_CONCURRENCY, lockDuration: 1800000, stalledInterval: 1800000, maxStalledCount: 0, autorun: false },
+);
+// Built on first use only: this process otherwise holds no database or publisher connection of its own (see the doc comment above).
+let recoveryDeps: Parameters<typeof recoverInterruptedWrite>[0] | undefined;
+function writeRecoveryDeps(): Parameters<typeof recoverInterruptedWrite>[0] {
+  if (!recoveryDeps) {
+    const prisma = new PrismaClient();
+    const redis = new Redis(config.REDIS_URL);
+    redis.on('error', (err) => console.error('Write recovery Redis error:', err));
+    const publisher = new JobEventsPublisher(redis as never);
+    recoveryDeps = { prisma: prisma as never, publish: (jobId, stage) => publisher.publish(jobId, stage) };
+  }
+  return recoveryDeps;
+}
+// The writes this process is running. They die with it, so on shutdown each one's job is put back (see shutdown below).
+const runningWrites = new Set<string>();
+writeWorker.on('active', (job) => {
+  if (job?.data?.jobId) runningWrites.add(job.data.jobId);
+});
+writeWorker.on('completed', (job) => {
+  if (job?.data?.jobId) runningWrites.delete(job.data.jobId);
+});
+writeWorker.on('failed', (job, error) => {
+  if (job?.data?.jobId) runningWrites.delete(job.data.jobId);
+  console.error(`Write for job ${job?.data?.jobId} failed:`, error?.message);
+  if (!job?.data?.jobId) return;
+  // Only a Write that never finished in its processor lands here (write.processor.ts completes the queue job on an ordinary failure).
+  void recoverInterruptedWrite(writeRecoveryDeps(), job.data.jobId, /stalled/i.test(error?.message ?? '') ? 'it stalled' : 'the worker stopped').catch(
+    (recoveryError) => console.error(`Recovering the write of job ${job.data.jobId} failed:`, recoveryError),
+  );
+});
+writeWorker.on('error', (error) => {
+  console.error('Write worker error:', error);
+});
+
+// Start-up recovery: a write still 'active' in the queue belongs to a previous process that is gone (single worker replica). Its job goes
+// back to Review at once, and the dead entry is discarded (not left for the 30-minute lock and stall check).
+const recoverWrite = (jobId: string, reason: string) => recoverInterruptedWrite(writeRecoveryDeps(), jobId, reason);
+void (async () => {
+  const writeQueue = new Queue(WRITE_QUEUE, { connection: { url: config.REDIS_URL } as any });
+  writeQueue.on('error', (error) => console.error('Write queue error:', error));
+  try {
+    const recovered = await reconcileInterruptedWrites({
+      activeWrites: () => writeQueue.getJobs(['active']) as Promise<Array<{ id?: string; data: { jobId: string } }>>,
+      recover: recoverWrite,
+      // The dead process's lock is deleted first (BullMQ refuses to remove a locked job), then the entry itself.
+      discardEntry: async (queueJobId) => {
+        await (await writeQueue.client).del(`${writeQueue.toKey(queueJobId)}:lock`);
+        await writeQueue.remove(queueJobId);
+      },
+    });
+    if (recovered.length > 0) console.error(`Put back ${recovered.length} interrupted write(s) to Review: ${recovered.join(', ')}`);
+  } catch (error) {
+    // The worker's own 'failed' handler still covers these once BullMQ's stall check fails them.
+    console.error('Write start-up recovery failed:', error);
+  } finally {
+    await writeQueue.close().catch(() => undefined);
+  }
+  void writeWorker.run().catch((error) => console.error('Write worker stopped:', error));
+})();
+
 process.on('unhandledRejection', (reason) => {
   // eslint-disable-next-line no-console -- worker process logging, not app logging
   console.error('Unhandled promise rejection (worker kept alive):', reason);
@@ -130,6 +204,11 @@ process.stdout.write('req2ado pipeline worker listening for jobs on queue "req2a
 async function shutdown(signal: string): Promise<void> {
   // eslint-disable-next-line no-console -- worker process logging, not app logging
   console.error(`${signal} received, closing pipeline worker gracefully...`);
+  // A container's stop timeout can be one second, so the writes go first: the write worker is closed without waiting (this kills its write
+  // process, which must stop before its job is put back, or it could finish and mark the job done afterwards), then each of its jobs goes
+  // back to Review. Only then does the pipeline worker wait for its own job.
+  await Promise.race([writeWorker.close(true), new Promise((resolve) => setTimeout(resolve, 500))]);
+  await recoverTrackedWrites(runningWrites, recoverWrite);
   await worker.close();
   process.exit(0);
 }

@@ -344,6 +344,18 @@ describe('JobDetail', () => {
     expect(screen.queryByRole('group', { name: 'Review decision' })).not.toBeInTheDocument();
   });
 
+  // BE-016 follow-up: the run summary was read only while the job was in review, so a page that had just written kept the pre-write counts
+  // ("14 new · 0 reused" for a write that linked 12 items), and a reloaded finished job showed no counts at all.
+  it('a finished job shows what the write did, read from the server (items linked from another job count as reused)', async () => {
+    vi.spyOn(jobsApi, 'getSummary').mockResolvedValue({ created: 2, reused: 12, dedupSkipped: 0, flagged: 0, warnings: [] });
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-linked', status: 'succeeded', createdItemCount: 2,
+      dryRunDiff: [{ localId: 'r1', parentLocalId: null, type: 'Requirement', title: 'Linked item', description: 'Body', action: 'reuse', customerId: null, tags: [] }],
+    } as any);
+    renderAt('job-linked');
+    expect(await screen.findByText('2 new · 12 reused · 0 skipped as duplicate')).toBeInTheDocument();
+  });
+
   it('shows the warnings card open for a finished job, which is not foldable (no test helper opening it)', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
       id: 'job-done', status: 'succeeded',
@@ -2722,6 +2734,47 @@ describe('JobDetail', () => {
 
     await waitFor(() => expect(screen.getByText(/wrote 3 work items to azure devops\. some items started in their type's default state/i)).toBeInTheDocument());
     expect(screen.getByText(/see the audit tab/i)).toBeInTheDocument();
+  });
+
+  it('waits for a write the server queued and then says what it wrote', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({ id: 'job-10q', status: 'diff_ready', dryRunDiff: [], areaPath: 'Project\\Area1' } as any)
+      .mockResolvedValue({ id: 'job-10q', status: 'succeeded', dryRunDiff: [] } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockResolvedValue({ status: 'writing', createdCount: 0, queued: true });
+    const wait = vi.spyOn(jobsApi, 'waitForQueuedWrite').mockResolvedValue({ status: 'succeeded', createdCount: 4, linkedInsteadCount: 1 });
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10q');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+    await waitFor(() => expect(screen.getByText(/wrote 4 work items to azure devops, linked 1 that was already there/i)).toBeInTheDocument());
+    expect(wait).toHaveBeenCalledWith('job-10q', expect.any(Function));
+  });
+
+  it('shows the reason when a queued write fails', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({ id: 'job-10r', status: 'diff_ready', dryRunDiff: [], areaPath: 'Project\\Area1' } as any)
+      .mockResolvedValue({ id: 'job-10r', status: 'diff_ready', dryRunDiff: [], createdItemCount: 0 } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockResolvedValue({ status: 'writing', createdCount: 0, queued: true });
+    // '../api/jobs' is automocked here, so the error class's constructor is a stub: build the error from its prototype.
+    const failure = Object.assign(Object.create(jobsApi.QueuedWriteFailedError.prototype), { reason: 'Azure DevOps refused the write.' });
+    vi.spyOn(jobsApi, 'waitForQueuedWrite').mockRejectedValue(failure);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10r');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+    await waitFor(() => expect(screen.getByText(/write failed: azure devops refused the write\./i)).toBeInTheDocument());
   });
 
   it('says how many items were linked to an existing work item instead of created', async () => {

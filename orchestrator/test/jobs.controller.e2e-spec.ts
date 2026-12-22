@@ -36,6 +36,7 @@ describe('JobsController (e2e)', () => {
     list: jest.fn(),
     getById: jest.fn(),
     confirm: jest.fn(),
+    getLastWrite: jest.fn(),
     reindexDedup: jest.fn(),
     reject: jest.fn(),
     cancel: jest.fn(),
@@ -281,7 +282,24 @@ describe('JobsController (e2e)', () => {
     const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
     expect(res.body).toEqual({ status: 'succeeded', createdCount: 2 });
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
+  });
+
+  // BE-016: the Write runs in the write worker; the page reads its outcome here once the event stream reports the end.
+  it('GET /jobs/:id/last-write returns the last Write of the caller\'s own job', async () => {
+    fakeJobsService.getLastWrite.mockResolvedValue({ outcome: 'succeeded', at: '2026-12-21T10:00:00.000Z', createdCount: 2 });
+    const res = await authedRequest(app.getHttpServer()).get('/jobs/job-1/last-write');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ outcome: 'succeeded', at: '2026-12-21T10:00:00.000Z', createdCount: 2 });
+    expect(fakeJobsService.getLastWrite).toHaveBeenCalledWith('job-1');
+  });
+
+  it('GET /jobs/:id/last-write is 404 for another user\'s job and reads nothing', async () => {
+    fakeJobsService.getById.mockResolvedValue({ id: 'job-1', status: 'succeeded', userId: 'someone-else' });
+    fakeJobsService.getLastWrite.mockClear();
+    const res = await authedRequest(app.getHttpServer()).get('/jobs/job-1/last-write');
+    expect(res.status).toBe(404);
+    expect(fakeJobsService.getLastWrite).not.toHaveBeenCalled();
   });
 
   it('POST /jobs/:id/confirm resolves the ADO credential from the vault by session userId, not request headers', async () => {
@@ -295,6 +313,7 @@ describe('JobsController (e2e)', () => {
       { orgUrl: 'https://ado.example.com/tfs', pat: 'secret-pat' },
       undefined,
       { diffVersion: 3, destinationVersion: 1 },
+      TEST_USER_ID,
     );
   });
 
@@ -302,7 +321,7 @@ describe('JobsController (e2e)', () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 0 });
     const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
   });
 
   it('POST /jobs/:id/confirm forwards selectedLocalIds from the request body', async () => {
@@ -311,7 +330,7 @@ describe('JobsController (e2e)', () => {
       .post('/jobs/job-1/confirm')
       .send({ selectedLocalIds: ['n0', 'n2'], diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, ['n0', 'n2'], { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, ['n0', 'n2'], { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
   });
 
   // Plan S2: a confirm that does not name the review it approved is refused, and nothing is written.
@@ -429,7 +448,7 @@ describe('JobsController (e2e)', () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 0 });
     const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ selectedLocalIds: [], diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, [], { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, [], { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
   });
 
   it('POST /jobs/:id/confirm rejects selectedLocalIds null with 400 and never writes', async () => {

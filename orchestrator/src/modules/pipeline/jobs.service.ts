@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, type Job, type PrismaClient } from '@prisma/client';
 import { Queue } from 'bullmq';
+import { CONFIRM_FAILED_PREFIX, confirmedMessage, confirmFailedMessage, lastWriteFrom, linkedInsteadMessage, startStateNote, WRITE_OUTCOME_MESSAGE_FILTERS, type LastWrite } from './write-outcome';
 import type { DocumentOverview } from './document-overview.service';
 import { closeWhenReady, logQueueErrors } from '../../common/queue-errors';
 import { createHash, randomUUID } from 'crypto';
@@ -25,6 +26,7 @@ import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategorySta
 import { parentPathsOf } from '../writeback/dry-run.service';
 import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
+import { pairOrphans, type OrphanCandidate } from './write-orphans';
 import { buildExclusionChecker, filterExcludedDiffEntries, itemRelatives, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
 import { chooseCustomerLink } from './customer-links';
@@ -208,6 +210,33 @@ export function decorateStoredDiff(diff: unknown, writtenLocalIds: Iterable<stri
   return Array.isArray(diff) ? decorateDiffForRead(diff as WritePlanEntry[], writtenLocalIds) : diff;
 }
 
+export interface WriteResult {
+  status: string;
+  createdCount: number;
+  linkedInsteadCount?: number;
+  startStateNotes?: string[];
+  /** The Write was handed to the write worker; the page follows it on the event stream. */
+  queued?: boolean;
+  /** The worker found the job no longer in 'writing' and did nothing. */
+  skipped?: boolean;
+  /** The Write failed; the job is back in 'diff_ready', safe to retry. */
+  failed?: boolean;
+}
+
+/** Where a confirmed Write runs (BE-016): the write worker, through its queue. Without one (unit tests), confirm() runs the Write itself. */
+export interface WriteRunner {
+  enqueue(request: WriteRequest): Promise<void>;
+  /** Whether the write queue still holds a queued or running Write of this job. Absent: the start-up check cannot tell, and reverts as before. */
+  isWriteQueued?(jobId: string): Promise<boolean>;
+}
+
+/** What the write worker needs to run a claimed Write. Never the PAT: the worker resolves the user's credential itself. */
+export interface WriteRequest {
+  jobId: string;
+  userId: string;
+  selectedLocalIds?: string[];
+}
+
 export interface JobDetail {
   id: string;
   status: string;
@@ -386,6 +415,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly cachedResults?: { forget(jobId: string): Promise<void> },
     // Trailing, same placement reasoning as requirementTypeFieldCandidates above.
     private readonly disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
+    // Trailing, same placement reasoning as above. Absent: confirm() runs the Write in this process (unit tests).
+    private readonly writeRunner?: WriteRunner,
   ) {
     this.queue = logQueueErrors(new Queue('req2ado-pipeline', { connection: { url: redisUrl } as any }), 'req2ado-pipeline');
   }
@@ -455,6 +486,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         if (job.status === 'writing') {
+          // A Write lives in its own queue (BE-016), invisible to the pipeline-queue lookup above: one still queued or running there belongs to
+          // the write worker and is left alone. If the queue cannot be read, the job is left alone too: cutting a live write would let a retry
+          // run beside it (duplicates), and the write worker's own start-up recovers a write that is really gone.
+          if (this.writeRunner?.isWriteQueued) {
+            try {
+              if (await this.writeRunner.isWriteQueued(job.id)) continue;
+            } catch (error) {
+              // eslint-disable-next-line no-console -- no structured logger in this module yet
+              console.error(`JobsService.onModuleInit: could not read the write queue for job ${job.id}; leaving it as it is:`, error);
+              continue;
+            }
+          }
           // A write interrupted by a restart can be retried: CreatedItemMapping is written just after each create/link, so confirm() skips
           // those; only the creates in flight at the time of the crash can be duplicated (same recovery as confirm()'s own failure path).
           // confirm() runs in-process and leaves no queue entry, so this recovery assumes a single orchestrator replica (the Helm chart
@@ -1036,6 +1079,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   async modelOf(id: string): Promise<string | null> {
     const job = await this.prisma.job.findUnique({ where: { id }, select: { model: true } });
     return job?.model ?? null;
+  }
+
+  /**
+   * The last Write's outcome, or null when the job was never written (BE-016). The Write runs in the write worker after POST /confirm has
+   * answered, so the page reads its result here once the job's event stream reports the end. Read from the audit entries the Write writes.
+   */
+  async getLastWrite(id: string): Promise<LastWrite | null> {
+    const entries = await this.prisma.auditEntry.findMany({
+      where: { jobId: id, OR: WRITE_OUTCOME_MESSAGE_FILTERS },
+      select: { message: true, createdAt: true },
+    });
+    return lastWriteFrom(entries);
   }
 
   async getById(id: string): Promise<JobDetail | null> {
@@ -3516,6 +3571,106 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return linked;
   }
 
+  /**
+   * On a retry after an interrupted Write: finds the items Azure DevOps created for it that no job recorded, records them for their planned
+   * items, and returns localId -> Azure DevOps id, so the create loop skips them. Only when this job has a Write behind it that was
+   * interrupted (an audit entry says so); a first Write never searches. A failure is reported on the job's audit trail and the Write goes on
+   * creating everything, as before this check existed.
+   */
+  private async keepItemsOfInterruptedWrite(
+    id: string,
+    job: Job,
+    toCreate: readonly { localId: string; type: string; title: string }[],
+    realType: (type: string) => string,
+    project: string,
+    credential: { orgUrl: string; pat: string } | undefined,
+  ): Promise<Map<string, number>> {
+    const none = new Map<string, number>();
+    let windowStart: Date | undefined;
+    try {
+      const interrupted = await this.prisma.auditEntry.count({
+        where: { jobId: id, OR: [{ message: { startsWith: CONFIRM_FAILED_PREFIX } }, { message: { startsWith: 'Write interrupted' } }] },
+      });
+      if (interrupted === 0) return none;
+      windowStart = (await this.prisma.jobEvent.findFirst({ where: { jobId: id, phase: 'writing' }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }))?.createdAt;
+    } catch {
+      // Whether a Write was interrupted cannot be read: treated as a first Write.
+      return none;
+    }
+    if (!windowStart) return none;
+    try {
+      const entries = toCreate.map((entry) => ({ localId: entry.localId, type: realType(entry.type), title: entry.title }));
+      const searches = [...new Map(entries.map((entry) => [`${entry.type}|${entry.title}`, { type: entry.type, title: entry.title }] as const)).values()];
+      const settled = await mapWithConcurrency(searches, this.writeConcurrency, async (search) =>
+        this.mcpClient.searchWorkItems({ project, titleEquals: search.title, types: [search.type], areaPath: job.areaPath, top: 10 }, credential),
+      );
+      const found: number[][] = [];
+      for (const result of settled) {
+        if (result.status === 'rejected') throw result.reason instanceof Error ? result.reason : new Error(String(result.reason));
+        found.push(result.value);
+      }
+      const ids = [...new Set(found.flat())];
+      if (ids.length === 0) return none;
+      const items = await this.mcpClient.getWorkItemsBatch(ids, credential);
+      const recorded = await this.prisma.createdItemMapping.findMany({ where: { adoWorkItemId: { in: ids } }, select: { adoWorkItemId: true } });
+      const candidates: OrphanCandidate[] = items.map((item) => {
+        const created = item.fields['System.CreatedDate'];
+        const createdAt = created ? new Date(created) : null;
+        return {
+          id: item.id,
+          type: item.fields['System.WorkItemType'] ?? item.type,
+          title: item.fields['System.Title'] ?? '',
+          areaPath: item.fields['System.AreaPath'] ?? '',
+          createdAt: createdAt && !Number.isNaN(createdAt.getTime()) ? createdAt : null,
+        };
+      });
+      const kept = pairOrphans(entries, candidates, { areaPath: job.areaPath, windowStart, mappedAdoIds: new Set(recorded.map((row) => row.adoWorkItemId)) });
+      for (const [localId, adoWorkItemId] of kept) {
+        await this.prisma.createdItemMapping.upsert({
+          where: { jobId_localId: { jobId: id, localId } },
+          create: { jobId: id, localId, adoWorkItemId },
+          update: { adoWorkItemId },
+        });
+      }
+      if (kept.size > 0) {
+        await this.prisma.auditEntry.create({
+          data: {
+            jobId: id,
+            message: `${kept.size} ${kept.size === 1 ? 'item' : 'items'} created by the interrupted write ${kept.size === 1 ? 'was' : 'were'} found and kept, not created again: ${[...kept.values()].map((adoId) => `#${adoId}`).join(', ')}.`,
+          },
+        });
+      }
+      return kept;
+    } catch (error) {
+      // eslint-disable-next-line no-console -- operational visibility; the audit entry below tells the person
+      console.warn(`Job ${id}: could not check for items the interrupted write had already created: ${error instanceof Error ? error.message : String(error)}`);
+      await this.prisma.auditEntry
+        .create({ data: { jobId: id, message: 'Write continues without it: could not check for items the interrupted write had already created, so an item it created last may exist twice in Azure DevOps (check by title).' } })
+        .catch(() => undefined);
+      return none;
+    }
+  }
+
+  /** Pauses between the retries of a failed dedup upsert (so a restarting service or a model being loaded has a moment). Overridable in tests. */
+  private dedupUpsertRetryDelaysMs: number[] = [2000, 5000];
+
+  /**
+   * The dedup index upsert is by item id, so repeating it is safe. A transient failure (the embedding service restarting, a model being
+   * loaded) is retried a few times before the caller records that the index may be only partly updated.
+   */
+  private async upsertDedupWithRetry(items: DedupUpsertItem[], userId: string | undefined): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.ingestionClient.upsertDedupEntriesBatch(items, userId);
+        return;
+      } catch (error) {
+        const pause = this.dedupUpsertRetryDelaysMs[attempt];
+        if (pause === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, pause));
+      }
+    }
+  }
+
   private static sameMappingSnapshot(
     a: { localId: string; adoWorkItemId: number; linked: boolean }[],
     b: { localId: string; adoWorkItemId: number; linked: boolean }[],
@@ -3542,7 +3697,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // Plan S2: the review the person approved (the diff and destination versions their page showed). A different current version means
     // the plan changed after they looked: nothing is written, and they are asked to check and approve again.
     approved?: { diffVersion: number; destinationVersion: number },
-  ): Promise<{ status: string; createdCount: number }> {
+    // Who confirms: the write worker resolves this user's credential (never carried in the queue). Required when a WriteRunner is set.
+    userId?: string,
+  ): Promise<WriteResult> {
     // Everything that can reject the request runs BEFORE the claim below: a throw after the claim and before the try (which reverts the status)
     // would leave the job stuck in 'writing'. The claim then pins the diffVersion read here, so a diff edit landing in between is not written.
     const toConfirm = await this.prisma.job.findUnique({ where: { id } });
@@ -3704,6 +3861,73 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       await revertClaim();
       throw error;
+    }
+
+    // BE-016: the Write itself runs in the write worker, so this request answers now instead of holding a connection open for minutes
+    // (an idle proxy cut it mid-write, and an orchestrator restart stopped the write). The page follows it on the job's event stream:
+    // 'succeeded', or 'diff_ready' with "Confirm failed (safe to retry)" in the audit log, both published by performWrite below.
+    if (this.writeRunner) {
+      if (!userId) {
+        await revertClaim();
+        throw new Error(`Job ${id}: a queued Write needs the confirming user`);
+      }
+      try {
+        await this.writeRunner.enqueue({ jobId: id, userId, ...(selectedLocalIds ? { selectedLocalIds } : {}) });
+      } catch (error) {
+        await revertClaim();
+        // eslint-disable-next-line no-console -- operational visibility; the caller gets a plain refusal
+        console.error(`Queueing the write for job ${id} failed:`, error);
+        throw new ServiceUnavailableException('The write could not be started. Nothing was written; try again.');
+      }
+      return { status: 'writing', createdCount: 0, queued: true };
+    }
+    return this.performWrite(id, credential, selectedLocalIds, { job, resumedAdoIdByLocalId, alreadyLinkedLocalIds, plannedDiff, revertClaim });
+  }
+
+  /**
+   * The Write of a claimed job (status 'writing'): creates, links, trace links, figures, then 'succeeded'; on failure back to 'diff_ready',
+   * safe to retry (CreatedItemMapping records every item already written). Called by confirm() itself without a WriteRunner, else by the
+   * write worker (write.processor.ts), which passes no `prepared` and has everything read again here. A job no longer in 'writing' (its
+   * Write already finished, or was put back) is left alone.
+   */
+  async performWrite(
+    id: string,
+    credential: { orgUrl: string; pat: string } | undefined,
+    selectedLocalIds: string[] | undefined,
+    prepared?: {
+      job: Job;
+      resumedAdoIdByLocalId: Map<string, number>;
+      alreadyLinkedLocalIds: Set<string>;
+      plannedDiff: WritePlanEntry[];
+      revertClaim: () => Promise<void>;
+    },
+  ): Promise<WriteResult> {
+    let job: Job;
+    let resumedAdoIdByLocalId: Map<string, number>;
+    let alreadyLinkedLocalIds: Set<string>;
+    let plannedDiff: WritePlanEntry[];
+    let revertClaim: () => Promise<void>;
+    if (prepared) {
+      ({ job, resumedAdoIdByLocalId, alreadyLinkedLocalIds, plannedDiff, revertClaim } = prepared);
+    } else {
+      const loaded = await this.prisma.job.findUnique({ where: { id } });
+      if (!loaded || loaded.status !== 'writing') return { status: loaded?.status ?? 'missing', createdCount: 0, skipped: true };
+      job = loaded;
+      const mappings = await this.prisma.createdItemMapping.findMany({ where: { jobId: id } });
+      resumedAdoIdByLocalId = new Map(mappings.map((m) => [m.localId, m.adoWorkItemId]));
+      alreadyLinkedLocalIds = new Set(mappings.filter((m) => m.linked).map((m) => m.localId));
+      // The claim pinned diffVersion, so the job's diff is the one confirm() checked.
+      plannedDiff = (job.dryRunDiff as unknown as WritePlanEntry[] | null) ?? [];
+      revertClaim = async () => {
+        try {
+          await this.prisma.job.updateMany({ where: { id, status: 'writing' }, data: { status: 'diff_ready' } });
+        } catch (revertError) {
+          // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
+          console.error(`Reverting job ${id} to diff_ready failed:`, revertError);
+          return;
+        }
+        await this.publishStageQuietly(id, 'diff_ready');
+      };
     }
 
     // Each diff entry carries its own sourceHash (per-node content hash),
@@ -3940,6 +4164,17 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         realType = (type: string): string => workItemTypeCategories[type as keyof typeof workItemTypeCategories] ?? type;
       }
 
+      // A retry first keeps the items the interrupted Write created but never recorded (write-orphans.ts), so they are not created twice.
+      if (toCreate.length > 0) {
+        const kept = await this.keepItemsOfInterruptedWrite(id, job, toCreate, realType, project, credential);
+        for (const [localId, adoId] of kept) {
+          adoIdByLocalId.set(localId, adoId);
+          figureEligibleAdoIdByLocalId.set(localId, adoId);
+          resumedAdoIdByLocalId.set(localId, adoId);
+        }
+        if (kept.size > 0) toCreate.splice(0, toCreate.length, ...toCreate.filter((entry) => !kept.has(entry.localId)));
+      }
+
       // Pre-resolve every distinct type's Customer ID field BEFORE the
       // concurrent create phase below -- discoverFields is idempotent, so a
       // race between concurrent creates of the same type would only be
@@ -3993,9 +4228,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             const match = allowed.find((name) => name.toLowerCase() === job.state.toLowerCase());
             startStateByType.set(type, match);
             if (match === undefined) {
-              startStateNotes.push(
-                `"${job.state}" is not a state of ${adoType} in this project (it has: ${allowed.join(', ') || 'none'}), so ${adoType} items start in their default state.`,
-              );
+              startStateNotes.push(startStateNote(job.state, adoType, allowed));
             }
           } catch (error) {
             startStateByType.set(type, job.state);
@@ -4302,7 +4535,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // for scattered individual items) is easier to notice and re-run.
       if (dedupUpsertItems.length > 0) {
         try {
-          await this.ingestionClient.upsertDedupEntriesBatch(dedupUpsertItems, job.userId ?? undefined);
+          await this.upsertDedupWithRetry(dedupUpsertItems, job.userId ?? undefined);
         } catch (error) {
           // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
           console.error(`Dedup batch upsert failed for ${dedupUpsertItems.length} newly-created item(s):`, error);
@@ -4559,7 +4792,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // be marked 'failed' to avoid duplicating already-written items.
       await this.prisma.job.update({ where: { id }, data: { status: 'diff_ready' } });
       await this.prisma.auditEntry.create({
-        data: { jobId: id, message: `Confirm failed (safe to retry): ${(error as Error).message}` },
+        data: { jobId: id, message: confirmFailedMessage((error as Error).message) },
       });
       // Tell every open page the write is over (the early rollback above does the same): a page that did not start it would otherwise stay
       // on 'writing' until reloaded. Best-effort: it must never replace the error the caller is about to see.
@@ -4703,13 +4936,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       },
     });
     await this.prisma.auditEntry.create({
-      data: { jobId: id, message: `Job confirmed: ${createdCount} work item(s) created` },
+      data: { jobId: id, message: confirmedMessage(createdCount) },
     });
     if (linkedInsteadCount > 0) {
       await this.prisma.auditEntry.create({
         data: {
           jobId: id,
-          message: `${linkedInsteadCount} ${linkedInsteadCount === 1 ? 'item was' : 'items were'} already written by another job and ${linkedInsteadCount === 1 ? 'was' : 'were'} linked instead of created again.`,
+          message: linkedInsteadMessage(linkedInsteadCount),
         },
       });
     }

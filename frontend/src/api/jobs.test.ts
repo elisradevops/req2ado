@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import axios from 'axios';
 import { httpClient } from './httpClient';
-import { overrideDuplicate, undoDuplicateOverride, explainScore, listJobs, submitJob, confirmJob, editDiffEntry, addDiscussionEntry, removeDiscussionEntry, setDiffEntryExcluded, setProposalAccepted, setDiffEntriesReviewed, setWarningsAcknowledged, retryEnhancement, addDiffEntry, rescoreDiffEntry, getFigureFile, attachFigureToAdo, moveFigure, retryTraceLinkWrite, validateCreatedTree, previewSummary, getCachedResult, getEntrySource, chooseCustomerLink, setCustomerIdFill } from './jobs';
+import { overrideDuplicate, undoDuplicateOverride, explainScore, listJobs, submitJob, confirmJob, editDiffEntry, addDiscussionEntry, removeDiscussionEntry, setDiffEntryExcluded, setProposalAccepted, setDiffEntriesReviewed, setWarningsAcknowledged, retryEnhancement, addDiffEntry, rescoreDiffEntry, getFigureFile, attachFigureToAdo, moveFigure, retryTraceLinkWrite, validateCreatedTree, previewSummary, getCachedResult, getEntrySource, chooseCustomerLink, setCustomerIdFill, getLastWrite, waitForQueuedWrite, QueuedWriteFailedError } from './jobs';
 
 vi.mock('./httpClient');
 vi.mock('./config', () => ({ loadRuntimeConfig: vi.fn().mockResolvedValue({ apiBaseUrl: '/api' }) }));
@@ -299,5 +299,44 @@ describe('duplicate override calls', () => {
 
     expect(del).toHaveBeenCalledWith('/jobs/job-1/diff/n1/duplicate-override');
   });
-});
 
+  describe('queued write', () => {
+    it('getLastWrite reads GET /jobs/:id/last-write', async () => {
+      vi.mocked(httpClient.get).mockResolvedValue({ data: { outcome: 'succeeded', at: 't', createdCount: 2 } });
+      await expect(getLastWrite('j1')).resolves.toEqual({ outcome: 'succeeded', at: 't', createdCount: 2 });
+      expect(httpClient.get).toHaveBeenCalledWith('/jobs/j1/last-write');
+    });
+
+    it('waitForQueuedWrite keeps reading the job while it is writing, then returns the last write', async () => {
+      const get = vi.mocked(httpClient.get);
+      get.mockReset();
+      get
+        .mockResolvedValueOnce({ data: { id: 'j1', status: 'writing' } })
+        .mockRejectedValueOnce(new Error('network'))
+        .mockResolvedValueOnce({ data: { id: 'j1', status: 'succeeded' } })
+        .mockResolvedValueOnce({ data: { outcome: 'succeeded', at: 't', createdCount: 5, linkedInsteadCount: 1 } });
+      await expect(waitForQueuedWrite('j1', () => false, 0)).resolves.toEqual({
+        status: 'succeeded', createdCount: 5, linkedInsteadCount: 1, startStateNotes: undefined,
+      });
+      expect(get).toHaveBeenCalledTimes(4);
+    });
+
+    it('waitForQueuedWrite throws the reason when the write failed', async () => {
+      const get = vi.mocked(httpClient.get);
+      get.mockReset();
+      get
+        .mockResolvedValueOnce({ data: { id: 'j1', status: 'diff_ready' } })
+        .mockResolvedValueOnce({ data: { outcome: 'failed', at: 't', reason: 'Azure DevOps refused.' } });
+      const failure = await waitForQueuedWrite('j1', () => false, 0).catch((err: unknown) => err);
+      expect(failure).toBeInstanceOf(QueuedWriteFailedError);
+      expect((failure as QueuedWriteFailedError).reason).toBe('Azure DevOps refused.');
+    });
+
+    it('waitForQueuedWrite stops when the page went away', async () => {
+      const get = vi.mocked(httpClient.get);
+      get.mockReset();
+      await expect(waitForQueuedWrite('j1', () => true, 0)).resolves.toBeNull();
+      expect(get).not.toHaveBeenCalled();
+    });
+  });
+});

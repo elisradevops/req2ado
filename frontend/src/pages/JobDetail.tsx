@@ -7,6 +7,8 @@ import axios from 'axios';
 import {
   getJob,
   confirmJob,
+  QueuedWriteFailedError,
+  waitForQueuedWrite,
   getAudit,
   getTokenUsage,
   reindexDedup,
@@ -670,7 +672,9 @@ export function JobDetail(): React.ReactElement {
   useEffect(loadJob, [id]);
 
   useEffect(() => {
-    if (!id || status !== 'diff_ready') return;
+    // Read again when the status changes, so a job that has just been written shows what the write did (not the counts from review), and a
+    // finished job shows them on load (shouldShowTiles: succeeded keeps the numbers as a record of what was written).
+    if (!id || (status !== 'diff_ready' && status !== 'succeeded')) return;
     let cancelled = false;
     getSummary(id)
       .then((result) => {
@@ -1243,7 +1247,10 @@ export function JobDetail(): React.ReactElement {
     // ProgressBanner never had a chance to render during it at all.
     setStatus('writing');
     try {
-      const result = await confirmJob(id, reviewed);
+      const answer = await confirmJob(id, reviewed);
+      // The server runs the write in its worker and answers at once; the page stays on 'writing' until the write ends.
+      const result = answer.queued ? await waitForQueuedWrite(id, () => !mountedRef.current || currentJobIdRef.current !== id) : answer;
+      if (!result) return;
       const job = await getJob(id);
       setStatus(job.status);
       setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
@@ -1260,7 +1267,7 @@ export function JobDetail(): React.ReactElement {
         'success',
       );
     } catch (err) {
-      const serverMsg = getServerMessage(err);
+      const serverMsg = err instanceof QueuedWriteFailedError ? err.reason : getServerMessage(err);
       // Re-sync with the server's actual status rather than leaving the
       // optimistic 'writing' stuck on screen after a failure -- confirm()
       // durably records partial progress (CreatedItemMapping) even on

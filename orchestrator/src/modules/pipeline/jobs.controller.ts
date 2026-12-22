@@ -33,7 +33,8 @@ import { Throttle } from '@nestjs/throttler';
 import { Body } from '@nestjs/common';
 import type { Response } from 'express';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
-import { decorateStoredDiff, JobsService, JobSummary, type JobDetail } from './jobs.service';
+import { decorateStoredDiff, JobsService, JobSummary, type JobDetail, type WriteResult } from './jobs.service';
+import type { LastWrite } from './write-outcome';
 import { IngestionHttpClient, StructureReadingError,
   type StructureProgress, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { engineFor, type EngineDecision, type StructureStatus } from './structure-engine';
@@ -1720,19 +1721,27 @@ export class JobsController {
     return this.jobsService.explainScore(id, localId, { categories });
   }
 
+  // BE-016: the outcome of the job's last Write, which runs in the write worker after POST /confirm has answered.
+  @Get(':id/last-write')
+  async getLastWrite(@Param('id') id: string, @CurrentUser() user: SessionUser): Promise<LastWrite | null> {
+    await this.ownedJob(id, user);
+    return this.jobsService.getLastWrite(id);
+  }
+
   @Post(':id/confirm')
   async confirm(
     @Param('id') id: string,
     @CurrentUser() user: SessionUser,
     @Body() body: { selectedLocalIds?: unknown; diffVersion?: unknown; destinationVersion?: unknown } | undefined,
-  ): Promise<{ status: string; createdCount: number }> {
+  ): Promise<WriteResult> {
     await this.ownedJob(id, user);
     const selectedLocalIds = parseSelectedLocalIds(body?.selectedLocalIds);
     // Plan S2: the write is bound to the review the person saw. Both versions are required: a confirm that does not say what it approved
     // is refused rather than writing whatever the plan is now.
     const reviewed = parseReviewedVersions(body);
     const credential = await this.adoCredentialResolver.resolve(user.userId);
-    return this.jobsService.confirm(id, credential, selectedLocalIds, reviewed);
+    // BE-016: answers once the Write is claimed and queued ({ status: 'writing', queued: true }); the page follows it on the event stream.
+    return this.jobsService.confirm(id, credential, selectedLocalIds, reviewed, user.userId);
   }
 
   @Post(':id/dedup/reindex')

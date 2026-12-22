@@ -267,6 +267,8 @@ export const configSchema = z.object({
   // real concurrency on the table for the common case of several BASELINE
   // jobs queued at once.
   PIPELINE_WORKER_CONCURRENCY: z.coerce.number().default(4),
+  // BE-016: Writes run in the write worker, on their own queue, this many at once (never behind a long reading).
+  WRITE_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(2),
   INGESTION_BASE_URL: z.string().min(1).default('http://localhost:8000'),
   // Outermost timeout (ms) in the SURVEY call ladder (orchestrator ->
   // ingestion -> ingestion's own /llm/chat proxy -> the LLM backend) --

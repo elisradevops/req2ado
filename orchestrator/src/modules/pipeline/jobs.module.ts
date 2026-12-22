@@ -20,6 +20,8 @@ import { StaleJobWatchdogService } from './stale-job-watchdog.service';
 import { JobRetentionService } from './job-retention.service';
 import { EtaService } from './eta.service';
 import { CostEstimator, parseModelPrices } from './token-estimate';
+import { buildJobsService } from './jobs-service.factory';
+import { QueueWriteRunner } from './write-queue';
 import { JobsService } from './jobs.service';
 import { McpClient } from './mcp.client';
 import { WorkItemTypeCatalogService } from './work-item-type-catalog.service';
@@ -38,6 +40,9 @@ import { BatchController } from '../batch/batch.controller';
 import { BatchService } from '../batch/batch.service';
 import { BatchPumpService } from '../batch/batch-pump.service';
 import { AdminsModule } from '../admins/admins.module';
+
+/** The provider token of the WriteRunner JobsService hands confirmed Writes to (BE-016). */
+export const WRITE_RUNNER = 'WRITE_RUNNER';
 
 /** DI token of the JobResultCache JobsService.delete() uses to remove a deleted job's cached results. */
 const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
@@ -143,8 +148,15 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
       },
     },
     {
+      // BE-016: where a confirmed Write runs -- the write worker (pipeline-worker.main.ts), through its own queue.
+      provide: WRITE_RUNNER,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => new QueueWriteRunner(config.get<string>('REDIS_URL')!),
+    },
+    {
       provide: JobsService,
-      inject: [PrismaClient, McpClient, IdempotencyService, IngestionHttpClient, JobEventsPublisher, ConfigService, JOB_CACHED_RESULTS],
+      inject: [PrismaClient, McpClient, IdempotencyService, IngestionHttpClient, JobEventsPublisher, ConfigService, JOB_CACHED_RESULTS, WRITE_RUNNER],
+      // One builder for the API and the write worker (jobs-service.factory.ts), so a Write uses the same settings wherever it runs.
       useFactory: (
         prisma: PrismaClient,
         mcpClient: McpClient,
@@ -153,42 +165,18 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
         jobEventsPublisher: JobEventsPublisher,
         config: ConfigService,
         cachedResults: JobResultCache,
+        writeRunner: QueueWriteRunner,
       ) =>
-        new JobsService(
-          prisma,
-          mcpClient,
-          idempotencyService,
-          ingestionClient,
-          config.get<string>('REDIS_URL')!,
-          config.get<number>('CONFIRM_WRITE_CONCURRENCY')!,
-          // Unset keeps JobsService's own default candidate list (see its
-          // constructor) rather than passing an empty array here, which
-          // would silently disable Customer ID field resolution entirely.
-          config
-            .get<string>('CUSTOMER_ID_FIELD_CANDIDATES')
-            ?.split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-          // Same MAX_UPLOAD_SIZE_MB config the upload-acceptance check
-          // already uses (see 'MAX_UPLOAD_SIZE_BYTES' provider below) --
-          // reused for resubmit retention rather than a second config knob.
-          config.get<number>('MAX_UPLOAD_SIZE_MB')! * 1024 * 1024,
-          jobEventsPublisher,
-          // Same unset-keeps-the-default-list reasoning as
-          // CUSTOMER_ID_FIELD_CANDIDATES above.
-          config
-            .get<string>('REQUIREMENT_TYPE_FIELD_CANDIDATES')
-            ?.split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-          // undefined keeps JobsService's own default for seCoverageRefFieldCandidates, which sits before cachedResults.
-          undefined,
-          cachedResults,
-          config
-            .get<string>('DISCIPLINE_FIELD_CANDIDATES')
-            ?.split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
+        buildJobsService(
+          { prisma, mcpClient, idempotencyService, ingestionClient, jobEventsPublisher, cachedResults, writeRunner },
+          {
+            REDIS_URL: config.get<string>('REDIS_URL')!,
+            CONFIRM_WRITE_CONCURRENCY: config.get<number>('CONFIRM_WRITE_CONCURRENCY')!,
+            MAX_UPLOAD_SIZE_MB: config.get<number>('MAX_UPLOAD_SIZE_MB')!,
+            CUSTOMER_ID_FIELD_CANDIDATES: config.get<string>('CUSTOMER_ID_FIELD_CANDIDATES'),
+            REQUIREMENT_TYPE_FIELD_CANDIDATES: config.get<string>('REQUIREMENT_TYPE_FIELD_CANDIDATES'),
+            DISCIPLINE_FIELD_CANDIDATES: config.get<string>('DISCIPLINE_FIELD_CANDIDATES'),
+          },
         ),
     },
     {

@@ -1328,12 +1328,129 @@ describe('JobsService.confirm', () => {
       'redis://unused',
     );
 
+    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+
     const result = await service.confirm('job-1');
 
     expect(result).toEqual({ status: 'succeeded', createdCount: 1 });
+    // Tried 3 times (the first, then two retries) before giving up.
+    expect(upsertDedupEntriesBatch).toHaveBeenCalledTimes(3);
     // ...but the failure is visible on the job's audit trail, not only in a console line.
     const messages = prisma.auditEntry.create.mock.calls.map((call: any[]) => call[0].data.message as string);
     expect(messages.some((m) => m.includes('Dedup index may be only partly updated for 1 newly-created item(s)') && m.includes('ingestion unreachable'))).toBe(true);
+  });
+
+  it('retries the dedup upsert after a transient failure, and leaves no warning when the retry works', async () => {
+    const createWorkItem = jest.fn().mockResolvedValue({ id: 501 });
+    const upsertDedupEntriesBatch = jest.fn().mockRejectedValueOnce(new Error('embedding service is unreachable')).mockResolvedValue(undefined);
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project',
+          dryRunDiff: [
+            { localId: 'n0', parentLocalId: null, type: 'Requirement', title: 'T', description: 'D', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h0', customerId: null, sourceRef: null, tags: [] },
+          ],
+        }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem, linkParentChild: jest.fn(), discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch } as any,
+      'redis://unused',
+    );
+    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const result = await service.confirm('job-1');
+
+    expect(result).toEqual({ status: 'succeeded', createdCount: 1 });
+    expect(upsertDedupEntriesBatch).toHaveBeenCalledTimes(2);
+    const messages = prisma.auditEntry.create.mock.calls.map((call: any[]) => call[0].data.message as string);
+    expect(messages.some((m) => m.includes('Dedup index may be only partly updated'))).toBe(false);
+  });
+
+  // BE-016 follow-up: an item ADO created for an interrupted Write but never recorded is kept on the retry, not created a second time.
+  describe('retry after an interrupted write', () => {
+    const entry = (localId: string, title: string) => ({
+      localId, parentLocalId: null, type: 'Requirement', title, description: 'D', action: 'create', existingAdoId: null, similarity: null, sourceHash: `h-${localId}`, customerId: null, sourceRef: null, tags: [],
+    });
+    const orphan = (id: number, title: string, createdDate = '2026-12-22T06:30:00Z') => ({
+      id, type: 'Requirement', parentId: null,
+      fields: { 'System.Title': title, 'System.WorkItemType': 'Requirement', 'System.AreaPath': 'Project\\Area1', 'System.CreatedDate': createdDate },
+    });
+    const build = (opts: { interrupted: boolean; found: Record<string, number[]>; items: ReturnType<typeof orphan>[]; searchFails?: boolean }) => {
+      const createWorkItem = jest.fn().mockResolvedValue({ id: 901 });
+      const prisma = {
+        job: {
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project',
+            dryRunDiff: [entry('n0', 'T0'), entry('n1', 'T1')],
+          }),
+          update: jest.fn().mockResolvedValue(undefined),
+        },
+        auditEntry: { create: jest.fn().mockResolvedValue(undefined), count: jest.fn().mockResolvedValue(opts.interrupted ? 1 : 0) },
+        jobEvent: { findFirst: jest.fn().mockResolvedValue({ createdAt: new Date('2026-12-22T06:00:00Z') }) },
+        createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+      };
+      const searchWorkItems = opts.searchFails
+        ? jest.fn().mockRejectedValue(new Error('search down'))
+        : jest.fn().mockImplementation(async (q: { titleEquals: string }) => opts.found[q.titleEquals] ?? []);
+      const service = new JobsService(
+        prisma as any,
+        {
+          createWorkItem, linkParentChild: jest.fn(), searchWorkItems,
+          getWorkItemsBatch: jest.fn().mockImplementation(async (ids: number[]) => opts.items.filter((i) => ids.includes(i.id))),
+          discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }),
+        } as any,
+        { record: jest.fn().mockResolvedValue(undefined) } as any,
+        { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) } as any,
+        'redis://unused',
+      );
+      return { service, prisma, createWorkItem, searchWorkItems };
+    };
+    const messages = (prisma: { auditEntry: { create: jest.Mock } }) => prisma.auditEntry.create.mock.calls.map((call: any[]) => call[0].data.message as string);
+
+    it('keeps an item the interrupted write created but never recorded, and creates only the other one', async () => {
+      const { service, prisma, createWorkItem } = build({ interrupted: true, found: { T0: [700] }, items: [orphan(700, 'T0')] });
+
+      const result = await service.confirm('job-1');
+
+      // The kept item counts as written earlier (like one resumed from a previous attempt), not as created by this retry.
+      expect(result).toEqual({ status: 'succeeded', createdCount: 1 });
+      expect(createWorkItem).toHaveBeenCalledTimes(1);
+      expect(createWorkItem.mock.calls[0][1]).toEqual(expect.objectContaining({ 'System.Title': 'T1' }));
+      expect(prisma.createdItemMapping.upsert).toHaveBeenCalledWith(expect.objectContaining({ create: { jobId: 'job-1', localId: 'n0', adoWorkItemId: 700 } }));
+      expect(messages(prisma).some((m) => m.includes('1 item created by the interrupted write was found and kept, not created again'))).toBe(true);
+    });
+
+    it('does not look for orphans on a first write', async () => {
+      const { service, createWorkItem, searchWorkItems } = build({ interrupted: false, found: { T0: [700] }, items: [orphan(700, 'T0')] });
+      await service.confirm('job-1');
+      expect(searchWorkItems).not.toHaveBeenCalled();
+      expect(createWorkItem).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not keep an item created before the write started', async () => {
+      const { service, createWorkItem } = build({ interrupted: true, found: { T0: [700] }, items: [orphan(700, 'T0', '2026-12-01T06:30:00Z')] });
+      await service.confirm('job-1');
+      expect(createWorkItem).toHaveBeenCalledTimes(2);
+    });
+
+    it('creates everything as before, and says so, when the search fails', async () => {
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { service, prisma, createWorkItem } = build({ interrupted: true, found: {}, items: [], searchFails: true });
+      const result = await service.confirm('job-1');
+      expect(result.status).toBe('succeeded');
+      expect(createWorkItem).toHaveBeenCalledTimes(2);
+      expect(messages(prisma).some((m) => m.includes('could not check for items the interrupted write had already created'))).toBe(true);
+    });
   });
 
   it('reverts to diff_ready (not stuck in writing) when createWorkItem fails before anything was created', async () => {
@@ -6771,6 +6888,50 @@ describe('JobsService.onModuleInit', () => {
     });
     expect(publisher.publish).toHaveBeenCalledWith('job-1', 'diff_ready');
     expect(publisher.publish).not.toHaveBeenCalledWith('job-1', 'failed');
+  });
+
+  // BE-016 follow-up: a Write lives in its own queue, so the start-up check asks that queue before reverting a 'writing' job.
+  const withRunner = (isWriteQueued: jest.Mock | undefined) => {
+    const prisma = {
+      job: { findMany: jest.fn().mockResolvedValue([{ id: 'job-1', status: 'writing' }]), update: jest.fn().mockResolvedValue({}), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditEntry: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const publisher = { publish: jest.fn().mockResolvedValue(undefined) };
+    const runner = { enqueue: jest.fn(), ...(isWriteQueued ? { isWriteQueued } : {}) };
+    const service = new JobsService(
+      prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, undefined,
+      publisher as any, undefined, undefined, undefined, undefined, runner as any,
+    );
+    (service as any).queue = { getJob: jest.fn().mockResolvedValue(undefined) };
+    return { prisma, publisher, service };
+  };
+
+  it('a writing job that is queued or running in the write queue is left to the write worker', async () => {
+    const { prisma, publisher, service } = withRunner(jest.fn().mockResolvedValue(true));
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).not.toHaveBeenCalled();
+    expect(prisma.auditEntry.create).not.toHaveBeenCalled();
+    expect(publisher.publish).not.toHaveBeenCalled();
+  });
+
+  it('a writing job with no entry in the write queue is still put back to diff_ready', async () => {
+    const { prisma, publisher, service } = withRunner(jest.fn().mockResolvedValue(false));
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'writing' }, data: { status: 'diff_ready' } });
+    expect(publisher.publish).toHaveBeenCalledWith('job-1', 'diff_ready');
+  });
+
+  it('a runner that cannot be asked leaves the job as it was before this check existed', async () => {
+    const { prisma, service } = withRunner(undefined);
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'writing' }, data: { status: 'diff_ready' } });
+  });
+
+  it('when the write queue cannot be read, the job is left alone (a live write must not be cut) and the other jobs are still checked', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { prisma, service } = withRunner(jest.fn().mockRejectedValue(new Error('redis down')));
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).not.toHaveBeenCalled();
   });
 
   it('a writing job that already moved on is left alone', async () => {
