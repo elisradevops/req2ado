@@ -81,7 +81,7 @@ async function arrange(situation: Situation, page: Page, h: Harness, fx: DocFixt
       h.setDone(finished);
       const lastProgress = [...script].reverse().find(([type]) => type === 'progress');
       const lastLive = [...script].reverse().find(([type, data]) => type === 'live' && (data as { kind: string }).kind !== 'item');
-      await h.reloadWith([stageEvent(), narrationEvent(), ...(lastProgress ? [lastProgress] : []), ...(lastLive ? [lastLive] : [])]);
+      await h.reloadWith([stageEvent(fx.kind === 'scanned' ? 'parse' : undefined), narrationEvent(), ...(lastProgress ? [lastProgress] : []), ...(lastLive ? [lastLive] : [])]);
       break;
     }
   }
@@ -165,11 +165,12 @@ async function sharedChecks(page: Page, h: Harness, testInfo: TestInfo): Promise
   const shown = (await page.getByTestId('live-run-panel').textContent()) ?? '';
   expect(shown, 'internal id visible in the live view').not.toMatch(/det\d+_|\bs\d+\.\d+\b|\bg\d+\.\d+\b|ado-\d+/);
 
-  // 2. One bar for one quantity, named, with an honest value text.
+  // 2. One bar for one quantity, named, with an honest value text. Owner finding 2026-12-13: when the step counts its items the bar counts
+  // them too ("Step progress", value text "<step>: N of M ..."), and the run's share stays once, in the header.
   const bars = page.getByRole('progressbar');
   await expect(bars).toHaveCount(1);
-  await expect(bars.first()).toHaveAttribute('aria-label', 'Run progress');
-  await expect(bars.first()).toHaveAttribute('aria-valuetext', /.+/);
+  await expect(bars.first()).toHaveAttribute('aria-label', 'Step progress');
+  await expect(bars.first()).toHaveAttribute('aria-valuetext', /^.+: \d+ of \d+ /);
 
   // 3. Exactly one polite status region for the run, present throughout.
   const region = page.getByTestId('live-status-region');
@@ -285,7 +286,8 @@ test.describe('behaviour across the whole run', () => {
       seq += 1;
       await h.tick(4_000); // steps change faster than the throttle allows
     }
-    await h.tick(20_000);
+    // 16 s: past the 15 s throttle, short of the 20 s of silence after which the region rightly says "Still working on <stage>" (QA P2).
+    await h.tick(16_000);
     const said = await h.announcements();
     expect(said.length).toBeGreaterThan(0);
     expect(said.length).toBeLessThanOrEqual(3); // 36 simulated seconds: at most 1 + 36/15
@@ -349,9 +351,11 @@ test.describe('behaviour across the whole run', () => {
     const fx = fixtureFor('docx');
     const h = await openRunningJob(page, fx);
     await h.push([progressEvent(1, 38, 'improve', 'items', 12, 36)]);
-    await expect(page.getByText('38% of the run (est.) — 12 of 36 items in this step')).toBeVisible();
-    await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '38');
-    await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuetext', '38 percent of the run, estimated');
+    // The run's share in the header, the step's own count on the bar (owner finding 2026-12-13).
+    await expect(page.getByText('38%', { exact: true })).toBeVisible();
+    await expect(page.getByText('Analyze: 12 of 36 items')).toBeVisible();
+    await expect(page.getByRole('progressbar')).toHaveAttribute('aria-label', 'Step progress');
+    await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuetext', /^Analyze: 12 of 36 items/);
     await expect(page.getByRole('button', { name: 'How the percentage is counted' })).toBeVisible();
   });
 
@@ -373,7 +377,7 @@ test.describe('behaviour across the whole run', () => {
     const h = await openRunningJob(page, fx, { mapAvailable: false });
     await h.push(smoothScript(fx));
     await expect(page.getByTestId('working-on-card')).toBeVisible();
-    await expect(page.getByText(/% of the run \(est\.\)/)).toBeVisible();
+    await expect(page.getByText(/^Analyze: \d+ of \d+ items/)).toBeVisible();
     await expect(page.getByTestId('document-metrics')).toHaveCount(0);
     await expect(page.getByTestId('document-outline')).toHaveCount(0);
     expect(h.pageErrors).toEqual([]);
@@ -415,14 +419,14 @@ test.describe('behaviour across the whole run', () => {
     const fx = fixtureFor('docx');
     const h = await openRunningJob(page, fx);
     await h.push([progressEvent(1, 10, 'improve', 'items', 3, 30)]);
-    await expect(page.getByText(/10% of the run/).first()).toBeVisible();
+    await expect(page.getByText('Analyze: 3 of 30 items').first()).toBeVisible();
     await h.setHidden(true);
     await h.push([progressEvent(2, 57, 'improve', 'items', 17, 30), liveEvent(2, 0, 'working_on', { ref: fx.refs[4] })]);
     await h.tick(5_000);
-    await expect(page.getByText(/10% of the run/).first()).toBeVisible(); // nothing applied while hidden
-    await expect(page.getByText(/57% of the run/)).toHaveCount(0);
+    await expect(page.getByText('Analyze: 3 of 30 items').first()).toBeVisible(); // nothing applied while hidden
+    await expect(page.getByText('Analyze: 17 of 30 items')).toHaveCount(0);
     await h.setHidden(false);
-    await expect(page.getByText(/57% of the run/).first()).toBeVisible();
+    await expect(page.getByText('Analyze: 17 of 30 items').first()).toBeVisible();
     await expect(page.getByTestId('working-on-card')).toBeVisible();
   });
 });

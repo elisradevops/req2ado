@@ -147,8 +147,9 @@ export async function openRunningJob(page: Page, fx: DocFixture, options: Option
     },
   };
 
-  // The server's first words on a new connection: the current stage (and a narration line).
-  await harness.push([stageEvent(), narrationEvent()]);
+  // The server's first words on a new connection: the current stage (and a narration line). A scanned document's OCR page counts arrive
+  // while the file is read, so its run opens in the read stage: since 2026-12-14 a counted bar is drawn only for the stage on screen.
+  await harness.push([stageEvent(fx.kind === 'scanned' ? 'parse' : undefined), narrationEvent()]);
   await page.getByRole('progressbar', { name: 'Run progress' }).waitFor();
   return harness;
 }

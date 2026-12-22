@@ -1505,7 +1505,8 @@ async function scenarioJobLifecycle(browser, report) {
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, `lifecycle-review-${width}.png`), fullPage: false });
     check(`review header: no horizontal overflow at ${width}`, out.review[width].overflow <= 1, out.review[width].overflow);
   }
-  check('review header counts what is proposed', out.review[1440].counts === 'Proposed: 12 Epics · 12 Features · 240 Requirements' || /^Proposed: \d+ Epics? · \d+ Features? · 240 Requirements/.test(out.review[1440].counts), out.review[1440].counts);
+  // Header wording since f88c9e34 (one set of numbers, utils/reviewTotals): "<total> proposed: <n> to create (<per type>) · ...".
+  check('review header counts what is proposed', out.review[1440].counts === '264 proposed: 264 to create (12 Epics · 12 Features · 240 Requirements)' || /^\d+ proposed: \d+ to create \(\d+ Epics? · \d+ Features? · 240 Requirements\)/.test(out.review[1440].counts), out.review[1440].counts);
   // Plan S6 in the browser: a new parent in review changes the destination version and keeps the review (no reading again).
   if (out.review[1440].changeDestination) {
     await page.getByTestId('change-destination').click();
