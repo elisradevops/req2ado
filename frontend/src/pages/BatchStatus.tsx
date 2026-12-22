@@ -17,6 +17,7 @@ import { cn } from '../lib/cn';
 import { ARRIVE } from '../ui/motion';
 import { TableHeaderCell } from '../ui/TableHeaderCell';
 import { formatFileSize } from '../utils/fileSize';
+import { REFRESH_TIMEOUT_MS, usePolling } from '../hooks/usePolling';
 
 function ordinal(n: number): string {
   const rem100 = n % 100;
@@ -52,10 +53,10 @@ export function BatchStatus(): React.ReactElement {
   const isCancellingRef = useRef(false);
   const [isCancelling, setIsCancelling] = useState(false);
 
-  const load = useCallback(() => {
-    if (!batchId) return;
+  const load = useCallback((): Promise<void> => {
+    if (!batchId) return Promise.resolve();
     setLoadError(false);
-    getBatch(batchId)
+    return getBatch(batchId, { timeoutMs: REFRESH_TIMEOUT_MS })
       .then((result) => {
         setBatch(result);
         setLoaded(true);
@@ -66,7 +67,9 @@ export function BatchStatus(): React.ReactElement {
       });
   }, [batchId]);
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const isSettled = batch ? batch.files.every((f) => SETTLED_STATUSES.has(f.status)) : false;
 
@@ -74,11 +77,8 @@ export function BatchStatus(): React.ReactElement {
   // interval) until every file has reached a settled state -- each file's
   // own live narration already exists on its own JobDetail page, so this
   // page only needs a coarse "did anything change" refresh, not SSE.
-  useEffect(() => {
-    if (!loaded || isSettled) return;
-    const intervalId = setInterval(load, 5000);
-    return () => clearInterval(intervalId);
-  }, [loaded, isSettled, load]);
+  // usePolling (BE-016): no refresh starts while the previous one is unanswered, and a hidden tab does not refresh.
+  usePolling(load, 5000, loaded && !isSettled);
 
   async function handleCancelQueued(): Promise<void> {
     if (!batchId || isCancellingRef.current) return;
@@ -87,7 +87,7 @@ export function BatchStatus(): React.ReactElement {
     try {
       await cancelQueuedFiles(batchId);
       showToast('Stopped queueing the remaining files.', 'success');
-      load();
+      void load();
     } catch (err) {
       showErrorToast('Failed to stop queueing — please try again.', err);
     } finally {

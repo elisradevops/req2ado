@@ -46,6 +46,10 @@ export function originAllowed(origin: string | undefined, host: string | undefin
 // before ingestion's real done/error event ever arrives.
 const TURN_TIMEOUT_MS = 150_000;
 
+// BE-016: every open chat socket is pinged this often. One that has not answered the previous ping is ended, so a connection cut somewhere
+// on the way (a proxy's idle timeout, a sleeping laptop) does not stay open on either side. Browsers answer pings on their own.
+export const CHAT_PING_INTERVAL_MS = 30_000;
+
 interface ChatSocket {
   readyState: number;
   OPEN: number;
@@ -53,6 +57,11 @@ interface ChatSocket {
   close: (code: number, reason: string) => void;
   jobId?: string;
   localId?: string;
+  // From the `ws` socket; optional so a socket without them is simply not pinged.
+  ping?: () => void;
+  terminate?: () => void;
+  on?: (event: 'pong', listener: () => void) => void;
+  isAlive?: boolean;
 }
 
 interface DoneEvent {
@@ -75,6 +84,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   // relayed/persisted, so the user isn't shown a late "success" after
   // already being told the turn failed.
   private readonly timedOutChannels = new Set<string>();
+  // Runs only while at least one chat socket is open.
+  private pingTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     @Inject('CHAT_REDIS_SUBSCRIBER') private readonly subscriber: Redis,
@@ -142,6 +153,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     const channel = `chat:${jobId}:${localId}`;
     if (!this.rooms.has(channel)) this.rooms.set(channel, new Set());
     this.rooms.get(channel)!.add(client);
+    client.isAlive = true;
+    client.on?.('pong', () => {
+      client.isAlive = true;
+    });
+    this.startPinging();
   }
 
   handleDisconnect(client: ChatSocket): void {
@@ -150,6 +166,37 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     const room = this.rooms.get(channel);
     room?.delete(client);
     if (room && room.size === 0) this.rooms.delete(channel);
+    if (this.rooms.size === 0) this.stopPinging();
+  }
+
+  private startPinging(): void {
+    if (this.pingTimer) return;
+    this.pingTimer = setInterval(() => this.pingAll(), CHAT_PING_INTERVAL_MS);
+    this.pingTimer.unref?.();
+  }
+
+  private stopPinging(): void {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = undefined;
+  }
+
+  private pingAll(): void {
+    for (const room of this.rooms.values()) {
+      for (const socket of [...room]) {
+        if (!socket.ping || !socket.terminate) continue;
+        if (socket.isAlive === false) {
+          // Ending it emits 'close', which the adapter turns into handleDisconnect: the room is cleaned up there.
+          socket.terminate();
+          continue;
+        }
+        socket.isAlive = false;
+        try {
+          socket.ping();
+        } catch {
+          socket.terminate();
+        }
+      }
+    }
   }
 
   private relay(channel: string, message: string): void {
@@ -202,6 +249,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   }
 
   onModuleDestroy(): void {
+    this.stopPinging();
     this.subscriber.disconnect();
   }
 }

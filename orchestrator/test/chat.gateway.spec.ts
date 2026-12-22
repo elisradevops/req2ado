@@ -162,6 +162,72 @@ describe('ChatGateway', () => {
     expect(persistAssistantTurn).toHaveBeenCalledWith('chat:job-1:n0', donePayload);
     jest.useRealTimers();
   });
+
+  // BE-016: a chat connection cut somewhere on the way must not stay open on either side.
+  describe('ping / pong', () => {
+    function makeLiveSocket() {
+      const listeners: Record<string, () => void> = {};
+      return {
+        ...makeSocket(),
+        ping: jest.fn(),
+        terminate: jest.fn(),
+        on: jest.fn((event: string, listener: () => void) => (listeners[event] = listener)),
+        pong: () => listeners.pong?.(),
+      };
+    }
+    function makeGateway() {
+      const subscriber = { psubscribe: jest.fn().mockResolvedValue(undefined), on: jest.fn(), disconnect: jest.fn() };
+      return new ChatGateway(subscriber as any, { persistAssistantTurn: jest.fn(), ownsJob: jest.fn().mockResolvedValue(true) } as any, fakeSessionService as any);
+    }
+
+    afterEach(() => jest.useRealTimers());
+
+    it('pings an open chat every 30 seconds and keeps it while it answers', async () => {
+      jest.useFakeTimers();
+      const gateway = makeGateway();
+      const socket = makeLiveSocket();
+      await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
+      jest.advanceTimersByTime(30_000);
+      expect(socket.ping).toHaveBeenCalledTimes(1);
+      socket.pong();
+      jest.advanceTimersByTime(30_000);
+      expect(socket.ping).toHaveBeenCalledTimes(2);
+      expect(socket.terminate).not.toHaveBeenCalled();
+      gateway.onModuleDestroy();
+    });
+
+    it('ends a chat that did not answer the previous ping', async () => {
+      jest.useFakeTimers();
+      const gateway = makeGateway();
+      const socket = makeLiveSocket();
+      await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
+      jest.advanceTimersByTime(30_000);
+      jest.advanceTimersByTime(30_000);
+      expect(socket.terminate).toHaveBeenCalledTimes(1);
+      expect(socket.ping).toHaveBeenCalledTimes(1);
+      gateway.onModuleDestroy();
+    });
+
+    it('stops pinging once the last chat is gone', async () => {
+      jest.useFakeTimers();
+      const gateway = makeGateway();
+      const socket = makeLiveSocket();
+      await gateway.handleConnection(socket as any, { url: '/chat?jobId=job-1&localId=n0', headers: AUTHED_HEADERS } as any);
+      gateway.handleDisconnect(socket as any);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('does not ping a socket that was refused', async () => {
+      jest.useFakeTimers();
+      const gateway = makeGateway();
+      const socket = makeLiveSocket();
+      await gateway.handleConnection(socket as any, { url: '/chat', headers: AUTHED_HEADERS } as any);
+      jest.advanceTimersByTime(60_000);
+      expect(socket.ping).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
   describe('Origin check', () => {
     it.each([
       ['https://req2ado.example.co.il', 'req2ado.example.co.il', true],

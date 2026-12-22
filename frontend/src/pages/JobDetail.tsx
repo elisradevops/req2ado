@@ -740,6 +740,71 @@ export function JobDetail(): React.ReactElement {
     // liveRunStore.ts), so a stream of small updates never re-renders this page.
     const live = useLiveRunStore.getState();
     live.begin(id);
+    // The final job, read once the run is over: from the final stage event below, or from the check before a reconnect (BE-016).
+    const applyFinishedJob = (job: Awaited<ReturnType<typeof getJob>>): void => {
+      // Same race, but the replay slipped past the guard above (our write started while this fetch was in flight): stay on
+      // 'writing'. Only while our own write runs: a viewer who did not start it must follow the server back to 'diff_ready' when
+      // the write fails and the job is reset, which the server announces for exactly that reason.
+      setStatus((current) =>
+        isMutatingRef.current && current === 'writing' && job.status === 'diff_ready' ? current : job.status,
+      );
+      setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
+      // The mount-time fetch (loadJob above) almost always got {}
+      // here -- the backend only resolves a real catalog once
+      // dryRunDiff exists, which it doesn't yet while running.
+      // Without this, WorkItemTypeBadge is stuck on its hardcoded
+      // fallback icons/colors for the rest of the page's lifetime,
+      // even though a real diff (and thus a real catalog) now exists.
+      setTypeCatalog(job.workItemTypeCatalog ?? null);
+      setCategoryLabels(job.workItemTypeCategoryLabels ?? null);
+      setRequirementClassificationField(job.requirementClassificationField ?? null);
+      setRequirementDisciplineField(job.requirementDisciplineField ?? null);
+      setParentWorkItemId(job.parentWorkItemId ?? null);
+      setExternalParent(job.externalParent ?? null);
+      setExternalParentError(job.externalParentError ?? null);
+      // Real bug (user-reported): warnings/kbCitations are written
+      // to the Job row by this SAME pipeline.worker.ts update that
+      // sets status/dryRunDiff/workItemTypeCatalog (all handled
+      // above) -- omitting these two here meant they stayed stuck
+      // at their mount-time value ([], since the job was still
+      // running when loadJob's own getJob() call resolved) for the
+      // rest of the page's lifetime. Confirmed live: the warnings
+      // panel only ever showed content after a manual reload, which
+      // re-runs loadJob() and picks them up for the first time.
+      setWarnings(job.warnings ?? []);
+      // Same reasoning as warnings/kbCitations above -- trace-link
+      // write failures are also only known once confirm() has run,
+      // which happens after this SSE completion callback fires, not
+      // at mount-time loadJob().
+      setTraceLinkFailures(job.traceLinkFailures ?? []);
+      setCreatedItemCount(job.createdItemCount ?? 0);
+      setKbCitations(job.kbCitations ?? []);
+      setKbCoverage(job.kbCoverage ?? null);
+      setExcludedFigureIds(job.excludedFigureIds ?? []);
+      setExcludedTableIds(job.excludedTableIds ?? []);
+      setWrittenLocalIds(job.writtenLocalIds ?? []);
+      // No live-narration counterpart (tables are never narrated
+      // during a run, see tableDescriptions' own useState doc
+      // comment) -- this refetch is the only point after the
+      // mount-time loadJob() where a freshly-completed job's real
+      // captions become available.
+      setWrittenItems(job.writtenItems ?? []);
+      setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
+      setStoredReads(job.readsStructure ?? null);
+      attemptRef.current = job.attempt;
+      setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
+      setTableDescriptions(job.tableDescriptions ?? []);
+    };
+    // BE-016: before the stream is opened again (after a drop, or when this tab is shown again) the job is read over plain HTTP. A finished
+    // job is shown as finished and no stream is reopened; a 401 here goes to login through httpClient. While our own write runs, the server
+    // may still say diff_ready: keep following the stream then, as the final stage handler above does.
+    const reconcileJob = async (): Promise<'live' | 'final'> => {
+      const job = await getJob(id);
+      if (cancelled) return 'final';
+      if (job.status === 'pending' || job.status === 'running' || job.status === 'writing' || isMutatingRef.current) return 'live';
+      applyFinishedJob(job);
+      return 'final';
+    };
     loadRuntimeConfig().then((config) => {
       if (cancelled) return;
       let sawWritingStage = false;
@@ -763,58 +828,7 @@ export function JobDetail(): React.ReactElement {
           if (nextStage === 'diff_ready' || nextStage === 'succeeded' || nextStage === 'failed' || nextStage === 'cancelled') {
             getJob(id).then((job) => {
               if (cancelled) return;
-              // Same race, but the replay slipped past the guard above (our write started while this fetch was in flight): stay on
-              // 'writing'. Only while our own write runs: a viewer who did not start it must follow the server back to 'diff_ready' when
-              // the write fails and the job is reset, which the server announces for exactly that reason.
-              setStatus((current) =>
-                isMutatingRef.current && current === 'writing' && job.status === 'diff_ready' ? current : job.status,
-              );
-              setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
-              // The mount-time fetch (loadJob above) almost always got {}
-              // here -- the backend only resolves a real catalog once
-              // dryRunDiff exists, which it doesn't yet while running.
-              // Without this, WorkItemTypeBadge is stuck on its hardcoded
-              // fallback icons/colors for the rest of the page's lifetime,
-              // even though a real diff (and thus a real catalog) now exists.
-              setTypeCatalog(job.workItemTypeCatalog ?? null);
-              setCategoryLabels(job.workItemTypeCategoryLabels ?? null);
-              setRequirementClassificationField(job.requirementClassificationField ?? null);
-              setRequirementDisciplineField(job.requirementDisciplineField ?? null);
-              setParentWorkItemId(job.parentWorkItemId ?? null);
-              setExternalParent(job.externalParent ?? null);
-              setExternalParentError(job.externalParentError ?? null);
-              // Real bug (user-reported): warnings/kbCitations are written
-              // to the Job row by this SAME pipeline.worker.ts update that
-              // sets status/dryRunDiff/workItemTypeCatalog (all handled
-              // above) -- omitting these two here meant they stayed stuck
-              // at their mount-time value ([], since the job was still
-              // running when loadJob's own getJob() call resolved) for the
-              // rest of the page's lifetime. Confirmed live: the warnings
-              // panel only ever showed content after a manual reload, which
-              // re-runs loadJob() and picks them up for the first time.
-              setWarnings(job.warnings ?? []);
-              // Same reasoning as warnings/kbCitations above -- trace-link
-              // write failures are also only known once confirm() has run,
-              // which happens after this SSE completion callback fires, not
-              // at mount-time loadJob().
-              setTraceLinkFailures(job.traceLinkFailures ?? []);
-              setCreatedItemCount(job.createdItemCount ?? 0);
-              setKbCitations(job.kbCitations ?? []);
-              setKbCoverage(job.kbCoverage ?? null);
-              setExcludedFigureIds(job.excludedFigureIds ?? []);
-              setExcludedTableIds(job.excludedTableIds ?? []);
-              setWrittenLocalIds(job.writtenLocalIds ?? []);
-              // No live-narration counterpart (tables are never narrated
-              // during a run, see tableDescriptions' own useState doc
-              // comment) -- this refetch is the only point after the
-              // mount-time loadJob() where a freshly-completed job's real
-              // captions become available.
-              setWrittenItems(job.writtenItems ?? []);
-              setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
-              setStoredReads(job.readsStructure ?? null);
-              attemptRef.current = job.attempt;
-              setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
-              setTableDescriptions(job.tableDescriptions ?? []);
+              applyFinishedJob(job);
             }).catch((err) => {
               // Real gap this closes: this is the ONLY path that populates
               // the real terminal status/diff/warnings/citations/etc. --
@@ -905,6 +919,7 @@ export function JobDetail(): React.ReactElement {
           onNotice: live.ingestNotice,
         },
         () => attemptRef.current,
+        { reconcile: reconcileJob },
       );
     });
     return () => {

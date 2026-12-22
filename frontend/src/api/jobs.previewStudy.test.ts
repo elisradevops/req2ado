@@ -57,3 +57,29 @@ describe('previewStudy', () => {
     await expect(previewStudy({ file, mode: 'survey' }, vi.fn())).rejects.toMatchObject({ message: 'mode must be baseline or survey', status: 400 });
   });
 });
+
+// BE-016: however the reading ends, the response is let go, so its connection is not held until the server closes it.
+describe('previewStudy releases the response', () => {
+  function openStream(chunk: string, cancel: () => void): ReadableStream<Uint8Array> {
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(chunk));
+      },
+      cancel,
+    });
+  }
+
+  it('after the answer, even when the server has not closed the stream', async () => {
+    const cancel = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(openStream('{"type":"result","study":{"stats":{"windows_total":1}}}\n', cancel), { status: 200 }));
+    await previewStudy({ file, mode: 'survey' }, vi.fn());
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+  });
+
+  it('after a line that is not JSON', async () => {
+    const cancel = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(openStream('not json\n', cancel), { status: 200 }));
+    await expect(previewStudy({ file, mode: 'survey' }, vi.fn())).rejects.toThrow();
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+  });
+});

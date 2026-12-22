@@ -229,6 +229,22 @@ describe('JobEventsController with LIVE_PROGRESS on', () => {
     });
   });
 
+  // BE-016 / Q15: the keepalive keeps an idle stream from being cut by a proxy's idle timeout, whatever the live progress setting. Only the
+  // heartbeat event belongs to live progress.
+  it('sends the keepalive comment with live progress off too, and no heartbeat', async () => {
+    jest.useFakeTimers();
+    const controller = makeController(makeSubscriber(), makeCommandClient(), false);
+    const res = makeRes();
+    await controller.streamEvents('job-1', res as any, OWNER);
+    jest.advanceTimersByTime(15_000);
+    expect(res.write).toHaveBeenCalledWith(': keepalive\n\n');
+    expect(res.write.mock.calls.some(([chunk]) => String(chunk).startsWith('event: heartbeat'))).toBe(false);
+    res.__handlers.close();
+    res.write.mockClear();
+    jest.advanceTimersByTime(60_000);
+    expect(res.write).not.toHaveBeenCalled();
+  });
+
   it('stops the keepalive when the stream ends on a terminal stage', async () => {
     jest.useFakeTimers();
     const subscriber = makeSubscriber();
@@ -341,7 +357,8 @@ describe('JobEventsController with LIVE_PROGRESS off', () => {
     expect(res.setHeader).not.toHaveBeenCalledWith('X-Accel-Buffering', expect.anything());
     expect(command.get).not.toHaveBeenCalledWith(progressLatestKey('job-1'));
     jest.advanceTimersByTime(60_000);
-    expect(res.write).not.toHaveBeenCalled();
+    // Only the keepalive comment, which no longer depends on the flag (BE-016 / Q15): no progress, live or heartbeat event.
+    expect(res.write.mock.calls.map(([chunk]) => chunk)).toEqual(Array(4).fill(': keepalive\n\n'));
     jest.useRealTimers();
   });
 });

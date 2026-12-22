@@ -32,6 +32,7 @@ import { IconButton } from '../ui/IconButton';
 import { groupJobs, isStaleJob, isStalledJob, replacedByRerun, rerunOf, shortJobId } from '../utils/jobGroups';
 import { useUserId } from '../store/authStore';
 import { jobStatusLabel } from '../utils/labels';
+import { REFRESH_TIMEOUT_MS, usePolling } from '../hooks/usePolling';
 
 // Curated buckets, not the raw seven-value backend enum -- "review" and
 // "run" each cover more than one Job.status (JOB_STATUS_LABELS,
@@ -117,9 +118,9 @@ export function JobsList(): React.ReactElement {
   const loadSeq = useRef(0);
   const failureShown = useRef(false);
 
-  function load(): void {
+  function load(): Promise<void> {
     const seq = ++loadSeq.current;
-    listJobs()
+    return listJobs({ timeoutMs: REFRESH_TIMEOUT_MS })
       .then((result) => {
         if (seq !== loadSeq.current) return;
         failureShown.current = false;
@@ -137,19 +138,17 @@ export function JobsList(): React.ReactElement {
       });
   }
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(load, []);
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Real background polling (Settings' "Auto-Sync Ledgers" toggle), not a
   // cosmetic setting -- load() itself never flips `loaded` back to false,
   // so this refresh never re-triggers the loading skeleton, only silently
   // refreshes the already-rendered table.
-  useEffect(() => {
-    if (!autoSyncLedgers) return;
-    const id = setInterval(load, 20_000);
-    return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoSyncLedgers]);
+  // usePolling (BE-016): no refresh starts while the previous one is unanswered, and a hidden tab does not refresh.
+  usePolling(load, 20_000, autoSyncLedgers);
 
   const cellPaddingY = denseView ? 'py-1' : 'py-2.5';
 
@@ -182,7 +181,7 @@ export function JobsList(): React.ReactElement {
       await deleteJob(deleteTarget.id);
       setDeleteTarget(null);
       showToast('Job deleted.', 'success');
-      load();
+      void load();
     } catch (err) {
       showErrorToast('Failed to delete job — please try again.', err);
     } finally {

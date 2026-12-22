@@ -42,8 +42,11 @@ export async function getTokenUsage(id: string): Promise<TokenUsageRow[]> {
   return response.data;
 }
 
-export async function listJobs(): Promise<JobSummary[]> {
-  const response = await httpClient.get<JobSummary[]>('/jobs');
+// `timeoutMs`: a page refreshing itself gives the request a time limit, so a stalled one ends instead of holding its connection (BE-016).
+export async function listJobs(options: { timeoutMs?: number } = {}): Promise<JobSummary[]> {
+  const response = options.timeoutMs
+    ? await httpClient.get<JobSummary[]>('/jobs', { timeout: options.timeoutMs })
+    : await httpClient.get<JobSummary[]>('/jobs');
   return response.data;
 }
 
@@ -397,22 +400,28 @@ export async function previewStudy(
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffered = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (value) buffered += value;
-    let newline = buffered.indexOf('\n');
-    while (newline >= 0) {
-      const text = buffered.slice(0, newline).trim();
-      buffered = buffered.slice(newline + 1);
-      newline = buffered.indexOf('\n');
-      if (!text) continue;
-      const line = JSON.parse(text) as { type: string; windowsDone?: number; windowsTotal?: number; waitingForModel?: boolean; study?: DocumentStudy; status?: number; detail?: string };
-      if (line.type === 'heartbeat' && typeof line.windowsTotal === 'number' && line.windowsTotal > 0) onProgress(line.windowsDone ?? 0, line.windowsTotal, line.waitingForModel === true);
-      else if (line.type === 'skipped') return { kind: 'skipped' };
-      else if (line.type === 'result' && line.study) return { kind: 'study', study: line.study };
-      else if (line.type === 'error') throw new StudyPreviewError(line.detail || 'The document could not be read.', line.status ?? 502);
+  // Released however the reading ends (answer, error line, a line that does not parse, abort): a reader left locked keeps the
+  // response, and with it the connection, open until the server closes it (BE-016).
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) buffered += value;
+      let newline = buffered.indexOf('\n');
+      while (newline >= 0) {
+        const text = buffered.slice(0, newline).trim();
+        buffered = buffered.slice(newline + 1);
+        newline = buffered.indexOf('\n');
+        if (!text) continue;
+        const line = JSON.parse(text) as { type: string; windowsDone?: number; windowsTotal?: number; waitingForModel?: boolean; study?: DocumentStudy; status?: number; detail?: string };
+        if (line.type === 'heartbeat' && typeof line.windowsTotal === 'number' && line.windowsTotal > 0) onProgress(line.windowsDone ?? 0, line.windowsTotal, line.waitingForModel === true);
+        else if (line.type === 'skipped') return { kind: 'skipped' };
+        else if (line.type === 'result' && line.study) return { kind: 'study', study: line.study };
+        else if (line.type === 'error') throw new StudyPreviewError(line.detail || 'The document could not be read.', line.status ?? 502);
+      }
+      if (done) throw new StudyPreviewError('The reading ended without an answer.', 502);
     }
-    if (done) throw new StudyPreviewError('The reading ended without an answer.', 502);
+  } finally {
+    reader.cancel().catch(() => undefined);
   }
 }
 
@@ -569,34 +578,40 @@ export async function previewStructure(
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffered = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (value) buffered += value;
-    let newline = buffered.indexOf('\n');
-    while (newline >= 0) {
-      const text = buffered.slice(0, newline).trim();
-      buffered = buffered.slice(newline + 1);
-      newline = buffered.indexOf('\n');
-      if (!text) continue;
-      const line = JSON.parse(text) as { type: string; status?: number; code?: string; message?: string } & Partial<StructureReadingProgress> &
-        Partial<StructurePreview>;
-      if (line.type === 'progress' && typeof line.total === 'number' && line.total > 0) {
-        onProgress?.({
-          done: line.done ?? 0,
-          total: line.total,
-          ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
-          ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
-          ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
-        });
+  // Released however the reading ends (answer, error line, a line that does not parse, abort): a reader left locked keeps the
+  // response, and with it the connection, open until the server closes it (BE-016).
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) buffered += value;
+      let newline = buffered.indexOf('\n');
+      while (newline >= 0) {
+        const text = buffered.slice(0, newline).trim();
+        buffered = buffered.slice(newline + 1);
+        newline = buffered.indexOf('\n');
+        if (!text) continue;
+        const line = JSON.parse(text) as { type: string; status?: number; code?: string; message?: string } & Partial<StructureReadingProgress> &
+          Partial<StructurePreview>;
+        if (line.type === 'progress' && typeof line.total === 'number' && line.total > 0) {
+          onProgress?.({
+            done: line.done ?? 0,
+            total: line.total,
+            ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
+            ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
+            ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
+          });
+        }
+        else if (line.type === 'result') {
+          const { type: _type, ...reading } = line;
+          return reading as StructurePreview;
+        } else if (line.type === 'error') {
+          throw new StructurePreviewError(line.status ?? 502, { ...(line.code ? { code: line.code } : {}), ...(line.message ? { message: line.message } : {}) });
+        }
       }
-      else if (line.type === 'result') {
-        const { type: _type, ...reading } = line;
-        return reading as StructurePreview;
-      } else if (line.type === 'error') {
-        throw new StructurePreviewError(line.status ?? 502, { ...(line.code ? { code: line.code } : {}), ...(line.message ? { message: line.message } : {}) });
-      }
+      if (done) throw new StructurePreviewError(502, { message: 'The reading ended without an answer.' });
     }
-    if (done) throw new StructurePreviewError(502, { message: 'The reading ended without an answer.' });
+  } finally {
+    reader.cancel().catch(() => undefined);
   }
 }
 

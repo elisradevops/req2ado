@@ -45,3 +45,29 @@ describe('previewStructure', () => {
     await expect(previewStructure(file, 'm1')).rejects.toMatchObject({ response: { status: 502, data: { message: 'The reading ended without an answer.' } } });
   });
 });
+
+// BE-016: however the reading ends, the response is let go, so its connection is not held until the server closes it.
+describe('previewStructure releases the response', () => {
+  function openStream(chunk: string, cancel: () => void): ReadableStream<Uint8Array> {
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(chunk));
+      },
+      cancel,
+    });
+  }
+
+  it('after the answer, even when the server has not closed the stream', async () => {
+    const cancel = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(openStream(`${JSON.stringify({ type: 'result', ...reading })}\n`, cancel), { status: 200 }));
+    await previewStructure(file, undefined);
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+  });
+
+  it('after a line that is not JSON', async () => {
+    const cancel = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(openStream('not json\n', cancel), { status: 200 }));
+    await expect(previewStructure(file, undefined)).rejects.toThrow();
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+  });
+});

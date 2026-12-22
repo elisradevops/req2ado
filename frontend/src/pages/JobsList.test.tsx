@@ -577,9 +577,9 @@ describe('JobsList background refresh', () => {
     reviewedCount: null, reviewableCount: null,
   });
 
-  // The page refreshes on a 20 s interval. Capture that callback and call it by hand: no fake timers, so waitFor keeps working.
+  // The page refreshes every 20 s (usePolling's timer). Capture that callback and call it by hand: no fake timers, so waitFor keeps working.
   function captureRefresh(): () => void {
-    const spy = vi.spyOn(window, 'setInterval');
+    const spy = vi.spyOn(window, 'setTimeout');
     render(<ToastProvider><MemoryRouter><JobsList /></MemoryRouter></ToastProvider>);
     const call = spy.mock.calls.find((args) => args[1] === 20_000);
     if (!call) throw new Error('the page did not start its 20 s refresh');

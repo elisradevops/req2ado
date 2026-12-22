@@ -1474,6 +1474,29 @@ describe('JobDetail', () => {
     });
   });
 
+  // BE-016: before the stream is reopened the page reads the job: a job still running reopens it, a finished one stays closed.
+  it('gives the event stream a check that reads the job and says whether to reconnect', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    const getJob = vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-r', status: 'running', mode: 'survey', dryRunDiff: null, createdAt: new Date().toISOString(),
+    } as any);
+    const events = await import('../api/events');
+    let connection: Parameters<typeof events.subscribeToJobEvents>[7];
+    vi.mocked(events.subscribeToJobEvents).mockImplementation((...args) => {
+      connection = args[7];
+      return () => {};
+    });
+
+    renderAt('job-r');
+
+    await waitFor(() => expect(connection?.reconcile).toBeTypeOf('function'));
+    await expect(connection!.reconcile!()).resolves.toBe('live');
+    getJob.mockResolvedValue({
+      id: 'job-r', status: 'failed', mode: 'survey', dryRunDiff: null, createdAt: new Date().toISOString(),
+    } as any);
+    await expect(connection!.reconcile!()).resolves.toBe('final');
+  });
+
   it('shows a section_complete narration\'s nodes in the expandable section-results panel', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
