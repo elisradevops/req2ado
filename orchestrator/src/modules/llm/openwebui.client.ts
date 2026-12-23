@@ -574,14 +574,18 @@ export class OpenWebUiClient implements LlmClient {
     // picker can be told apart from an empty catalog (counts only: never a token or a user).
     // A preset the deployment approved by exact id (LLM_MODEL_PRESET_ALLOW) is listed like a base model; the hide list still wins, and the
     // health filter and the user's own access apply to it as to any model. A workspace model is never let in this way.
+    // Open WebUI's built-in "Arena Model" (arena: true, owned_by "arena") is not a model: calling it with no arena opponents configured fails
+    // with "Model 'arena-model' was not found", so it is never offered.
+    const isArena = (entry: (typeof listing.data)[number]): boolean => entry.arena === true || entry.owned_by === 'arena';
+    const arena = listing.data.filter(isArena).length;
     const allowedPresets = parsePresetAllowList(this.config.LLM_MODEL_PRESET_ALLOW);
     const approvedPreset = (entry: (typeof listing.data)[number]): boolean => entry.preset === true && allowedPresets.has(entry.id.toLowerCase());
     const presets = listing.data.filter((entry) => entry.preset === true && !approvedPreset(entry)).length;
     const presetAllowed = listing.data.filter(approvedPreset).length;
     const workspace = listing.data.filter((entry) => entry.preset !== true && !!entry.info?.base_model_id).length;
-    const candidates = listing.data.filter((entry) => approvedPreset(entry) || (entry.preset !== true && !entry.info?.base_model_id));
+    const candidates = listing.data.filter((entry) => !isArena(entry) && (approvedPreset(entry) || (entry.preset !== true && !entry.info?.base_model_id)));
     const kept = candidates.filter((entry) => !this.isModelHidden(entry.id));
-    const line = `model catalog: received=${listing.data.length} preset=${presets} workspace_model=${workspace} hidden_by_pattern=${candidates.length - kept.length} kept=${kept.length}${allowedPresets.size > 0 ? ` preset_allowed=${presetAllowed}` : ''}`;
+    const line = `model catalog: received=${listing.data.length} preset=${presets} workspace_model=${workspace} hidden_by_pattern=${candidates.length - kept.length} kept=${kept.length}${allowedPresets.size > 0 ? ` preset_allowed=${presetAllowed}` : ''}${arena > 0 ? ` arena=${arena}` : ''}`;
     if (listing.data.length > 0 && kept.length === 0) modelCatalogLogger.warn(`${line}; nothing left to list`);
     else modelCatalogLogger.log(line);
     return kept.map((entry) => ({ id: entry.id, name: entry.name ?? entry.id, vision: modelFactsFromEntry(entry).vision }));
