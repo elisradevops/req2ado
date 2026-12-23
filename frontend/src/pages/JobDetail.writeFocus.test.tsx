@@ -132,7 +132,4 @@ describe('the closed strips in review', () => {
 });
 
 // Owner-approved colour table, 2026-12-17.
-describe('review actions and filter chips', () => {
-  const flagged = { localId: 'r2', parentLocalId: null, type: 'Requirement', title: 'Flagged req', description: '', action: 'create', customerId: null, tags: [], qualityScore: 20 };
-});
 
