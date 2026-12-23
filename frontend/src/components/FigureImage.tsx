@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { ImageOff } from 'lucide-react';
 import { getFigureFile } from '../api/jobs';
 
@@ -54,11 +54,18 @@ export function FigureImage({
   figureId,
   active,
   alt,
+  thumbnail,
+  fill,
 }: {
   jobId: string;
   figureId: string;
   active: boolean;
   alt: string;
+  // A small tile instead of the card picture (the figures step's rows): the image fills the tile once loaded; until then, and when it
+  // cannot be shown, the caller's glyph.
+  thumbnail?: { fallback: ReactNode };
+  // The preview popover: the picture fills the frame's width, centred and larger, instead of the 320 px card picture.
+  fill?: boolean;
 }): React.ReactElement {
   const [state, setState] = useState<FigureImageState>({ status: 'idle' });
 
@@ -116,6 +123,13 @@ export function FigureImage({
     return () => URL.revokeObjectURL(url);
   }, [state]);
 
+  if (thumbnail) {
+    return state.status === 'ready' ? (
+      <img src={state.url} alt={alt} decoding="async" className="h-full w-full object-cover" />
+    ) : (
+      <>{thumbnail.fallback}</>
+    );
+  }
   if (state.status === 'ready') {
     return (
       // min-w-0 is load-bearing, not decorative -- this renders as a DIRECT
@@ -151,7 +165,11 @@ export function FigureImage({
         alt={alt}
         loading="lazy"
         decoding="async"
-        className="h-40 w-full min-w-0 max-w-full flex-none rounded-sm border border-hairline object-contain sm:max-w-xs"
+        className={
+          fill
+            ? 'h-72 w-full min-w-0 rounded-sm object-contain object-center'
+            : 'h-40 w-full min-w-0 max-w-full flex-none rounded-sm border border-hairline object-contain sm:max-w-xs'
+        }
       />
     );
   }

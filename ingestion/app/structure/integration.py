@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from app.canonical.model import Block, CanonicalDoc, DocumentFormat, Table
+from app.canonical.model import Block, BlockKind, CanonicalDoc, DocumentFormat, Figure, Table
 from app.leveling.hierarchy_rules import ensure_ladder, scope_with_ancestors
 from app.leveling.rule_builder import is_rule_built
 from app.leveling.tree_builder import _figure_line, figure_id_by_block_id
@@ -207,6 +207,17 @@ def _render_table(table: Table, rows: list[int] | None) -> str:
     return _table_to_html(table.model_copy(update={"cells": cells}))
 
 
+def _asset_place(asset: Figure | Table | None, placed: bool = True, section: str | None = None) -> dict:
+    """Where an unattached figure or table is, for the review's figures step ("Page N · under <section>", the caption as its title), from
+    evidence only: its own page and section path, else `section` (the heading it sits under in the file, or the left-out item that holds
+    it). A figure the loader could not place keeps its caption but has no page or section."""
+    caption = (asset.name if isinstance(asset, Figure) else asset.caption) if asset is not None else None
+    if asset is None or not placed:
+        return {"page": None, "section": None, "caption": caption}
+    ref = asset.source_ref
+    return {"page": ref.page, "section": ref.section_path[-1] if ref.section_path else section, "caption": caption}
+
+
 def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) -> AssetResult:
     """Figures and tables on the canonical nodes, by evidence only, through the existing fields (figure_ids for a captioned figure,
     uncaptioned_figure_ids and insignificant_figure_ids otherwise, table_ids), so write-back, previews and attachments work as on every
@@ -225,6 +236,14 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
     figure_of_block = figure_id_by_block_id(doc)
     block_of_figure = {figure_id: block_id for block_id, figure_id in figure_of_block.items()}
     blocks = {b.id: b for b in doc.blocks}
+    # The last heading before each block, in document order: the section a figure sits under in the file.
+    heading_before: dict[str, str] = {}
+    last_heading: str | None = None
+    for block in doc.blocks:
+        if block.kind == BlockKind.HEADING:
+            last_heading = block.text.strip() or last_heading
+        elif last_heading is not None:
+            heading_before[block.id] = last_heading
     figures = {f.id: f for f in doc.figures}
     tables = {t.id: t for t in doc.tables}
     explicit = set(contract.get("explicit_tables") or [])
@@ -390,7 +409,15 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
                     "figure_ids": figure_ids,
                     "table_ids": table_ids,
                     "where": reasons,
-                    "figure_blocks": {figure_id: block_of_figure.get(figure_id) for figure_id in figure_ids},
+                    "item_positions": _item_positions(nodes, doc),
+                    # The block of each figure, for the review's suggested item (the nearest item before it). None for a figure the
+                    # loader could not place: numbered after the whole body, its block says nothing about where it belongs.
+                    "figure_blocks": {
+                        figure_id: None
+                        if (block_id := block_of_figure.get(figure_id)) in blocks and _position_unknown(doc, blocks[block_id])
+                        else block_id
+                        for figure_id in figure_ids
+                    },
                     "table_captions": {t: tables[t].caption for t in table_ids if tables[t].caption},
                     # Whether each one can matter to an item. "decorative" only for a figure the vision model judged not technical (a
                     # logo): listed, kept, never a Write blocker. Every other one is "uncertain": it may hold requirement content, so the
@@ -408,6 +435,19 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
                         for figure_id in figure_ids
                     },
                     "table_html": {t: _render_table(tables[t], None) for t in table_ids},
+                    # Where each one is (page, section, caption), for the review's figures step; none guessed.
+                    "asset_places": {
+                        **{
+                            figure_id: _asset_place(
+                                figures.get(figure_id),
+                                # Same test as figure_blocks: a figure numbered after the whole body says nothing about where it is.
+                                placed=not ((block_id := block_of_figure.get(figure_id)) in blocks and _position_unknown(doc, blocks[block_id])),
+                                section=heading_before.get(block_of_figure.get(figure_id, "")),
+                            )
+                            for figure_id in figure_ids
+                        },
+                        **{t: _asset_place(tables.get(t)) for t in table_ids},
+                    },
                 },
             )
         )
@@ -422,6 +462,33 @@ def attach_assets(nodes: list[WorkItemNode], contract: dict, doc: CanonicalDoc) 
             )
         )
     return result
+
+
+def _item_positions(nodes: list[WorkItemNode], doc: CanonicalDoc) -> dict[str, float]:
+    """Where an item with no block of its own sits among the blocks, for the review's figure suggestion (orchestrator asset-suggestions):
+    a requirement read from a table row carries its table's place, not a block (owner finding 2026-12-13), so it would never be
+    suggested. Its position is the index of the last block at or before its place in the file, by (page, start offset), plus a half: it
+    sits after that block and before the next, so a figure after its table finds it and one before does not. The index is the block's
+    own number ("b12" is 12, as every loader numbers them) else its place in the list. Items with a block need none."""
+    def index(position: int, block_id: str) -> int:
+        match = re.fullmatch(r"b(\d+)", block_id)
+        return int(match.group(1)) if match else position
+
+    def at_or_before(block, ref) -> bool:  # noqa: ANN001 -- a canonical block ref and an item ref, both with page and start_offset
+        # Pages decide only when both sides have one (a loader may give the item a page and its blocks none); else the offsets.
+        if block.page is not None and ref.page is not None and block.page != ref.page:
+            return block.page < ref.page
+        return block.start_offset <= ref.start_offset
+
+    positions: dict[str, float] = {}
+    for node in nodes:
+        ref = node.source_ref
+        if ref is None or ref.block_id is not None:
+            continue
+        before = [index(i, b.id) for i, b in enumerate(doc.blocks) if at_or_before(b.source_ref, ref)]
+        if before:
+            positions[node.local_id] = max(before) + 0.5
+    return positions
 
 
 def asset_summary(doc: CanonicalDoc, contract: dict) -> dict:
@@ -806,14 +873,17 @@ def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkIt
     new_tables: list[str] = []
     captioned: dict[str, bool] = {}
     table_html: dict[str, str] = {}
+    holder: dict[str, str] = {}  # asset -> the title of the left-out item that holds it
     for node in left:
         for figure_id in [*node.figure_ids, *node.uncaptioned_figure_ids]:
             if figure_id not in carried and figure_id not in new_figures:
                 new_figures.append(figure_id)
+                holder[figure_id] = node.title
                 captioned[figure_id] = figure_id in node.figure_ids
         for table_id in node.table_ids:
             if table_id not in carried and table_id not in new_tables:
                 new_tables.append(table_id)
+                holder[table_id] = node.title
                 html = node.table_html.get(table_id) or (_render_table(tables[table_id], None) if table_id in tables else None)
                 if html:
                     table_html[table_id] = html
@@ -834,6 +904,11 @@ def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkIt
     detail["figure_captioned"] = {**detail.get("figure_captioned", {}), **captioned}
     detail["table_html"] = {**detail.get("table_html", {}), **table_html}
     detail["table_captions"] = {**detail.get("table_captions", {}), **{t: tables[t].caption for t in new_tables if t in tables and tables[t].caption}}
+    detail["asset_places"] = {
+        **detail.get("asset_places", {}),
+        **{f: _asset_place(figures.get(f), section=holder.get(f)) for f in new_figures},
+        **{t: _asset_place(tables.get(t), section=holder.get(t)) for t in new_tables},
+    }
     figures_n, tables_n = len(detail["figure_ids"]), len(detail["table_ids"])
     parts = ([f"{figures_n} figure{'s' if figures_n != 1 else ''}"] if figures_n else []) + (
         [f"{tables_n} table{'s' if tables_n != 1 else ''}"] if tables_n else []

@@ -436,3 +436,53 @@ def test_a_title_on_a_paragraph_not_right_after_a_free_heading_and_a_requirement
     merged = {"sections": [_section("s7", 1, None), _section("p", 2, "s7")], "requirements": [_req("a", 0, R144, None)], "attachments": [], "left_out": []}
     assert E._titles_onto_their_headings(merged, units) == []  # the heading before it is titled already
     assert E._requirements_in_open_sections(merged, units) == 0 or merged["requirements"][0]["parent"] is None
+
+
+# Owner run 2026-12-23 (qwen3.6:35b-mlx, a 13-page spec, part 1 on both tries): "unit 15: left_out 4 and requirement 1 (characters 11-129)"
+# on a table row. The model read the row's statement as a requirement and also left the whole row out. Owner decision 2026-12-23: the
+# requirement keeps the text (no skips; nothing is invented, the text is the document's), and only that row leaves the left-out range.
+ROW_HEADING = "4.1 General"
+ROW = "REQ-4.1-01 | The set shall report its built-in test result to the operator within 2 seconds of power-on. | Test"
+ROW_START = ROW.index("The set")
+ROW_REQ = {"key": "r1", "unit": 1, "end_unit": 1, "start": ROW[ROW_START : ROW_START + 9], "end": "power-on.", "code": "REQ-4.1-01", "parent": "s"}
+
+
+def _row_units(kind: str = "table_row") -> list[E.Unit]:
+    return [E.Unit(0, "heading", ROW_HEADING, 2, 1), E.Unit(1, kind, ROW, None, 1), E.Unit(2, "table_row", "Note | Informative only | -", None, 1)]
+
+
+def test_a_table_row_a_requirement_claims_and_also_left_out_is_the_requirement_s() -> None:
+    units = _row_units()
+    answer = _answer([_section("s", 0, None)], [dict(ROW_REQ)])
+    answer["left_out"] = [{"from_unit": 1, "to_unit": 1}]
+    assert E.overlaps(answer, {u.id: u for u in units})  # the recorded shape: left_out and a requirement on one row
+    fixed, resolved = E.resolve_overlaps(answer, {u.id: u for u in units})
+    assert resolved == ["table row claimed by a requirement and left out on unit 1"]
+    assert fixed["left_out"] == [] and fixed["requirements"] == answer["requirements"] and fixed["sections"] == answer["sections"]
+    assert E.validate(fixed, units, set(), set()) == []
+
+
+def test_a_left_out_range_keeps_its_other_rows_when_a_claimed_row_leaves_it() -> None:
+    units = _row_units()
+    answer = _answer([_section("s", 0, None)], [dict(ROW_REQ)])
+    answer["left_out"] = [{"from_unit": 1, "to_unit": 2}]
+    fixed, _ = E.resolve_overlaps(answer, {u.id: u for u in units})
+    assert fixed["left_out"] == [{"from_unit": 2, "to_unit": 2}]
+
+
+def test_a_paragraph_a_requirement_claims_and_also_left_out_is_still_the_model_s_to_answer() -> None:
+    """Only a table row: elsewhere whose text it is stays for the second try."""
+    units = _row_units(kind="paragraph")
+    answer = _answer([_section("s", 0, None)], [dict(ROW_REQ)])
+    answer["left_out"] = [{"from_unit": 1, "to_unit": 1}]
+    fixed, resolved = E.resolve_overlaps(answer, {u.id: u for u in units})
+    assert fixed is answer and resolved == []
+
+
+def test_a_reading_with_the_recorded_table_row_overlap_completes_in_one_call_with_the_requirement() -> None:
+    answer = _answer([_section("s", 0, None)], [dict(ROW_REQ)])
+    answer["left_out"] = [{"from_unit": 1, "to_unit": 2}]
+    ask, prompts = _asks(answer)
+    structure = E.read_structure(_row_units(), ask)
+    assert len(prompts) == 1
+    assert [r.code for r in structure.requirements] == ["REQ-4.1-01"]

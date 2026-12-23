@@ -550,6 +550,29 @@ def test_a_figure_the_loader_could_not_place_is_never_attached_by_its_position()
     assert warning.detail["where"] == {"f0": "position_unknown"}
 
 
+def test_a_figure_the_loader_could_not_place_has_no_block_in_the_record_so_nothing_suggests_an_item_by_its_position() -> None:
+    """The record's figure_blocks feeds the review's suggested item (the nearest item before the figure's block). A figure the loader
+    could not place was numbered after the whole body: its block says nothing about where it belongs, so the record gives it none."""
+
+    def ref(offset: int) -> SourceRef:
+        return SourceRef(document_path="x.docx", start_offset=offset, end_offset=offset)
+
+    doc = CanonicalDoc(
+        document=Document(path="x.docx", format=DocumentFormat.DOCX, sha256="0"),
+        blocks=[
+            Block(id="b0", kind=BlockKind.HEADING, text="Power", heading_level=1, source_ref=ref(1)),
+            Block(id="b1", kind=BlockKind.PARAGRAPH, text="The PSU shall deliver 28 V DC.", source_ref=ref(2)),
+            Block(id="b2", kind=BlockKind.FIGURE, text="[FIGURE: none]", source_ref=ref(0)),  # the end-of-document fallback
+        ],
+        figures=[Figure(id="f0", source_ref=ref(0))],
+    )
+    units = E.units_of(doc)
+    contract = E.read_structure(units, _scripted(units, [("s1", "Power", None)], [("r1", "The PSU", "28 V DC.", None, "s1")])).contract()
+    tree = I.canonical_tree(_with(doc, contract), WorkItemMode.BASELINE)
+    [warning] = [w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED]
+    assert warning.detail["figure_blocks"] == {"f0": None}
+
+
 def test_a_requirement_refers_to_a_figure_on_the_next_pdf_page(tmp_path, engine_on) -> None:  # noqa: ANN001
     doc = _load(F.cross_page_pdf(tmp_path))
     units = E.units_of(doc)
@@ -1166,6 +1189,10 @@ def test_d11_the_reading_keeps_every_section_and_azure_devops_gets_only_the_requ
         assert set(assets.detail["where"].values()) == {"container_left_out"}
         assert set(assets.detail["relevance"].values()) == {"uncertain"}  # each one blocks Write until the reviewer decides it
         assert all(html.startswith("<table") for html in assets.detail["table_html"].values())
+        # Where each one is, for the figures step (owner, 2026-12-24): a place for every listed asset, its page from the file.
+        assert set(assets.detail["asset_places"]) == {*assets.detail["table_ids"], *assets.detail["figure_ids"]}
+        # A docx has no pages; each one is under the left-out section that holds it.
+        assert {place["section"] for place in assets.detail["asset_places"].values()} <= D11_LEFT_OUT, assets.detail["asset_places"]
         kinds = {w.kind for w in proof_warnings(read, tree)}
         assert WarningKind.TEXT_UNACCOUNTED not in kinds and WarningKind.OBLIGATION_UNACCOUNTED not in kinds
         # Left-out text is never excluded without a decision: the sections that still hold text of their own block Write until handled

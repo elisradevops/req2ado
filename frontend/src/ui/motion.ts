@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useAnimate } from 'motion/react-mini';
 
 // The one place a component asks "how should this move?" (DESIGN.md section
 // 8). Durations and curves are the index.css tokens, never bare numbers; the
@@ -81,4 +82,74 @@ export function useReplayOnChange(ref: RefObject<HTMLElement | null>, key: strin
 export function scrollBehavior(): ScrollBehavior {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'smooth';
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+}
+
+// The item dialog opened above the review wizard (DESIGN.md §8.2 "Stacked dialog", decision 15): an owner-approved exception to the
+// Entrance/Exit limits, so the reviewer sees a second dialog arrive rather than the first one change. The settled layering holds
+// without motion too: the review pushed back and dimmed by the item's own backdrop colour. Motion values are motion's (seconds,
+// bezier arrays); easeOut/easeIn mirror the --ease-* tokens (asserted in dialogStack.test.tsx).
+export const STACKED_DIALOG = {
+  behind: 'translateY(-10px) scale(0.94)',
+  itemFrom: 'translateY(48px) scale(0.98)',
+  backdrop: 'rgba(11, 18, 32, 0.32)',
+  backdropClear: 'rgba(11, 18, 32, 0)',
+  overshoot: [0.34, 1.3, 0.64, 1] as [number, number, number, number],
+  easeOut: [0.22, 0.61, 0.36, 1] as [number, number, number, number],
+  easeIn: [0.4, 0, 1, 1] as [number, number, number, number],
+} as const;
+
+export interface StackParts {
+  item: HTMLElement;
+  backdrop: HTMLElement | null;
+  behind: HTMLElement | null;
+}
+
+function canMove(element: HTMLElement): boolean {
+  if (typeof element.animate !== 'function') return false;
+  return !(typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+// motion's controls are thenables with a narrower `then` than PromiseLike; wait for one as a plain promise.
+function finished(controls: { then: (onResolve: () => void) => unknown }): Promise<void> {
+  return new Promise<void>((resolve) => void controls.then(resolve));
+}
+
+function settle({ item, backdrop, behind }: StackParts, opened: boolean): void {
+  item.style.opacity = opened ? '1' : '0';
+  if (behind) behind.style.transform = opened ? STACKED_DIALOG.behind : '';
+  if (backdrop) backdrop.style.backgroundColor = opened ? STACKED_DIALOG.backdrop : STACKED_DIALOG.backdropClear;
+}
+
+// open() runs from the item dialog's own mount (a layout effect), close() before it unmounts; close resolves once every part is still.
+export function useDialogStack(): { open: (parts: StackParts) => Promise<void>; close: (parts: StackParts) => Promise<void> } {
+  const [, animate] = useAnimate();
+  const S = STACKED_DIALOG;
+  return useMemo(
+    () => ({
+      open: async (parts) => {
+        const { item, backdrop, behind } = parts;
+        if (!canMove(item)) return settle(parts, true);
+        const runs: Array<Promise<void>> = [
+          finished(animate(item, { transform: [S.itemFrom, 'none'] }, { duration: 0.32, ease: S.overshoot })),
+          finished(animate(item, { opacity: [0, 1] }, { duration: 0.096, ease: 'linear' })),
+        ];
+        if (behind) runs.push(finished(animate(behind, { transform: ['none', S.behind] }, { duration: 0.32, ease: S.easeOut })));
+        if (backdrop) runs.push(finished(animate(backdrop, { backgroundColor: [S.backdropClear, S.backdrop] }, { duration: 0.24, ease: S.easeOut })));
+        settle(parts, true);
+        await Promise.all(runs);
+      },
+      close: async (parts) => {
+        const { item, backdrop, behind } = parts;
+        if (!canMove(item)) return settle(parts, false);
+        const runs: Array<Promise<void>> = [
+          finished(animate(item, { transform: ['none', S.itemFrom], opacity: [1, 0] }, { duration: 0.2, ease: S.easeIn })),
+        ];
+        if (behind) runs.push(finished(animate(behind, { transform: [S.behind, 'none'] }, { duration: 0.28, ease: S.easeOut })));
+        if (backdrop) runs.push(finished(animate(backdrop, { backgroundColor: [S.backdrop, S.backdropClear] }, { duration: 0.2, ease: S.easeIn })));
+        await Promise.all(runs);
+        settle(parts, false);
+      },
+    }),
+    [animate, S],
+  );
 }

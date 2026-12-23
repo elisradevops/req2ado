@@ -1,0 +1,325 @@
+import { describe, expect, it } from 'vitest';
+import { buildKindGroups } from './warningKinds';
+import type { WarningRecord } from './warnings';
+import { gradeTone } from './qualityBands';
+import { unchosenCustomerLinkIds } from './writeGate';
+import { buildWizardModel, decisionTargets, finalGroups, mergeChangedEntries, nextOpenStep, type WizardEntry } from './reviewWizard';
+
+// The review wizard's model (plan P2 C2): its phases and steps, built from the job as it stands, so every count is read from the diff and the
+// warnings and never kept on the side. A step's total is fixed for the job (decided + open): deciding moves rows from open to decided.
+
+const e = (localId: string, extra: Partial<WizardEntry> = {}): WizardEntry => ({
+  localId,
+  parentLocalId: null,
+  type: 'Requirement',
+  action: 'create',
+  ...extra,
+});
+
+const w = (kind: string, nodeIds: string[], extra: Partial<WarningRecord> = {}): WarningRecord => ({
+  kind,
+  severity: 'needs_review',
+  nodeIds,
+  detail: {},
+  raw: `${kind}: ${nodeIds.join(',')}`,
+  ...extra,
+});
+
+const assets = (figureIds: string[], extra: Record<string, unknown> = {}): WarningRecord =>
+  w('assets_unattached', [], { raw: 'assets', detail: { figure_ids: figureIds, table_ids: [], relevance: {}, ...extra } });
+
+const linkable = (localId: string, resolutionStatus: string, extra: Partial<WizardEntry> = {}): WizardEntry =>
+  e(localId, {
+    traceLinks: [{ origin: 'customer_code', targetCustomerId: 'CR-1', resolutionStatus, candidates: [{ adoId: 1 }, { adoId: 2 }] }],
+    ...extra,
+  });
+
+interface Input {
+  diff: WizardEntry[];
+  warnings?: WarningRecord[];
+  reviewed?: string[];
+  leftOut?: string[];
+}
+
+const model = ({ diff, warnings = [], reviewed = [], leftOut = [] }: Input) =>
+  buildWizardModel({ diff, kindGroups: buildKindGroups(warnings), reviewedIds: new Set(reviewed), leftOutIds: new Set(leftOut), warnings });
+
+const step = (m: ReturnType<typeof model>, id: string) => m.steps.find((s) => s.id === id);
+const statuses = (m: ReturnType<typeof model>, id: string) => Object.fromEntries((step(m, id)?.rows ?? []).map((r) => [r.id, r.status]));
+
+describe('buildWizardModel', () => {
+  it('orders the steps: skips, imported, not checked, customer links, figures, other fixes, then one per warning kind, then final', () => {
+    const m = model({
+      diff: [e('s1', { action: 'dedup_skip' }), linkable('r1', 'needs_choice'), e('r2'), e('r3'), e('r4'), e('r5')],
+      warnings: [
+        w('low_grounding', ['r5']),
+        w('identity_check_failed', ['r3']),
+        w('canonical_change_reverted', ['r2']),
+        w('identity_unreconciled', ['r2']),
+        w('duplicate_customer_id', ['r4']),
+        assets(['f1']),
+      ],
+    });
+    expect(m.steps.map((s) => s.id)).toEqual([
+      'skips',
+      'imported',
+      'notChecked',
+      'customerLinks',
+      'figures',
+      'fix:duplicate_customer_id',
+      'warn:low_grounding',
+      'final',
+    ]);
+    expect(m.phases.map((p) => [p.name, p.steps.map((s) => s.id).length])).toEqual([
+      ['Fixes', 6],
+      ['Warnings', 1],
+      ['Final review', 1],
+    ]);
+  });
+
+  it('a step exists only when it has rows, and the info kinds never make one', () => {
+    const m = model({ diff: [e('r1')], warnings: [w('canonical_change_reverted', ['r1'])] });
+    expect(m.steps.map((s) => s.id)).toEqual(['final']);
+  });
+
+  it("names the steps with the prototype's titles, and a warning kind's step with the kind's own title", () => {
+    const m = model({
+      diff: [e('s1', { action: 'dedup_skip' }), linkable('r1', 'needs_choice'), e('r2'), e('r3')],
+      warnings: [w('identity_unreconciled', ['r2']), w('identity_check_failed', ['r3']), assets(['f1']), w('near_duplicate_kept', ['r2'])],
+    });
+    expect(m.steps.map((s) => s.title)).toEqual([
+      'Skips to approve',
+      'Imported before, not matched',
+      'Not checked by Customer ID',
+      'Choose the customer requirement to link',
+      'Figures and tables to place',
+      'Same as an existing item, but another Customer ID or section',
+      'Final items review',
+    ]);
+  });
+
+  it('skips: an approved skip, one created as new and one left out are decided; the rest are open', () => {
+    const m = model({
+      diff: [
+        e('s1', { action: 'dedup_skip' }),
+        e('s2', { action: 'dedup_skip', skipApproved: true }),
+        e('s3', { action: 'create', duplicateOf: { existingAdoId: 4537 }, duplicateOverride: { linkTree: true, relateToExisting: false } }),
+        e('s4', { action: 'dedup_skip' }),
+        e('s5', { action: 'reuse', changedSinceWritten: true, statement: 'changed text' }),
+        e('r1'),
+      ],
+      leftOut: ['s4'],
+    });
+    expect(statuses(m, 'skips')).toEqual({ s1: 'open', s2: 'here', s3: 'here', s4: 'here', s5: 'open' });
+    expect(step(m, 'skips')).toMatchObject({ total: 5, decided: 3, open: 2 });
+  });
+
+  it('identity steps: an item reviewed or left out is decided', () => {
+    const m = model({ diff: [e('r1'), e('r2'), e('r3')], warnings: [w('identity_unreconciled', ['r1', 'r2', 'r3'])], reviewed: ['r1'], leftOut: ['r2'] });
+    expect(statuses(m, 'imported')).toEqual({ r1: 'here', r2: 'here', r3: 'open' });
+  });
+
+  it('customer links: a chosen or declined link is decided, an unchosen one is open, and an item that already exists has no row', () => {
+    const m = model({
+      diff: [linkable('r1', 'needs_choice'), linkable('r2', 'resolved'), linkable('r3', 'skipped'), linkable('r4', 'needs_choice', { action: 'reuse' })],
+    });
+    expect(statuses(m, 'customerLinks')).toEqual({ r1: 'open', r2: 'here', r3: 'here' });
+  });
+
+  it('customer links: every item the write gate holds has an open row here, and a link with nothing to choose holds nothing (one rule)', () => {
+    const empty = linkable('r2', 'needs_choice');
+    const other = linkable('r3', 'needs_choice');
+    const diff = [
+      linkable('r1', 'needs_choice'),
+      { ...empty, traceLinks: empty.traceLinks!.map((link) => ({ ...link, candidates: [] })) },
+      { ...other, traceLinks: other.traceLinks!.map((link) => ({ ...link, origin: 'explicit' })) },
+    ];
+    const m = model({ diff });
+    const held = unchosenCustomerLinkIds(diff, () => false);
+    expect(held).toEqual(['r1']);
+    for (const id of held) expect(statuses(m, 'customerLinks')[id]).toBe('open');
+  });
+
+  it('figures: one row per figure or table that may hold content; a decorative one has none; a decided one is decided', () => {
+    const m = model({
+      diff: [e('r1')],
+      warnings: [
+        w('assets_unattached', [], {
+          raw: 'assets',
+          detail: {
+            figure_ids: ['f1', 'f2', 'f3'],
+            table_ids: ['t1'],
+            relevance: { f2: 'decorative' },
+            resolutions: { f3: { decision: 'not_needed' } },
+          },
+        }),
+      ],
+    });
+    expect(statuses(m, 'figures')).toEqual({ f1: 'open', f3: 'here', t1: 'open' });
+    expect(step(m, 'figures')?.rows.every((r) => r.target === 'asset')).toBe(true);
+  });
+
+  it('a kind cleared by acknowledgement has one row per finding, decided when acknowledged or when one of its items is left out', () => {
+    const m = model({
+      diff: [e('r1'), e('r2'), e('r3')],
+      warnings: [
+        w('near_duplicate_conflict', ['r1'], { raw: 'a', acknowledged: true }),
+        w('near_duplicate_conflict', ['r2'], { raw: 'b' }),
+        w('near_duplicate_conflict', ['r3'], { raw: 'c' }),
+      ],
+      reviewed: ['r3'],
+      leftOut: ['r2'],
+    });
+    const fix = m.steps.find((s) => s.id.endsWith(':near_duplicate_conflict'));
+    expect(fix?.rows).toEqual([
+      { id: 'a', target: 'record', status: 'here' },
+      { id: 'b', target: 'record', status: 'here' },
+      { id: 'c', target: 'record', status: 'open' }, // marking an item reviewed never clears an acknowledge-only finding
+    ]);
+  });
+
+  it('an item reviewed in Fixes shows as decided earlier in Warnings', () => {
+    const m = model({
+      diff: [e('r1'), e('r2')],
+      warnings: [w('identity_unreconciled', ['r1']), w('low_grounding', ['r1', 'r2'])],
+      reviewed: ['r1'],
+    });
+    expect(statuses(m, 'imported')).toEqual({ r1: 'here' });
+    expect(statuses(m, 'warn:low_grounding')).toEqual({ r1: 'earlier', r2: 'open' });
+  });
+
+  it('an item left out leaves every later step: there it is decided earlier, never open', () => {
+    const m = model({
+      diff: [e('s1', { action: 'dedup_skip' }), e('r1')],
+      warnings: [w('identity_unreconciled', ['s1']), w('low_grounding', ['s1', 'r1'])],
+      leftOut: ['s1'],
+    });
+    expect(statuses(m, 'skips')).toEqual({ s1: 'here' });
+    expect(statuses(m, 'imported')).toEqual({ s1: 'earlier' });
+    expect(statuses(m, 'warn:low_grounding')).toEqual({ s1: 'earlier', r1: 'open' });
+  });
+
+  it('final: every item to create, open until reviewed or left out; a skip is not created, so it has no row', () => {
+    const m = model({
+      diff: [e('E1', { type: 'Epic' }), e('r1'), e('r2'), e('s1', { action: 'dedup_skip' }), e('x1', { action: 'reuse' })],
+      reviewed: ['r1'],
+      leftOut: ['r2'],
+    });
+    expect(statuses(m, 'final')).toEqual({ E1: 'open', r1: 'here', r2: 'here' });
+  });
+
+  it('total stays fixed after decisions (the prototype counted 56, then 52)', () => {
+    const diff = [e('s1', { action: 'dedup_skip' }), linkable('r1', 'needs_choice'), e('r2'), e('r3')];
+    const warnings = [w('identity_unreconciled', ['r2', 'r3']), w('low_grounding', ['r2', 'r3']), assets(['f1'])];
+    const before = model({ diff, warnings });
+
+    const after = model({
+      diff: [
+        e('s1', { action: 'dedup_skip', skipApproved: true }),
+        linkable('r1', 'skipped'),
+        e('r2', { excluded: true }),
+        e('r3'),
+      ],
+      warnings: [w('identity_unreconciled', ['r2', 'r3']), w('low_grounding', ['r2', 'r3']), assets(['f1'], { resolutions: { f1: { decision: 'not_needed' } } })],
+      reviewed: ['r1', 'r3'],
+      leftOut: ['r2'],
+    });
+
+    expect(after.steps.map((s) => [s.id, s.total])).toEqual(before.steps.map((s) => [s.id, s.total]));
+    expect(after.overall.total).toBe(before.overall.total);
+    expect(before.overall.decided).toBe(0);
+    expect(after.overall).toEqual({ decided: after.overall.total, total: before.overall.total, pct: 100 });
+  });
+
+  it('counts decided and total per phase and overall, with a whole-number percentage', () => {
+    const m = model({ diff: [e('s1', { action: 'dedup_skip' }), e('s2', { action: 'dedup_skip', skipApproved: true }), e('r1')], reviewed: ['r1'] });
+    // Fixes: skips 1 of 2; Final: r1 decided of r1 (skips are not created).
+    expect(m.phases.map((p) => [p.name, p.decided, p.total])).toEqual([
+      ['Fixes', 1, 2],
+      ['Final review', 1, 1],
+    ]);
+    expect(m.overall).toEqual({ decided: 2, total: 3, pct: 67 });
+  });
+
+  it('an empty job is 100% decided', () => {
+    expect(model({ diff: [] }).overall).toEqual({ decided: 0, total: 0, pct: 100 });
+  });
+});
+
+describe('nextOpenStep', () => {
+  const m = model({
+    diff: [e('s1', { action: 'dedup_skip' }), e('r1'), e('r2')],
+    warnings: [w('identity_unreconciled', ['r1']), w('low_grounding', ['r2'])],
+    reviewed: ['r1'],
+  });
+
+  it('is the next step after the current one with something open, passing decided steps', () => {
+    expect(nextOpenStep(m, 'skips')).toBe('warn:low_grounding');
+  });
+
+  it('wraps to an open step before the current one, and is null when nothing is open', () => {
+    expect(nextOpenStep(m, 'final')).toBe('skips');
+    expect(nextOpenStep(model({ diff: [e('r1')], reviewed: ['r1'] }), 'final')).toBeNull();
+  });
+});
+
+describe('decisionTargets', () => {
+  it('is every open row when nothing is selected (no "tick first")', () => {
+    expect(decisionTargets(['a', 'b', 'c'], new Set())).toEqual(['a', 'b', 'c']);
+  });
+
+  it('is only the selected open rows when some are selected; a selected row that is not open is ignored', () => {
+    expect(decisionTargets(['a', 'b', 'c'], new Set(['c', 'a', 'z']))).toEqual(['a', 'c']);
+    expect(decisionTargets(['a', 'b'], new Set(['z']))).toEqual(['a', 'b']);
+  });
+});
+
+describe('mergeChangedEntries', () => {
+  it('replaces each changed entry by localId and keeps the order; an unknown entry is ignored', () => {
+    const diff = [e('a'), e('b'), e('c')];
+    const merged = mergeChangedEntries(diff, [e('c', { excluded: true }), e('a', { reviewed: true }), e('zz')]);
+    expect(merged.map((x) => [x.localId, x.excluded ?? false, x.reviewed ?? false])).toEqual([
+      ['a', false, true],
+      ['b', false, false],
+      ['c', true, false],
+    ]);
+    expect(diff[0].reviewed).toBeUndefined(); // the input is not changed
+  });
+});
+
+describe('finalGroups', () => {
+  const groups = (entries: WizardEntry[], warnings: WarningRecord[] = []) => finalGroups(entries, buildKindGroups(warnings));
+
+  it('puts an item below 50, with an unmet condition, or with an open warning under "Needs a look", lowest grade first', () => {
+    const entries = [
+      e('ok', { qualityScore: 90 }),
+      e('low', { qualityScore: 40 }),
+      e('lower', { qualityScore: 20 }),
+      e('unmet', { qualityScore: 95, qualityFailedCategories: ['Verifiable?'] }),
+      e('warned', { qualityScore: 85 }),
+      e('ungraded', { qualityScore: null }),
+    ];
+    const result = groups(entries, [w('low_grounding', ['warned'])]);
+    expect(result.needsLook.map((x) => x.localId)).toEqual(['lower', 'low', 'warned', 'unmet']);
+    expect(result.noIssues.map((x) => x.localId)).toEqual(['ok', 'ungraded']);
+  });
+
+  it('an acknowledged warning or an info notice is not open, so the item has no issues found', () => {
+    const entries = [e('a', { qualityScore: 90 }), e('b', { qualityScore: 90 })];
+    const result = groups(entries, [w('low_grounding', ['a'], { acknowledged: true }), w('canonical_change_reverted', ['b'])]);
+    expect(result.needsLook).toEqual([]);
+    expect(result.noIssues.map((x) => x.localId)).toEqual(['a', 'b']);
+  });
+
+  it('keeps the order of the tree for equal grades and for "No issues found"', () => {
+    const result = groups([e('b', { qualityScore: 30 }), e('a', { qualityScore: 30 }), e('y', { qualityScore: 80 }), e('x', { qualityScore: 99 })]);
+    expect(result.needsLook.map((x) => x.localId)).toEqual(['b', 'a']);
+    expect(result.noIssues.map((x) => x.localId)).toEqual(['y', 'x']);
+  });
+});
+
+describe('grade colour (the shared bands)', () => {
+  it('is red below 50, amber 50 to 79 and green from 80', () => {
+    expect([49, 50, 79, 80].map(gradeTone)).toEqual(['failing', 'partial', 'partial', 'good']);
+  });
+});

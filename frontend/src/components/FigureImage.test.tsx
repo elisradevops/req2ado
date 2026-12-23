@@ -113,6 +113,17 @@ describe('FigureImage', () => {
     12000,
   );
 
+  it('fills its frame, centred, in the preview (fill): no 320 px cap that left the picture pinned to the left of the popover', async () => {
+    vi.spyOn(jobsApi, 'getFigureFile').mockResolvedValue(new Blob(['png'], { type: 'image/png' }));
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn().mockReturnValue('blob:fill'), revokeObjectURL: vi.fn() });
+    const { rerender } = render(<FigureImage jobId="job-1" figureId="f0" active alt="Figure 1" fill />);
+    const img = await screen.findByAltText('Figure 1');
+    expect(img).toHaveClass('w-full', 'object-contain', 'object-center');
+    expect(img.className).not.toMatch(/max-w-xs/);
+    rerender(<FigureImage jobId="job-1" figureId="f0" active alt="Figure 1" />);
+    expect(screen.getByAltText('Figure 1').className).toMatch(/sm:max-w-xs/);
+  });
+
   it('renders a distinct error placeholder when the fetch itself rejects (no retry on a real error)', async () => {
     const getFigureFile = vi.spyOn(jobsApi, 'getFigureFile').mockRejectedValue(new Error('network error'));
     render(<FigureImage jobId="job-1" figureId="f0" active alt="Figure 1" />);

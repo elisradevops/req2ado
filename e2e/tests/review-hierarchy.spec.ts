@@ -61,8 +61,8 @@ async function contrastOf(page: Page, selector: string): Promise<number> {
 test.describe('approval gate line', () => {
   const cases: [WarningVariant, RegExp | null][] = [
     ['none', null],
-    ['one', /^[\d\s]*warning needs your attention before you approve\.$/],
-    ['many', /^[\d\s]*warnings need your attention before you approve\.$/],
+    ['one', /^[\d\s]*warning needs your attention before you write\.$/],
+    ['many', /^[\d\s]*warnings need your attention before you write\.$/],
   ];
   for (const [variant, wording] of cases) {
     test(`${variant} warning(s): ${wording ? 'states the gate once, with matching grammar' : 'no gate line'}`, async ({ page }) => {
@@ -88,17 +88,17 @@ test.describe('tree defaults', () => {
     await page.setViewportSize({ width: page.viewportSize()!.width, height: 1800 });
     await openDiffReadyJob(page);
     // The row carries the state (the chevron is a pointer-only control, hidden from assistive tech); a leaf has no aria-expanded.
-    await expect(page.getByRole('treeitem', { name: 'Core module' })).toHaveAttribute('aria-expanded', 'true');
-    await expect(page.getByRole('treeitem', { name: 'Power and thermal' })).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByRole('treeitem', { name: 'Core module', exact: true })).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByRole('treeitem', { name: 'Power and thermal', exact: true })).toHaveAttribute('aria-expanded', 'false');
     await expect(page.getByText('Hidden until the Feature is opened')).toHaveCount(0);
-    await expect(page.getByRole('treeitem', { name: 'Childless feature' })).not.toHaveAttribute('aria-expanded');
+    await expect(page.getByRole('treeitem', { name: 'Childless feature', exact: true })).not.toHaveAttribute('aria-expanded');
   });
 
   test('flag icon and issue triangle are two different, named signals', async ({ page }) => {
     await openDiffReadyJob(page);
     // Wide rows carry the icons; phone rows use their own narrow marker (unchanged by P14).
     test.skip((page.viewportSize()?.width ?? 0) < 768, 'phone rows use the narrow marker');
-    await expect(page.getByRole('img', { name: 'Needs review' }).first()).toBeVisible();
+    await expect(page.getByRole('img', { name: 'Check', exact: true }).first()).toBeVisible();
     await expect(page.getByRole('img', { name: /quality issues?/i }).first()).toBeVisible();
   });
 });
@@ -228,7 +228,8 @@ test.describe('details dialog title', () => {
     expect((await edges('פריט ראשון', 'ul')).fromRight).toBeLessThanOrEqual(2);
     expect((await edges('שלב אחד', 'ol')).fromRight).toBeLessThanOrEqual(2);
     expect((await edges('The system shall boot')).fromLeft).toBeLessThanOrEqual(2);
-    // Phone widths show Details and Chat as tabs; wide ones show both panes.
+    // The chat opens on demand ("Ask assistant"); phone widths then show Details and Chat as tabs, wide ones both panes.
+    await dialog(page).getByRole('button', { name: 'Ask assistant' }).click();
     const chatTab = dialog(page).getByRole('tab', { name: 'Chat' });
     if (await chatTab.count()) await chatTab.click();
     // Chat: the user bubble, an assistant paragraph and list item, and an English reply
@@ -257,7 +258,7 @@ test.describe('contrast of the P14 signals', () => {
       await page.emulateMedia({ colorScheme: scheme });
       await openDiffReadyJob(page);
       test.skip((page.viewportSize()?.width ?? 0) < 768, 'the flag icon is a wide-row element');
-      expect(await contrastOf(page, '[role="img"][aria-label="Needs review"]')).toBeGreaterThanOrEqual(3);
+      expect(await contrastOf(page, '[role="img"][aria-label="Check"]')).toBeGreaterThanOrEqual(3);
       expect(await contrastOf(page, '[data-testid="approval-gate"]')).toBeGreaterThanOrEqual(4.5);
     });
   }
@@ -332,7 +333,7 @@ test.describe('accessibility scan', () => {
 
   test('the warnings card header (where the approval gate now lives) has no serious or critical violations', async ({ page }) => {
     await openDiffReadyJob(page, 'many');
-    const results = await new AxeBuilder({ page }).include('section[aria-label="Integrity warnings"] > div:first-child').analyze();
+    const results = await new AxeBuilder({ page }).include('section[aria-label="Integrity warnings"] > :first-child').analyze();
     expect(seriousOnly(results)).toEqual([]);
   });
 

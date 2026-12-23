@@ -31,4 +31,20 @@ describe('useSecondsSinceLastUpdate', () => {
     rerender({ event: ahead, now: Date.now() }); // the ref moves in an effect; the page's one-second clock renders again
     expect(result.current).toBe(0);
   });
+
+  // Found by the running-job e2e: progress kept arriving, yet after 20 s the page said "Still working on Analyze". A new activity stamp
+  // restarted the count from the last narration's recorded time, not from the activity itself.
+  it('restarts from the activity itself when only the activity stamp changes, whatever time the narration carries', () => {
+    const narration = { message: 'a', at: new Date(Date.now()).toISOString() };
+    const { result, rerender } = renderHook(({ stamp, now }) => useSecondsSinceLastUpdate(narration, now, stamp), {
+      initialProps: { stamp: null as number | null, now: Date.now() },
+    });
+    vi.setSystemTime(new Date('2026-11-07T10:00:30Z'));
+    rerender({ stamp: Date.now(), now: Date.now() });
+    rerender({ stamp: Date.now() - 0, now: Date.now() });
+    expect(result.current).toBe(0);
+    vi.setSystemTime(new Date('2026-11-07T10:00:42Z'));
+    rerender({ stamp: Date.parse('2026-11-07T10:00:30Z'), now: Date.now() });
+    expect(result.current).toBe(12);
+  });
 });

@@ -444,10 +444,13 @@ export class JobEventsController implements OnModuleDestroy {
       throw err;
     }
 
-    if (this.liveProgress && !cleanedUp) {
+    // BE-016 / Q15: the keepalive comment is sent whatever LIVE_PROGRESS says -- an idle stream must not be cut by a proxy's idle timeout.
+    // Only the heartbeat event belongs to the live progress feature.
+    if (!cleanedUp) {
       keepalive = setInterval(() => {
         if (streamEnded) return;
         res.write(': keepalive\n\n');
+        if (!this.liveProgress) return;
         const heartbeat = {
           type: 'heartbeat',
           at: new Date().toISOString(),

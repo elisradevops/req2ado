@@ -4,8 +4,9 @@
 
 export const BANDS = [
   { min: 0, max: 49, label: 'Needs rework', color: 'var(--color-danger)' },
-  { min: 50, max: 74, label: 'Needs review', color: 'var(--color-warning)' },
-  { min: 75, max: 100, label: 'Solid', color: 'var(--color-ok)' },
+  // Green from 80 (owner, 2026-12-22, for the whole app with the review wizard; it was 75).
+  { min: 50, max: 79, label: 'Needs review', color: 'var(--color-warning)' },
+  { min: 80, max: 100, label: 'Solid', color: 'var(--color-ok)' },
 ] as const;
 
 export function bandFor(score: number): (typeof BANDS)[number] {
@@ -20,7 +21,7 @@ export function scoreBand(score: number): { label: string; color: string } {
 
 export type GradeTone = 'failing' | 'partial' | 'good';
 
-/** The tone of a grade in percent, from the same bands: below 50 failing, 50-74 partial, 75 and above good. */
+/** The tone of a grade in percent, from the same bands: below 50 failing, 50-79 partial, 80 and above good. */
 export function gradeTone(percent: number): GradeTone {
   const band = bandFor(percent);
   return band === BANDS[0] ? 'failing' : band === BANDS[1] ? 'partial' : 'good';

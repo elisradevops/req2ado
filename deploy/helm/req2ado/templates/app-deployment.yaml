@@ -23,6 +23,8 @@ spec:
         app: {{ include "req2ado.fullname" . }}-app
       annotations:
         checksum/config: {{ .Values.config | toYaml | sha256sum }}
+        # The rendered configmap too: some of its values (ORCHESTRATOR_URL) are written in the template, not in .Values.config.
+        checksum/configmap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ .Values.serviceAccountName }}
       terminationGracePeriodSeconds: 60

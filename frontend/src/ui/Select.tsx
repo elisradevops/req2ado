@@ -44,12 +44,14 @@ export const Select = forwardRef<
     // True while the options are still being fetched: the trigger is
     // disabled and says so, instead of opening an empty list.
     loading?: boolean;
+    // The chosen text wraps onto more lines instead of being cut off with an ellipsis (the review wizard: owner, 2026-12-23).
+    wrap?: boolean;
     'aria-label'?: string;
     onChange?: (event: { target: { value: string; name?: string } }) => void;
     children?: ReactNode;
   }
 >(function Select(
-  { label, labelExtra, helperText, fullWidth, className, id, name, value, defaultValue, disabled, loading, onChange, children, ...rest },
+  { label, labelExtra, helperText, fullWidth, className, id, name, value, defaultValue, disabled, loading, wrap, onChange, children, ...rest },
   ref,
 ) {
   const generatedId = useId();
@@ -102,7 +104,7 @@ export const Select = forwardRef<
               content width inside the flex row above -- without it, a value
               longer than the trigger (e.g. a long model name in a narrow
               picker) overflows raw instead of ellipsizing. */}
-          <span className="min-w-0 flex-1 truncate text-left">
+          <span className={cn('min-w-0 flex-1 text-left', wrap ? 'break-words' : 'truncate')}>
             {loading ? (
               <span className="flex items-center gap-1.5 text-ink-3">
                 <Spinner /> Loading…

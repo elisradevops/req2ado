@@ -147,8 +147,9 @@ export async function openRunningJob(page: Page, fx: DocFixture, options: Option
     },
   };
 
-  // The server's first words on a new connection: the current stage (and a narration line).
-  await harness.push([stageEvent(), narrationEvent()]);
+  // The server's first words on a new connection: the current stage (and a narration line). A scanned document's OCR page counts arrive
+  // while the file is read, so its run opens in the read stage: since 2026-12-14 a counted bar is drawn only for the stage on screen.
+  await harness.push([stageEvent(fx.kind === 'scanned' ? 'parse' : undefined), narrationEvent()]);
   await page.getByRole('progressbar', { name: 'Run progress' }).waitFor();
   return harness;
 }
@@ -246,6 +247,11 @@ export async function openDiffReadyJob(page: Page, variant: WarningVariant = 'ma
       });
     }
     if (pathname === '/llm/connection') return json(route, { configured: true, chatModel: 'gemma4:26b' });
+    // The run summary the review page reads for its Write counts; the page needs real numbers (an empty object would break its render).
+    if (pathname === `/jobs/${JOB_ID}/summary`) {
+      const count = (action: string): number => ENTRIES.filter((entry) => entry.action === action).length;
+      return json(route, { created: count('create'), reused: count('reuse'), dedupSkipped: count('dedup_skip'), flagged: 0, warnings: [] });
+    }
     if (pathname.endsWith('/event-history') || pathname === '/jobs') return json(route, []);
     // The details dialog's chat pane reads these two; an empty object would crash it.
     if (pathname === '/chat/models') return json(route, { models: ['gemma4:26b'] });

@@ -12,6 +12,8 @@ export interface ResultCacheStore {
   set(key: string, value: string, mode: 'EX', seconds: number): Promise<unknown>;
   /** Optional so a store that cannot delete (older callers, tests) still works; `forget` then does nothing. */
   del?(...keys: string[]): Promise<unknown>;
+  /** Closes the connection behind the store (a Redis client). Optional: a store with nothing to close (tests) has none. */
+  quit?(): Promise<unknown>;
 }
 
 export interface CachedResult {
@@ -65,6 +67,11 @@ export class JobResultCache {
     private readonly enabled: boolean = true,
     private readonly maxBytes: number = DEFAULT_MAX_BYTES,
   ) {}
+
+  /** Nest calls this when the app shuts down: the Redis client behind the cache must not keep the process (or a test run) alive. */
+  async onModuleDestroy(): Promise<void> {
+    await this.store.quit?.().catch(() => undefined);
+  }
 
   keyFor(parts: ResultKeyParts): string {
     const digest = createHash('sha256')
@@ -140,6 +147,10 @@ export class ResultCacheProbe {
     private readonly kbVersion: (userId: string) => Promise<string | null>,
     private readonly cacheScope: (userId: string) => Promise<{ ingestion: string; profile: string | null } | null>,
   ) {}
+
+  async onModuleDestroy(): Promise<void> {
+    await this.cache.onModuleDestroy();
+  }
 
   async has(parts: { fileHash: string; userId: string; model: string; mode: string }): Promise<boolean> {
     if (parts.mode !== 'survey') return false; // the worker caches SURVEY results only

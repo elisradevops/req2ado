@@ -13,6 +13,7 @@ import { TraceLinkChips } from './TraceLinkChips';
 import { SourceProvenance } from './SourceProvenance';
 import type { KbCitation } from './KbCitationChips';
 import { FigureImage } from './FigureImage';
+import { FigurePreview } from './reviewWizard/AssetPreviewPopover';
 import type { DryRunDiffEntry } from './DiffTree';
 import { attachFigureIdsOf } from '../utils/figures';
 import type { TraceLinkFailure } from '../store/jobsStore';
@@ -458,6 +459,11 @@ export function NodeDetailPanel({
       : !(entry.insignificantFigureIds ?? []).includes(figureId),
   );
   const undescribedFigureCount = visibleUncaptionedFigureIds.filter((figureId) => !detachedFigureIds.includes(figureId)).length;
+  // Figures the vision model judged decorative are kept but not written. They are shown apart, so a real diagram it misjudged is not
+  // hidden, with "Attach anyway" (owner, 2026-12-23). One the reviewer detached is already listed with the figures above.
+  const decorativeFigureIds = (entry.insignificantFigureIds ?? []).filter(
+    (figureId) => (entry.uncaptionedFigureIds ?? []).includes(figureId) && !visibleUncaptionedFigureIds.includes(figureId),
+  );
   // The same rule as the tree's flag (utils/diffFlagging): only Requirements are checked against the source.
   const isLowGrounding = isFlaggedDiffEntry({ type: entry.type, groundingScore: entry.groundingScore, qualityScore: null });
   // The row's flag only carries this as a tooltip, so the same reason is written out here for keyboard and touch users.
@@ -651,12 +657,14 @@ export function NodeDetailPanel({
         className="flex flex-col gap-2 rounded-sm border border-hairline bg-surface-alt p-2.5 sm:flex-row sm:items-start"
       >
         <div className={detached ? 'opacity-50' : undefined}>
-          <FigureImage
-            jobId={jobId}
-            figureId={figureId}
-            active
-            alt={uncaptioned ? positionAlt : nameByFigureId?.[figureId] || positionAlt}
-          />
+          <FigurePreview jobId={jobId} figureId={figureId} title={uncaptioned ? positionAlt : nameByFigureId?.[figureId] || positionAlt}>
+            <FigureImage
+              jobId={jobId}
+              figureId={figureId}
+              active
+              alt={uncaptioned ? positionAlt : nameByFigureId?.[figureId] || positionAlt}
+            />
+          </FigurePreview>
         </div>
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           {captionByFigureId?.[figureId] && (
@@ -1166,6 +1174,44 @@ export function NodeDetailPanel({
                   ))}
                 </div>
               ))}
+          </div>
+        )}
+        {decorativeFigureIds.length > 0 && (
+          <div role="group" aria-label="Judged decorative · not written" className="mt-3">
+            <span className="text-xs font-semibold text-ink-2">Judged decorative · not written</span>
+            <p className="mt-0.5 text-xs text-ink-3">
+              The vision model judged this decorative, so it is not written. If it carries requirement content, attach it.
+            </p>
+            <ul className="mt-2 flex flex-col gap-2">
+              {decorativeFigureIds.map((figureId, index) => {
+                const label = `decorative figure ${index + 1} of ${decorativeFigureIds.length}`;
+                const canAttachAnyway = !!onMoveFigure && editability.editable && entry.action === 'create';
+                return (
+                  <li key={figureId} className="flex flex-col gap-2 rounded-sm border border-hairline bg-surface-alt p-2.5 sm:flex-row sm:items-start">
+                    {jobId ? (
+                      <FigurePreview jobId={jobId} figureId={figureId} title={`Judged decorative: ${label}`}>
+                        <FigureImage jobId={jobId} figureId={figureId} active alt={`Judged decorative: ${label}`} />
+                      </FigurePreview>
+                    ) : (
+                      <Chip className="self-start">Figure {figureId}</Chip>
+                    )}
+                    {canAttachAnyway && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="flex-none self-start"
+                        aria-label={`Attach anyway, ${label}`}
+                        loading={!!figureMoveStatus[figureId]?.pending}
+                        onClick={() => void handleMoveFigureClick(figureId, entry.localId)}
+                      >
+                        Attach anyway
+                      </Button>
+                    )}
+                    {figureMoveStatus[figureId]?.error && <p className="text-xs text-danger-ink">{figureMoveStatus[figureId]?.error}</p>}
+                  </li>
+                );
+              })}
+            </ul>
           </div>
         )}
     </>

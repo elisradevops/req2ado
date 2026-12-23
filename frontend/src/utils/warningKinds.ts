@@ -1022,7 +1022,9 @@ export type ReasonTone = WarningGroup | 'done';
 // One batch group per pass, since the server retries one pass at a time.
 // `parent_summary` is retryable too: the server writes each parent's summary
 // from the descendants in the job's own tree.
-export type RetryablePass = 'title_tag' | 'synthesis' | 'parent_summary';
+// The two With AI review suggestion passes come back as the item's pending suggestion, never as new text (owner, 2026-12-23).
+export type RetryablePass = 'title_tag' | 'synthesis' | 'parent_summary' | 'summary_suggestions' | 'wording_suggestions';
+const RETRYABLE_PASSES: readonly RetryablePass[] = ['title_tag', 'synthesis', 'parent_summary', 'summary_suggestions', 'wording_suggestions'];
 
 // Items per retry request. One LLM call each, so a Stop takes effect within a
 // short wait; parent_summary requests are smaller because every item carries
@@ -1031,6 +1033,8 @@ export const RETRY_ENHANCEMENT_BATCH_SIZE: Record<RetryablePass, number> = {
   title_tag: 50,
   synthesis: 50,
   parent_summary: 25,
+  summary_suggestions: 25,
+  wording_suggestions: 50,
 };
 
 export function retryableEnhancementBatches(entry: WarningKindGroup): { pass: RetryablePass; localIds: string[] }[] {
@@ -1038,8 +1042,8 @@ export function retryableEnhancementBatches(entry: WarningKindGroup): { pass: Re
   // A Set beside each list keeps the dedupe linear (first-seen order is the list's own), however many records name the same items.
   const byPass = new Map<RetryablePass, { ids: string[]; seen: Set<string> }>();
   for (const record of entry.records) {
-    const pass = record.detail?.pass;
-    if (pass !== 'title_tag' && pass !== 'synthesis' && pass !== 'parent_summary') continue;
+    const pass = record.detail?.pass as RetryablePass | undefined;
+    if (!pass || !RETRYABLE_PASSES.includes(pass)) continue;
     const bucket = byPass.get(pass) ?? { ids: [], seen: new Set<string>() };
     for (const nodeId of record.nodeIds) {
       if (bucket.seen.has(nodeId)) continue;

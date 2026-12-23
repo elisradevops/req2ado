@@ -713,6 +713,9 @@ def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str
     - A heading (heading kind or level) that a section titles whole and that the answer also lists as left out (owner run 2026-12-14, the
       240-requirement fixture, part 10 on both tries): one heading titles one section, so the heading is the section's, and only that
       unit leaves the left-out range (the rest of the range stays left out).
+    - A table row that a requirement claims (whole or in part) and that the answer also lists as left out (owner run and decision
+      2026-12-23, qwen3.6:35b-mlx): the requirement keeps the text, which is the document's own, so nothing is invented and nothing is
+      skipped; only that row leaves the left-out range, as for a titled heading.
     The caller validates the result again: a resolution that breaks any placement rule is not used."""
     overlaps_found = overlaps(answer, ids)
     if not overlaps_found:
@@ -723,16 +726,22 @@ def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str
     drop_requirements: set[int] = set()
     renamed: dict[str, str] = {}  # a dropped item's key -> the key its children now name
     resolved: list[str] = []
-    titled_headings: set[int] = set()  # heading units a section titles whole, listed as left out too
+    leave_left_out: set[int] = set()  # units that leave the left-out ranges: headings a section titles whole, table rows a requirement claims
     for o in overlaps_found:
         a, b = o.first, o.second
         if {a.kind, b.kind} == {"title", "left_out"}:
             title = a if a.kind == "title" else b
             unit = ids[title.unit]
             heading = unit.kind in ("heading", "title") or unit.level is not None
-            if heading and title.start == 0 and title.end == len(unit.text) and title.unit not in titled_headings:
-                titled_headings.add(title.unit)
+            if heading and title.start == 0 and title.end == len(unit.text) and title.unit not in leave_left_out:
+                leave_left_out.add(title.unit)
                 resolved.append(f"heading titled by a section and left out on unit {title.unit}")
+            continue
+        if {a.kind, b.kind} == {"requirement", "left_out"}:
+            req = a if a.kind == "requirement" else b
+            if ids[req.unit].kind == "table_row" and req.unit not in leave_left_out:
+                leave_left_out.add(req.unit)
+                resolved.append(f"table row claimed by a requirement and left out on unit {req.unit}")
             continue
         if not _same_place(a, b):
             continue
@@ -783,13 +792,13 @@ def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str
     out["sections"] = [{**x, "parent": follow(x.get("parent"))} for i, x in enumerate(sections) if i not in drop_sections]
     out["requirements"] = [{**x, "parent": follow(x.get("parent"))} for i, x in enumerate(requirements) if i not in drop_requirements]
     out["attachments"] = [{**x, "owner": follow(x.get("owner"))} for x in answer["attachments"]]
-    if titled_headings:
+    if leave_left_out:
         # Each left-out range without the headings a section titles: split around them, the rest of the range still left out.
         left_out: list[dict] = []
         for r in answer["left_out"]:
             run: list[int] = []
             for u in range(int(r["from_unit"]), int(r["to_unit"]) + 1):
-                if u in titled_headings:
+                if u in leave_left_out:
                     if run:
                         left_out.append({**r, "from_unit": run[0], "to_unit": run[-1]})
                     run = []

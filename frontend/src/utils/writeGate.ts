@@ -207,14 +207,21 @@ export function unapprovedSkipIds<T extends SkipEntry>(diff: ReadonlyArray<T>, i
 interface CustomerLinkEntry {
   localId: string;
   action: string;
-  traceLinks?: { resolutionStatus: string }[];
+  traceLinks?: { resolutionStatus: string; origin?: string; candidates?: unknown[] }[];
+}
+
+// A link that waits for the reviewer's choice: a customer code several existing items carry, with its candidates. Any other 'needs_choice'
+// link has nothing to choose from (the server's chooseCustomerLink refuses it) and is never written, so it cannot hold the write. One rule
+// for this gate, the wizard's customer-link rows and the server (write-gate.ts awaitsCustomerChoice).
+export function awaitsCustomerChoice(link: { resolutionStatus: string; origin?: string; candidates?: unknown[] }): boolean {
+  return link.resolutionStatus === 'needs_choice' && link.origin === 'customer_code' && (link.candidates?.length ?? 0) > 0;
 }
 
 // The items to create that still need a choice of customer link, unless left out of the write (itself or under an excluded parent, `isLeftOut`). An item that
 // already exists is never created, so its customer link is never written and never held. Same rule as the server (write-gate.ts openFixItems).
 export function unchosenCustomerLinkIds<T extends CustomerLinkEntry>(diff: ReadonlyArray<T>, isLeftOut: (entry: T) => boolean): string[] {
   return diff
-    .filter((entry) => entry.action === 'create' && !isLeftOut(entry) && (entry.traceLinks ?? []).some((link) => link.resolutionStatus === 'needs_choice'))
+    .filter((entry) => entry.action === 'create' && !isLeftOut(entry) && (entry.traceLinks ?? []).some(awaitsCustomerChoice))
     .map((entry) => entry.localId);
 }
 

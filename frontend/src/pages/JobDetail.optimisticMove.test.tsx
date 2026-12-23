@@ -1,6 +1,6 @@
 import { autoOpenWarnings } from '../test/openWarnings';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, act, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { createElement, forwardRef } from 'react';
 import type { ComponentType, CSSProperties } from 'react';
@@ -182,7 +182,7 @@ describe('JobDetail optimistic move on drag-and-drop', () => {
         dryRunDiff: [EPIC1, EPIC2, FEATURE1],
         warnings: [{ kind: 'low_grounding', severity: 'needs_review', nodeIds: ['e2', 'f1'], detail: {}, raw: '2 nodes have low grounding.' }],
       } as any);
-      // The review save never finishes: X (Epic Two) and Feature One stay marked on this page only.
+      // The review save never finishes: Epic Two stays marked on this page only.
       vi.mocked(jobsApi.setDiffEntriesReviewed).mockReturnValue(new Promise(() => {}));
       if (moveResult === 'ok') {
         // The server has not seen the mark yet: it still says reviewed:false for Epic Two.
@@ -195,13 +195,15 @@ describe('JobDetail optimistic move on drag-and-drop', () => {
       renderAt(jobId);
       await waitFor(() => expect(screen.getByText('Feature One')).toBeInTheDocument());
       const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: 'Review in tree' }));
-      await userEvent.click(screen.getByRole('checkbox', { name: /hide reviewed/i }));
-      await userEvent.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
-      expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
+      // Marked from the item's own dialog, opened from the tree (decision 10: the warning focus and "Mark all reviewed" left the page).
+      await userEvent.click(within(rowFor('Epic Two')).getByRole('button', { name: /Details/ }));
+      await userEvent.click(await screen.findByRole('button', { name: /^Mark reviewed/ }));
+      await userEvent.keyboard('{Escape}');
+      const bar = screen.getByRole('region', { name: 'Review decision' });
+      await waitFor(() => expect(bar).toHaveTextContent(/· 1 of \d+ reviewed/));
 
       const source = rowFor('Feature One');
-      // Review focus shows only the warned items: Feature One (top=0, center=20) above Epic Two (top=80, center=100).
+      // Feature One (top=0, center=20) above Epic Two (top=80, center=100).
       stubRowRect(source, 0);
       stubRowRect(rowFor('Epic Two'), 80);
       dragRow(source, { fromY: 0, toY: 100 - 20 });
@@ -214,14 +216,14 @@ describe('JobDetail optimistic move on drag-and-drop', () => {
       await act(async () => {});
       // The move reply was applied: Feature One now sits under Epic Two.
       expect(rowFor('Epic Two').compareDocumentPosition(rowFor('Feature One')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'Review decision' })).toHaveTextContent(/· 1 of \d+ reviewed/);
     });
 
     it('rolls the tree back but keeps the pending mark when the move fails', async () => {
       await markPendingThenDrag('job-53', 'fail');
       await waitFor(() => expect(screen.getByText(/failed to move/i)).toBeInTheDocument());
       expect(rowFor('Epic Two').compareDocumentPosition(rowFor('Feature One')) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
-      expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'Review decision' })).toHaveTextContent(/· 1 of \d+ reviewed/);
     });
   });
 });

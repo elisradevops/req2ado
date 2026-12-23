@@ -1328,12 +1328,129 @@ describe('JobsService.confirm', () => {
       'redis://unused',
     );
 
+    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+
     const result = await service.confirm('job-1');
 
     expect(result).toEqual({ status: 'succeeded', createdCount: 1 });
+    // Tried 3 times (the first, then two retries) before giving up.
+    expect(upsertDedupEntriesBatch).toHaveBeenCalledTimes(3);
     // ...but the failure is visible on the job's audit trail, not only in a console line.
     const messages = prisma.auditEntry.create.mock.calls.map((call: any[]) => call[0].data.message as string);
     expect(messages.some((m) => m.includes('Dedup index may be only partly updated for 1 newly-created item(s)') && m.includes('ingestion unreachable'))).toBe(true);
+  });
+
+  it('retries the dedup upsert after a transient failure, and leaves no warning when the retry works', async () => {
+    const createWorkItem = jest.fn().mockResolvedValue({ id: 501 });
+    const upsertDedupEntriesBatch = jest.fn().mockRejectedValueOnce(new Error('embedding service is unreachable')).mockResolvedValue(undefined);
+    const prisma = {
+      job: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project',
+          dryRunDiff: [
+            { localId: 'n0', parentLocalId: null, type: 'Requirement', title: 'T', description: 'D', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h0', customerId: null, sourceRef: null, tags: [] },
+          ],
+        }),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      auditEntry: { create: jest.fn().mockResolvedValue(undefined) },
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new JobsService(
+      prisma as any,
+      { createWorkItem, linkParentChild: jest.fn(), discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }) } as any,
+      { record: jest.fn() } as any,
+      { upsertDedupEntriesBatch } as any,
+      'redis://unused',
+    );
+    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const result = await service.confirm('job-1');
+
+    expect(result).toEqual({ status: 'succeeded', createdCount: 1 });
+    expect(upsertDedupEntriesBatch).toHaveBeenCalledTimes(2);
+    const messages = prisma.auditEntry.create.mock.calls.map((call: any[]) => call[0].data.message as string);
+    expect(messages.some((m) => m.includes('Dedup index may be only partly updated'))).toBe(false);
+  });
+
+  // BE-016 follow-up: an item ADO created for an interrupted Write but never recorded is kept on the retry, not created a second time.
+  describe('retry after an interrupted write', () => {
+    const entry = (localId: string, title: string) => ({
+      localId, parentLocalId: null, type: 'Requirement', title, description: 'D', action: 'create', existingAdoId: null, similarity: null, sourceHash: `h-${localId}`, customerId: null, sourceRef: null, tags: [],
+    });
+    const orphan = (id: number, title: string, createdDate = '2026-12-22T06:30:00Z') => ({
+      id, type: 'Requirement', parentId: null,
+      fields: { 'System.Title': title, 'System.WorkItemType': 'Requirement', 'System.AreaPath': 'Project\\Area1', 'System.CreatedDate': createdDate },
+    });
+    const build = (opts: { interrupted: boolean; found: Record<string, number[]>; items: ReturnType<typeof orphan>[]; searchFails?: boolean }) => {
+      const createWorkItem = jest.fn().mockResolvedValue({ id: 901 });
+      const prisma = {
+        job: {
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'job-1', status: 'diff_ready', state: 'Proposed', areaPath: 'Project\\Area1', adoProject: 'Project',
+            dryRunDiff: [entry('n0', 'T0'), entry('n1', 'T1')],
+          }),
+          update: jest.fn().mockResolvedValue(undefined),
+        },
+        auditEntry: { create: jest.fn().mockResolvedValue(undefined), count: jest.fn().mockResolvedValue(opts.interrupted ? 1 : 0) },
+        jobEvent: { findFirst: jest.fn().mockResolvedValue({ createdAt: new Date('2026-12-22T06:00:00Z') }) },
+        createdItemMapping: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue(undefined), update: jest.fn().mockResolvedValue(undefined) },
+      };
+      const searchWorkItems = opts.searchFails
+        ? jest.fn().mockRejectedValue(new Error('search down'))
+        : jest.fn().mockImplementation(async (q: { titleEquals: string }) => opts.found[q.titleEquals] ?? []);
+      const service = new JobsService(
+        prisma as any,
+        {
+          createWorkItem, linkParentChild: jest.fn(), searchWorkItems,
+          getWorkItemsBatch: jest.fn().mockImplementation(async (ids: number[]) => opts.items.filter((i) => ids.includes(i.id))),
+          discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({ Epic: 'Epic', Feature: 'Feature', Requirement: 'Requirement' }),
+        } as any,
+        { record: jest.fn().mockResolvedValue(undefined) } as any,
+        { upsertDedupEntriesBatch: jest.fn().mockResolvedValue(undefined) } as any,
+        'redis://unused',
+      );
+      return { service, prisma, createWorkItem, searchWorkItems };
+    };
+    const messages = (prisma: { auditEntry: { create: jest.Mock } }) => prisma.auditEntry.create.mock.calls.map((call: any[]) => call[0].data.message as string);
+
+    it('keeps an item the interrupted write created but never recorded, and creates only the other one', async () => {
+      const { service, prisma, createWorkItem } = build({ interrupted: true, found: { T0: [700] }, items: [orphan(700, 'T0')] });
+
+      const result = await service.confirm('job-1');
+
+      // The kept item counts as written earlier (like one resumed from a previous attempt), not as created by this retry.
+      expect(result).toEqual({ status: 'succeeded', createdCount: 1 });
+      expect(createWorkItem).toHaveBeenCalledTimes(1);
+      expect(createWorkItem.mock.calls[0][1]).toEqual(expect.objectContaining({ 'System.Title': 'T1' }));
+      expect(prisma.createdItemMapping.upsert).toHaveBeenCalledWith(expect.objectContaining({ create: { jobId: 'job-1', localId: 'n0', adoWorkItemId: 700 } }));
+      expect(messages(prisma).some((m) => m.includes('1 item created by the interrupted write was found and kept, not created again'))).toBe(true);
+    });
+
+    it('does not look for orphans on a first write', async () => {
+      const { service, createWorkItem, searchWorkItems } = build({ interrupted: false, found: { T0: [700] }, items: [orphan(700, 'T0')] });
+      await service.confirm('job-1');
+      expect(searchWorkItems).not.toHaveBeenCalled();
+      expect(createWorkItem).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not keep an item created before the write started', async () => {
+      const { service, createWorkItem } = build({ interrupted: true, found: { T0: [700] }, items: [orphan(700, 'T0', '2026-12-01T06:30:00Z')] });
+      await service.confirm('job-1');
+      expect(createWorkItem).toHaveBeenCalledTimes(2);
+    });
+
+    it('creates everything as before, and says so, when the search fails', async () => {
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { service, prisma, createWorkItem } = build({ interrupted: true, found: {}, items: [], searchFails: true });
+      const result = await service.confirm('job-1');
+      expect(result.status).toBe('succeeded');
+      expect(createWorkItem).toHaveBeenCalledTimes(2);
+      expect(messages(prisma).some((m) => m.includes('could not check for items the interrupted write had already created'))).toBe(true);
+    });
   });
 
   it('reverts to diff_ready (not stuck in writing) when createWorkItem fails before anything was created', async () => {
@@ -6773,6 +6890,50 @@ describe('JobsService.onModuleInit', () => {
     expect(publisher.publish).not.toHaveBeenCalledWith('job-1', 'failed');
   });
 
+  // BE-016 follow-up: a Write lives in its own queue, so the start-up check asks that queue before reverting a 'writing' job.
+  const withRunner = (isWriteQueued: jest.Mock | undefined) => {
+    const prisma = {
+      job: { findMany: jest.fn().mockResolvedValue([{ id: 'job-1', status: 'writing' }]), update: jest.fn().mockResolvedValue({}), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditEntry: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const publisher = { publish: jest.fn().mockResolvedValue(undefined) };
+    const runner = { enqueue: jest.fn(), ...(isWriteQueued ? { isWriteQueued } : {}) };
+    const service = new JobsService(
+      prisma as any, {} as any, { record: jest.fn() } as any, {} as any, 'redis://unused', undefined, undefined, undefined,
+      publisher as any, undefined, undefined, undefined, undefined, runner as any,
+    );
+    (service as any).queue = { getJob: jest.fn().mockResolvedValue(undefined) };
+    return { prisma, publisher, service };
+  };
+
+  it('a writing job that is queued or running in the write queue is left to the write worker', async () => {
+    const { prisma, publisher, service } = withRunner(jest.fn().mockResolvedValue(true));
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).not.toHaveBeenCalled();
+    expect(prisma.auditEntry.create).not.toHaveBeenCalled();
+    expect(publisher.publish).not.toHaveBeenCalled();
+  });
+
+  it('a writing job with no entry in the write queue is still put back to diff_ready', async () => {
+    const { prisma, publisher, service } = withRunner(jest.fn().mockResolvedValue(false));
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'writing' }, data: { status: 'diff_ready' } });
+    expect(publisher.publish).toHaveBeenCalledWith('job-1', 'diff_ready');
+  });
+
+  it('a runner that cannot be asked leaves the job as it was before this check existed', async () => {
+    const { prisma, service } = withRunner(undefined);
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).toHaveBeenCalledWith({ where: { id: 'job-1', status: 'writing' }, data: { status: 'diff_ready' } });
+  });
+
+  it('when the write queue cannot be read, the job is left alone (a live write must not be cut) and the other jobs are still checked', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { prisma, service } = withRunner(jest.fn().mockRejectedValue(new Error('redis down')));
+    await service.onModuleInit();
+    expect(prisma.job.updateMany).not.toHaveBeenCalled();
+  });
+
   it('a writing job that already moved on is left alone', async () => {
     const { prisma, publisher, service } = orphanHarness('writing');
     prisma.job.updateMany.mockResolvedValue({ count: 0 });
@@ -7772,6 +7933,22 @@ describe('JobsService.moveFigure', () => {
     const result = await service.moveFigure('job-1', 'a', 'f0', 'a');
 
     expect(result[0]).toMatchObject({ figureIds: ['f0', 'f1'], detachedFigureIds: ['f1'] });
+  });
+
+  it('attaching a figure judged decorative on its own item clears the marker, so it is written (owner, 2026-12-23: a misjudged diagram)', async () => {
+    const { service } = setup([e('a', { uncaptionedFigureIds: ['f0', 'f1'], insignificantFigureIds: ['f0', 'f1'] })]);
+
+    const result = await service.moveFigure('job-1', 'a', 'f0', 'a');
+
+    expect(result[0]).toMatchObject({ uncaptionedFigureIds: ['f0', 'f1'], insignificantFigureIds: ['f1'] });
+  });
+
+  it('"Don\'t attach" after "Attach anyway" keeps it out again (detached), undoable like any figure', async () => {
+    const { service } = setup([e('a', { uncaptionedFigureIds: ['f0'], insignificantFigureIds: [] })]);
+
+    const result = await service.moveFigure('job-1', 'a', 'f0', null);
+
+    expect(result[0]).toMatchObject({ detachedFigureIds: ['f0'] });
   });
 
   it('the identical-target 400 still applies to a figure that is not detached', async () => {
@@ -9463,5 +9640,67 @@ describe('JobsService.confirm — filling an existing item\'s empty Customer ID'
     expect(JSON.stringify(audit.mock.calls)).toMatch(/#612.*already had a value/);
     const failing = await run([feature, existing()], jest.fn().mockRejectedValue(new Error('ADO down')));
     expect(JSON.stringify(failing.mock.calls)).toMatch(/#612.*could not be filled/);
+  });
+});
+
+// The "With AI review" suggestion passes (owner, 2026-12-23: Retry enhancement for them too): the answer becomes the item's pending
+// suggestion (the same slot the run fills), never its title or description.
+describe('JobsService.retryEnhancement (summary_suggestions, wording_suggestions)', () => {
+  const node = (localId: string, type: string, parentLocalId: string | null, extra: object = {}) => ({
+    localId, parentLocalId, type, title: `title ${localId}`, description: `desc ${localId}`,
+    action: 'create', existingAdoId: null, sourceHash: `h-${localId}`, customerId: null, tags: [], ...extra,
+  });
+  const warn = (pass: string, nodeIds: string[]) => ({ kind: 'enhancement_call_failed', severity: 'pipeline_issue', nodeIds, detail: { pass }, raw: 'old raw' });
+  const tree = (extra: Record<string, object> = {}) => [
+    node('f', 'Feature', null, { description: '', ...extra.f }),
+    node('r1', 'Requirement', 'f', { description: 'The unit shall stop.\n\nTrace: §4.1', ...extra.r1 }),
+  ];
+  const makeService = (diff: object[], warnings: object[], enhanceItems: jest.Mock) => {
+    const job = { id: 'job-1', status: 'diff_ready', diffVersion: 3, userId: 'u1', model: 'm1', dryRunDiff: diff, warnings };
+    const prisma = { job: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn().mockResolvedValue(job) }, createdItemMapping: { findMany: jest.fn().mockResolvedValue([]) } };
+    return new JobsService(prisma as any, {} as any, {} as any, { enhanceItems } as any, 'redis://unused');
+  };
+
+  it('summary: sends the node title with its requirements first paragraphs, and offers the answer as a pending suggestion', async () => {
+    const enhanceItems = jest.fn().mockResolvedValue({ results: { f: { descriptionSuggestion: 'Stops the unit.' } }, omitted: [] });
+    const service = makeService(tree(), [warn('summary_suggestions', ['f'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'summary_suggestions', localIds: ['f'] });
+    const [pass, items] = enhanceItems.mock.calls[0];
+    expect(pass).toBe('summary_suggestions');
+    expect(items[0]).toEqual(expect.objectContaining({ id: 'f', text: 'title f', type: 'Feature', requirement_titles: ['title r1'], requirement_descriptions: ['The unit shall stop.'] }));
+    const f = result.dryRunDiff.find((e) => e.localId === 'f')!;
+    expect(f.description).toBe('');
+    expect(f.title).toBe('title f');
+    expect(f.suggestion).toEqual(expect.objectContaining({ id: 'ai-review-f', proposedTitle: null, proposedDescription: 'Stops the unit.', decision: 'pending', origin: 'ai_review' }));
+    expect(result.enhanced).toEqual(['f']);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('wording: sends the statement (first paragraph) and keeps the trace after the rewrite in the suggestion', async () => {
+    const enhanceItems = jest.fn().mockResolvedValue({ results: { r1: { descriptionSuggestion: 'The unit shall stop at once.' } }, omitted: [] });
+    const service = makeService(tree(), [warn('wording_suggestions', ['r1'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'wording_suggestions', localIds: ['r1'] });
+    expect(enhanceItems.mock.calls[0][1][0]).toEqual(expect.objectContaining({ id: 'r1', text: 'The unit shall stop.', context: 'title f' }));
+    const r1 = result.dryRunDiff.find((e) => e.localId === 'r1')!;
+    expect(r1.description).toBe('The unit shall stop.\n\nTrace: §4.1');
+    expect(r1.suggestion?.proposedDescription).toBe('The unit shall stop at once.\n\nTrace: §4.1');
+  });
+
+  it('never overwrites a suggestion the reviewer has not decided yet, and leaves that item on the warning', async () => {
+    const pending = { id: 's-1', proposedTitle: null, proposedDescription: 'from the assistant', decision: 'pending', createdAt: 'x' };
+    const enhanceItems = jest.fn().mockResolvedValue({ results: { r1: { descriptionSuggestion: 'The unit shall stop at once.' } }, omitted: [] });
+    const service = makeService(tree({ r1: { suggestion: pending } }), [warn('wording_suggestions', ['r1'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'wording_suggestions', localIds: ['r1'] });
+    expect(result.dryRunDiff.find((e) => e.localId === 'r1')!.suggestion).toEqual(pending);
+    expect(result.enhanced).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+  });
+
+  it('summary: skips a node that already has a description or nothing underneath (the run offers none there either)', async () => {
+    const enhanceItems = jest.fn();
+    const service = makeService([node('f', 'Feature', null, { description: 'Has text' }), node('g', 'Feature', null, { description: '' })], [warn('summary_suggestions', ['f', 'g'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'summary_suggestions', localIds: ['f', 'g'] });
+    expect(enhanceItems).not.toHaveBeenCalled();
+    expect(result.skipped).toEqual(['f', 'g']);
   });
 });

@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Image } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Markdown } from '../ui/Markdown';
 import { FigureImage } from './FigureImage';
+import { FigurePreview } from './reviewWizard/AssetPreviewPopover';
 import { FIGURE_OUTCOME_TEXT, figureTally, outcomeLine, type FigureOutcome } from '../utils/figureOutcomes';
 
 export interface FigureDescriptionEntry {
@@ -94,7 +95,8 @@ export function FigureDescriptions({
         <span className="text-ink-3 max-md:sr-only">-- what the vision model made of each embedded figure</span>
       </button>
       <div className={cn('grid min-h-0 transition-[grid-template-rows] duration-200 ease-out', expanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')}>
-        <div className="min-h-0 overflow-hidden">
+        {/* inert while collapsed: the list is only squeezed to no height, so its thumbnails must not be reachable by Tab. */}
+        <div className="min-h-0 overflow-hidden" inert={!expanded}>
           <ul className="flex flex-col gap-2 border-t border-hairline px-3.5 py-2.5">
             {items.map((item, position) => (
               <li key={item.figureIndex} className="flex flex-col gap-2 border-t border-hairline/60 pt-2 text-sm text-ink-2 first:border-t-0 first:pt-0 sm:flex-row sm:items-start">
@@ -102,7 +104,9 @@ export function FigureDescriptions({
                     previously this panel was caption-only, so a diagram
                     referenced only as "Figure: This diagram illustrates..."
                     had no way to be seen, only read about. */}
-                <FigureImage jobId={jobId} figureId={item.figureId} active={hasExpandedOnce} alt={item.name || `Figure ${position + 1}`} />
+                <FigurePreview jobId={jobId} figureId={item.figureId} title={item.name || `Figure ${position + 1}`}>
+                  <FigureImage jobId={jobId} figureId={item.figureId} active={hasExpandedOnce} alt={item.name || `Figure ${position + 1}`} />
+                </FigurePreview>
                 {/* Final whole-branch review finding: [&_p]:!text-ink-2 targets
                     Markdown's own rendered <p> directly (an !important class
                     on this ancestor div never wins against the <p>'s own

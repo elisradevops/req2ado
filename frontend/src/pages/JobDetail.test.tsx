@@ -11,10 +11,10 @@ import * as jobsApi from '../api/jobs';
 import { useAuthStore } from '../store/authStore';
 import { AxiosError } from 'axios';
 
-// An item that still blocks the write is decided by the deliberate "Keep as written and next" button (A and R do nothing on it, DESIGN.md
+// An item that still blocks the write is decided by the deliberate "Keep as written" button (A and R do nothing on it, DESIGN.md
 // §11.3.6); any other item is decided with the key. One helper, so a test says "mark the open item" and gets the right gesture.
 async function pressMark(user: { click: (el: Element) => Promise<void>; keyboard: (keys: string) => Promise<void> }): Promise<void> {
-  const keep = screen.queryByRole('button', { name: 'Keep as written and next' });
+  const keep = screen.queryByRole('button', { name: 'Keep as written' });
   if (keep) await user.click(keep);
   else await user.keyboard('a');
 }
@@ -31,6 +31,11 @@ async function openTreeFold(): Promise<void> {
 
 vi.mock('../api/jobs');
 vi.mock('../api/chat');
+// The pause before a suggestion's prediction is asked for has its own tests (hooks/useProposalReview.test.ts); here the page is tested without it.
+vi.mock('../hooks/useProposalReview', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../hooks/useProposalReview')>();
+  return { ...actual, useProposalReview: (jobId: string, localId: string, checkedKind: boolean) => actual.useProposalReview(jobId, localId, checkedKind, { scoreDwellMs: 0 }) };
+});
 vi.mock('../api/events', async () => {
   // Real isValidNarrationEvent must survive the mock -- JobDetail.tsx's
   // event-history merge (mergedNarrations) calls it directly, and a
@@ -344,6 +349,18 @@ describe('JobDetail', () => {
     expect(screen.queryByRole('group', { name: 'Review decision' })).not.toBeInTheDocument();
   });
 
+  // BE-016 follow-up: the run summary was read only while the job was in review, so a page that had just written kept the pre-write counts
+  // ("14 new · 0 reused" for a write that linked 12 items), and a reloaded finished job showed no counts at all.
+  it('a finished job shows what the write did, read from the server (items linked from another job count as reused)', async () => {
+    vi.spyOn(jobsApi, 'getSummary').mockResolvedValue({ created: 2, reused: 12, dedupSkipped: 0, flagged: 0, warnings: [] });
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-linked', status: 'succeeded', createdItemCount: 2,
+      dryRunDiff: [{ localId: 'r1', parentLocalId: null, type: 'Requirement', title: 'Linked item', description: 'Body', action: 'reuse', customerId: null, tags: [] }],
+    } as any);
+    renderAt('job-linked');
+    expect(await screen.findByText('2 new · 12 reused · 0 skipped as duplicate')).toBeInTheDocument();
+  });
+
   it('shows the warnings card open for a finished job, which is not foldable (no test helper opening it)', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
       id: 'job-done', status: 'succeeded',
@@ -550,65 +567,6 @@ describe('JobDetail', () => {
     await waitFor(() => expect(screen.getByText(/another change is still saving/i)).toBeInTheDocument());
   });
 
-  it('offers one filter chip per review group with its count, and isolates that group on click', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-      id: 'job-40',
-      status: 'diff_ready',
-      dryRunDiff: [
-        {
-          localId: 'e1', parentLocalId: null, type: 'Requirement', title: 'Loose requirement', description: '',
-          action: 'create', customerId: null, tags: [], groundingScore: 0.1,
-        },
-        {
-          localId: 'e2', parentLocalId: null, type: 'Epic', title: 'Healthy epic', description: '',
-          action: 'create', customerId: null, tags: [], groundingScore: 0.9,
-        },
-      ],
-    } as any);
-    renderAt('job-40');
-    await waitFor(() => expect(screen.getByText('Loose requirement')).toBeInTheDocument());
-
-    // A requirement with loose wording is Check; a healthy one is Structure. Groups with nothing in them are not offered.
-    const check = screen.getByRole('button', { name: /^check · 1$/i });
-    const structure = screen.getByRole('button', { name: /^structure · 1$/i });
-    expect(screen.queryByRole('button', { name: /^fix before writing/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^clean/i })).not.toBeInTheDocument();
-    // A toggle says whether it is on without relying on colour (DESIGN.md §7, §13), and uses the icon set, not a text glyph (§10).
-    expect(check).toHaveAttribute('aria-pressed', 'false');
-    expect(check.textContent).not.toContain('⚠');
-    expect(check.querySelector('svg')).not.toBeNull();
-    expect(structure).toHaveAttribute('aria-pressed', 'false');
-
-    const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(check);
-    expect(screen.getByRole('button', { name: /^check · 1$/i })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('Loose requirement')).toBeInTheDocument();
-    expect(screen.queryByText('Healthy epic')).not.toBeInTheDocument();
-
-    // Pressing it again clears the filter.
-    await userEvent.click(screen.getByRole('button', { name: /^check · 1$/i }));
-    expect(screen.getByText('Healthy epic')).toBeInTheDocument();
-  });
-
-  it('puts only one group filter on at a time', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-      id: 'job-40b', status: 'diff_ready',
-      dryRunDiff: [
-        { localId: 'r1', parentLocalId: null, type: 'Requirement', title: 'Loose req', description: '', action: 'create', customerId: null, tags: [], groundingScore: 0.1 },
-        { localId: 'r2', parentLocalId: null, type: 'Requirement', title: 'Fine req', description: '', action: 'create', customerId: null, tags: [], groundingScore: 0.9, qualityScore: 90 },
-      ],
-    } as any);
-    renderAt('job-40b');
-    await waitFor(() => expect(screen.getByText('Loose req')).toBeInTheDocument());
-    const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(screen.getByRole('button', { name: /^check · 1$/i }));
-    await userEvent.click(screen.getByRole('button', { name: /^clean · 1$/i }));
-    expect(screen.getByRole('button', { name: /^check · 1$/i })).toHaveAttribute('aria-pressed', 'false');
-    expect(screen.getByRole('button', { name: /^clean · 1$/i })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('Fine req')).toBeInTheDocument();
-    expect(screen.queryByText('Loose req')).not.toBeInTheDocument();
-  });
-
   it('offers no group filter once the job is past review (the groups are about what is left to decide)', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
       id: 'job-40c', status: 'failed',
@@ -671,27 +629,6 @@ describe('JobDetail', () => {
       return { localId, parentLocalId: null, type: 'Epic', title, description: '', action: 'create', customerId: null, tags: [] };
     }
 
-    function mockJobWithWarnings() {
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-60',
-        status: 'diff_ready',
-        mode: 'survey',
-        dryRunDiff: [epic('e1', 'Affected one'), epic('e2', 'Affected two'), epic('e3', 'Untouched')],
-        warnings: [
-          { kind: 'low_grounding', severity: 'needs_review', nodeIds: ['e1', 'e2'], detail: {}, raw: '2 nodes have low grounding.' },
-          { kind: 'enhancement_call_failed', severity: 'pipeline_issue', nodeIds: ['e3'], detail: {}, raw: 'Enhancement failed.' },
-        ],
-      } as any);
-    }
-
-    it('counts only warning types that need attention in the banner, never informational ones', async () => {
-      mockJobWithWarnings();
-      renderAt('job-60');
-
-      // Two warning types, but enhancement_call_failed is informational.
-      await waitFor(() => expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument());
-    });
-
     it('a succeeded job with fix-group warnings shows no approval gate', async () => {
       vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
         id: 'job-61',
@@ -723,248 +660,7 @@ describe('JobDetail', () => {
       expect(screen.queryByText('Flagged before writing (1)')).not.toBeInTheDocument();
     });
 
-    it('a diff_ready job still shows the approval gate', async () => {
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-62',
-        status: 'diff_ready',
-        mode: 'survey',
-        dryRunDiff: [epic('e1', 'Affected one')],
-        warnings: [{ kind: 'missing_source_reference', severity: 'needs_review', nodeIds: ['e1'], detail: {}, raw: '1 requirement has no source reference.' }],
-      } as any);
-      renderAt('job-62');
-
-      expect(await screen.findByTestId('approval-gate')).toHaveTextContent(/1 warning needs your attention before you write/i);
-      expect(screen.getByText('Fix before writing (1)')).toBeInTheDocument();
-    });
-
-    it('says "before you write" once, inside the Integrity warnings card, with no separate banner or jump button', async () => {
-      mockJobWithWarnings();
-      renderAt('job-60');
-
-      const gate = await screen.findByTestId('approval-gate');
-      expect(gate).toHaveTextContent(/1 warning needs your attention before you write/i);
-      expect(within(screen.getByRole('region', { name: /integrity warnings/i })).getByTestId('approval-gate')).toBe(gate);
-      expect(screen.getAllByText(/before you write/i)).toHaveLength(1);
-      expect(screen.queryByRole('button', { name: /go to warnings/i })).not.toBeInTheDocument();
-    });
-
-    it("narrows the tree to a warning's items, shows a clearable chip, and points bulk actions at that set", async () => {
-      mockJobWithWarnings();
-      renderAt('job-60');
-      await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-      const { default: userEvent } = await import('@testing-library/user-event');
-
-      expect(screen.getByRole('button', { name: /more actions/i })).toBeInTheDocument();
-      await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-
-      expect(screen.getByText('Affected one')).toBeInTheDocument();
-      expect(screen.getByText('Affected two')).toBeInTheDocument();
-      expect(screen.queryByText('Untouched')).not.toBeInTheDocument();
-      expect(screen.getByText(fullText(/Low grounding: possible fabrication:\s*2 left of 2/))).toBeInTheDocument();
-      // Reason chip on the rows, so a reviewer sees why each is listed.
-      expect(screen.getAllByText('Low grounding')).toHaveLength(2);
-      await userEvent.click(screen.getByRole('button', { name: /more actions/i }));
-      expect(screen.getByRole('menuitem', { name: /exclude matching/i })).toBeInTheDocument();
-      await userEvent.keyboard('{Escape}');
-
-      await userEvent.click(screen.getByRole('button', { name: /clear warning filter/i }));
-
-      expect(screen.getByText('Untouched')).toBeInTheDocument();
-      expect(screen.queryByText(fullText(/2 left of 2/))).not.toBeInTheDocument();
-      expect(screen.queryAllByText('Low grounding')).toHaveLength(0);
-    });
-
-    it('shows the focused warning as the reason in the details dialog', async () => {
-      mockJobWithWarnings();
-      renderAt('job-60');
-      await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-      const { default: userEvent } = await import('@testing-library/user-event');
-
-      await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-      await openNodeDetails(userEvent, 'Affected one');
-
-      const note = await screen.findByRole('note');
-      expect(note).toHaveTextContent('Low grounding: possible fabrication.');
-    });
-
-    it('no mark-all-reviewed for an auto_fixed focus', async () => {
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-62',
-        status: 'diff_ready',
-        mode: 'survey',
-        dryRunDiff: [epic('e1', 'Affected one'), epic('e2', 'Affected two')],
-        warnings: [{ kind: 'parent_title_collision', severity: 'auto_fixed', nodeIds: ['e1', 'e2'], detail: {}, raw: 'Fixed.' }],
-      } as any);
-      renderAt('job-62');
-      fireEvent.click(await screen.findByRole('button', { name: /^for your information \(1\)/i })); // an informational group starts collapsed
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await screen.findByRole('region', { name: /integrity warnings/i });
-      // The informational group is the only one, so it is open already.
-      await userEvent.click(await screen.findByRole('button', { name: 'Show in tree' }));
-      await screen.findByText('Affected one');
-      expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('checkbox', { name: 'Hide reviewed' })).not.toBeInTheDocument();
-      expect(screen.queryByText(/\d+ left/)).not.toBeInTheDocument();
-    });
-
-    describe('busy presses in the warning-focus review', () => {
-      it('says it is still saving when Mark reviewed is pressed during a save', async () => {
-        mockJobWithWarnings();
-        const save = deferred<{ dryRunDiff: unknown[] }>();
-        vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => save.promise as never);
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-        await chooseBulk(userEvent, /^exclude matching$/i);
-        await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledTimes(1));
-        await openNodeDetails(userEvent, 'Affected two');
-        const dialog = screen.getByRole('dialog');
-
-        await userEvent.keyboard('a');
-
-        await waitFor(() => expect(within(dialog).getByRole('status')).toHaveTextContent('Still saving. Try again.'));
-        expect(jobsApi.setDiffEntriesReviewed).not.toHaveBeenCalled();
-        await act(async () => save.resolve({ dryRunDiff: [] }));
-      });
-    });
-
     describe('reviewing', () => {
-      it('"Mark all reviewed" on a Check kind never decides an item that also blocks the write', async () => {
-        vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-          id: 'job-60',
-          status: 'diff_ready',
-          mode: 'survey',
-          dryRunDiff: [epic('e1', 'Affected one'), epic('e2', 'Affected two'), epic('e3', 'Untouched')],
-          warnings: [
-            { kind: 'low_grounding', severity: 'needs_review', nodeIds: ['e1', 'e2'], detail: {}, raw: '2 nodes have low grounding.' },
-            { kind: 'duplicate_customer_id', severity: 'needs_review', nodeIds: ['e2'], detail: {}, raw: 'e2 repeats a Customer ID.' },
-          ],
-        } as any);
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-
-        await userEvent.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
-
-        // e2 still blocks the write (duplicate Customer ID): it is left for a deliberate decision.
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-60', ['e1'], true);
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear(); // the next test counts its own calls
-      });
-
-      it('marks every item of the focused warning reviewed in one request, empties the tree and clears the banner, and Undo restores it', async () => {
-        mockJobWithWarnings();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-
-        await userEvent.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
-
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-60', ['e1', 'e2'], true);
-        // Hide reviewed is on by default: nothing is left to show.
-        expect(screen.getByText('All 2 items reviewed.')).toBeInTheDocument();
-        expect(screen.queryByText('Affected one')).not.toBeInTheDocument();
-        expect(screen.getByText('All warnings handled. You can write.')).toBeInTheDocument();
-        expect(screen.queryByText(/need.* your attention/i)).not.toBeInTheDocument();
-
-        await userEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-60', ['e1', 'e2'], false);
-        expect(await screen.findByText('Affected one')).toBeInTheDocument();
-        expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument();
-      });
-
-      it('keeps reviewed items listed, marked Reviewed, when hide reviewed is turned off', async () => {
-        mockJobWithWarnings();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-        await userEvent.click(screen.getByRole('checkbox', { name: 'Hide reviewed' }));
-
-        await userEvent.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
-
-        expect(screen.getByText('Affected one')).toBeInTheDocument();
-        expect(screen.getAllByText('Reviewed')).toHaveLength(2);
-        expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
-      });
-
-      it('a second "Mark all reviewed" in the same tick, before React re-renders, sees the first and is not sent again', async () => {
-        mockJobWithWarnings();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-        const markAll = screen.getByRole('button', { name: 'Mark all reviewed' });
-
-        act(() => {
-          fireEvent.click(markAll);
-          fireEvent.click(markAll);
-        });
-
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
-      });
-
-      it('puts the items back and says so when the server refuses the mark', async () => {
-        mockJobWithWarnings();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockRejectedValue(new Error('409'));
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-
-        await userEvent.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
-
-        expect(await screen.findByText(/failed to update review state/i)).toBeInTheDocument();
-        expect(screen.getByText('Affected one')).toBeInTheDocument();
-        expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument();
-      });
-
-      it('marks the open item reviewed and steps to the next item still to do', async () => {
-        mockJobWithWarnings();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-        await openNodeDetails(userEvent, 'Affected one');
-
-        await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed and next' }));
-
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-60', ['e1'], true);
-        // Now showing the second item, and its position in what is left.
-        const dialog = await screen.findByRole('dialog');
-        expect(within(dialog).getAllByText('Affected two').length).toBeGreaterThan(0);
-        expect(within(dialog).queryByText('Affected one')).not.toBeInTheDocument();
-      });
-
-      it('closes the dialog after marking the last item to do', async () => {
-        mockJobWithWarnings();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-        renderAt('job-60');
-        await waitFor(() => expect(screen.getByText('Untouched')).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-        await userEvent.click(screen.getByRole('button', { name: 'Review in tree' }));
-        await openNodeDetails(userEvent, 'Affected one');
-        await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed and next' }));
-        await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed and next' }));
-
-        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-60', ['e2'], true);
-      });
-
       it('offers no review controls once the job is no longer awaiting review', async () => {
         vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
           id: 'job-61',
@@ -1021,6 +717,8 @@ describe('JobDetail', () => {
         renderAt('job-70');
         const { default: userEvent } = await import('@testing-library/user-event');
 
+        // The notes, with their Retry enhancement, live in Run details (decision 8).
+        await userEvent.click(await screen.findByRole('button', { name: /Run details/ }));
         await userEvent.click(await screen.findByRole('button', { name: 'Retry enhancement' }));
 
         await waitFor(() => expect(jobsApi.retryEnhancement).toHaveBeenCalledTimes(3));
@@ -1042,6 +740,8 @@ describe('JobDetail', () => {
         renderAt('job-70');
         const { default: userEvent } = await import('@testing-library/user-event');
 
+        // The notes, with their Retry enhancement, live in Run details (decision 8).
+        await userEvent.click(await screen.findByRole('button', { name: /Run details/ }));
         await userEvent.click(await screen.findByRole('button', { name: 'Retry enhancement' }));
 
         expect(await screen.findByText(/retry stopped after 50 enhanced/i)).toBeInTheDocument();
@@ -1062,6 +762,8 @@ describe('JobDetail', () => {
         renderAt('job-70');
         const { default: userEvent } = await import('@testing-library/user-event');
 
+        // The notes, with their Retry enhancement, live in Run details (decision 8).
+        await userEvent.click(await screen.findByRole('button', { name: /Run details/ }));
         await userEvent.click(await screen.findByRole('button', { name: 'Retry enhancement' }));
 
         expect(await screen.findByText(/114 enhanced, 3 still failing, 3 left alone/)).toBeInTheDocument();
@@ -1080,46 +782,6 @@ describe('JobDetail', () => {
 
         await screen.findByText('Enhanced wording unavailable');
         expect(screen.queryByRole('button', { name: 'Retry enhancement' })).not.toBeInTheDocument();
-      });
-    });
-
-    describe('marking a warning handled', () => {
-      function mockJobWithZeroNodes() {
-        vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-          id: 'job-62',
-          status: 'diff_ready',
-          mode: 'survey',
-          dryRunDiff: [epic('e1', 'Only item')],
-          warnings: [{ kind: 'zero_nodes', severity: 'pipeline_issue', nodeIds: [], detail: {}, raw: 'Section produced 0 work items.' }],
-        } as any);
-      }
-
-      it('acknowledges the kind, completes it and clears the banner', async () => {
-        mockJobWithZeroNodes();
-        vi.mocked(jobsApi.setWarningsAcknowledged).mockResolvedValue({ warnings: [] });
-        renderAt('job-62');
-        await waitFor(() => expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-
-        await userEvent.click(screen.getByRole('button', { name: 'Mark handled' }));
-
-        expect(jobsApi.setWarningsAcknowledged).toHaveBeenCalledWith('job-62', { kind: 'zero_nodes', raws: undefined, acknowledged: true });
-        expect(screen.getByText('Done')).toBeInTheDocument();
-        expect(screen.getByText('All warnings handled. You can write.')).toBeInTheDocument();
-      });
-
-      it('reverts the acknowledgement when the server refuses it', async () => {
-        mockJobWithZeroNodes();
-        vi.mocked(jobsApi.setWarningsAcknowledged).mockRejectedValue(new Error('409'));
-        renderAt('job-62');
-        await waitFor(() => expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument());
-        const { default: userEvent } = await import('@testing-library/user-event');
-
-        await userEvent.click(screen.getByRole('button', { name: 'Mark handled' }));
-
-        expect(await screen.findByText(/failed to update/i)).toBeInTheDocument();
-        expect(screen.queryByText('Done')).not.toBeInTheDocument();
-        expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument();
       });
     });
   });
@@ -1474,6 +1136,72 @@ describe('JobDetail', () => {
     });
   });
 
+  // BE-016: before the stream is reopened the page reads the job: a job still running reopens it, a finished one stays closed.
+  it('gives the event stream a check that reads the job and says whether to reconnect', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    const getJob = vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-r', status: 'running', mode: 'survey', dryRunDiff: null, createdAt: new Date().toISOString(),
+    } as any);
+    const events = await import('../api/events');
+    let connection: Parameters<typeof events.subscribeToJobEvents>[7];
+    vi.mocked(events.subscribeToJobEvents).mockImplementation((...args) => {
+      connection = args[7];
+      return () => {};
+    });
+
+    renderAt('job-r');
+
+    await waitFor(() => expect(connection?.reconcile).toBeTypeOf('function'));
+    await expect(connection!.reconcile!()).resolves.toBe('live');
+    getJob.mockResolvedValue({
+      id: 'job-r', status: 'failed', mode: 'survey', dryRunDiff: null, createdAt: new Date().toISOString(),
+    } as any);
+    await expect(connection!.reconcile!()).resolves.toBe('final');
+  });
+
+  // Owner bug 2026-12-23: a live chunk_warning from a run that was later cancelled stayed on the page after a newer run finished. The
+  // finished run's own list did not carry it, so keeping it in the review failed with "No other warning ... found on job".
+  describe('live chunk warnings once the run is over', () => {
+    const STALE = 'Requirement quality scoring failed for 14 node(s): the run was cancelled: its caller is gone';
+
+    async function runThenFinish(finalStatus: string) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      const getJob = vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+        id: 'job-lw', status: 'running', mode: 'survey', dryRunDiff: null, createdAt: new Date().toISOString(),
+      } as any);
+      const events = await import('../api/events');
+      let connection: Parameters<typeof events.subscribeToJobEvents>[7];
+      vi.mocked(events.subscribeToJobEvents).mockImplementation((...args) => {
+        connection = args[7];
+        args[3]?.({
+          phase: 'chunk_warning', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0,
+          kbGrounded: false, kbCitations: [], message: STALE, warningMessage: STALE,
+        } as any);
+        return () => {};
+      });
+      renderAt('job-lw');
+      // The live warning is listed under the read-only list's "Other analysis notices" group (the only warning on this job).
+      await waitFor(() => expect(screen.getByText('Other analysis notices')).toBeInTheDocument());
+      getJob.mockResolvedValue({
+        id: 'job-lw', status: finalStatus, mode: 'survey', dryRunDiff: [], warnings: [], createdAt: new Date().toISOString(),
+      } as any);
+      await act(async () => {
+        await connection!.reconcile!();
+      });
+    }
+
+    it('drops a live warning the finished run\'s own list does not carry, once there is a result', async () => {
+      await runThenFinish('succeeded');
+      await waitFor(() => expect(screen.queryByText('Other analysis notices')).not.toBeInTheDocument());
+    });
+
+    it('keeps a live warning on a failed run, which has no result list of its own to replace it', async () => {
+      await runThenFinish('failed');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(screen.getByText('Other analysis notices')).toBeInTheDocument();
+    });
+  });
+
   it('shows a section_complete narration\'s nodes in the expandable section-results panel', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
@@ -1813,26 +1541,6 @@ describe('JobDetail', () => {
     expect(within(panel).getByText(/not significant, no description needed/i)).toBeInTheDocument();
   });
 
-  it('shows an excluded-as-decorative summary line when excludedFigureIds/excludedTableIds are non-empty', async () => {
-    // B5: first frontend consumer of B4's excludedFigureIds/excludedTableIds
-    // fields. Phrased as a real count ("N excluded as decorative"), not an
-    // exhaustive accounting -- see jobsStore.JobDetail's own comment.
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-      id: 'job-28',
-      status: 'succeeded',
-      mode: 'survey',
-      dryRunDiff: [],
-      createdAt: new Date().toISOString(),
-      excludedFigureIds: ['f0', 'f1'],
-      excludedTableIds: ['t0'],
-    } as any);
-
-    renderAt('job-28');
-
-    await waitFor(() => expect(screen.getByText(/2 figures and 1 table excluded as decorative/i)).toBeInTheDocument());
-  });
-
   it('renders no excluded-count line at all when excludedFigureIds/excludedTableIds are both empty', async () => {
     // Must be absent entirely, not a "0 excluded" line -- a genuinely empty
     // list is not itself a fact worth stating on every job's page.
@@ -2042,10 +1750,9 @@ describe('JobDetail', () => {
 
     renderAt('job-27');
 
-    // The prominent banner and the warnings panel below it both show the
-    // warning now -- the banner by count, the panel by its row.
-    await waitFor(() => expect(screen.getByText(fullText(/1 warning needs your attention/i))).toBeInTheDocument());
-    expect(screen.getByText('Low grounding: possible fabrication')).toBeInTheDocument();
+    // The warning arrives with the diff_ready refetch: the review's phase chips count it (decision 10).
+    const phases = await screen.findByRole('group', { name: 'Review in three phases' });
+    expect(within(phases).getByRole('button', { name: /^Warnings · 1 left$/ })).toBeInTheDocument();
   });
 
   it('gates the Confirm button on diff_ready status', async () => {
@@ -2056,78 +1763,6 @@ describe('JobDetail', () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-3', status: 'running', dryRunDiff: null } as any);
     renderAt('job-3');
     await waitFor(() => expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument());
-  });
-
-  it('bulk-excludes only rows matching the current text filter, sequentially (not concurrently)', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-      id: 'job-6',
-      status: 'diff_ready',
-      dryRunDiff: [
-        { localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Match one', description: '', action: 'create', customerId: null, tags: [] },
-        { localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Match two', description: '', action: 'create', customerId: null, tags: [] },
-        { localId: 'c', parentLocalId: null, type: 'Requirement', title: 'No hit', description: '', action: 'create', customerId: null, tags: [] },
-      ],
-    } as any);
-    const excludeSpy = vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({
-      dryRunDiff: [
-        { localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Match one', description: '', action: 'create', customerId: null, tags: [], excluded: localId === 'a' },
-        { localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Match two', description: '', action: 'create', customerId: null, tags: [], excluded: localId === 'b' },
-        { localId: 'c', parentLocalId: null, type: 'Requirement', title: 'No hit', description: '', action: 'create', customerId: null, tags: [] },
-      ],
-    }));
-
-    renderAt('job-6');
-    await waitFor(() => expect(screen.getByText('Match one')).toBeInTheDocument());
-
-    const userEventModule = await import('@testing-library/user-event');
-    const userEvent = userEventModule.default;
-    await userEvent.type(screen.getByLabelText(/filter by title/i), 'Match');
-    await chooseBulk(userEvent, /^exclude matching$/i);
-
-    await waitFor(() => expect(excludeSpy).toHaveBeenCalledTimes(2));
-    expect(excludeSpy).toHaveBeenCalledWith('job-6', 'a', true);
-    expect(excludeSpy).toHaveBeenCalledWith('job-6', 'b', true);
-    expect(excludeSpy).not.toHaveBeenCalledWith('job-6', 'c', true);
-  });
-
-  it('bulk-excludes only the rows of the active group filter, ignoring the rest of the diff', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-      id: 'job-41',
-      status: 'diff_ready',
-      dryRunDiff: [
-        {
-          localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Flagged one', description: '',
-          action: 'create', customerId: null, tags: [], groundingScore: 0.1,
-        },
-        {
-          localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Flagged two', description: '',
-          action: 'create', customerId: null, tags: [], groundingScore: 0.05,
-        },
-        {
-          localId: 'c', parentLocalId: null, type: 'Requirement', title: 'Healthy one', description: '',
-          action: 'create', customerId: null, tags: [], groundingScore: 0.9,
-        },
-      ],
-    } as any);
-    const excludeSpy = vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({
-      dryRunDiff: [
-        { localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Flagged one', description: '', action: 'create', customerId: null, tags: [], groundingScore: 0.1, excluded: localId === 'a' },
-        { localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Flagged two', description: '', action: 'create', customerId: null, tags: [], groundingScore: 0.05, excluded: localId === 'b' },
-        { localId: 'c', parentLocalId: null, type: 'Requirement', title: 'Healthy one', description: '', action: 'create', customerId: null, tags: [], groundingScore: 0.9 },
-      ],
-    }));
-
-    renderAt('job-41');
-    await waitFor(() => expect(screen.getByText('Flagged one')).toBeInTheDocument());
-
-    const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(screen.getByRole('button', { name: /^check · 2$/i }));
-    await chooseBulk(userEvent, /^exclude matching$/i);
-
-    await waitFor(() => expect(excludeSpy).toHaveBeenCalledTimes(2));
-    expect(excludeSpy).toHaveBeenCalledWith('job-41', 'a', true);
-    expect(excludeSpy).toHaveBeenCalledWith('job-41', 'b', true);
-    expect(excludeSpy).not.toHaveBeenCalledWith('job-41', 'c', true);
   });
 
   it('shows the server message when excluding a written entry is refused', async () => {
@@ -2226,33 +1861,6 @@ describe('JobDetail', () => {
     await waitFor(() => expect(headerCounts()).toBe('1 proposed: 0 to create · 1 left out'));
     // handleToggleExclude still re-reads getSummary (the other job states show the server's run summary).
     expect(jobsApi.getSummary).toHaveBeenCalledTimes(2);
-  });
-
-  it('shows an error toast reporting partial progress when bulk-exclude fails mid-loop', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-      id: 'job-10',
-      status: 'diff_ready',
-      dryRunDiff: [
-        { localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Match one', description: '', action: 'create', customerId: null, tags: [] },
-        { localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Match two', description: '', action: 'create', customerId: null, tags: [] },
-      ],
-    } as any);
-    vi.spyOn(jobsApi, 'setDiffEntryExcluded')
-      .mockResolvedValueOnce({
-        dryRunDiff: [
-          { localId: 'a', parentLocalId: null, type: 'Requirement', title: 'Match one', description: '', action: 'create', customerId: null, tags: [], excluded: true },
-          { localId: 'b', parentLocalId: null, type: 'Requirement', title: 'Match two', description: '', action: 'create', customerId: null, tags: [] },
-        ],
-      } as any)
-      .mockRejectedValueOnce(new Error('network error'));
-
-    renderAt('job-10');
-    await waitFor(() => expect(screen.getByText('Match one')).toBeInTheDocument());
-
-    const { default: userEvent } = await import('@testing-library/user-event');
-    await chooseBulk(userEvent, /^exclude all$/i);
-
-    await waitFor(() => expect(screen.getByText(/stopped after updating 1 of 2 item/i)).toBeInTheDocument());
   });
 
   it('lays the header out as tools only for a job in review: Reject and Write live in the write bar, the rest are labelled icons, Delete last', async () => {
@@ -2699,6 +2307,47 @@ describe('JobDetail', () => {
 
     await waitFor(() => expect(screen.getByText(/wrote 3 work items to azure devops\. some items started in their type's default state/i)).toBeInTheDocument());
     expect(screen.getByText(/see the audit tab/i)).toBeInTheDocument();
+  });
+
+  it('waits for a write the server queued and then says what it wrote', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({ id: 'job-10q', status: 'diff_ready', dryRunDiff: [], areaPath: 'Project\\Area1' } as any)
+      .mockResolvedValue({ id: 'job-10q', status: 'succeeded', dryRunDiff: [] } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockResolvedValue({ status: 'writing', createdCount: 0, queued: true });
+    const wait = vi.spyOn(jobsApi, 'waitForQueuedWrite').mockResolvedValue({ status: 'succeeded', createdCount: 4, linkedInsteadCount: 1 });
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10q');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+    await waitFor(() => expect(screen.getByText(/wrote 4 work items to azure devops, linked 1 that was already there/i)).toBeInTheDocument());
+    expect(wait).toHaveBeenCalledWith('job-10q', expect.any(Function));
+  });
+
+  it('shows the reason when a queued write fails', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.spyOn(jobsApi, 'getJob')
+      .mockResolvedValueOnce({ id: 'job-10r', status: 'diff_ready', dryRunDiff: [], areaPath: 'Project\\Area1' } as any)
+      .mockResolvedValue({ id: 'job-10r', status: 'diff_ready', dryRunDiff: [], createdItemCount: 0 } as any);
+    vi.spyOn(jobsApi, 'confirmJob').mockResolvedValue({ status: 'writing', createdCount: 0, queued: true });
+    // '../api/jobs' is automocked here, so the error class's constructor is a stub: build the error from its prototype.
+    const failure = Object.assign(Object.create(jobsApi.QueuedWriteFailedError.prototype), { reason: 'Azure DevOps refused the write.' });
+    vi.spyOn(jobsApi, 'waitForQueuedWrite').mockRejectedValue(failure);
+    useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
+
+    renderAt('job-10r');
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeInTheDocument());
+    const { default: userEvent } = await import('@testing-library/user-event');
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /cannot be undone from req2ado/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
+
+    await waitFor(() => expect(screen.getByText(/write failed: azure devops refused the write\./i)).toBeInTheDocument());
   });
 
   it('says how many items were linked to an existing work item instead of created', async () => {
@@ -3264,27 +2913,6 @@ describe('JobDetail', () => {
       expect(screen.queryByText(/so this write was cancelled/i)).not.toBeInTheDocument();
     });
 
-    it('counts items marked reviewed with Mark all reviewed as marked from a warning list', async () => {
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue(
-        jobOf('job-ws12', {
-          mode: 'survey',
-          dryRunDiff: [entry('a'), entry('b')],
-          warnings: [{ kind: 'low_grounding', severity: 'needs_review', nodeIds: ['a', 'b'], detail: {}, raw: '2 nodes have low grounding.' }],
-        }),
-      );
-      vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-      vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf());
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
-      useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
-      renderAt('job-ws12');
-      const { default: user } = await import('@testing-library/user-event');
-      await user.click(await screen.findByRole('button', { name: 'Review in tree' }));
-      await user.click(screen.getByRole('button', { name: 'Mark all reviewed' }));
-
-      await user.click(await screen.findByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
-
-      expect(await screen.findByText('Review: 2 marked reviewed from a warning list.')).toBeInTheDocument();
-    });
   });
 
   it('shows a success toast after Reject succeeds', async () => {
@@ -3690,91 +3318,231 @@ describe('JobDetail', () => {
       expect(document.getElementById('proposed-tree')!.className).not.toContain('fadeIn');
     });
   });
-  describe('risk-ordered review queue (P17a)', () => {
+  // U3b (decision 10): the page's risk-ordered queue is gone; the review marks it made go through the same handleSetReviewed from the tree's
+  // item dialog, so the review-state guarantees (G3, G3b) are kept and tested from there.
+  describe('review marks made from the tree item dialog (G3, G3b)', () => {
+    type User = Awaited<typeof import('@testing-library/user-event')>['default'];
     function req(localId: string, title: string, extra: Record<string, unknown> = {}) {
       return { localId, parentLocalId: null, type: 'Epic', title, description: '', action: 'create', customerId: null, tags: [], ...extra };
     }
-
-    function mockQueueJob(status = 'diff_ready') {
+    const rows = (extra: unknown[] = []) => [
+      req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
+      req('low', 'Low item', { qualityScore: 30 }),
+      req('blocked', 'Blocked item', { qualityScore: 99 }),
+      ...extra,
+    ];
+    function mockMarkJob() {
       vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
         id: 'job-70',
-        status,
+        status: 'diff_ready',
         mode: 'survey',
-        dryRunDiff: [
-          req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
-          req('low', 'Low item', { qualityScore: 30 }),
-          req('blocked', 'Blocked item', { qualityScore: 99 }),
-        ],
+        dryRunDiff: rows(),
         warnings: [{ kind: 'missing_source_reference', severity: 'needs_review', nodeIds: ['blocked'], detail: {}, raw: 'x' }],
       } as any);
     }
-
-    async function startQueue() {
-      mockQueueJob();
-      vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear();
+    async function renderMarkJob(): Promise<User> {
+      mockMarkJob();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockReset();
       vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
       renderAt('job-70');
+      await screen.findAllByText('Low item');
       const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: /review in risk order/i }));
       return userEvent;
     }
+    async function openItem(user: User, title: string): Promise<HTMLElement> {
+      const row = screen.getAllByText(title).map((el) => el.closest('[role="treeitem"]')).find(Boolean) as HTMLElement;
+      await user.click(within(row).getByRole('button', { name: /Details/ }));
+      return screen.findByRole('dialog');
+    }
+    async function mark(user: User, title: string): Promise<void> {
+      const dialog = screen.queryByRole('dialog') ?? (await openItem(user, title));
+      await user.click(within(dialog).getByRole('button', { name: /^Mark reviewed/ }));
+    }
+    async function closeDialog(user: User): Promise<void> {
+      // An error toast can hold focus, so Escape would go to it; the close button is used instead.
+      await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    }
+    const reviewedCount = (count: number) =>
+      // By its label, not its role: an open item dialog hides the page from the accessibility tree.
+      waitFor(() => expect(document.querySelector('section[aria-label="Review decision"]')).toHaveTextContent(new RegExp(`· ${count} of \\d+ reviewed`)));
+    const toastUndo = () => screen.getAllByText('Undo')[0].closest('button') as HTMLElement;
 
-    it('offers the queue with the count of items still to review, only while the job awaits review', async () => {
-      mockQueueJob();
-      renderAt('job-70');
-      expect(await screen.findByRole('button', { name: /review in risk order · 3/i })).toBeInTheDocument();
+    it('a failed review save does not stop the next one from being sent', async () => {
+      const user = await renderMarkJob();
+      const first = deferred<{ dryRunDiff: never[] }>();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      await closeDialog(user);
+      await mark(user, 'Clean item');
+      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
+      await act(async () => first.reject(new Error('network')));
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
+      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(2, 'job-70', ['clean'], true);
     });
 
-    it('offers no queue once the job is past review', async () => {
-      mockQueueJob('confirmed');
-      renderAt('job-70');
-      await waitFor(() => expect(screen.getByText('Clean item')).toBeInTheDocument());
-      expect(screen.queryByRole('button', { name: /review in risk order/i })).not.toBeInTheDocument();
+    it('a lone failing mark is rolled back to not reviewed', async () => {
+      const user = await renderMarkJob();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockRejectedValueOnce(new Error('network'));
+      await mark(user, 'Low item');
+      await screen.findAllByText(/failed to update review state/i);
+      await closeDialog(user);
+      await reviewedCount(0);
     });
 
-    it('opens on the riskiest item with the reason it is first', async () => {
-      await startQueue();
-      const dialog = await screen.findByRole('dialog');
-      expect(within(dialog).getAllByText('Blocked item').length).toBeGreaterThan(0);
-      expect(within(dialog).getByRole('note')).toHaveTextContent(/blocking warning/i);
+    it('a mark and its take-back that both fail leave the item as the server has it (not reviewed)', async () => {
+      const user = await renderMarkJob();
+      const first = deferred<{ dryRunDiff: never[] }>();
+      const second = deferred<{ dryRunDiff: never[] }>();
+      vi.mocked(jobsApi.setDiffEntriesReviewed)
+        .mockImplementationOnce(() => first.promise as never)
+        .mockImplementationOnce(() => second.promise as never);
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Mark not reviewed' }));
+      await act(async () => first.reject(new Error('network')));
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
+      await act(async () => second.reject(new Error('network')));
+      await screen.findAllByText(/failed to update review state/i);
+      await closeDialog(user);
+      await reviewedCount(0);
     });
 
-    it('A does nothing on an item that blocks the write, and says why; the Keep as written button decides it', async () => {
-      const userEvent = await startQueue();
-      const dialog = await screen.findByRole('dialog');
-
-      await userEvent.keyboard('a');
-
-      expect(jobsApi.setDiffEntriesReviewed).not.toHaveBeenCalled();
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent(/kept as written/i);
-      await userEvent.click(within(dialog).getByRole('button', { name: 'Keep as written and next' }));
-      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-70', ['blocked'], true);
+    it('a failed older mark does not undo a newer mark that was saved', async () => {
+      const user = await renderMarkJob();
+      const first = deferred<{ dryRunDiff: never[] }>();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      const dialog = screen.getByRole('dialog');
+      await user.click(within(dialog).getByRole('button', { name: 'Mark not reviewed' }));
+      await mark(user, 'Low item');
+      await act(async () => first.reject(new Error('network')));
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(3));
+      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(3, 'job-70', ['low'], true);
+      // The failed call was superseded by newer writes on its item, so it has nothing to put back and says nothing.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(screen.queryByText(/failed to update review state/i)).not.toBeInTheDocument();
+      await closeDialog(user);
+      await reviewedCount(1);
     });
 
-    it('A accepts the item, steps to the next riskiest and announces what is left', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-
-      await pressMark(userEvent);
-
-      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-70', ['blocked'], true);
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Low item').length).toBeGreaterThan(0));
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Marked reviewed. 2 left.');
+    it('the toast Undo of a mark that is no longer in force says there is nothing left to undo, and sends nothing', async () => {
+      const user = await renderMarkJob();
+      await mark(user, 'Low item');
+      await waitFor(() => expect(screen.getAllByText('Undo').length).toBeGreaterThan(0));
+      const olderToastUndo = toastUndo();
+      // "Mark not reviewed" takes the mark back first, so the older toast's Undo has nothing to do.
+      await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Mark not reviewed' }));
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
+      fireEvent.click(olderToastUndo);
+      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Nothing left to undo.'));
+      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps the screen-reader status inside its card: an absolutely placed box with no positioned ancestor can lie below a short window and make the page scroll', async () => {
-      await startQueue();
-      const status = screen.getByTestId('review-queue-status');
-      expect(status.className.split(/\s+/)).toContain('sr-only');
-      const card = status.closest('.relative');
-      expect(card).not.toBeNull();
-      expect(card!.className).toContain('overflow-hidden');
+    it('does not let an exclude reply flip an item that was just marked reviewed back to unreviewed', async () => {
+      const user = await renderMarkJob();
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      await closeDialog(user);
+      // The reply is a snapshot taken before the mark of 'low' reached the server.
+      let reply: (value: unknown) => void = () => {};
+      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => new Promise((resolve) => { reply = resolve; }));
+      const dialog = await openItem(user, 'Clean item');
+      await user.click(within(dialog).getByRole('button', { name: /^Exclude/ }));
+      await act(async () => reply({ dryRunDiff: rows().map((entry) => (entry.localId === 'clean' ? { ...entry, excluded: true } : entry)) }));
+      await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-70', 'clean', true));
+      await reviewedCount(1);
+    });
+
+    it('an added item whose reply predates a pending mark does not un-review it, and a later failure rolls it back to the confirmed state', async () => {
+      const user = await renderMarkJob();
+      const first = deferred<{ dryRunDiff: never[] }>();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      await closeDialog(user);
+      vi.mocked(jobsApi.addDiffEntry).mockResolvedValue({ dryRunDiff: rows([req('added', 'Added item', { reviewed: true })]) } as never);
+      await user.click(screen.getByRole('button', { name: /^new item$/i }));
+      await user.type(screen.getByLabelText(/^title/i), 'Added item');
+      await user.type(screen.getByLabelText(/description/i), 'd');
+      await user.click(screen.getByRole('button', { name: /^add$/i }));
+      await screen.findAllByText('Added item');
+      // 'low' is still marked on screen; 'added' came back reviewed from the server.
+      await reviewedCount(2);
+      await act(async () => first.reject(new Error('network')));
+      await screen.findAllByText(/failed to update review state/i);
+      // The save failed, so the server never had the mark: back to what it confirmed.
+      await reviewedCount(1);
+    });
+
+    it('a save that fails after the page moved to another job shows no error and touches nothing', async () => {
+      mockMarkJob();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockReset();
+      const save = deferred<{ dryRunDiff: never[] }>();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => save.promise as never);
+      const original = vi.mocked(jobsApi.getJob).getMockImplementation();
+      vi.spyOn(jobsApi, 'getJob').mockImplementation((async (jobId: string) =>
+        jobId === 'job-71'
+          ? { id: 'job-71', status: 'diff_ready', mode: 'survey', dryRunDiff: [req('other', 'Other job item')], warnings: [] }
+          : { id: 'job-70', status: 'diff_ready', mode: 'survey', dryRunDiff: rows(), warnings: [] }) as never);
+      const { default: user } = await import('@testing-library/user-event');
+      render(
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/jobs/job-70']}>
+            <Link to="/jobs/job-71">go to the other job</Link>
+            <Routes>
+              <Route path="/jobs/:id" element={<JobDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>,
+      );
+      await screen.findAllByText('Low item');
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      await closeDialog(user);
+      await user.click(await screen.findByRole('link', { name: 'go to the other job' }));
+      await screen.findByText('Other job item');
+      await act(async () => save.reject(new Error('network')));
+      expect(screen.queryByText(/failed to update review state/i)).not.toBeInTheDocument();
+      expect(screen.getByText('Other job item')).toBeInTheDocument();
+      if (original) vi.mocked(jobsApi.getJob).mockImplementation(original);
+    });
+
+    it('a save that finishes after the page is gone shows no toast and logs no error', async () => {
+      mockMarkJob();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockReset();
+      const save = deferred<{ dryRunDiff: never[] }>();
+      vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => save.promise as never);
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { default: user } = await import('@testing-library/user-event');
+      render(
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/jobs/job-70']}>
+            <Link to="/elsewhere">leave</Link>
+            <Routes>
+              <Route path="/jobs/:id" element={<JobDetail />} />
+              <Route path="/elsewhere" element={<p>elsewhere page</p>} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>,
+      );
+      await screen.findAllByText('Low item');
+      await mark(user, 'Low item');
+      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
+      await closeDialog(user);
+      await user.click(await screen.findByRole('link', { name: 'leave' }));
+      await screen.findByText('elsewhere page');
+      await act(async () => save.resolve({ dryRunDiff: [] }));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(screen.queryByText(/marked reviewed/i)).not.toBeInTheDocument();
+      expect(consoleError).not.toHaveBeenCalled();
+      consoleError.mockRestore();
     });
 
     it('lets the Write bar rest on the bottom edge: the review grid carries no bottom margin while the bar is there', async () => {
-      await startQueue();
-      // queried by its label, not its role: the open queue dialog hides the rest of the page from the accessibility tree
+      await renderMarkJob();
       const bar = document.querySelector('section[aria-label="Review decision"]');
       expect(bar).not.toBeNull();
       const grid = bar!.closest('.grid');
@@ -3782,1352 +3550,16 @@ describe('JobDetail', () => {
       expect(grid!.className.split(/\s+/)).not.toContain('mb-4');
     });
 
-    it('says where the reviewer is: "1 of 3" on the first item, and "1 of 2" on the next after one is marked', async () => {
-      const userEvent = await startQueue();
-      const dialog = await screen.findByRole('dialog');
-      expect(within(dialog).getByRole('note')).toHaveTextContent('1 of 3');
-      await pressMark(userEvent);
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('1 of 2'));
-    });
-
-    it('X excludes the item, steps on and announces it', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({
-        dryRunDiff: [
-          req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
-          req('low', 'Low item', { qualityScore: 30 }),
-          req('blocked', 'Blocked item', { qualityScore: 99, excluded: localId === 'blocked' }),
-        ],
-      }) as any);
-
-      await userEvent.keyboard('x');
-
-      await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-70', 'blocked', true));
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Low item').length).toBeGreaterThan(0));
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.');
-    });
-
-    it('X and A step to the item after the current one, not back to the top of the queue (R5)', async () => {
-      const rq = (localId: string, title: string, extra: Record<string, unknown> = {}) => ({
-        localId, parentLocalId: null, type: 'Requirement', title, description: '', action: 'create', customerId: null, tags: [], ...extra,
-      });
-      const items = (excluded?: string) => [
-        rq('b1', 'Blocked one', { qualityScore: 99 }),
-        rq('l1', 'Low one', { qualityScore: 30, excluded: excluded === 'l1' }),
-        rq('l2', 'Low two', { qualityScore: 35 }),
-        rq('l3', 'Low three', { qualityScore: 40 }),
-      ];
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-72', status: 'diff_ready', mode: 'survey', dryRunDiff: items(),
-        warnings: [{ kind: 'missing_source_reference', severity: 'needs_review', nodeIds: ['b1'], detail: {}, raw: 'x' }],
-      } as any);
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({ dryRunDiff: items(localId) }) as any);
-      renderAt('job-72');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: /review in risk order/i }));
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Blocked one').length).toBeGreaterThan(0));
-
-      await userEvent.keyboard('j');
-      await waitFor(() => expect(within(dialog).getAllByText('Low one').length).toBeGreaterThan(0));
-      await userEvent.keyboard('x');
-
-      await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-72', 'l1', true));
-      // The next in line, "Low two", not the top of the queue.
-      await waitFor(() => expect(within(dialog).getAllByText('Low two').length).toBeGreaterThan(0));
-      expect(within(dialog).queryAllByText('Blocked one')).toHaveLength(0);
-    });
-
-    it('with a group chip pressed the queue is that group: the counter counts it and J and K do not leave it', async () => {
-      const rq = (localId: string, title: string, extra: Record<string, unknown> = {}) => ({
-        localId, parentLocalId: null, type: 'Requirement', title, description: '', action: 'create', customerId: null, tags: [], ...extra,
-      });
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-73', status: 'diff_ready', mode: 'survey',
-        dryRunDiff: [
-          rq('c1', 'Check one', { qualityScore: 30 }),
-          rq('c2', 'Check two', { qualityScore: 35 }),
-          rq('ok', 'Clean one', { qualityScore: 95, groundingScore: 0.9 }),
-        ],
-        warnings: [],
-      } as any);
-      renderAt('job-73');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: /^check · 2$/i }));
-      await userEvent.click(screen.getByRole('button', { name: /^review in check · 2$/i }));
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('1 of 2'));
-
-      await userEvent.keyboard('j');
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('2 of 2'));
-      await userEvent.keyboard('j'); // the end of the group: J does not step onto the clean item
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('2 of 2'));
-      expect(within(dialog).queryAllByText('Clean one')).toHaveLength(0);
-    });
-
-    it('with a group chip pressed, X counts what is left in that group, not in the whole queue', async () => {
-      const rq = (localId: string, title: string, extra: Record<string, unknown> = {}) => ({
-        localId, parentLocalId: null, type: 'Requirement', title, description: '', action: 'create', customerId: null, tags: [], ...extra,
-      });
-      const entries = (excludedId?: string) => [
-        rq('c1', 'Check one', { qualityScore: 30, excluded: excludedId === 'c1' }),
-        rq('c2', 'Check two', { qualityScore: 35 }),
-        rq('ok', 'Clean one', { qualityScore: 95, groundingScore: 0.9 }),
-        rq('ok2', 'Clean two', { qualityScore: 96, groundingScore: 0.9 }),
-      ];
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-74', status: 'diff_ready', mode: 'survey', dryRunDiff: entries(), warnings: [] } as any);
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({ dryRunDiff: entries(localId) }) as any);
-      renderAt('job-74');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: /^check · 2$/i }));
-      await userEvent.click(screen.getByRole('button', { name: /^review in check · 2$/i }));
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('1 of 2'));
-
-      await userEvent.keyboard('x');
-
-      await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-74', 'c1', true));
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 1 left.'));
-    });
-
-    it('with a group chip pressed, X on the last item of the group stays in the group', async () => {
-      const rq = (localId: string, title: string, extra: Record<string, unknown> = {}) => ({
-        localId, parentLocalId: null, type: 'Requirement', title, description: '', action: 'create', customerId: null, tags: [], ...extra,
-      });
-      const entries = (excludedId?: string) => [
-        rq('c1', 'Check one', { qualityScore: 30 }),
-        rq('c2', 'Check two', { qualityScore: 35, excluded: excludedId === 'c2' }),
-        rq('ok', 'Clean one', { qualityScore: 95, groundingScore: 0.9 }),
-      ];
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-75', status: 'diff_ready', mode: 'survey', dryRunDiff: entries(), warnings: [] } as any);
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({ dryRunDiff: entries(localId) }) as any);
-      renderAt('job-75');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: /^check · 2$/i }));
-      await userEvent.click(screen.getByRole('button', { name: /^review in check · 2$/i }));
-      const dialog = await screen.findByRole('dialog');
-      await userEvent.keyboard('j');
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('2 of 2'));
-
-      await userEvent.keyboard('x');
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 1 left.'));
-      await waitFor(() => expect(within(dialog).getByRole('note')).toHaveTextContent('1 of 1'));
-      expect(within(dialog).queryAllByText('Clean one')).toHaveLength(0);
-    });
-
-    it('with a group chip pressed, X on the only item of the group counts everything left, as the queue does once the group has emptied', async () => {
-      const rq = (localId: string, title: string, extra: Record<string, unknown> = {}) => ({
-        localId, parentLocalId: null, type: 'Requirement', title, description: '', action: 'create', customerId: null, tags: [], ...extra,
-      });
-      const entries = (excludedId?: string) => [
-        rq('c1', 'Check one', { qualityScore: 30, excluded: excludedId === 'c1' }),
-        rq('ok', 'Clean one', { qualityScore: 95, groundingScore: 0.9 }),
-        rq('ok2', 'Clean two', { qualityScore: 96, groundingScore: 0.9 }),
-      ];
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-76', status: 'diff_ready', mode: 'survey', dryRunDiff: entries(), warnings: [] } as any);
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId) => ({ dryRunDiff: entries(localId) }) as any);
-      renderAt('job-76');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await userEvent.click(await screen.findByRole('button', { name: /^check · 1$/i }));
-      await userEvent.click(screen.getByRole('button', { name: /^review in check · 1$/i }));
-      await screen.findByRole('dialog');
-
-      await userEvent.keyboard('x');
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.'));
-    });
-
-    it('outside the queue, J and K follow the order the tree is drawn in, even when the diff lists a parent last', async () => {
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-71',
-        status: 'diff_ready',
-        mode: 'survey',
-        // A wrapper Epic is listed after its child, but drawn first.
-        dryRunDiff: [
-          req('child', 'Child feature', { type: 'Feature', parentLocalId: 'wrapper' }),
-          req('wrapper', 'Wrapper epic'),
-        ],
-        warnings: [],
-      } as any);
-      renderAt('job-71');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      await waitFor(() => expect(screen.getByText('Wrapper epic')).toBeInTheDocument());
-      await openNodeDetails(userEvent, 'Wrapper epic');
-
-      await userEvent.keyboard('j');
-
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Child feature').length).toBeGreaterThan(0));
-    });
-
-    it('J and K follow the risk order, not the tree order', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-
-      await userEvent.keyboard('j');
-      let dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Low item').length).toBeGreaterThan(0));
-      await userEvent.keyboard('j');
-      dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Clean item').length).toBeGreaterThan(0));
-      await userEvent.keyboard('k');
-      dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Low item').length).toBeGreaterThan(0));
-    });
-
-    it('closes the dialog and announces the end after the last item', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-70', ['clean'], true);
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Marked reviewed. Review queue done.');
-    });
-
-    it('moves focus to a "Review queue done." row after the last item, since the queue button it came from is gone', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      await waitFor(() => expect(screen.getByText('Review queue done.')).toHaveFocus());
-      expect(screen.queryByRole('button', { name: /review in risk order/i })).not.toBeInTheDocument();
-    });
-
-    it('brings the queue button back, and drops the done row, when an accept is undone', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-      await waitFor(() => expect(screen.getByText('Review queue done.')).toBeInTheDocument());
-
-      await userEvent.click((await screen.findAllByRole('button', { name: 'Undo' })).at(-1)!);
-
-      expect(await screen.findByRole('button', { name: /review in risk order · 1/i })).toBeInTheDocument();
-      expect(screen.queryByText('Review queue done.')).not.toBeInTheDocument();
-    });
-
-    function excludedDiff(excludedId: string) {
-      return {
-        dryRunDiff: [
-          req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
-          req('low', 'Low item', { qualityScore: 30 }),
-          req('blocked', 'Blocked item', { qualityScore: 99, excluded: excludedId === 'blocked' }),
-        ],
-      } as any;
-    }
-
-    it('keeps the item open and says so when an exclude fails, instead of announcing it as done', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockRejectedValue(new Error('network'));
-
-      await userEvent.keyboard('x');
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Couldn\'t exclude "Blocked item". Try again.'));
-      const dialog = screen.getByRole('dialog');
-      expect(within(dialog).getAllByText('Blocked item').length).toBeGreaterThan(0);
-      expect(screen.getByTestId('review-queue-status')).not.toHaveTextContent(/excluded\./i);
-    });
-
-    it('does not reopen a closed dialog, or say the queue is done, when the last reviewed mark fails', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      vi.mocked(jobsApi.setDiffEntriesReviewed)
-        .mockResolvedValueOnce({ dryRunDiff: [] })
-        .mockResolvedValueOnce({ dryRunDiff: [] })
-        .mockRejectedValueOnce(new Error('network'));
-
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-      await pressMark(userEvent);
-
-      await waitFor(() =>
-        expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Couldn\'t mark "Clean item" reviewed. Try again.'),
-      );
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-      expect(screen.queryByText('Review queue done.')).not.toBeInTheDocument();
-      // The queue button is back with the item that is still to review, and holds focus.
-      const button = await screen.findByRole('button', { name: /review in risk order · 1/i });
-      await waitFor(() => expect(button).toHaveFocus());
-    });
-
-    it('brings the reviewer back to the item, by name, when a mark fails while the dialog is still open', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      vi.mocked(jobsApi.setDiffEntriesReviewed).mockRejectedValueOnce(new Error('network'));
-
-      await pressMark(userEvent);
-
-      await waitFor(() =>
-        expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Couldn\'t mark "Blocked item" reviewed. Try again.'),
-      );
-      const dialog = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(dialog).getAllByText('Blocked item').length).toBeGreaterThan(0));
-    });
-
-    it('repeats the announcement inside the open dialog, where a screen reader can hear it', async () => {
-      const userEvent = await startQueue();
-      const dialog = await screen.findByRole('dialog');
-
-      await pressMark(userEvent);
-
-      await waitFor(() => expect(within(dialog).getByRole('status')).toHaveTextContent('Marked reviewed. 2 left.'));
-    });
-
-    // Marking reviewed saves optimistically and in sequence (G3), so only the exclude, which waits for the server, is busy.
-    it('marks the dialog buttons busy while an exclude is saving', async () => {
-      const userEvent = await startQueue();
-      const dialog = await screen.findByRole('dialog');
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => new Promise(() => {}));
-
-      await userEvent.keyboard('x');
-
-      const mark = within(dialog).getByRole('button', { name: 'Keep as written and next' });
-      await waitFor(() => expect(mark).toHaveAttribute('aria-busy', 'true'));
-      expect(mark).toHaveAttribute('aria-disabled', 'true');
-      expect(mark).not.toBeDisabled();
-    });
-
-    it('offers Undo after X, naming what was excluded, and Undo includes it again', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      const excludeSpy = vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId, excluded) =>
-        excludedDiff(excluded ? localId : ''),
-      );
-
-      await userEvent.keyboard('x');
-
-      expect(await screen.findByText('Excluded "Blocked item".')).toBeInTheDocument();
-      // The dialog is still open (modal), which hides the toast from role queries.
-      await userEvent.click(screen.getByRole('button', { name: 'Undo', hidden: true }));
-      await waitFor(() => expect(excludeSpy).toHaveBeenLastCalledWith('job-70', 'blocked', false));
-    });
-
-    it('says it is still saving, and acts once, when X is pressed again before the exclude comes back', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      const excludeSpy = vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => new Promise(() => {}));
-
-      await userEvent.keyboard('x');
-      await userEvent.keyboard('x');
-
-      expect(excludeSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Still saving. Try again.');
-    });
-
-    it('ends the queue as done, with focus on the done row, when the exclude reply that empties it arrives while the exclude is still saving', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      let reply: (value: unknown) => void = () => {};
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => new Promise((resolve) => { reply = resolve; }));
-
-      await pressMark(userEvent); // 'blocked' reviewed
-      await pressMark(userEvent); // 'low' reviewed, now on 'clean'
-      await userEvent.keyboard('x'); // exclude the last item, pending
-      // The queue is empty the moment the reply lands, a render before the queue steps on.
-      reply({
-        dryRunDiff: [
-          req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9, excluded: true }),
-          req('low', 'Low item', { qualityScore: 30 }),
-          req('blocked', 'Blocked item', { qualityScore: 99 }),
-        ],
-      });
-
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. Review queue done.');
-      await waitFor(() => expect(screen.getByText('Review queue done.')).toHaveFocus());
-    });
-
-    it('does not let an exclude reply flip an item that was just marked reviewed back to unreviewed', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      // The reply is a snapshot taken before the accept of 'low' reached the server.
-      let reply: (value: unknown) => void = () => {};
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => new Promise((resolve) => { reply = resolve; }));
-
-      await pressMark(userEvent); // 'blocked' reviewed, now on 'low'
-      await userEvent.keyboard('x'); // exclude 'low', pending
-      reply({
-        dryRunDiff: [
-          req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
-          req('low', 'Low item', { qualityScore: 30, excluded: true }),
-          req('blocked', 'Blocked item', { qualityScore: 99 }), // server snapshot: not yet reviewed
-        ],
-      });
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 1 left.'));
-      // Only 'clean' is left: the reviewed 'blocked' did not come back into the queue.
-      expect(await screen.findByRole('button', { name: /review in risk order · 1/i, hidden: true })).toBeInTheDocument();
-    });
-
-    it('U undoes the last accept, announces it, and offers the hint', async () => {
-      const userEvent = await startQueue();
-      const dialog = await screen.findByRole('dialog');
-      expect(await undoListed(userEvent)).toBe(false);
-
-      await pressMark(userEvent);
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Marked reviewed. 2 left.'));
-      expect(await undoListed(userEvent)).toBe(true);
-      await userEvent.keyboard('u');
-
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-70', ['blocked'], false));
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Undone: "Blocked item".'));
-      // Nothing left to undo: a second U does not repeat it.
-      const calls = vi.mocked(jobsApi.setDiffEntriesReviewed).mock.calls.length;
-      await userEvent.keyboard('u');
-      expect(vi.mocked(jobsApi.setDiffEntriesReviewed).mock.calls.length).toBe(calls);
-    });
-
-    it('U undoes the last exclude', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      const setExcluded = vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId, excluded) => excludedDiff(excluded ? localId : '') as any);
-
-      await userEvent.keyboard('x');
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.'));
-      await userEvent.keyboard('u');
-
-      await waitFor(() => expect(setExcluded).toHaveBeenLastCalledWith('job-70', 'blocked', false));
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Undone: "Blocked item".'));
-    });
-
-    it('says so, and keeps the undo, when U is pressed while another save is running', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      await pressMark(userEvent);
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Marked reviewed. 2 left.'));
-      // The next item's exclude never answers, so a save is running.
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockReturnValue(new Promise(() => {}));
-      await userEvent.keyboard('x');
-      const calls = vi.mocked(jobsApi.setDiffEntriesReviewed).mock.calls.length;
-
-      await userEvent.keyboard('u');
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Still saving. Try again.'));
-      expect(vi.mocked(jobsApi.setDiffEntriesReviewed).mock.calls.length).toBe(calls);
-    });
-
-    it('says so, and keeps the undo for another try, when U fails to undo', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      const setExcluded = vi
-        .spyOn(jobsApi, 'setDiffEntryExcluded')
-        .mockImplementationOnce(async (_id, localId) => excludedDiff(localId) as any)
-        .mockRejectedValueOnce(new Error('network'));
-      await userEvent.keyboard('x');
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.'));
-
-      await userEvent.keyboard('u');
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Couldn\'t undo "Blocked item". Try again.'));
-      expect(await undoListed(userEvent)).toBe(true);
-      setExcluded.mockImplementation(async (_id, localId, excluded) => excludedDiff(excluded ? localId : '') as any);
-      await userEvent.keyboard('u');
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Undone: "Blocked item".'));
-    });
-
-    it('does not undo a second time with U after the toast Undo already did', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      const setExcluded = vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId, excluded) => excludedDiff(excluded ? localId : '') as any);
-      await userEvent.keyboard('x');
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.'));
-
-      await userEvent.click(screen.getByRole('button', { name: 'Undo', hidden: true }));
-      await waitFor(() => expect(setExcluded).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('note')).not.toHaveTextContent(/U\s*undo/));
-      await userEvent.keyboard('u');
-
-      expect(setExcluded).toHaveBeenCalledTimes(2);
-    });
-
-    it('does not undo a second time with U after the toast Undo of an accept already did', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      await pressMark(userEvent);
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Marked reviewed. 2 left.'));
-
-      await userEvent.click(screen.getByRole('button', { name: 'Undo', hidden: true }));
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-70', ['blocked'], false));
-      const calls = vi.mocked(jobsApi.setDiffEntriesReviewed).mock.calls.length;
-      await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('note')).not.toHaveTextContent(/U\s*undo/));
-      await userEvent.keyboard('u');
-
-      expect(vi.mocked(jobsApi.setDiffEntriesReviewed).mock.calls.length).toBe(calls);
-    });
-
-    it('speaks a repeated "Still saving" again, since the text is identical', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      await pressMark(userEvent);
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Marked reviewed. 2 left.'));
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockReturnValue(new Promise(() => {}));
-      await userEvent.keyboard('x');
-      const region = screen.getByTestId('review-queue-status');
-      const written: string[] = [];
-      const observer = new MutationObserver(() => written.push(region.textContent ?? ''));
-      observer.observe(region, { childList: true, characterData: true, subtree: true });
-      try {
-        await userEvent.keyboard('u');
-        await userEvent.keyboard('u');
-        await waitFor(() => expect(written.filter((text) => text.startsWith('Still saving. Try again.')).length).toBe(2));
-      } finally {
-        observer.disconnect();
-      }
-    });
-
-    it('speaks a repeated identical failure again, by clearing the message when a new attempt starts', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockRejectedValue(new Error('network'));
-      const region = screen.getByTestId('review-queue-status');
-      const message = 'Couldn\'t exclude "Blocked item". Try again.';
-      const written: string[] = [];
-      const observer = new MutationObserver(() => written.push(region.textContent ?? ''));
-      observer.observe(region, { childList: true, characterData: true, subtree: true });
-      try {
-        await userEvent.keyboard('x');
-        await waitFor(() => expect(region).toHaveTextContent(message));
-        await userEvent.keyboard('x');
-        await waitFor(() => expect(written.filter((text) => text === message).length).toBe(2));
-      } finally {
-        observer.disconnect();
-      }
-    });
-
-    it('puts focus back on the queue button when the dialog is closed mid-queue', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      await userEvent.keyboard('{Escape}');
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-
-      // The app's dialogs have no Radix trigger to hand focus back to, so the page does it.
-      await waitFor(() => expect(screen.getByRole('button', { name: /review in risk order/i })).toHaveFocus());
-    });
-
-    it('does nothing on a key when shortcuts are switched off in Settings', async () => {
-      const { useUiPreferencesStore } = await import('../store/uiPreferencesStore');
-      useUiPreferencesStore.getState().setKeyboardShortcuts(false);
-      try {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        await userEvent.keyboard('a');
-        expect(jobsApi.setDiffEntriesReviewed).not.toHaveBeenCalled();
-        await userEvent.click(screen.getByRole('button', { name: 'Keep as written and next' }));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-70', ['blocked'], true);
-      } finally {
-        useUiPreferencesStore.getState().setKeyboardShortcuts(true);
-      }
-    });
-
-    it('leaves queue mode when the dialog is closed, so a tree click opens in tree order again', async () => {
-      const userEvent = await startQueue();
-      await screen.findByRole('dialog');
-      await userEvent.keyboard('{Escape}');
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-
-      expect(await screen.findByRole('button', { name: /review in risk order · 3/i })).toBeInTheDocument();
-    });
-
-    describe('review-state races (G3)', () => {
-      const rows = (excludedId?: string) => [
-        req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
-        req('low', 'Low item', { qualityScore: 30 }),
-        req('blocked', 'Blocked item', { qualityScore: 99, excluded: excludedId === 'blocked' }),
-      ];
-
-      it('U undoes the most recent accept, not the one whose save finishes last', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        const second = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed)
-          .mockImplementationOnce(() => first.promise as never)
-          .mockImplementationOnce(() => second.promise as never);
-
-        await pressMark(userEvent);
-        await pressMark(userEvent);
-        // Saves are sent one at a time, so the second goes out once the first has finished.
-        await act(async () => first.resolve({ dryRunDiff: [] }));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(1, 'job-70', ['blocked'], true);
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(2, 'job-70', ['low'], true);
-        await act(async () => second.resolve({ dryRunDiff: [] }));
-
-        await userEvent.keyboard('u');
-
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(3));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-70', ['low'], false);
-      });
-
-      it('U right after an accept sends its Undo only once the accept has been saved, so the server ends in the same state', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
-
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('u');
-        // Give the Undo every chance to go out early.
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
-
-        await act(async () => first.resolve({ dryRunDiff: [] }));
-
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(1, 'job-70', ['blocked'], true);
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(2, 'job-70', ['blocked'], false);
-      });
-
-      it('a failed review save does not stop the next one from being sent', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
-
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await pressMark(userEvent);
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
-        await act(async () => first.reject(new Error('network')));
-
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(2, 'job-70', ['low'], true);
-      });
-
-      const queueButtonCount = (count: number) => screen.findByRole('button', { name: new RegExp(`review in risk order · ${count}`, 'i') });
-
-      it('a mark and its Undo that both fail leave the item as the server has it (not reviewed)', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        const second = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed)
-          .mockImplementationOnce(() => first.promise as never)
-          .mockImplementationOnce(() => second.promise as never);
-
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('u');
-        await act(async () => first.reject(new Error('network')));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-        await act(async () => second.reject(new Error('network')));
-        await screen.findAllByText(/failed to update review state/i);
-
-        // An error toast has focus by now, so Escape would go to it; the close button is used instead.
-        await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' }));
-        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(await queueButtonCount(3)).toBeInTheDocument();
-      });
-
-      it('a failed older mark does not undo a newer mark that was saved', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
-
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('u');
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Low item').length).toBeGreaterThan(0));
-        await userEvent.keyboard('k');
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Blocked item').length).toBeGreaterThan(0));
-        await pressMark(userEvent);
-        await act(async () => first.reject(new Error('network')));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(3));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenNthCalledWith(3, 'job-70', ['blocked'], true);
-        // The failed call was superseded by newer writes on its item, so it has nothing to put back and says nothing.
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(screen.queryByText(/failed to update review state/i)).not.toBeInTheDocument();
-
-        await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' }));
-        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(await queueButtonCount(2)).toBeInTheDocument();
-      });
-
-      it('a lone failing mark is rolled back to not reviewed', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockRejectedValueOnce(new Error('network'));
-
-        await pressMark(userEvent);
-        await screen.findAllByText(/failed to update review state/i);
-
-        // An error toast has focus by now, so Escape would go to it; the close button is used instead.
-        await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' }));
-        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(await queueButtonCount(3)).toBeInTheDocument();
-      });
-
-      it('the toast Undo of a mark that is no longer in force says there is nothing left to undo, and sends nothing', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        await pressMark(userEvent);
-        await waitFor(() => expect(screen.getAllByText('Undo').length).toBeGreaterThan(0));
-        const olderToastUndo = screen.getAllByText('Undo')[0].closest('button')!;
-        // U takes the mark back first, so the older toast's Undo has nothing to do.
-        await userEvent.keyboard('u');
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-
-        fireEvent.click(olderToastUndo);
-
-        await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Nothing left to undo.'));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2);
-      });
-
-      it('a save that fails after the page moved to another job shows no error and touches nothing', async () => {
-        mockQueueJob();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear();
-        const save = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => save.promise as never);
-        const original = vi.mocked(jobsApi.getJob).getMockImplementation();
-        vi.spyOn(jobsApi, 'getJob').mockImplementation((async (jobId: string) =>
-          jobId === 'job-71'
-            ? { id: 'job-71', status: 'diff_ready', mode: 'survey', dryRunDiff: [req('other', 'Other job item')], warnings: [] }
-            : { id: 'job-70', status: 'diff_ready', mode: 'survey', dryRunDiff: rows(), warnings: [] }) as never);
-        const { default: userEvent } = await import('@testing-library/user-event');
-        render(
-          <ToastProvider>
-            <MemoryRouter initialEntries={['/jobs/job-70']}>
-              <Link to="/jobs/job-71">go to the other job</Link>
-              <Routes>
-                <Route path="/jobs/:id" element={<JobDetail />} />
-              </Routes>
-            </MemoryRouter>
-          </ToastProvider>,
-        );
-        await userEvent.click(await screen.findByRole('button', { name: /review in risk order/i }));
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('{Escape}');
-        await userEvent.click(await screen.findByRole('link', { name: 'go to the other job' }));
-        await screen.findByText('Other job item');
-
-        await act(async () => save.reject(new Error('network')));
-
-        expect(screen.queryByText(/failed to update review state/i)).not.toBeInTheDocument();
-        expect(screen.getByText('Other job item')).toBeInTheDocument();
-        if (original) vi.mocked(jobsApi.getJob).mockImplementation(original);
-      });
-
-      it('an exclude that finishes after the reviewer moved on (J) does not pull the selection back', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const save = deferred<{ dryRunDiff: unknown[] }>();
-        vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => save.promise as never);
-
-        await userEvent.keyboard('x');
-        await userEvent.keyboard('j');
-        await userEvent.keyboard('j');
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Clean item').length).toBeGreaterThan(0));
-        await act(async () => save.resolve({ dryRunDiff: rows('blocked') }));
-
-        await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.'));
-        const dialog = screen.getByRole('dialog');
-        expect(within(dialog).getAllByText('Clean item').length).toBeGreaterThan(0);
-        expect(within(dialog).queryAllByText('Low item')).toHaveLength(0);
-      });
-
-      it('the exclude toast\'s Undo while another save is in flight says so and keeps U working', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const pendingLow = deferred<{ dryRunDiff: unknown[] }>();
-        vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation((async (_id: string, localId: string, excluded: boolean) => {
-          if (localId === 'low') return pendingLow.promise;
-          return { dryRunDiff: rows(excluded ? localId : undefined) };
-        }) as never);
-
-        await userEvent.keyboard('x');
-        await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Excluded. 2 left.'));
-        const toastUndo = (await screen.findByText('Undo')).closest('button')!;
-        // The next exclude (the Low item) is still saving when the toast's Undo is pressed.
-        await userEvent.keyboard('x');
-        await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-70', 'low', true));
-        fireEvent.click(toastUndo);
-
-        await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Still saving. Try again.'));
-        expect(jobsApi.setDiffEntryExcluded).not.toHaveBeenCalledWith('job-70', 'blocked', false);
-        await act(async () => pendingLow.reject(new Error('network')));
-        await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent(/couldn't exclude/i));
-
-        await userEvent.keyboard('u');
-
-        await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-70', 'blocked', false));
-      });
-    });
-
-    describe('review-state hardening (G3b)', () => {
-      const rowsWith = (extra: unknown[] = []) => [
-        req('clean', 'Clean item', { qualityScore: 95, groundingScore: 0.9 }),
-        req('low', 'Low item', { qualityScore: 30 }),
-        req('blocked', 'Blocked item', { qualityScore: 99 }), // a server snapshot that does not have the mark yet
-        ...extra,
-      ];
-
-      // Marks 'blocked' with its save left pending, then closes the dialog so the tree is reachable.
-      async function markBlockedPending() {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('{Escape}');
-        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(await screen.findByRole('button', { name: /review in risk order · 2/i })).toBeInTheDocument();
-        return { userEvent, first };
-      }
-
-      it('an added item whose reply predates a pending mark does not un-review it, and a later failure rolls it back to the confirmed state', async () => {
-        const { userEvent, first } = await markBlockedPending();
-        vi.mocked(jobsApi.addDiffEntry).mockResolvedValue({
-          dryRunDiff: rowsWith([req('added', 'Added item', { reviewed: true })]),
-        } as never);
-
-        await userEvent.click(screen.getByRole('button', { name: /^new item$/i }));
-        await userEvent.type(screen.getByLabelText(/^title/i), 'Added item');
-        await userEvent.type(screen.getByLabelText(/description/i), 'd');
-        await userEvent.click(screen.getByRole('button', { name: /^add$/i }));
-        await screen.findByText('Added item');
-
-        // 'blocked' is still marked on screen: the queue did not get it back.
-        expect(screen.getByRole('button', { name: /review in risk order · 2/i })).toBeInTheDocument();
-
-        await act(async () => first.reject(new Error('network')));
-        await screen.findAllByText(/failed to update review state/i);
-        // The save failed, so the server never had the mark: back to what it confirmed (not reviewed).
-        expect(await screen.findByRole('button', { name: /review in risk order · 3/i })).toBeInTheDocument();
-      });
-
-      it('a bulk exclude whose replies predate a pending mark does not un-review it', async () => {
-        const { userEvent } = await markBlockedPending();
-        vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation((async () => ({ dryRunDiff: rowsWith() })) as never);
-
-        await chooseBulk(userEvent, /^exclude all$/i);
-        await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledTimes(3));
-        await screen.findByText(/excluded 3 items/i);
-
-        expect(screen.getByRole('button', { name: /review in risk order · 2/i })).toBeInTheDocument();
-      });
-
-      it('a failed call that a newer write on the same item superseded neither says so nor sends the reviewer back to that item', async () => {
-        const userEvent = await startQueue();
-        await screen.findByRole('dialog');
-        const first = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => first.promise as never);
-
-        await pressMark(userEvent); // 'blocked', pending
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('u'); // takes it back: a newer write on the same item
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Low item').length).toBeGreaterThan(0));
-        await userEvent.keyboard('k');
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Blocked item').length).toBeGreaterThan(0));
-        await pressMark(userEvent); // and marks it again
-        await waitFor(() => expect(within(screen.getByRole('dialog')).queryAllByText('Blocked item')).toHaveLength(0));
-
-        await act(async () => first.reject(new Error('network')));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(3));
-        await new Promise((resolve) => setTimeout(resolve, 50));
-
-        expect(screen.queryByText(/failed to update review state/i)).not.toBeInTheDocument();
-        expect(screen.getByTestId('review-queue-status')).not.toHaveTextContent(/couldn't mark/i);
-        expect(within(screen.getByRole('dialog')).queryAllByText('Blocked item')).toHaveLength(0);
-      });
-
-      it('a save that finishes after the page is gone shows no toast and logs no error', async () => {
-        mockQueueJob();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear();
-        const save = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockImplementationOnce(() => save.promise as never);
-        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-        const { default: userEvent } = await import('@testing-library/user-event');
-        render(
-          <ToastProvider>
-            <MemoryRouter initialEntries={['/jobs/job-70']}>
-              <Link to="/elsewhere">leave</Link>
-              <Routes>
-                <Route path="/jobs/:id" element={<JobDetail />} />
-                <Route path="/elsewhere" element={<p>elsewhere page</p>} />
-              </Routes>
-            </MemoryRouter>
-          </ToastProvider>,
-        );
-        await userEvent.click(await screen.findByRole('button', { name: /review in risk order/i }));
-        await pressMark(userEvent);
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-        await userEvent.keyboard('{Escape}');
-        await userEvent.click(await screen.findByRole('link', { name: 'leave' }));
-        await screen.findByText('elsewhere page');
-
-        await act(async () => save.resolve({ dryRunDiff: [] }));
-        await new Promise((resolve) => setTimeout(resolve, 50));
-
-        expect(screen.queryByText(/marked reviewed/i)).not.toBeInTheDocument();
-        expect(consoleError).not.toHaveBeenCalled();
-        consoleError.mockRestore();
-      });
+    it('keeps the screen-reader status inside its card: an absolutely placed box with no positioned ancestor can lie below a short window and make the page scroll', async () => {
+      await renderMarkJob();
+      const status = screen.getByTestId('review-queue-status');
+      expect(status.className.split(/\s+/)).toContain('sr-only');
+      const card = status.closest('.relative');
+      expect(card).not.toBeNull();
+      expect(card!.className).toContain('overflow-hidden');
     });
   });
 
-  describe('approve clean items (P17c)', () => {
-    function item(localId: string, title: string, extra: Record<string, unknown> = {}) {
-      return {
-        localId, parentLocalId: null, type: 'Requirement', title, description: '', action: 'create', customerId: null, tags: [],
-        qualityScore: 80, groundingScore: 0.9, ...extra,
-      };
-    }
-    const CLEAN_IDS = ['c1', 'c2', 'c3', 'c4', 'c5'];
-    function diffRows(excludedId?: string) {
-      return [
-        item('c1', 'Clean one', { qualityScore: 60, excluded: excludedId === 'c1' }),
-        item('c2', 'Clean two', { qualityScore: 70 }),
-        item('c3', 'Clean three', { qualityScore: 80 }),
-        item('c4', 'Clean four', { qualityScore: 90 }),
-        item('c5', 'Clean five', { qualityScore: 95 }),
-        item('low', 'Low item', { qualityScore: 30 }),
-        item('unscored', 'Unscored item', { qualityScore: null, groundingScore: null }),
-      ];
-    }
-    function mockJob(overrides: Record<string, unknown> = {}) {
-      vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
-        id: 'job-80', status: 'diff_ready', mode: 'survey', dryRunDiff: diffRows(), warnings: [], ...overrides,
-      } as any);
-    }
-    async function render80(overrides: Record<string, unknown> = {}) {
-      mockJob(overrides);
-      vi.mocked(jobsApi.setDiffEntriesReviewed).mockClear();
-      vi.mocked(jobsApi.setDiffEntriesReviewed).mockResolvedValue({ dryRunDiff: [] });
-      renderAt('job-80');
-      const { default: userEvent } = await import('@testing-library/user-event');
-      return userEvent;
-    }
-    async function openConfirmation(userEvent: Awaited<ReturnType<typeof render80>>) {
-      await userEvent.click(await screen.findByRole('button', { name: 'Approve 5 clean items' }));
-      return screen.findByRole('dialog', { name: 'Approve 5 clean items?' });
-    }
-    // The sample of five is the lowest, the middle and the highest.
-    async function spotCheckAll(userEvent: Awaited<ReturnType<typeof render80>>) {
-      await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-      for (const title of ['Clean one', 'Clean three', 'Clean five']) {
-        const dialog = await screen.findByRole('dialog');
-        await waitFor(() => expect(within(dialog).getAllByText(title).length).toBeGreaterThan(0));
-        await userEvent.click(within(dialog).getByRole('button', { name: 'Looks right and next' }));
-      }
-      return screen.findByRole('dialog', { name: 'Approve 5 clean items?' });
-    }
-
-    it('reports in the write summary how bulk-approved items were reviewed: looked at in the spot-check, or not', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
-      useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
-      vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue({
-        createdTotal: 7,
-        createdLocalIds: [...CLEAN_IDS, 'low', 'unscored'],
-        createdByType: { Requirement: 7 },
-        excluded: { direct: 0, viaAncestor: 0 },
-        parentLinks: 0,
-        figuresToAttach: 0,
-        figuresUnavailable: 0, existingItemsChanged: 0, existingChanges: [],
-        existingGettingChildren: 0,
-        existingWithoutNewParentLink: 0,
-        traceLinks: { planned: 0, skipped: 0 },
-        hasWork: true,
-        figuresOnly: false,
-      });
-      const userEvent = await render80({ areaPath: 'Compliance\\Auth', adoProject: 'Compliance' });
-      await openConfirmation(userEvent);
-      const dialog = await spotCheckAll(userEvent);
-      await userEvent.click(within(dialog).getByRole('button', { name: 'Approve 5 clean items' }));
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', CLEAN_IDS, true));
-
-      await userEvent.click(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
-      expect(
-        await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at.'),
-      ).toBeInTheDocument();
-    });
-
-    it('offers the action for a SURVEY job awaiting review that has clean items', async () => {
-      await render80();
-      expect(await screen.findByRole('button', { name: 'Approve 5 clean items' })).toBeInTheDocument();
-    });
-
-    it('offers nothing for a job past review, or when nothing is clean', async () => {
-      mockJob({ status: 'confirmed' });
-      const second = renderAt('job-80');
-      await waitFor(() => expect(screen.getByText('Clean one')).toBeInTheDocument());
-      expect(screen.queryByRole('button', { name: /clean items?$/i })).not.toBeInTheDocument();
-      second.unmount();
-
-      mockJob({ dryRunDiff: [item('only', 'Only flagged', { qualityScore: 20 })] });
-      renderAt('job-80');
-      await waitFor(() => expect(screen.getByText('Only flagged')).toBeInTheDocument());
-      expect(screen.queryByRole('button', { name: /clean items?$/i })).not.toBeInTheDocument();
-    });
-
-    describe('BASELINE (nothing is scored: clean means no warning)', () => {
-      function baselineRows() {
-        const bare = { qualityScore: null, groundingScore: null };
-        return [
-          item('e1', 'Base epic', { ...bare, type: 'Epic' }),
-          item('f1', 'Base feature', { ...bare, type: 'Feature', parentLocalId: 'e1' }),
-          item('b1', 'Base one', { ...bare, parentLocalId: 'f1' }),
-          item('b2', 'Base two', { ...bare, parentLocalId: 'f1' }),
-          item('b3', 'Base three', { ...bare, parentLocalId: 'f1' }),
-          item('w1', 'Base warned', { ...bare, parentLocalId: 'f1' }),
-        ];
-      }
-      const WARNED = [{ kind: 'low_grounding', severity: 'needs_review', nodeIds: ['w1'], detail: {}, raw: 'low_grounding w1' }];
-      const BASE_IDS = ['b1', 'b2', 'b3'];
-
-      it('offers the unwarned Requirements, never an Epic, a Feature or a warned item', async () => {
-        await render80({ mode: 'baseline', dryRunDiff: baselineRows(), warnings: WARNED });
-        expect(await screen.findByRole('button', { name: 'Approve 3 clean items' })).toBeInTheDocument();
-      });
-
-      it('says in the confirmation that the items were not scored, names no score signal, and gives BASELINE reasons for what is left out', async () => {
-        const userEvent = await render80({ mode: 'baseline', dryRunDiff: baselineRows(), warnings: WARNED });
-        await userEvent.click(await screen.findByRole('button', { name: 'Approve 3 clean items' }));
-        const dialog = await screen.findByRole('dialog', { name: 'Approve 3 clean items?' });
-        expect(dialog).toHaveTextContent(/keep the file's own text and are not scored/i);
-        expect(dialog.textContent).not.toMatch(/low score|low grounding|model confidence|with scores?\b|out-of-date/i);
-        expect(dialog).toHaveTextContent('3 items left out: 1 with warnings, 2 Epics and Features, which you check one by one.');
-        expect(within(dialog).getByRole('button', { name: 'Approve 3 clean items' })).toBeDisabled();
-      });
-
-      it('approves them in one call after the spot-check, and Undo puts them back', async () => {
-        const userEvent = await render80({ mode: 'baseline', dryRunDiff: baselineRows(), warnings: WARNED });
-        await userEvent.click(await screen.findByRole('button', { name: 'Approve 3 clean items' }));
-        await screen.findByRole('dialog', { name: 'Approve 3 clean items?' });
-        await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-        for (const title of ['Base one', 'Base two', 'Base three']) {
-          const dialog = await screen.findByRole('dialog');
-          await waitFor(() => expect(within(dialog).getAllByText(title).length).toBeGreaterThan(0));
-          await userEvent.click(within(dialog).getByRole('button', { name: 'Looks right and next' }));
-        }
-        const confirmation = await screen.findByRole('dialog', { name: 'Approve 3 clean items?' });
-        await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 3 clean items' }));
-
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', BASE_IDS, true));
-        await userEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-80', BASE_IDS, false));
-        expect(await screen.findByRole('button', { name: 'Approve 3 clean items' })).toBeInTheDocument();
-      });
-    });
-
-    it('opens a confirmation with the count and what is left out, focus on Cancel, and writes nothing', async () => {
-      const userEvent = await render80();
-      const dialog = await openConfirmation(userEvent);
-      expect(dialog).toHaveTextContent('60 to 95');
-      expect(dialog).toHaveTextContent('2 items left out: 1 flagged or with warnings, 1 not scored');
-      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
-      expect(within(dialog).getByRole('button', { name: 'Approve 5 clean items' })).toBeDisabled();
-      expect(jobsApi.setDiffEntriesReviewed).not.toHaveBeenCalled();
-    });
-
-    it('steps through the sample, lowest score first, and only then enables the approval', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-      const first = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(first).getAllByText('Clean one').length).toBeGreaterThan(0));
-      expect(within(first).getByRole('button', { name: 'Looks right and next' })).toBeInTheDocument();
-
-      await userEvent.click(within(first).getByRole('button', { name: 'Looks right and next' }));
-      await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Clean three').length).toBeGreaterThan(0));
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Looks right. 1 of 3 checked.');
-      await pressMark(userEvent);
-      await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Clean five').length).toBeGreaterThan(0));
-      await pressMark(userEvent);
-
-      const confirmation = await screen.findByRole('dialog', { name: 'Approve 5 clean items?' });
-      expect(confirmation).toHaveTextContent('3 of 3 checked');
-      expect(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' })).toBeEnabled();
-      expect(jobsApi.setDiffEntriesReviewed).not.toHaveBeenCalled();
-    });
-
-    it('focus: starting the spot-check leaves focus inside the details dialog, not stolen by the closing bulk dialog', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-      const details = await screen.findByRole('dialog');
-      await waitFor(() => expect(within(details).getAllByText('Clean one').length).toBeGreaterThan(0));
-      // Let the closing bulk dialog's exit finish; focus must still be in the details dialog.
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(details.contains(document.activeElement)).toBe(true);
-      expect(document.activeElement).not.toBe(document.body);
-    });
-
-    it('focus: after the spot-check completes and the confirmation is cancelled, focus is on the "Approve N clean items" button', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      const confirmation = await spotCheckAll(userEvent);
-      await userEvent.click(within(confirmation).getByRole('button', { name: 'Cancel' }));
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      const header = screen.getByRole('button', { name: 'Approve 5 clean items' });
-      await waitFor(() => expect(document.activeElement).toBe(header));
-    });
-
-    it('returns to the confirmation, keeping the progress, when the reviewer leaves the spot-check with Escape', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-      await screen.findByRole('dialog');
-      await pressMark(userEvent);
-      await userEvent.keyboard('{Escape}');
-
-      const confirmation = await screen.findByRole('dialog', { name: 'Approve 5 clean items?' });
-      expect(confirmation).toHaveTextContent('1 of 3 checked');
-      expect(within(confirmation).getByRole('button', { name: 'Continue spot-check' })).toBeInTheDocument();
-      expect(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' })).toBeDisabled();
-    });
-
-    it('marks all of them reviewed in ONE call, with a toast Undo and an announcement', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      const confirmation = await spotCheckAll(userEvent);
-
-      await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' }));
-
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1));
-      expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', CLEAN_IDS, true);
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Approved 5 clean items. Undo available.'));
-      await waitFor(() => expect(screen.queryByRole('button', { name: /^Approve \d+ clean items?$/ })).not.toBeInTheDocument());
-
-      await userEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-80', CLEAN_IDS, false));
-      expect(await screen.findByRole('button', { name: 'Approve 5 clean items' })).toBeInTheDocument();
-    });
-
-    it('puts the approval back, announces the failure and keeps the button when the save fails', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      const confirmation = await spotCheckAll(userEvent);
-      vi.mocked(jobsApi.setDiffEntriesReviewed).mockRejectedValueOnce(new Error('network'));
-
-      await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' }));
-
-      await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Couldn\'t approve 5 clean items. Try again.'));
-      // Nothing stays marked, and the confirmation is back with the reason and the progress kept.
-      const back = await screen.findByRole('dialog', { name: 'Approve 5 clean items?' });
-      expect(back).toHaveTextContent('Couldn\'t approve 5 clean items. Try again.');
-      expect(back).toHaveTextContent('3 of 3 checked');
-      expect(within(back).getByRole('button', { name: 'Approve 5 clean items' })).toBeEnabled();
-    });
-
-    it('works out the sample again after an exclude, and approves only what is still clean', async () => {
-      const userEvent = await render80();
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockResolvedValue({ dryRunDiff: diffRows('c1') } as any);
-      await openConfirmation(userEvent);
-      await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-      await screen.findByRole('dialog');
-
-      await userEvent.keyboard('x');
-      await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-80', 'c1', true));
-
-      // Four are left, so the sample is c2, c3 (rounded), c5 -- and the excluded one is not in it.
-      await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Clean two').length).toBeGreaterThan(0));
-      for (const title of ['Clean two', 'Clean four', 'Clean five']) {
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText(title).length).toBeGreaterThan(0));
-        await pressMark(userEvent);
-      }
-      const confirmation = await screen.findByRole('dialog', { name: 'Approve 4 clean items?' });
-      await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 4 clean items' }));
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', ['c2', 'c3', 'c4', 'c5'], true));
-    });
-
-    it('says it is still saving when "looks right" is pressed during a save in the spot-check', async () => {
-      const userEvent = await render80();
-      const save = deferred<{ dryRunDiff: unknown[] }>();
-      vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(() => save.promise as never);
-      await openConfirmation(userEvent);
-      await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-      const dialog = await screen.findByRole('dialog');
-      await userEvent.keyboard('x');
-      await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledTimes(1));
-
-      await pressMark(userEvent);
-
-      await waitFor(() => expect(within(dialog).getByRole('status')).toHaveTextContent('Still saving. Try again.'));
-      await act(async () => save.resolve({ dryRunDiff: diffRows('c1') }));
-    });
-
-    it('filters the tree to the clean items from the confirmation, without a way to mark them all reviewed', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-
-      await userEvent.click(screen.getByRole('button', { name: 'Show these items in the tree' }));
-
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      await waitFor(() => expect(screen.queryByText('Low item')).not.toBeInTheDocument());
-      expect(screen.getByText('Clean one')).toBeInTheDocument();
-      expect(screen.getByText(/clean items: 5 items/i)).toBeInTheDocument();
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Showing 5 clean items in the tree.');
-      expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
-      expect(screen.queryByLabelText('Hide reviewed')).not.toBeInTheDocument();
-    });
-
-    it('drops the clean-items tree filter once they are approved, so no row keeps a stale "Not flagged" chip', async () => {
-      const userEvent = await render80();
-      await openConfirmation(userEvent);
-      await userEvent.click(screen.getByRole('button', { name: 'Show these items in the tree' }));
-      await waitFor(() => expect(screen.getByText(/clean items: 5 items/i)).toBeInTheDocument());
-
-      await userEvent.click(screen.getByRole('button', { name: 'Approve 5 clean items' }));
-      const confirmation = await spotCheckAll(userEvent);
-      await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' }));
-
-      await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', CLEAN_IDS, true));
-      await waitFor(() => expect(screen.queryByText(/clean items: \d+ items/i)).not.toBeInTheDocument());
-      expect(screen.getByText('Low item')).toBeInTheDocument();
-    });
-
-    describe('review-state correctness (G3)', () => {
-      function stubWritePreview() {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
-        useAuthStore.getState().login('https://ado.example', 'Jane', 'user-descriptor-1');
-        vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue({
-          createdTotal: 7,
-          createdLocalIds: [...CLEAN_IDS, 'low', 'unscored'],
-          createdByType: { Requirement: 7 },
-          excluded: { direct: 0, viaAncestor: 0 },
-          parentLinks: 0,
-          figuresToAttach: 0,
-          figuresUnavailable: 0, existingItemsChanged: 0, existingChanges: [],
-          existingGettingChildren: 0,
-          existingWithoutNewParentLink: 0,
-          traceLinks: { planned: 0, skipped: 0 },
-          hasWork: true,
-          figuresOnly: false,
-        });
-      }
-      async function approveAll(userEvent: Awaited<ReturnType<typeof render80>>) {
-        await openConfirmation(userEvent);
-        const confirmation = await spotCheckAll(userEvent);
-        await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' }));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledWith('job-80', CLEAN_IDS, true));
-      }
-
-      it('two Approve clicks in one tick save once', async () => {
-        const userEvent = await render80();
-        const save = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockReturnValue(save.promise as never);
-        await openConfirmation(userEvent);
-        const confirmation = await spotCheckAll(userEvent);
-        const approve = within(confirmation).getByRole('button', { name: 'Approve 5 clean items' });
-
-        act(() => {
-          fireEvent.click(approve);
-          fireEvent.click(approve);
-        });
-        await act(async () => save.resolve({ dryRunDiff: [] }));
-
-        await waitFor(() => expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Approved 5 clean items. Undo available.'));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(1);
-      });
-
-      it('a failed Undo keeps how the items were approved: still in bulk, with the spot-check kept', async () => {
-        stubWritePreview();
-        const userEvent = await render80();
-        vi.mocked(jobsApi.setDiffEntriesReviewed)
-          .mockResolvedValueOnce({ dryRunDiff: [] })
-          .mockRejectedValueOnce(new Error('network'));
-        await approveAll(userEvent);
-
-        await userEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-80', CLEAN_IDS, false);
-        await screen.findByText(/failed to update review state/i);
-
-        await userEvent.click(await screen.findByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
-        expect(
-          await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at.'),
-        ).toBeInTheDocument();
-      });
-
-      it('counts the items the reviewer looked at as looked at from the moment of the approval, before its save is back', async () => {
-        stubWritePreview();
-        const userEvent = await render80();
-        const save = deferred<{ dryRunDiff: never[] }>();
-        vi.mocked(jobsApi.setDiffEntriesReviewed).mockReturnValue(save.promise as never);
-        await approveAll(userEvent);
-
-        await userEvent.click(await screen.findByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i }));
-
-        expect(
-          await screen.findByText('Review: 3 approved in bulk after you looked at them, 2 approved in bulk without being looked at.'),
-        ).toBeInTheDocument();
-        await act(async () => save.resolve({ dryRunDiff: [] }));
-      });
-
-      it('Undo of a bulk approval leaves alone an item that was excluded since', async () => {
-        const userEvent = await render80();
-        vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockResolvedValue({
-          dryRunDiff: diffRows().map((row) => (row.localId === 'c3' ? { ...row, excluded: true } : row)),
-        } as never);
-        await approveAll(userEvent);
-
-        await clickUntilCalled(userEvent, () => screen.getByRole('checkbox', { name: /write clean three/i }), jobsApi.setDiffEntryExcluded as never);
-        await waitFor(() => expect(screen.getByRole('checkbox', { name: /write clean three/i })).not.toBeChecked()); // left out
-        await userEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-
-        await waitFor(() => expect(jobsApi.setDiffEntriesReviewed).toHaveBeenCalledTimes(2));
-        expect(jobsApi.setDiffEntriesReviewed).toHaveBeenLastCalledWith('job-80', ['c1', 'c2', 'c4', 'c5'], false);
-      });
-
-      it('an excluded sample item that comes back by Undo has to be looked at again', async () => {
-        const userEvent = await render80();
-        vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation((async (_id: string, _localId: string, excluded: boolean) => ({
-          dryRunDiff: diffRows(excluded ? 'c1' : undefined),
-        })) as never);
-        await openConfirmation(userEvent);
-        await userEvent.click(screen.getByRole('button', { name: 'Start spot-check' }));
-        await screen.findByRole('dialog');
-        // Look at Clean one (checked), step on, step back to it and exclude it.
-        await pressMark(userEvent);
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Clean three').length).toBeGreaterThan(0));
-        await userEvent.keyboard('k');
-        await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText('Clean one').length).toBeGreaterThan(0));
-        await userEvent.keyboard('x');
-        await waitFor(() => expect(jobsApi.setDiffEntryExcluded).toHaveBeenCalledWith('job-80', 'c1', true));
-        // The sample for the four left is Clean two, four and five.
-        for (const title of ['Clean two', 'Clean four', 'Clean five']) {
-          await waitFor(() => expect(within(screen.getByRole('dialog')).getAllByText(title).length).toBeGreaterThan(0));
-          await pressMark(userEvent);
-        }
-        await screen.findByRole('dialog', { name: 'Approve 4 clean items?' });
-
-        // The toast sits outside the modal, so it is clicked directly.
-        fireEvent.click((await screen.findByText('Undo')).closest('button')!);
-
-        const back = await screen.findByRole('dialog', { name: 'Approve 5 clean items?' });
-        // Clean five was checked; Clean one was checked before it was excluded and must not count any more.
-        await waitFor(() => expect(back).toHaveTextContent('1 of 3 checked'));
-        expect(within(back).getByRole('button', { name: 'Approve 5 clean items' })).toBeDisabled();
-      });
-
-      it('a bulk approve that empties a queue that was never opened still shows the "Review queue done." row, with focus', async () => {
-        const userEvent = await render80({ dryRunDiff: diffRows().slice(0, 5) });
-        await openConfirmation(userEvent);
-        const confirmation = await spotCheckAll(userEvent);
-
-        await userEvent.click(within(confirmation).getByRole('button', { name: 'Approve 5 clean items' }));
-
-        await waitFor(() => expect(screen.getByText('Review queue done.')).toHaveFocus());
-      });
-    });
-  });
 });
 
 describe('JobDetail: the nothing-written line (DESIGN.md §0)', () => {
@@ -5451,17 +3883,6 @@ describe('JobDetail: the review state puts the task first (DESIGN.md §11.3.5, r
     expect(screen.queryByText('Duplicates skipped')).not.toBeInTheDocument();
   });
 
-  it('starts the guided review from the heading, in risk order, and hides that start once the queue is open', async () => {
-    await mountReview();
-    const start = await screen.findByTestId('review-start');
-    expect(start).toHaveTextContent('1 still to review, riskiest first.');
-    expect(screen.getByTestId('review-header')).toContainElement(start);
-    const { default: userEvent } = await import('@testing-library/user-event');
-    await userEvent.click(within(start).getByRole('button', { name: 'Start review' }));
-    expect(await screen.findByRole('dialog')).toBeInTheDocument();
-    expect(screen.queryByTestId('review-start')).not.toBeInTheDocument();
-  });
-
   it('offers Expand all and Collapse all in the More menu, and they open and close the tree', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getSummary').mockResolvedValue({ created: 3, reused: 0, dedupSkipped: 0, flagged: 0, warnings: [] });
@@ -5551,7 +3972,7 @@ describe('JobDetail: one toolbar row above the proposed items (DESIGN.md §11.3.
     vi.spyOn(jobsApi, 'getFigureFile').mockResolvedValue(null);
   });
 
-  it('puts the risk-order action, the filters and the bulk actions on the same row', async () => {
+  it('puts the filters and the More menu on the same row', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
       id: 'job-tb', status: 'diff_ready', mode: 'survey', createdAt: new Date().toISOString(),
@@ -5564,12 +3985,10 @@ describe('JobDetail: one toolbar row above the proposed items (DESIGN.md §11.3.
     await screen.findByText('Flagged epic');
 
     const rowOf = (el: HTMLElement): Element | null => el.closest('.border-b');
-    const risk = await screen.findByRole('button', { name: /Review in risk order/ });
     const filter = screen.getByLabelText('Filter by title or customer ID');
-    const exclude = screen.getByRole('button', { name: /more actions/i });
-    expect(rowOf(risk)).not.toBeNull();
-    expect(rowOf(risk)).toBe(rowOf(filter));
-    expect(rowOf(risk)).toBe(rowOf(exclude));
+    const more = screen.getByRole('button', { name: /more actions/i });
+    expect(rowOf(filter)).not.toBeNull();
+    expect(rowOf(filter)).toBe(rowOf(more));
   });
 });
 
@@ -5676,8 +4095,10 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     const events = await import('../api/events');
     vi.mocked(events.subscribeToJobEvents).mockImplementation(() => () => {});
     renderAt(String(job.id));
-    // The bar's one button names the next step: "Fix N items" while something blocks the write, then "Write N items" (owner decision, 2026-11-25).
-    return screen.findByRole('button', { name: /^(Write\b.*Azure DevOps|Fix \d+ items?)$/i });
+    // The bar's main button: Write once nothing blocks the write, else the review button that says what is left ("Start review · N to fix",
+    // decision 10).
+    await screen.findByRole('region', { name: 'Review decision' });
+    return waitFor(() => screen.queryByRole('button', { name: /^Write\b.*Azure DevOps$/i }) ?? screen.getByRole('button', { name: /^(Start|Continue) review\b/ }));
   }
   const duplicateIds = (nodeIds: string[]) => ({
     kind: 'duplicate_customer_id', severity: 'needs_review', nodeIds, detail: {}, raw: 'Customer ID reported on several requirements.',
@@ -5751,14 +4172,15 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     expect(await screen.findByTestId('about-decisions')).toHaveTextContent('Rename “Design and construction” to “Environment and safety”: undone, kept as the file has it.');
   });
 
-  it('names the next step, "Fix 2 items", while a fix item is open: states the reason in text, and never opens the write dialog', async () => {
-    const write = await mount({ id: 'gate-1', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
-    expect(write).toHaveAccessibleName('Fix 2 items');
-    expect(write).not.toBeDisabled();
+  it('offers the review, "Start review · 2 to fix", while a fix item is open: states the reason in text, and opens the review, never the write dialog', async () => {
+    const review = await mount({ id: 'gate-1', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
+    expect(review).toHaveAccessibleName('Start review · 2 to fix');
+    expect(review).not.toBeDisabled();
     expect(screen.queryByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).not.toBeInTheDocument(); // the yellow control appears only when the write can happen
     expect(screen.getByText(fullText('2 items to fix before writing'))).toBeInTheDocument();
 
-    await userEvent.click(write);
+    await userEvent.click(review);
+    expect(await screen.findByRole('dialog', { name: /^Review/ })).toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: /^write (these|\d+) items? to azure devops\?$/i })).not.toBeInTheDocument();
   });
 
@@ -5768,7 +4190,7 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
 
     it('blocks Write like any fix item, and says so in the same words', async () => {
       const write = await mount({ id: 'gate-cl-1', dryRunDiff: [req('r1', { traceLinks: [needsChoice] }), req('r2')], warnings: [] });
-      expect(write).toHaveAccessibleName('Fix 1 item');
+      expect(write).toHaveAccessibleName('Start review · 1 to fix');
       expect(screen.getByText(fullText('1 item to fix before writing'))).toBeInTheDocument();
     });
 
@@ -5782,46 +4204,24 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       expect(screen.queryByText(/to fix before writing/i)).not.toBeInTheDocument();
     });
 
-    it('takes the reviewer to the item when Write is pressed', async () => {
-      const write = await mount({ id: 'gate-cl-3', dryRunDiff: [req('r1', { traceLinks: [needsChoice] }), req('r2')], warnings: [] });
-      await userEvent.click(write);
-      expect(await screen.findByRole('button', { name: 'Clear warning filter' })).toBeInTheDocument(); // the tree is narrowed to it
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Write is blocked: 1 item to fix before writing. Showing it.');
+    it('opens the review at the link to choose when the review button is pressed', async () => {
+      const review = await mount({ id: 'gate-cl-3', dryRunDiff: [req('r1', { traceLinks: [needsChoice] }), req('r2')], warnings: [] });
+      await userEvent.click(review);
+      const dialog = await screen.findByRole('dialog', { name: /^Review/ });
+      expect(within(dialog).getByRole('heading', { level: 2, name: 'Choose the customer requirement to link' })).toBeInTheDocument();
+      expect(within(dialog).getAllByText('Title r1').length).toBeGreaterThan(0);
     });
   });
 
-  it('still lists a link to choose that was marked reviewed when Fix is pressed: reviewing it did not decide it (finding 2026-12-17)', async () => {
-    const needs = { sourceLocalId: 'r1', referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob', targetCustomerId: 'X-ABC-124', origin: 'customer_code', resolutionStatus: 'needs_choice', candidates: [] };
-    const write = await mount({ id: 'gate-cl-rev', dryRunDiff: [req('r1', { reviewed: true, traceLinks: [needs] }), req('r2')], warnings: [] });
-    await userEvent.click(write);
-    expect((await screen.findAllByText('Title r1')).length).toBeGreaterThan(0);
-    expect(screen.queryByText(/all \d+ items? reviewed/i)).not.toBeInTheDocument();
-    expect(screen.queryByRole('checkbox', { name: /hide reviewed/i })).not.toBeInTheDocument(); // nothing to hide: each one still blocks
-  });
-
-  it('changes the row\'s chip once its link is chosen, instead of still asking (finding 2026-12-17)', async () => {
+  it('still counts a link to choose that was marked reviewed, and opens the review at it: reviewing it did not decide it (finding 2026-12-17)', async () => {
     const cand = (adoId: number) => ({ adoId, type: 'Requirement', title: `T${adoId}`, areaPath: 'A', parentId: null, customerId: 'X-ABC-124' });
-    const needs = (source: string) => ({ sourceLocalId: source, referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob', targetCustomerId: 'X-ABC-124', origin: 'customer_code', resolutionStatus: 'needs_choice', candidates: [cand(500), cand(731)] });
-    const write = await mount({ id: 'gate-cl-chip', dryRunDiff: [req('r1', { traceLinks: [needs('r1')] }), req('r2', { traceLinks: [needs('r2')] })], warnings: [] });
-    const decided = [req('r1', { traceLinks: [{ ...needs('r1'), resolutionStatus: 'resolved', resolvedAdoId: 500, candidates: undefined }] }), req('r2', { traceLinks: [needs('r2')] })];
-    vi.mocked(jobsApi.chooseCustomerLink).mockResolvedValue({ dryRunDiff: decided } as any);
-    await userEvent.click(write);
-    await userEvent.click((await screen.findAllByText('Title r1'))[0]);
-    const dialog = await screen.findByRole('dialog');
-    await userEvent.click(within(dialog).getByTestId('customer-candidate-500').querySelector('button[role="checkbox"]') as HTMLElement);
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Link selected (1)' }));
-    await waitFor(() => expect(jobsApi.chooseCustomerLink).toHaveBeenCalledWith('gate-cl-chip', 'r1', 'X-ABC-124', [500]));
-    // The chosen row says it is decided; the other still asks.
-    expect(await screen.findAllByText('Decided')).toHaveLength(1);
-    expect(screen.getAllByText('Choose a link').length).toBeGreaterThan(0);
-  });
-
-  it('jumps to the first blocker when Write is pressed while blocked', async () => {
-    const write = await mount({ id: 'gate-2', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
-    expect(screen.queryByRole('checkbox', { name: /hide reviewed/i })).not.toBeInTheDocument();
-    await userEvent.click(write);
-    // The same focus the "Fix in tree" button gives: the tree narrows to the blocker and "Hide reviewed" appears.
-    expect(await screen.findByRole('checkbox', { name: /hide reviewed/i })).toBeInTheDocument();
+    const needs = { sourceLocalId: 'r1', referenceName: 'Microsoft.VSTS.Common.Affects-Forward', displayName: 'Affects', targetKind: 'crossJob', targetCustomerId: 'X-ABC-124', origin: 'customer_code', resolutionStatus: 'needs_choice', candidates: [cand(500), cand(731)] };
+    const review = await mount({ id: 'gate-cl-rev', dryRunDiff: [req('r1', { reviewed: true, traceLinks: [needs] }), req('r2')], warnings: [] });
+    expect(review).toHaveAccessibleName(/· 1 to fix$/);
+    await userEvent.click(review);
+    const dialog = await screen.findByRole('dialog', { name: /^Review/ });
+    expect(within(dialog).getByRole('heading', { level: 2, name: 'Choose the customer requirement to link' })).toBeInTheDocument();
+    expect(within(dialog).getAllByText('Title r1').length).toBeGreaterThan(0);
   });
 
   it('opens the dialog once every fix item is decided (an excluded item counts as decided)', async () => {
@@ -5842,41 +4242,6 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     expect(write).not.toHaveAttribute('aria-disabled', 'true');
   });
 
-  it('offers no "Mark all reviewed" on a fix kind, but does on a review kind', async () => {
-    await mount({ id: 'gate-5', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
-    await userEvent.click(await screen.findByRole('button', { name: 'Fix in tree' }));
-    expect(screen.queryByRole('button', { name: 'Mark all reviewed' })).not.toBeInTheDocument();
-  });
-
-  it('shows "Mark all reviewed" for a review kind', async () => {
-    await mount({
-      id: 'gate-6', dryRunDiff: [req('r1'), req('r2')],
-      warnings: [{ kind: 'criteria_value_ungrounded', severity: 'needs_review', nodeIds: ['r1', 'r2'], detail: {}, raw: 'x' }],
-    });
-    await userEvent.click(await screen.findByRole('button', { name: /review in tree/i }));
-    expect(await screen.findByRole('button', { name: 'Mark all reviewed' })).toBeInTheDocument();
-  });
-
-  it('clears a missing-Customer-ID kind with one counted acknowledgement, which can be undone', async () => {
-    vi.mocked(jobsApi.setWarningsAcknowledged).mockResolvedValue({ warnings: [] } as any);
-    const noId = { kind: 'missing_source_reference', severity: 'needs_review', nodeIds: ['r1', 'r2'], detail: {}, raw: 'Requirement has no Customer ID.' };
-    const write = await mount({ id: 'gate-7', dryRunDiff: [req('r1'), req('r2')], warnings: [noId] });
-    expect(write).toHaveAccessibleName('Fix 2 items');
-
-    await userEvent.click(screen.getByRole('button', { name: 'Accept 2 without a Customer ID' }));
-
-    expect(jobsApi.setWarningsAcknowledged).toHaveBeenCalledWith('gate-7', { kind: 'missing_source_reference', raws: undefined, acknowledged: true });
-    // Said as what was accepted, not as a generic "handled".
-    expect(await screen.findByText('Accepted 2 without a Customer ID.')).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toBeEnabled());
-    expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
-  });
-
-  it('offers the counted acknowledgement only for kinds that allow it', async () => {
-    await mount({ id: 'gate-8', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
-    expect(screen.queryByRole('button', { name: /^Accept \d+ without/ })).not.toBeInTheDocument();
-  });
-
   it('does not gate a job that is not awaiting review', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
@@ -5888,47 +4253,6 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
     await screen.findByText('Title r1');
     expect(screen.queryByText(/to fix before writing/i)).not.toBeInTheDocument();
   });
-  it('says why Write did nothing in the live region and moves focus to the tree, so neither a screen reader nor a keyboard user is left behind', async () => {
-    const write = await mount({ id: 'gate-a11y', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
-    await userEvent.click(write);
-    await waitFor(() =>
-      expect(screen.getByTestId('review-queue-status')).toHaveTextContent('Write is blocked: 2 items to fix before writing. Showing them.'),
-    );
-    await waitFor(() => expect(document.activeElement).toBe(document.getElementById('proposed-tree')));
-  });
-
-  it('takes a blocked Write to the warning itself when the blocker has no tree items, instead of an empty tree', async () => {
-    const zero = (raw: string) => ({ kind: 'zero_nodes', severity: 'pipeline_issue', nodeIds: [], detail: {}, raw });
-    const write = await mount({ id: 'gate-empty', dryRunDiff: [req('r1')], warnings: [zero('Section 3 produced 0 work items.'), zero('Section 7 produced 0 work items.')] });
-    expect(write).toHaveAccessibleName(/^Fix \d+ items?$/);
-    await userEvent.click(write);
-    await waitFor(() => expect(document.activeElement).toBe(document.getElementById('integrity-warnings')));
-    // The tree is not narrowed to nothing.
-    expect(screen.queryByRole('checkbox', { name: /hide reviewed/i })).not.toBeInTheDocument();
-    expect(screen.getByText('Title r1')).toBeInTheDocument();
-  });
-
-  it('clears a group filter when its group empties, so a pressed chip can never vanish and leave the tree filtered to nothing', async () => {
-    const excluded = new Set<string>();
-    const items = () => [
-      req('a', { title: 'Loose one', groundingScore: 0.1, excluded: excluded.has('a') }),
-      req('b', { title: 'Loose two', groundingScore: 0.05, excluded: excluded.has('b') }),
-      req('c', { title: 'Healthy one', groundingScore: 0.9, qualityScore: 90, excluded: excluded.has('c') }),
-    ];
-    vi.spyOn(jobsApi, 'setDiffEntryExcluded').mockImplementation(async (_id, localId, value) => {
-      if (value) excluded.add(localId);
-      else excluded.delete(localId);
-      return { dryRunDiff: items() } as any;
-    });
-    await mount({ id: 'gate-chip', dryRunDiff: items(), warnings: [] });
-    await userEvent.click(screen.getByRole('button', { name: /^check · 2$/i }));
-    expect(screen.queryByText('Healthy one')).not.toBeInTheDocument();
-    await chooseBulk(userEvent, /^exclude matching$/i);
-    // Both Check items are now excluded: the group is empty, its chip is gone, and the filter with it.
-    await waitFor(() => expect(screen.queryByRole('button', { name: /^check/i })).not.toBeInTheDocument());
-    expect(screen.getByText('Healthy one')).toBeInTheDocument();
-  });
-
   it('keeps a "Skip to proposed items" link first in the page, which moves focus to the tree (WCAG 2.4.1)', async () => {
     await mount({ id: 'gate-skip', dryRunDiff: [req('r1'), req('r2')], warnings: [] });
     const skip = screen.getByRole('link', { name: 'Skip to proposed items' });
@@ -5949,16 +4273,17 @@ describe('JobDetail: the write gate is a hard block (DESIGN.md §11.3.5, review 
       expect(screen.getAllByRole('button', { name: /^Write\b.*(Azure DevOps|items?( to .+)?)$/i })).toHaveLength(1);
     });
 
-    it('carries the blocker count in text, linked to Write, and a blocked Write still jumps to the first blocker', async () => {
-      const write = await mount({ id: 'bar-2', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
+    it('carries the blocker count in text and the next step, both linked to the review button, which opens the review at that step', async () => {
+      const review = await mount({ id: 'bar-2', dryRunDiff: [req('r1'), req('r2')], warnings: [duplicateIds(['r1', 'r2'])] });
       const bar = screen.getByRole('region', { name: 'Review decision' });
       const reason = within(bar).getByText(fullText('2 items to fix before writing'));
-      // The reason, then the item Write goes to first (#7).
-      expect((write.getAttribute('aria-describedby') ?? '').split(' ')).toEqual([reason.id, 'write-next-item']);
-      expect(within(bar).getByText(/^Next:/)).toBeInTheDocument();
-      expect(write).toHaveAccessibleName(/^Fix \d+ items?$/);
-      await userEvent.click(write);
-      expect(await screen.findByRole('checkbox', { name: /hide reviewed/i })).toBeInTheDocument();
+      const next = within(bar).getByText(/^Next:/);
+      expect((review.getAttribute('aria-describedby') ?? '').split(' ')).toEqual([reason.id, next.id]);
+      expect(review).toHaveAccessibleName('Start review · 2 to fix');
+      const step = next.textContent!.replace(/^Next:\s*/, '');
+      await userEvent.click(review);
+      const dialog = await screen.findByRole('dialog', { name: /^Review/ });
+      expect(within(dialog).getByRole('heading', { level: 2, name: step })).toBeInTheDocument();
     });
 
     it('keeps Write the only signal-yellow control on the page', async () => {

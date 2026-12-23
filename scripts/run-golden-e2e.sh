@@ -410,6 +410,27 @@ fi
 review_versions() { # <job id> -> the confirm body {"diffVersion":N,"destinationVersion":M}
   curl -sS -b "$COOKIE_JAR" "http://localhost:${ORCH_PORT}/jobs/$1/write-preview" | jq -c '{diffVersion, destinationVersion}'
 }
+# BE-016: confirm answers once the Write is queued ({"status":"writing","queued":true,"createdCount":0}); the write worker then runs it and
+# the job ends 'succeeded', or back on 'diff_ready' when the write failed (safe to retry). Follow it to the end, as the review page does.
+wait_for_write() { # <job id> -> the written job; fails unless the write succeeded
+  local id="$1" body status
+  for ((i = 0; i < 120; i++)); do
+    body="$(curl -sS -b "$COOKIE_JAR" "http://localhost:${ORCH_PORT}/jobs/${id}")" || { log "Polling job $id after its write failed" >&2; return 1; }
+    status="$(echo "$body" | jq -r '.status')"
+    if [ "$status" = "succeeded" ]; then
+      echo "$body"
+      return 0
+    fi
+    if [ "$status" != "writing" ]; then
+      log "The write of job $id ended on '$status', not 'succeeded'" >&2
+      log "--- pipeline-worker.log ---" >&2; tail -n 80 "$LOG_DIR/pipeline-worker.log" >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
+  log "TIMED OUT waiting for the write of job $id" >&2
+  return 1
+}
 log "Confirming job #1"
 # The fixture's "1 Perimeter Intrusion Detection" is a heading (a numbered title on a line of its own): its statement has no code, so no
 # Customer ID, and the write gate (409 fix_before_writing) wants that counted notice accepted first, as a reviewer does (see write_job).
@@ -417,8 +438,10 @@ curl -sS -b "$COOKIE_JAR" -X PATCH "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID
   -H 'Content-Type: application/json' -d '{"kind":"missing_source_reference","acknowledged":true}' >/dev/null || true
 CONFIRM1_RESPONSE="$(curl -sf -b "$COOKIE_JAR" -X POST "http://localhost:${ORCH_PORT}/jobs/${JOB1_ID}/confirm" \
   -H 'Content-Type: application/json' -d "$(review_versions "$JOB1_ID")")"
-CONFIRM1_CREATED_COUNT="$(echo "$CONFIRM1_RESPONSE" | jq -r '.createdCount')"
 log "Job #1 confirm response: $CONFIRM1_RESPONSE"
+JOB1_WRITTEN="$(wait_for_write "$JOB1_ID")" || exit 1
+CONFIRM1_CREATED_COUNT="$(echo "$JOB1_WRITTEN" | jq -r '.createdItemCount')"
+log "Job #1 written: $CONFIRM1_CREATED_COUNT item(s) created"
 if [ "$CONFIRM1_CREATED_COUNT" -lt 1 ]; then
   log "ASSERTION FAILED: expected createdCount >= 1, got $CONFIRM1_CREATED_COUNT"
   exit 1
@@ -492,6 +515,7 @@ write_job() { # <job id>: accept the counted "no Customer ID" warning the way a 
     log "Writing job $id was refused: HTTP $status: $body" >&2
     return 1
   fi
+  wait_for_write "$id" >/dev/null || return 1
   echo "$body"
 }
 submit_md() { # <file> <upload name>

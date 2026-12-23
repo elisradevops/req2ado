@@ -29,6 +29,7 @@ export const openWebUiModelEntrySchema = z
     object: z.string().optional(),
     owned_by: z.string().optional(),
     preset: z.boolean().optional(),
+    arena: z.boolean().optional(),
     mode: z.string().optional(),
     max_input_tokens: limit.optional(),
     max_output_tokens: limit.optional(),

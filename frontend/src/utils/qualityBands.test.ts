@@ -7,9 +7,9 @@ describe('qualityBands', () => {
       [0, 'failing', 'Needs rework'],
       [49, 'failing', 'Needs rework'],
       [50, 'partial', 'Needs review'],
-      [74, 'partial', 'Needs review'],
-      [75, 'good', 'Solid'],
-      [76, 'good', 'Solid'],
+      [79, 'partial', 'Needs review'], // owner, 2026-12-22: green from 80, app-wide
+      [80, 'good', 'Solid'],
+      [81, 'good', 'Solid'],
       [100, 'good', 'Solid'],
     ];
     for (const [score, tone, label] of rows) {

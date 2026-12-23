@@ -28,14 +28,16 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { FileRulebookService, RulebookRejected, type RulebookView } from './file-rulebook.service';
 import { StudyPreviewService } from './study-preview.service';
+import { ReviewDecisionsService, type ReviewDecisionRequest, type ReviewDecisionResult } from './review-decisions.service';
 import { parseCustomerCodeRule, withCustomerCode } from './customer-code-rule';
 import { Throttle } from '@nestjs/throttler';
 import { Body } from '@nestjs/common';
 import type { Response } from 'express';
 import type { CanonicalDoc } from '@req2ado/shared-ts';
-import { decorateStoredDiff, JobsService, JobSummary, type JobDetail } from './jobs.service';
+import { decorateStoredDiff, JobsService, JobSummary, type ExistingItem, type JobDetail, type WriteResult } from './jobs.service';
+import type { LastWrite } from './write-outcome';
 import { IngestionHttpClient, StructureReadingError,
-  type StructureProgress, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+  type StructureProgress, type RewriteComparison, type ScoreExplanation, ENHANCEMENT_PASSES, type EnhancementPass } from './ingestion-http.client';
 import { engineFor, type EngineDecision, type StructureStatus } from './structure-engine';
 
 // What an administrator does when SSE cannot keep its reading (ingestion's own message says the same).
@@ -68,6 +70,8 @@ import type { WarningRecord } from '../writeback/dry-run.service';
 import { Public } from '../auth/public.decorator';
 import { VALID_REQUIREMENT_TAGS } from '../../config/requirement-type-fields';
 import { BusinessImpactChoiceError, chooseBusinessImpactField, type TargetProfile } from './target-profile';
+import { suggestAssetTargets } from './asset-suggestions';
+import { UNATTACHED_ASSETS_KIND } from './write-gate';
 
 // A DELIBERATE SUBSET of ingestion/app/dispatch.py's own _SUPPORTED_EXTENSIONS
 // (which also accepts .gif/.bmp/.webp -- used by the KB ingest path, where a
@@ -189,6 +193,87 @@ export function parseReviewedVersions(body: { diffVersion?: unknown; destination
   return { diffVersion: body!.diffVersion as number, destinationVersion: body!.destinationVersion as number };
 }
 
+// The most existing items one Compare read may name (POST :id/existing-items/read).
+const MAX_EXISTING_ITEMS_READ = 200;
+
+// The decisions POST :id/review-decisions takes (review-decisions.service.ts). The first seven name their items by localIds alone.
+const DECISIONS_BY_LOCAL_IDS = ['exclude', 'include', 'reviewed', 'unreviewed', 'approve_skip', 'unapprove_skip', 'undo_create_as_new'] as const;
+const REVIEW_DECISIONS: readonly string[] = [...DECISIONS_BY_LOCAL_IDS, 'create_as_new', 'customer_link', 'attach_asset', 'asset_not_needed', 'asset_undo', 'acknowledge'];
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isIdList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === 'string' && id.length > 0);
+
+// A review decision's body checked by hand, as every route here does, and rebuilt from its known fields only (nothing else sent is passed on).
+// The counts (expectedCount against what is sent, the 500 limit) are the service's to check.
+function parseReviewDecision(body: unknown): ReviewDecisionRequest {
+  if (!isRecord(body)) throw new BadRequestException('the request must be a JSON object');
+  const { decision, expectedCount } = body;
+  if (typeof decision !== 'string' || !REVIEW_DECISIONS.includes(decision)) {
+    throw new BadRequestException(`decision must be one of: ${REVIEW_DECISIONS.join(', ')}`);
+  }
+  if (typeof expectedCount !== 'number' || !Number.isInteger(expectedCount) || expectedCount < 0) {
+    throw new BadRequestException('expectedCount must be a whole number');
+  }
+  const localIds = (): string[] => {
+    if (!isIdList(body.localIds)) throw new BadRequestException('localIds must be a non-empty list of item ids');
+    return body.localIds;
+  };
+  const items = (): Record<string, unknown>[] => {
+    if (!Array.isArray(body.items) || body.items.length === 0) throw new BadRequestException('items must be a non-empty list');
+    return body.items.map((item) => (isRecord(item) ? item : {}));
+  };
+  switch (decision) {
+    case 'create_as_new': {
+      const ids = localIds();
+      const params = body.params;
+      if (!isRecord(params) || typeof params.linkTree !== 'boolean' || typeof params.relateToExisting !== 'boolean') {
+        throw new BadRequestException('params.linkTree and params.relateToExisting must be true or false');
+      }
+      return { decision, expectedCount, localIds: ids, params: { linkTree: params.linkTree, relateToExisting: params.relateToExisting } };
+    }
+    case 'customer_link':
+      return {
+        decision,
+        expectedCount,
+        items: items().map(({ localId, code, adoIds }) => {
+          if (typeof localId !== 'string' || localId.length === 0) throw new BadRequestException('each item must name its localId');
+          if (typeof code !== 'string' || code.trim() === '') throw new BadRequestException('code must be the customer code');
+          if (!Array.isArray(adoIds) || adoIds.some((adoId) => !Number.isInteger(adoId) || adoId <= 0)) {
+            throw new BadRequestException('adoIds must be a list of work item ids (empty to link none)');
+          }
+          return { localId, code, adoIds: adoIds as number[] };
+        }),
+      };
+    case 'attach_asset':
+      return {
+        decision,
+        expectedCount,
+        items: items().map(({ assetId, targetLocalId }) => {
+          if (typeof assetId !== 'string' || assetId.length === 0) throw new BadRequestException('each item must name its assetId');
+          if (typeof targetLocalId !== 'string' || targetLocalId.length === 0) {
+            throw new BadRequestException('targetLocalId must be an entry id to attach the asset to');
+          }
+          return { assetId, targetLocalId };
+        }),
+      };
+    case 'asset_not_needed':
+    case 'asset_undo':
+      if (!isIdList(body.assetIds)) throw new BadRequestException('assetIds must be a non-empty list of figure or table ids');
+      return { decision, expectedCount, assetIds: body.assetIds };
+    case 'acknowledge': {
+      const { kind, raws } = body;
+      if (typeof kind !== 'string' || kind.length === 0) throw new BadRequestException('kind must be a non-empty string');
+      if (!Array.isArray(raws) || raws.length === 0 || !raws.every((raw) => typeof raw === 'string')) {
+        throw new BadRequestException('raws must be a non-empty list of strings');
+      }
+      return { decision, expectedCount, kind, raws: raws as string[] };
+    }
+    default:
+      return { decision: decision as (typeof DECISIONS_BY_LOCAL_IDS)[number], expectedCount, localIds: localIds() };
+  }
+}
+
 @Controller('jobs')
 export class JobsController {
   private readonly logger = new Logger(JobsController.name);
@@ -217,6 +302,8 @@ export class JobsController {
     @Optional() private readonly studyPreview?: StudyPreviewService,
     // Optional so tests constructing JobsController directly continue working; used for parent validation/lookup on submit and read-back.
     @Optional() private readonly mcpClient?: McpClient,
+    // The Review wizard's decisions over many items (POST :id/review-decisions); optional so tests constructing JobsController directly keep working.
+    @Optional() private readonly reviewDecisions?: ReviewDecisionsService,
   ) {}
 
   // The AI summaries already written in this process (P6): a re-upload of the same file gets its summary at once.
@@ -1065,6 +1152,9 @@ export class JobsController {
       requirementDisciplineField: { referenceName: string; allowedValues: string[] } | null;
       externalParent: ExternalParentSummary | null;
       externalParentError: string | null;
+      // Each figure or table no item carries -> the item its "Goes to" picker starts on (asset-suggestions.ts), null when none. Empty when
+      // the job has no 'assets_unattached' record.
+      assetSuggestions: Record<string, string | null>;
     }
   > {
     // userId is internal (ownership only) -- strip it before returning so
@@ -1126,7 +1216,17 @@ export class JobsController {
       requirementDisciplineField,
       externalParent,
       externalParentError,
+      assetSuggestions: this.assetSuggestions(job),
     };
+  }
+
+  private assetSuggestions(job: { warnings: (WarningRecord | string)[]; dryRunDiff: unknown }): Record<string, string | null> {
+    const diff = Array.isArray(job.dryRunDiff) ? (job.dryRunDiff as Parameters<typeof suggestAssetTargets>[1]) : [];
+    const suggestions: Record<string, string | null> = {};
+    for (const warning of job.warnings ?? []) {
+      if (typeof warning !== 'string' && warning.kind === UNATTACHED_ASSETS_KIND) Object.assign(suggestions, suggestAssetTargets(warning, diff));
+    }
+    return suggestions;
   }
 
   // Re-runs a failed optional enhancement pass for some of the items its
@@ -1145,10 +1245,11 @@ export class JobsController {
     if (kind !== 'enhancement_call_failed' && kind !== 'enhancement_response_incomplete') {
       throw new BadRequestException("kind must be 'enhancement_call_failed' or 'enhancement_response_incomplete'");
     }
-    if (pass !== 'title_tag' && pass !== 'synthesis' && pass !== 'parent_summary') {
-      throw new BadRequestException("pass must be 'title_tag', 'synthesis' or 'parent_summary'");
+    if (typeof pass !== 'string' || !ENHANCEMENT_PASSES.includes(pass as EnhancementPass)) {
+      throw new BadRequestException(`pass must be one of ${ENHANCEMENT_PASSES.map((p) => `'${p}'`).join(', ')}`);
     }
-    const maxItems = pass === 'parent_summary' ? MAX_RETRY_PARENT_SUMMARY_ITEMS : MAX_RETRY_ENHANCEMENT_ITEMS;
+    // A summary carries every requirement under its node, so far fewer fit in one call (ingestion's own cap).
+    const maxItems = pass === 'parent_summary' || pass === 'summary_suggestions' ? MAX_RETRY_PARENT_SUMMARY_ITEMS : MAX_RETRY_ENHANCEMENT_ITEMS;
     if (
       !Array.isArray(localIds) ||
       localIds.length === 0 ||
@@ -1159,7 +1260,7 @@ export class JobsController {
     }
     const { writtenLocalIds } = await this.ownedJob(id, user);
     await this.assertModelAllowed(await this.jobsService.modelOf(id));
-    const result = await this.jobsService.retryEnhancement(id, { kind, pass, localIds: [...new Set(localIds as string[])] });
+    const result = await this.jobsService.retryEnhancement(id, { kind, pass: pass as EnhancementPass, localIds: [...new Set(localIds as string[])] });
     return { ...result, dryRunDiff: decorateStoredDiff(result.dryRunDiff, writtenLocalIds) };
   }
 
@@ -1208,6 +1309,34 @@ export class JobsController {
       acknowledged,
     });
     return { warnings };
+  }
+
+  // The Review wizard's decision over many items at once ("· all N" / "· N selected"): one request, applied to every item or to none, in one
+  // write. Answers with only the entries it changed (and the warnings, when it changed them), not the whole tree. Declared before the
+  // ':id/diff/:localId' routes, like the other many-item routes.
+  @Post(':id/review-decisions')
+  async applyReviewDecision(@Param('id') id: string, @CurrentUser() user: SessionUser, @Body() body: unknown): Promise<ReviewDecisionResult> {
+    const request = parseReviewDecision(body);
+    if (!this.reviewDecisions) throw new ServiceUnavailableException('review decisions are not available');
+    await this.ownedJob(id, user);
+    return this.reviewDecisions.applyReviewDecision(id, request);
+  }
+
+  // The fields of existing ADO items for the review's Compare (Review wizard decision 12), read with the caller's credential like every ADO
+  // read here (none stored: the server's default backend, the mock in dev). Read only.
+  @Post(':id/existing-items/read')
+  async readExistingItems(
+    @Param('id') id: string,
+    @CurrentUser() user: SessionUser,
+    @Body('adoIds') adoIds: unknown,
+  ): Promise<{ items: ExistingItem[]; missing: number[] }> {
+    if (!Array.isArray(adoIds) || adoIds.length === 0 || adoIds.some((adoId) => !Number.isInteger(adoId) || adoId <= 0)) {
+      throw new BadRequestException('adoIds must be a non-empty list of work item ids');
+    }
+    if (adoIds.length > MAX_EXISTING_ITEMS_READ) throw new BadRequestException(`at most ${MAX_EXISTING_ITEMS_READ} work items can be read at once`);
+    await this.ownedJob(id, user);
+    const credential = await this.adoCredentialResolver.resolve(user.userId);
+    return this.jobsService.readExistingItems(id, adoIds as number[], credential);
   }
 
   // Declared BEFORE ':id/diff/:localId' so 'requirement-metadata' is never shadowed.
@@ -1698,13 +1827,31 @@ export class JobsController {
     @Param('localId') localId: string,
     @CurrentUser() user: SessionUser,
     @Body() body: { proposedTitle?: string | null; proposedDescription?: string; warningsOnly?: boolean },
+    @Res({ passthrough: true }) res: Response,
   ): Promise<RewriteComparison> {
     await this.ownedJob(id, user);
-    return this.jobsService.checkRewrite(id, localId, {
-      proposedTitle: body?.proposedTitle ?? null,
-      proposedDescription: typeof body?.proposedDescription === 'string' ? body.proposedDescription : '',
-      ...(body?.warningsOnly === true ? { warningsOnly: true } : {}),
+    // The scored check is a model call. When the browser leaves before the answer (the reviewer moved to another item) nobody is waiting: the
+    // call to ingestion is stopped, which stops the run there, instead of running on for up to a minute.
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
     });
+    try {
+      return await this.jobsService.checkRewrite(
+        id,
+        localId,
+        {
+          proposedTitle: body?.proposedTitle ?? null,
+          proposedDescription: typeof body?.proposedDescription === 'string' ? body.proposedDescription : '',
+          ...(body?.warningsOnly === true ? { warningsOnly: true } : {}),
+        },
+        abort.signal,
+      );
+    } catch (error) {
+      // Stopped because the browser left: there is nobody to answer, and that is not an error to report.
+      if (abort.signal.aborted) return undefined as unknown as RewriteComparison;
+      throw error;
+    }
   }
 
   /** Why an item got the scores it did, on demand (one short call). Read-only. Optional `categories` chooses which to explain. */
@@ -1720,19 +1867,27 @@ export class JobsController {
     return this.jobsService.explainScore(id, localId, { categories });
   }
 
+  // BE-016: the outcome of the job's last Write, which runs in the write worker after POST /confirm has answered.
+  @Get(':id/last-write')
+  async getLastWrite(@Param('id') id: string, @CurrentUser() user: SessionUser): Promise<LastWrite | null> {
+    await this.ownedJob(id, user);
+    return this.jobsService.getLastWrite(id);
+  }
+
   @Post(':id/confirm')
   async confirm(
     @Param('id') id: string,
     @CurrentUser() user: SessionUser,
     @Body() body: { selectedLocalIds?: unknown; diffVersion?: unknown; destinationVersion?: unknown } | undefined,
-  ): Promise<{ status: string; createdCount: number }> {
+  ): Promise<WriteResult> {
     await this.ownedJob(id, user);
     const selectedLocalIds = parseSelectedLocalIds(body?.selectedLocalIds);
     // Plan S2: the write is bound to the review the person saw. Both versions are required: a confirm that does not say what it approved
     // is refused rather than writing whatever the plan is now.
     const reviewed = parseReviewedVersions(body);
     const credential = await this.adoCredentialResolver.resolve(user.userId);
-    return this.jobsService.confirm(id, credential, selectedLocalIds, reviewed);
+    // BE-016: answers once the Write is claimed and queued ({ status: 'writing', queued: true }); the page follows it on the event stream.
+    return this.jobsService.confirm(id, credential, selectedLocalIds, reviewed, user.userId);
   }
 
   @Post(':id/dedup/reindex')

@@ -66,7 +66,9 @@ export async function checkRewrite(
   localId: string,
   // warningsOnly: only the checks that need no model, answered at once (the scored prediction can take as long as a model call).
   proposal: { proposedTitle: string | null; proposedDescription: string; warningsOnly?: boolean },
+  // Aborting it (the reviewer left the item) ends the request, so a model call nobody waits for does not hold a connection.
+  signal?: AbortSignal,
 ): Promise<RewriteComparison> {
-  const response = await httpClient.post<RewriteComparison>(`/jobs/${jobId}/diff/${localId}/rewrite-check`, proposal);
+  const response = await httpClient.post<RewriteComparison>(`/jobs/${jobId}/diff/${localId}/rewrite-check`, proposal, ...(signal ? [{ signal }] : []));
   return response.data;
 }

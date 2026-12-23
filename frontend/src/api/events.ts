@@ -463,18 +463,43 @@ function parseJson(event: Event): unknown {
   }
 }
 
+/** What the page found when it checked the job before a reconnect: still running (open the stream again) or finished (stay closed). */
+export type JobStreamReconcile = 'live' | 'final';
+
+export interface JobStreamConnection {
+  // Called before every reopen: after a dropped stream, and when a hidden tab is shown again. It reads the job over plain HTTP (the session is
+  // checked there: a 401 goes through httpClient's own login redirect), brings the page up to date, and says whether to reconnect. Without it
+  // the stream simply reopens after the wait.
+  reconcile?: () => Promise<JobStreamReconcile>;
+}
+
+// BE-016: the browser no longer reconnects on its own. After a dropped stream the page waits (1 s, doubling, at most 30 s, with jitter so tabs
+// do not reconnect in step), checks the job over HTTP and only then opens one new stream. A hidden tab closes its stream after a short grace
+// period and opens it again when shown, so tabs in the background hold no connection to the server at all.
+export const RECONNECT_BASE_MS = 1_000;
+export const RECONNECT_MAX_MS = 30_000;
+export const HIDDEN_GRACE_MS = 15_000;
+
+const FINAL_STAGES: readonly string[] = ['diff_ready', 'succeeded', 'failed', 'cancelled'];
+
+function reconnectDelay(failures: number): number {
+  const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.max(0, failures - 1));
+  return Math.round(ceiling / 2 + (Math.random() * ceiling) / 2);
+}
+
+// A refusal that another try cannot change: signed out (httpClient already sends the person to the login page), no access, or no such job.
+function isFinalRefusal(err: unknown): boolean {
+  const status = (err as { response?: { status?: unknown } } | null)?.response?.status;
+  return status === 401 || status === 403 || status === 404;
+}
+
 export function subscribeToJobEvents(
   jobId: string,
   baseUrl: string,
   onStage: (stage: JobStage) => boolean | void,
   onNarration?: (narration: NarrationEvent) => void,
-  // Real gap this closes: EventSource has no onerror handling at all --
-  // an expired session (401) or a dropped connection previously became a
-  // silent infinite reconnect loop (EventSource's own built-in retry keeps
-  // trying forever) with zero signal to the caller that anything was
-  // wrong. Fired on every failed attempt -- callers should debounce/only
-  // surface this once until a real event arrives again, not toast on
-  // every retry.
+  // Fired on every failed attempt -- callers should debounce/only surface this once until a real event arrives again, not toast on every
+  // retry.
   onError?: () => void,
   // Job transparency: only present when the page wants the live run view. The
   // server sends these events only when its LIVE_PROGRESS flag is on, and a
@@ -482,77 +507,196 @@ export function subscribeToJobEvents(
   liveHandlers?: LiveRunHandlers,
   // Plan S1/S4: the attempt the page shows. An event that names an older attempt (a run superseded by Retry) is ignored.
   currentAttempt?: () => number | undefined,
+  connection?: JobStreamConnection,
 ): () => void {
   const stale = (payload: unknown): boolean => {
     const attempt = (payload as { attempt?: unknown } | null)?.attempt;
     const current = currentAttempt?.();
     return typeof attempt === 'number' && typeof current === 'number' && attempt < current;
   };
-  // withCredentials: true -- required for the session cookie to be sent at
-  // all. EventSource defaults to NOT sending cookies (even same-origin in
-  // some browsers, and never cross-origin, which this dev/docker topology
-  // is: frontend on 4082, orchestrator on 3001). Without this, every SSE
-  // connection 401s against AuthGuard (added when job ownership checks were
-  // introduced) and the frontend never receives a single stage/narration
-  // event -- the job silently looks stuck at whatever status it last had,
-  // even though it's genuinely progressing server-side.
-  const source = new EventSource(`${baseUrl}/jobs/${jobId}/events`, { withCredentials: true });
-  source.addEventListener('stage', (event) => {
-    const payload: unknown = JSON.parse((event as MessageEvent).data);
-    if (!isValidStagePayload(payload)) {
-      console.error('Received a malformed SSE stage event, skipping', payload);
+  const hasDocument = typeof document !== 'undefined';
+  let source: EventSource | undefined;
+  let stopped = false;
+  let failures = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let hideTimer: ReturnType<typeof setTimeout> | undefined;
+  // Bumped whenever a pending reconnect is overtaken (hidden, stopped, a newer attempt), so an old reconcile that resolves late opens nothing.
+  let generation = 0;
+
+  const closeSource = (): void => {
+    source?.close();
+    source = undefined;
+  };
+  const clearTimers = (): void => {
+    if (retryTimer) clearTimeout(retryTimer);
+    if (hideTimer) clearTimeout(hideTimer);
+    retryTimer = undefined;
+    hideTimer = undefined;
+  };
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    generation += 1;
+    clearTimers();
+    closeSource();
+    if (hasDocument) document.removeEventListener('visibilitychange', onVisibility);
+  };
+  const hidden = (): boolean => hasDocument && document.visibilityState === 'hidden';
+
+  // Any event at all proves the stream works again: the next failure starts the wait from 1 s.
+  const healthy = (): void => {
+    failures = 0;
+  };
+
+  const reconnect = (): void => {
+    if (stopped || hidden()) return;
+    const mine = ++generation;
+    const reopen = (): void => {
+      if (stopped || mine !== generation || hidden()) return;
+      open();
+    };
+    if (!connection?.reconcile) {
+      reopen();
       return;
     }
-    if (stale(payload)) return;
-    const accepted = onStage(payload.stage);
-    if (accepted === false) return;
-    // The server ends the stream on a final stage; closing here stops the browser's automatic reconnect to a finished job.
-    if (payload.stage === 'diff_ready' || payload.stage === 'succeeded' || payload.stage === 'failed' || payload.stage === 'cancelled') source.close();
-  });
-  source.addEventListener('narration', (event) => {
-    const payload: unknown = JSON.parse((event as MessageEvent).data);
-    if (!isValidNarrationEvent(payload)) {
-      console.error('Received a malformed SSE narration event, skipping', payload);
-      return;
-    }
-    if (stale(payload)) return;
-    onNarration?.(payload);
-  });
-  source.addEventListener('error', () => {
-    onError?.();
-  });
-  if (liveHandlers?.onProgress) {
-    const handle = liveHandlers.onProgress;
-    source.addEventListener('progress', (event) => {
-      const payload = parseJson(event);
-      if (isValidProgressEvent(payload)) handle(payload);
-      else if (payload !== undefined && (payload as { type?: string } | null)?.type === 'progress') {
-        console.error('Received a malformed SSE progress event, skipping', payload);
+    const check = connection.reconcile;
+    // Promise.resolve().then: a check that throws at once is handled like one that rejects.
+    Promise.resolve().then(check).then(
+      (state) => {
+        if (stopped || mine !== generation) return;
+        if (state === 'final') stop();
+        else reopen();
+      },
+      (err: unknown) => {
+        if (stopped || mine !== generation) return;
+        if (isFinalRefusal(err)) {
+          stop();
+          return;
+        }
+        // The server could not be reached to check: wait longer and try again. Nothing is opened until the job has been checked.
+        failures += 1;
+        onError?.();
+        schedule();
+      },
+    );
+  };
+
+  const schedule = (): void => {
+    if (stopped || hidden()) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      reconnect();
+    }, reconnectDelay(failures));
+  };
+
+  function onVisibility(): void {
+    if (stopped) return;
+    if (hidden()) {
+      if (!hideTimer) {
+        hideTimer = setTimeout(() => {
+          hideTimer = undefined;
+          if (stopped || !hidden()) return;
+          generation += 1;
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = undefined;
+          closeSource();
+        }, HIDDEN_GRACE_MS);
       }
-    });
+      return;
+    }
+    if (hideTimer) clearTimeout(hideTimer);
+    hideTimer = undefined;
+    // Shown again: a stream still open (shown within the grace period) or a reconnect already waiting needs nothing more.
+    if (source || retryTimer) return;
+    failures = 0;
+    reconnect();
   }
-  if (liveHandlers?.onLive) {
-    const handle = liveHandlers.onLive;
-    source.addEventListener('live', (event) => {
-      const payload = parseJson(event);
-      if (isValidLiveFrame(payload)) handle(payload);
-      // An unknown kind from a newer backend is ignored without noise.
+
+  function open(): void {
+    // withCredentials: true -- required for the session cookie to be sent at
+    // all. EventSource defaults to NOT sending cookies (even same-origin in
+    // some browsers, and never cross-origin, which this dev/docker topology
+    // is: frontend on 4082, orchestrator on 3001). Without this, every SSE
+    // connection 401s against AuthGuard (added when job ownership checks were
+    // introduced) and the frontend never receives a single stage/narration
+    // event -- the job silently looks stuck at whatever status it last had,
+    // even though it's genuinely progressing server-side.
+    const current = new EventSource(`${baseUrl}/jobs/${jobId}/events`, { withCredentials: true });
+    source = current;
+    current.addEventListener('stage', (event) => {
+      healthy();
+      const payload: unknown = JSON.parse((event as MessageEvent).data);
+      if (!isValidStagePayload(payload)) {
+        console.error('Received a malformed SSE stage event, skipping', payload);
+        return;
+      }
+      if (stale(payload)) return;
+      const accepted = onStage(payload.stage);
+      if (accepted === false) return;
+      // The server ends the stream on a final stage; closing here stops any reconnect to a finished job.
+      if (FINAL_STAGES.includes(payload.stage)) stop();
     });
-  }
-  if (liveHandlers?.onHeartbeat) {
-    const handle = liveHandlers.onHeartbeat;
-    source.addEventListener('heartbeat', (event) => {
-      const payload = parseJson(event);
-      if (isValidHeartbeat(payload)) handle(payload);
+    current.addEventListener('narration', (event) => {
+      healthy();
+      const payload: unknown = JSON.parse((event as MessageEvent).data);
+      if (!isValidNarrationEvent(payload)) {
+        console.error('Received a malformed SSE narration event, skipping', payload);
+        return;
+      }
+      if (stale(payload)) return;
+      onNarration?.(payload);
     });
-  }
-  if (liveHandlers?.onNotice) {
-    const handle = liveHandlers.onNotice;
-    source.addEventListener('notice', (event) => {
-      const payload = parseJson(event);
-      // A kind from a newer backend is ignored without noise.
-      if (isValidNotice(payload)) handle(payload);
+    current.addEventListener('error', () => {
+      if (source !== current) return;
+      onError?.();
+      // Closed here so the browser's own reconnect (every ~3 s, forever, and never after a 502 or 401) is not used: the wait, the check and
+      // the reopen are ours.
+      closeSource();
+      failures += 1;
+      schedule();
     });
+    if (liveHandlers?.onProgress) {
+      const handle = liveHandlers.onProgress;
+      current.addEventListener('progress', (event) => {
+        healthy();
+        const payload = parseJson(event);
+        if (isValidProgressEvent(payload)) handle(payload);
+        else if (payload !== undefined && (payload as { type?: string } | null)?.type === 'progress') {
+          console.error('Received a malformed SSE progress event, skipping', payload);
+        }
+      });
+    }
+    if (liveHandlers?.onLive) {
+      const handle = liveHandlers.onLive;
+      current.addEventListener('live', (event) => {
+        healthy();
+        const payload = parseJson(event);
+        if (isValidLiveFrame(payload)) handle(payload);
+        // An unknown kind from a newer backend is ignored without noise.
+      });
+    }
+    if (liveHandlers?.onHeartbeat) {
+      const handle = liveHandlers.onHeartbeat;
+      current.addEventListener('heartbeat', (event) => {
+        healthy();
+        const payload = parseJson(event);
+        if (isValidHeartbeat(payload)) handle(payload);
+      });
+    }
+    if (liveHandlers?.onNotice) {
+      const handle = liveHandlers.onNotice;
+      current.addEventListener('notice', (event) => {
+        healthy();
+        const payload = parseJson(event);
+        // A kind from a newer backend is ignored without noise.
+        if (isValidNotice(payload)) handle(payload);
+      });
+    }
   }
-  return () => source.close();
+
+  if (hasDocument) document.addEventListener('visibilitychange', onVisibility);
+  // A page opened in the background opens no stream until it is shown.
+  if (!hidden()) open();
+  return stop;
 }

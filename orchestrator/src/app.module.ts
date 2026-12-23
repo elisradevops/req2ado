@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { UserThrottlerGuard } from './common/user-throttler.guard';
 import { ConfigModule } from './config/config.module';
 import { HealthModule } from './modules/health/health.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -32,14 +33,15 @@ import { AdminsModule } from './modules/admins/admins.module';
     AdminsModule,
   ],
   providers: [
-    { provide: APP_GUARD, useClass: ThrottlerGuard },
-    // Runs after ThrottlerGuard (declared second -- Nest evaluates
-    // multiple APP_GUARD entries in registration order). Global by
-    // default; @Public() (health, auth/login, auth/me, auth/logout,
-    // LlmController's bearer-guarded service-to-service routes) is the
-    // explicit opt-out, so any new controller is protected unless it says
-    // otherwise.
+    // Global by default; @Public() (health, auth/login, auth/me,
+    // auth/logout, LlmController's bearer-guarded service-to-service
+    // routes) is the explicit opt-out, so any new controller is protected
+    // unless it says otherwise. Runs first (Nest evaluates APP_GUARD
+    // entries in registration order) so the rate limit below can count per
+    // signed-in user.
     { provide: APP_GUARD, useClass: AuthGuard },
+    // Per user when signed in, per client address otherwise (see UserThrottlerGuard).
+    { provide: APP_GUARD, useClass: UserThrottlerGuard },
   ],
 })
 export class AppModule {}

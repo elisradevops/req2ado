@@ -4,6 +4,7 @@ import { loadRuntimeConfig } from './config';
 import { useAuthStore } from '../store/authStore';
 import type { JobSummary, JobDetail } from '../store/jobsStore';
 import type { WarningRecord } from '../utils/warnings';
+import type { RetryablePass } from '../utils/warningKinds';
 
 export interface AuditEntry {
   id: string;
@@ -42,8 +43,11 @@ export async function getTokenUsage(id: string): Promise<TokenUsageRow[]> {
   return response.data;
 }
 
-export async function listJobs(): Promise<JobSummary[]> {
-  const response = await httpClient.get<JobSummary[]>('/jobs');
+// `timeoutMs`: a page refreshing itself gives the request a time limit, so a stalled one ends instead of holding its connection (BE-016).
+export async function listJobs(options: { timeoutMs?: number } = {}): Promise<JobSummary[]> {
+  const response = options.timeoutMs
+    ? await httpClient.get<JobSummary[]>('/jobs', { timeout: options.timeoutMs })
+    : await httpClient.get<JobSummary[]>('/jobs');
   return response.data;
 }
 
@@ -397,22 +401,28 @@ export async function previewStudy(
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffered = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (value) buffered += value;
-    let newline = buffered.indexOf('\n');
-    while (newline >= 0) {
-      const text = buffered.slice(0, newline).trim();
-      buffered = buffered.slice(newline + 1);
-      newline = buffered.indexOf('\n');
-      if (!text) continue;
-      const line = JSON.parse(text) as { type: string; windowsDone?: number; windowsTotal?: number; waitingForModel?: boolean; study?: DocumentStudy; status?: number; detail?: string };
-      if (line.type === 'heartbeat' && typeof line.windowsTotal === 'number' && line.windowsTotal > 0) onProgress(line.windowsDone ?? 0, line.windowsTotal, line.waitingForModel === true);
-      else if (line.type === 'skipped') return { kind: 'skipped' };
-      else if (line.type === 'result' && line.study) return { kind: 'study', study: line.study };
-      else if (line.type === 'error') throw new StudyPreviewError(line.detail || 'The document could not be read.', line.status ?? 502);
+  // Released however the reading ends (answer, error line, a line that does not parse, abort): a reader left locked keeps the
+  // response, and with it the connection, open until the server closes it (BE-016).
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) buffered += value;
+      let newline = buffered.indexOf('\n');
+      while (newline >= 0) {
+        const text = buffered.slice(0, newline).trim();
+        buffered = buffered.slice(newline + 1);
+        newline = buffered.indexOf('\n');
+        if (!text) continue;
+        const line = JSON.parse(text) as { type: string; windowsDone?: number; windowsTotal?: number; waitingForModel?: boolean; study?: DocumentStudy; status?: number; detail?: string };
+        if (line.type === 'heartbeat' && typeof line.windowsTotal === 'number' && line.windowsTotal > 0) onProgress(line.windowsDone ?? 0, line.windowsTotal, line.waitingForModel === true);
+        else if (line.type === 'skipped') return { kind: 'skipped' };
+        else if (line.type === 'result' && line.study) return { kind: 'study', study: line.study };
+        else if (line.type === 'error') throw new StudyPreviewError(line.detail || 'The document could not be read.', line.status ?? 502);
+      }
+      if (done) throw new StudyPreviewError('The reading ended without an answer.', 502);
     }
-    if (done) throw new StudyPreviewError('The reading ended without an answer.', 502);
+  } finally {
+    reader.cancel().catch(() => undefined);
   }
 }
 
@@ -569,34 +579,40 @@ export async function previewStructure(
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffered = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (value) buffered += value;
-    let newline = buffered.indexOf('\n');
-    while (newline >= 0) {
-      const text = buffered.slice(0, newline).trim();
-      buffered = buffered.slice(newline + 1);
-      newline = buffered.indexOf('\n');
-      if (!text) continue;
-      const line = JSON.parse(text) as { type: string; status?: number; code?: string; message?: string } & Partial<StructureReadingProgress> &
-        Partial<StructurePreview>;
-      if (line.type === 'progress' && typeof line.total === 'number' && line.total > 0) {
-        onProgress?.({
-          done: line.done ?? 0,
-          total: line.total,
-          ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
-          ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
-          ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
-        });
+  // Released however the reading ends (answer, error line, a line that does not parse, abort): a reader left locked keeps the
+  // response, and with it the connection, open until the server closes it (BE-016).
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) buffered += value;
+      let newline = buffered.indexOf('\n');
+      while (newline >= 0) {
+        const text = buffered.slice(0, newline).trim();
+        buffered = buffered.slice(newline + 1);
+        newline = buffered.indexOf('\n');
+        if (!text) continue;
+        const line = JSON.parse(text) as { type: string; status?: number; code?: string; message?: string } & Partial<StructureReadingProgress> &
+          Partial<StructurePreview>;
+        if (line.type === 'progress' && typeof line.total === 'number' && line.total > 0) {
+          onProgress?.({
+            done: line.done ?? 0,
+            total: line.total,
+            ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
+            ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
+            ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
+          });
+        }
+        else if (line.type === 'result') {
+          const { type: _type, ...reading } = line;
+          return reading as StructurePreview;
+        } else if (line.type === 'error') {
+          throw new StructurePreviewError(line.status ?? 502, { ...(line.code ? { code: line.code } : {}), ...(line.message ? { message: line.message } : {}) });
+        }
       }
-      else if (line.type === 'result') {
-        const { type: _type, ...reading } = line;
-        return reading as StructurePreview;
-      } else if (line.type === 'error') {
-        throw new StructurePreviewError(line.status ?? 502, { ...(line.code ? { code: line.code } : {}), ...(line.message ? { message: line.message } : {}) });
-      }
+      if (done) throw new StructurePreviewError(502, { message: 'The reading ended without an answer.' });
     }
-    if (done) throw new StructurePreviewError(502, { message: 'The reading ended without an answer.' });
+  } finally {
+    reader.cancel().catch(() => undefined);
   }
 }
 
@@ -672,12 +688,72 @@ export async function getJob(id: string): Promise<JobDetail> {
 // `startStateNotes`: one line per type whose workflow lacks the job's chosen state, so its items started in their own default state.
 // `reviewed` (plan S2): the versions of the write summary the person approved. The server refuses the write (409 review_changed or
 // destination_changed) when the plan changed since, so what is written is what was approved.
+// `queued`: the server handed the write to its worker and answered at once (status 'writing'); the result comes later, from
+// waitForQueuedWrite. Without it the answer is the finished write's own result.
+export interface ConfirmResult {
+  status: string;
+  createdCount: number;
+  linkedInsteadCount?: number;
+  startStateNotes?: string[];
+  queued?: boolean;
+}
+
 export async function confirmJob(
   id: string,
   reviewed: { diffVersion: number; destinationVersion: number },
-): Promise<{ status: string; createdCount: number; linkedInsteadCount?: number; startStateNotes?: string[] }> {
+): Promise<ConfirmResult> {
   const response = await httpClient.post(`/jobs/${id}/confirm`, { diffVersion: reviewed.diffVersion, destinationVersion: reviewed.destinationVersion });
   return response.data;
+}
+
+// The job's most recent write, read from its audit log: what a queued write's toast or error is built from.
+export interface LastWrite {
+  outcome: 'succeeded' | 'failed';
+  at: string;
+  createdCount?: number;
+  linkedInsteadCount?: number;
+  startStateNotes?: string[];
+  reason?: string;
+}
+
+export async function getLastWrite(id: string): Promise<LastWrite | null> {
+  const response = await httpClient.get<LastWrite | null>(`/jobs/${id}/last-write`);
+  return response.data ?? null;
+}
+
+// A queued write that ended without writing everything; `reason` is the server's own message, written for people.
+export class QueuedWriteFailedError extends Error {
+  constructor(readonly reason: string | null) {
+    super(reason ?? 'Write failed');
+    this.name = 'QueuedWriteFailedError';
+  }
+}
+
+export const QUEUED_WRITE_POLL_MS = 2000;
+
+// Waits for a queued write to end: reads the job every couple of seconds (one small request at a time, independent of the live stream,
+// so a dropped stream cannot leave the page waiting) until it is no longer 'writing', then reads how the write went. Returns the
+// finished write's result, throws QueuedWriteFailedError when it failed, and returns null when `isCancelled` says the page went away.
+export async function waitForQueuedWrite(
+  id: string,
+  isCancelled: () => boolean,
+  pollMs: number = QUEUED_WRITE_POLL_MS,
+): Promise<ConfirmResult | null> {
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    if (isCancelled()) return null;
+    const job = await getJob(id).catch(() => null);
+    if (isCancelled()) return null;
+    if (!job || job.status === 'writing') continue;
+    const last = await getLastWrite(id);
+    if (!last || last.outcome === 'failed') throw new QueuedWriteFailedError(last?.reason ?? null);
+    return {
+      status: job.status,
+      createdCount: last.createdCount ?? 0,
+      linkedInsteadCount: last.linkedInsteadCount,
+      startStateNotes: last.startStateNotes,
+    };
+  }
 }
 
 // Rebuilds this job's duplicate index from its own records (no Azure DevOps call); a repair for a confirm whose index update failed.
@@ -887,7 +963,7 @@ export interface RetryEnhancementResult {
 
 export async function retryEnhancement(
   jobId: string,
-  input: { kind: string; pass: 'title_tag' | 'synthesis' | 'parent_summary'; localIds: string[] },
+  input: { kind: string; pass: RetryablePass; localIds: string[] },
 ): Promise<RetryEnhancementResult> {
   const response = await httpClient.post(`/jobs/${jobId}/warnings/retry-enhancement`, input);
   return response.data;
@@ -975,6 +1051,54 @@ export async function resolveAsset(
   targetLocalId: string | null,
 ): Promise<{ warnings: unknown; dryRunDiff: unknown }> {
   const response = await httpClient.patch(`/jobs/${jobId}/assets/${encodeURIComponent(assetId)}`, { decision, targetLocalId });
+  return response.data;
+}
+
+// One review decision for many items in one write, all or none (orchestrator review-decisions.service.ts, POST jobs/:id/review-decisions).
+// `expectedCount` is the number of distinct items the reviewer was shown the decision for: the server refuses the decision (400) when the
+// request names a different number. A refusal (400 invalid, 404 unknown id, 409 changed by another request) reaches the caller as the
+// server sent it, status and message, like every other decision call here.
+type ByLocalIds = 'exclude' | 'include' | 'reviewed' | 'unreviewed' | 'approve_skip' | 'unapprove_skip' | 'undo_create_as_new';
+
+export type ReviewDecisionRequest = { expectedCount: number } & (
+  | { decision: ByLocalIds; localIds: string[] }
+  | { decision: 'create_as_new'; localIds: string[]; params: { linkTree: boolean; relateToExisting: boolean } }
+  | { decision: 'customer_link'; items: { localId: string; code: string; adoIds: number[] }[] }
+  | { decision: 'attach_asset'; items: { assetId: string; targetLocalId: string }[] }
+  | { decision: 'asset_not_needed' | 'asset_undo'; assetIds: string[] }
+  | { decision: 'acknowledge'; kind: string; raws: string[] }
+);
+
+export interface ReviewDecisionResult {
+  decision: ReviewDecisionRequest['decision'];
+  // How many distinct items the decision was applied to.
+  applied: number;
+  // Only the entries the decision changed, decorated as a job read decorates them; merge them into the diff by localId.
+  entries: Array<{ localId: string } & Record<string, unknown>>;
+  // The whole warnings list, only when the decision changed warnings (assets, acknowledgements).
+  warnings?: Array<WarningRecord | string>;
+}
+
+export async function applyReviewDecision(jobId: string, request: ReviewDecisionRequest): Promise<ReviewDecisionResult> {
+  const response = await httpClient.post(`/jobs/${jobId}/review-decisions`, request);
+  return response.data;
+}
+
+// An existing work item as Compare shows it (orchestrator JobsService.readExistingItems): a field Azure DevOps did not return is null.
+export interface ExistingItem {
+  id: number;
+  title: string | null;
+  description: string | null;
+  customerId: string | null;
+  type: string | null;
+  areaPath: string | null;
+  parentId: number | null;
+  parentTitle: string | null;
+}
+
+// Reads up to 200 existing items for Compare in one request; `missing` lists the ids Azure DevOps did not return, in the order asked.
+export async function readExistingItems(jobId: string, adoIds: number[]): Promise<{ items: ExistingItem[]; missing: number[] }> {
+  const response = await httpClient.post(`/jobs/${jobId}/existing-items/read`, { adoIds });
   return response.data;
 }
 

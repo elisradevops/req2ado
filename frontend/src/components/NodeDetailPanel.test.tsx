@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { NodeDetailPanel, canEditEntry, editabilityOf } from './NodeDetailPanel';
 import { ToastProvider } from './ToastProvider';
 import type { DryRunDiffEntry } from './DiffTree';
@@ -859,15 +859,28 @@ describe('NodeDetailPanel', () => {
       expect(screen.queryByRole('img')).not.toBeInTheDocument();
     });
 
-    it('insignificant figures are not rendered', () => {
+    it('shows a figure judged decorative apart from the written ones, under "Judged decorative · not written" (owner, 2026-12-23)', () => {
       renderPanel(
         <NodeDetailPanel
           entry={tableEntry({ uncaptionedFigureIds: ['f5', 'f6'], insignificantFigureIds: ['f6'] })}
           jobId="job-1"
         />,
       );
-      expect(screen.getAllByRole('img')).toHaveLength(1);
-      expect(screen.getByRole('img')).toHaveAttribute('data-figure-id', 'f5');
+      const decorative = screen.getByRole('group', { name: 'Judged decorative · not written' });
+      expect(within(decorative).getByRole('img')).toHaveAttribute('data-figure-id', 'f6');
+      expect(screen.getAllByRole('img').map((img) => img.getAttribute('data-figure-id'))).toEqual(['f5', 'f6']);
+    });
+
+    it('"Attach anyway" puts a decorative figure on this item (onMoveFigure with its own id), only where figures can be moved', async () => {
+      const { default: userEvent } = await import('@testing-library/user-event');
+      const onMoveFigure = vi.fn().mockResolvedValue(undefined);
+      const entry = tableEntry({ uncaptionedFigureIds: ['f6'], insignificantFigureIds: ['f6'] });
+      const { unmount } = renderPanel(<NodeDetailPanel entry={entry} jobId="job-1" jobStatus="diff_ready" onMoveFigure={onMoveFigure} />);
+      await userEvent.click(screen.getByRole('button', { name: 'Attach anyway, decorative figure 1 of 1' }));
+      expect(onMoveFigure).toHaveBeenCalledWith('f6', 'e1');
+      unmount();
+      renderPanel(<NodeDetailPanel entry={entry} jobId="job-1" jobStatus="succeeded" onMoveFigure={onMoveFigure} />);
+      expect(screen.queryByRole('button', { name: /Attach anyway/ })).toBeNull();
     });
 
     it('the upload button on an uncaptioned figure calls onAttachFigure with its id when the item has an ADO id', async () => {
@@ -884,16 +897,13 @@ describe('NodeDetailPanel', () => {
       expect(onAttachFigure).toHaveBeenCalledWith('e1', 'f5');
     });
 
-    it('renders no chip at all for an insignificant uncaptioned figure -- hidden from the item view entirely', () => {
-      // f6 is uncaptioned AND in insignificantFigureIds -- the vision model
-      // correctly judged it decorative/non-technical, not a failure. Per
-      // the resolved figure-chip-noise finding, this is now surfaced only
-      // in the document-wide "N figures excluded as decorative" summary
-      // (JobDetail.tsx), never repeated on every item near it.
+    it('says why a decorative figure is not written, never as a "no description" warning', () => {
       renderPanel(
         <NodeDetailPanel entry={tableEntry({ uncaptionedFigureIds: ['f6'], insignificantFigureIds: ['f6'] })} />,
       );
-      expect(screen.queryByText(/not significant/)).not.toBeInTheDocument();
+      const decorative = screen.getByRole('group', { name: 'Judged decorative · not written' });
+      expect(decorative).toHaveTextContent('The vision model judged this decorative, so it is not written. If it carries requirement content, attach it.');
+      expect(screen.queryByText(/no description/)).not.toBeInTheDocument();
     });
 
     it('renders only the genuinely-failed chip when uncaptionedFigureIds has a mix of insignificant and genuinely-failed figures', () => {
@@ -911,11 +921,11 @@ describe('NodeDetailPanel', () => {
       expect(screen.getByText('Figures')).toBeInTheDocument();
     });
 
-    it('renders no "Figures" section at all when the only figure present is insignificant', () => {
+    it('lists a figure only once: a decorative one the reviewer detached is not shown again under "Judged decorative"', () => {
       renderPanel(
-        <NodeDetailPanel entry={tableEntry({ uncaptionedFigureIds: ['f6'], insignificantFigureIds: ['f6'] })} />,
+        <NodeDetailPanel entry={tableEntry({ uncaptionedFigureIds: ['f6'], insignificantFigureIds: ['f6'], detachedFigureIds: ['f6'] })} jobId="job-1" />,
       );
-      expect(screen.queryByText('Figures')).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: 'Judged decorative · not written' })).toBeNull();
     });
 
     it('renders no uncaptioned-figure chip when uncaptionedFigureIds is absent or empty', () => {

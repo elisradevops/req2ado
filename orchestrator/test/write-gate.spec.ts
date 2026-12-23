@@ -172,7 +172,7 @@ describe('openFixItems: a canonical reading\'s identity match whose text changed
 
 
 describe('openFixItems: a customer code that several items carry', () => {
-  const choose = { resolutionStatus: 'needs_choice' };
+  const choose = { origin: 'customer_code', targetCustomerId: 'CR-1', resolutionStatus: 'needs_choice', candidates: [{ adoId: 1 }, { adoId: 2 }] };
   const done = { resolutionStatus: 'resolved' };
 
   it('blocks the write until each such item is chosen, counting items not links', () => {
@@ -188,5 +188,12 @@ describe('openFixItems: a customer code that several items carry', () => {
 
   it('does not block an item that already exists: it is never created, so its customer link is never written', () => {
     expect(openFixItems([], [entry('a', { action: 'reuse', skipApproved: true, traceLinks: [choose] })]).remaining).toBe(0);
+  });
+
+  it('holds only a choice that can be made: a customer code with candidates (chooseCustomerLink refuses any other, so it would block for good)', () => {
+    expect(openFixItems([], [entry('a', { traceLinks: [{ ...choose, candidates: [] }] })]).remaining).toBe(0);
+    expect(openFixItems([], [entry('a', { traceLinks: [{ ...choose, candidates: undefined }] })]).remaining).toBe(0);
+    expect(openFixItems([], [entry('a', { traceLinks: [{ ...choose, origin: 'explicit' }] })]).remaining).toBe(0);
+    expect(openFixItems([], [entry('a', { traceLinks: [{ ...choose, candidates: [{ adoId: 1 }] }] })]).remaining).toBe(1);
   });
 });

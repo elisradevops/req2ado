@@ -34,8 +34,13 @@ export function useSecondsSinceLastUpdate(latestNarration: unknown, now: number,
   // same render it arrives in (React's "information from previous renders" pattern), so anything keyed on this count
   // (the "Still working on <stage>" note, QA P2) clears with the event instead of a tick later.
   let at = mark.at;
-  if (mark.latestNarration !== latestNarration || mark.activityStamp !== activityStamp) {
+  if (mark.latestNarration !== latestNarration) {
     at = startOf(latestNarration);
+    setMark({ latestNarration, activityStamp, at });
+  } else if (mark.activityStamp !== activityStamp) {
+    // Only other activity arrived (progress, live frames): count from it, not from the narration's recorded time, which can be long past
+    // while items keep finishing. A numeric stamp is the time it happened (liveRunStore's activityAt); anything else counts as now.
+    at = typeof activityStamp === 'number' && Number.isFinite(activityStamp) ? Math.min(activityStamp, Date.now()) : Date.now();
     setMark({ latestNarration, activityStamp, at });
   }
 

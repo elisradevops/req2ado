@@ -83,6 +83,14 @@ describe('JobsService.checkRewrite: remembering a scored comparison', () => {
     expect(compareRewrite).toHaveBeenCalledTimes(3);
   });
 
+  it('gives the abort signal to the scorer call, so a check nobody waits for can be stopped', async () => {
+    const compareRewrite = jest.fn().mockResolvedValue(comparison);
+    const { service } = makeService([entry], {}, { compareRewrite });
+    const controller = new AbortController();
+    await service.checkRewrite('job-1', 'n0', { proposedDescription: 'A text.' }, controller.signal);
+    expect(compareRewrite.mock.calls[0][5]).toEqual(expect.objectContaining({ signal: controller.signal }));
+  });
+
   it('does not keep a warnings-only answer, or a comparison without a score', async () => {
     const compareRewrite = jest.fn().mockResolvedValue({ ...comparison, delta: null, before: { score: null }, after: { score: null } });
     const { service } = makeService([entry], {}, { compareRewrite });

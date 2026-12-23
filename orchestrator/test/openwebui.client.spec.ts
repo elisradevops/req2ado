@@ -1563,18 +1563,41 @@ describe('OpenWebUiClient.listSelectableModels', () => {
     expect(models).toEqual([{ id: 'claude-opus', name: 'Claude Opus', vision: true }]);
   });
 
-  it('treats a model with no ollama key and no info.meta.capabilities at all (e.g. the built-in "Arena Model") as not vision-capable, not a throw', async () => {
+  it('treats a model with no ollama key and no info.meta.capabilities at all as not vision-capable, not a throw', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       ok: true,
       json: async () => ({
-        data: [{ id: 'arena-model', name: 'Arena Model', owned_by: 'arena', arena: true }],
+        data: [{ id: 'plain-model', name: 'Plain Model', owned_by: 'openai' }],
       }),
     });
     const client = new OpenWebUiClient(config);
 
     const models = await client.listSelectableModels();
 
-    expect(models).toEqual([{ id: 'arena-model', name: 'Arena Model', vision: false }]);
+    expect(models).toEqual([{ id: 'plain-model', name: 'Plain Model', vision: false }]);
+  });
+
+  // Open WebUI adds its built-in "Arena Model" to /api/models by itself. It is not a model: calling it with no arena opponents configured
+  // fails with "400 Model 'arena-model' was not found", so a job started on it can only fail.
+  it.each([
+    ['arena: true', { id: 'arena-model', name: 'Arena Model', owned_by: 'arena', arena: true }],
+    ['owned_by arena only', { id: 'my-arena', name: 'My Arena', owned_by: 'arena' }],
+    ['arena: true only', { id: 'other-arena', name: 'Other Arena', arena: true }],
+  ])('leaves out an Open WebUI arena entry (%s), which cannot be called, and counts it in the catalog line', async (_label, arenaEntry) => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [arenaEntry, { id: 'qwen3.6:35b', name: 'qwen3.6:35b', ollama: { capabilities: ['completion'] } }],
+      }),
+    });
+    const log = jest.spyOn(require('@nestjs/common').Logger.prototype, 'log').mockImplementation(() => undefined);
+    const client = new OpenWebUiClient(config);
+
+    const models = await client.listSelectableModels();
+
+    expect(models).toEqual([{ id: 'qwen3.6:35b', name: 'qwen3.6:35b', vision: false }]);
+    expect(log).toHaveBeenCalledWith('model catalog: received=2 preset=0 workspace_model=0 hidden_by_pattern=0 kept=1 arena=1');
+    log.mockRestore();
   });
 
   it('excludes presets/agents (preset: true or a truthy info.base_model_id) but keeps real base models', async () => {

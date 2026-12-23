@@ -8,6 +8,11 @@ import { useChatSocket } from '../hooks/useChatSocket';
 import * as jobsApi from '../api/jobs';
 
 vi.mock('../api/chat');
+// The pause before a suggestion's prediction is asked for has its own tests (hooks/useProposalReview.test.ts); here the dialog is tested without it.
+vi.mock('../hooks/useProposalReview', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../hooks/useProposalReview')>();
+  return { ...actual, useProposalReview: (jobId: string, localId: string, checkedKind: boolean) => actual.useProposalReview(jobId, localId, checkedKind, { scoreDwellMs: 0 }) };
+});
 vi.mock('../api/jobs');
 vi.mock('../hooks/useChatSocket', async () => {
   const actual = await vi.importActual<typeof import('../hooks/useChatSocket')>('../hooks/useChatSocket');
@@ -62,6 +67,8 @@ describe('NodeDetailDialog', () => {
     // .then()s the result, which throws on undefined rather than a real
     // promise. null is the real "nothing stored" response shape.
     vi.mocked(jobsApi.getFigureFile).mockResolvedValue(null);
+    // The duplicate card reads the matched item for its field-by-field comparison (decision 12).
+    vi.mocked(jobsApi.readExistingItems).mockResolvedValue({ items: [], missing: [] });
   });
 
   it('shows the source once, in its own Source column beside the proposed text, and not a second Sources block', () => {
@@ -377,16 +384,7 @@ describe('NodeDetailDialog', () => {
       expect(note).toHaveTextContent('Read each item against its source.');
     });
 
-    it('says where the reviewer is in the queue: "3 of 17" in the note', () => {
-      renderDialog({
-        onNavigate: vi.fn(),
-        reason: { title: 'Low quality score', todo: 'Read it.', group: 'review' },
-        review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), position: { index: 3, total: 17 } },
-      });
-      expect(screen.getByRole('note')).toHaveTextContent('3 of 17');
-    });
-
-    it('offers Mark reviewed and next, and R does the same, while the item is unreviewed', async () => {
+    it('offers Mark reviewed, and A does the same, while the item is unreviewed', async () => {
       const onMark = vi.fn();
       renderDialog({
         onNavigate: vi.fn(),
@@ -395,53 +393,35 @@ describe('NodeDetailDialog', () => {
       });
       const { default: userEvent } = await import('@testing-library/user-event');
 
-      await userEvent.click(screen.getByRole('button', { name: 'Mark reviewed and next' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Mark reviewed' }));
       expect(onMark).toHaveBeenCalledTimes(1);
 
-      await userEvent.keyboard('r');
+      await userEvent.keyboard('a');
       expect(onMark).toHaveBeenCalledTimes(2);
     });
 
-    it('on a Fix item, A and R do nothing and say why; only the deliberate "Keep as written and next" button decides it', async () => {
+    it('on a Fix item, A does nothing and says why; only the deliberate "Keep as written" button decides it', async () => {
       const onMark = vi.fn();
       const onKeyBlocked = vi.fn();
       renderDialog({
         onNavigate: vi.fn(),
         reason: { title: 'Requirement has no Customer ID', todo: 'Add one, or keep it as written.', group: 'fix' },
-        review: { reviewed: false, onMark, onUnmark: vi.fn(), markLabel: 'Keep as written and next', keepAsWritten: true, onKeyBlocked },
+        review: { reviewed: false, onMark, onUnmark: vi.fn(), markLabel: 'Keep as written', keepAsWritten: true, onKeyBlocked },
       });
       const { default: userEvent } = await import('@testing-library/user-event');
 
       await userEvent.keyboard('a');
-      await userEvent.keyboard('r');
       expect(onMark).not.toHaveBeenCalled();
-      expect(onKeyBlocked).toHaveBeenCalledTimes(2);
+      expect(onKeyBlocked).toHaveBeenCalledTimes(1);
 
-      expect(screen.getByRole('note')).not.toHaveTextContent(/A\/R/);
-      const button = screen.getByRole('button', { name: 'Keep as written and next' });
+      expect(screen.getByRole('note')).not.toHaveTextContent(/\bA\b/);
+      const button = screen.getByRole('button', { name: 'Keep as written' });
       expect(button).not.toHaveAttribute('aria-keyshortcuts');
       await userEvent.click(button);
       expect(onMark).toHaveBeenCalledTimes(1);
     });
 
-    it('words the mark as "Looks right and next" for a spot-check, on the button, the shortcut list and A or R', async () => {
-      const onMark = vi.fn();
-      renderDialog({
-        onNavigate: vi.fn(),
-        reason: { title: 'No flags', todo: 'Read it.', group: 'info' },
-        review: { reviewed: false, onMark, onUnmark: vi.fn(), markLabel: 'Looks right and next', markHint: 'looks right' },
-      });
-      const { default: userEvent } = await import('@testing-library/user-event');
-
-      expect(screen.queryByRole('button', { name: 'Mark reviewed and next' })).not.toBeInTheDocument();
-      expect(await shortcutKeys()).toContainEqual(['A/R', 'looks right']);
-      await userEvent.keyboard('{Escape}');
-      await userEvent.click(screen.getByRole('button', { name: 'Looks right and next' }));
-      await userEvent.keyboard('a');
-      expect(onMark).toHaveBeenCalledTimes(2);
-    });
-
-    it('swaps to Mark not reviewed for a reviewed item, and R no longer marks', async () => {
+    it('swaps to Mark not reviewed for a reviewed item, and A no longer marks', async () => {
       const onMark = vi.fn();
       const onUnmark = vi.fn();
       renderDialog({
@@ -451,8 +431,8 @@ describe('NodeDetailDialog', () => {
       });
       const { default: userEvent } = await import('@testing-library/user-event');
 
-      expect(screen.queryByRole('button', { name: 'Mark reviewed and next' })).not.toBeInTheDocument();
-      await userEvent.keyboard('r');
+      expect(screen.queryByRole('button', { name: 'Mark reviewed' })).not.toBeInTheDocument();
+      await userEvent.keyboard('a');
       expect(onMark).not.toHaveBeenCalled();
 
       await userEvent.click(screen.getByRole('button', { name: 'Mark not reviewed' }));
@@ -464,18 +444,20 @@ describe('NodeDetailDialog', () => {
       expect(screen.queryByRole('note')).not.toBeInTheDocument();
     });
 
-    describe('accept / exclude keys (risk-ordered queue)', () => {
+    describe('mark / exclude keys: one letter per footer button', () => {
       const reason = { title: 'Review queue', todo: 'Riskiest first.', group: 'review' as const };
 
-      it('A accepts the item, same as R', async () => {
+      it('A marks the item; R, the old second letter for it (it read like "Reject"), does nothing', async () => {
         const onMark = vi.fn();
-        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark, onUnmark: vi.fn() } });
+        const onReject = vi.fn();
+        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark, onUnmark: vi.fn(), onReject } });
         const { default: userEvent } = await import('@testing-library/user-event');
 
         await userEvent.keyboard('a');
         expect(onMark).toHaveBeenCalledTimes(1);
         await userEvent.keyboard('r');
-        expect(onMark).toHaveBeenCalledTimes(2);
+        expect(onMark).toHaveBeenCalledTimes(1);
+        expect(onReject).not.toHaveBeenCalled();
       });
 
       it('X excludes the item and the button does the same, only when the page offers it', async () => {
@@ -485,7 +467,7 @@ describe('NodeDetailDialog', () => {
 
         await userEvent.keyboard('x');
         expect(onReject).toHaveBeenCalledTimes(1);
-        await userEvent.click(screen.getByRole('button', { name: 'Exclude and next' }));
+        await userEvent.click(screen.getByRole('button', { name: 'Exclude' }));
         expect(onReject).toHaveBeenCalledTimes(2);
       });
 
@@ -494,7 +476,7 @@ describe('NodeDetailDialog', () => {
         const { default: userEvent } = await import('@testing-library/user-event');
 
         await userEvent.keyboard('x');
-        expect(screen.queryByRole('button', { name: 'Exclude and next' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Exclude' })).not.toBeInTheDocument();
       });
 
       it('ignores A and X on a reviewed item', async () => {
@@ -515,23 +497,19 @@ describe('NodeDetailDialog', () => {
         expect(status).toHaveAttribute('aria-live', 'polite');
       });
 
-      it('ignores a held key: A, R, X, U and E act once per press, not once per key repeat', () => {
+      it('ignores a held key: A, X and E act once per press, not once per key repeat', () => {
         const onMark = vi.fn();
         const onReject = vi.fn();
-        const onUndo = vi.fn();
-        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark, onUnmark: vi.fn(), onReject, onUndo } });
+        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark, onUnmark: vi.fn(), onReject } });
 
-        for (const key of ['a', 'r', 'x', 'u', 'e']) fireEvent.keyDown(window, { key, repeat: true });
+        for (const key of ['a', 'x', 'e']) fireEvent.keyDown(window, { key, repeat: true });
         fireEvent.keyDown(window, { key: 'ש', code: 'KeyA', repeat: true });
         expect(onMark).not.toHaveBeenCalled();
         expect(onReject).not.toHaveBeenCalled();
-        expect(onUndo).not.toHaveBeenCalled();
         expect(screen.queryByRole('textbox', { name: /title/i })).not.toBeInTheDocument();
 
         fireEvent.keyDown(window, { key: 'a' });
         expect(onMark).toHaveBeenCalledTimes(1);
-        fireEvent.keyDown(window, { key: 'u' });
-        expect(onUndo).toHaveBeenCalledTimes(1);
         fireEvent.keyDown(window, { key: 'ש', code: 'KeyA' });
         expect(onMark).toHaveBeenCalledTimes(2);
       });
@@ -559,16 +537,16 @@ describe('NodeDetailDialog', () => {
       });
 
       it('has no hint bar: the keys are in a popover behind a labelled keyboard button, and on the buttons as aria-keyshortcuts', async () => {
-        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onReject: vi.fn(), onUndo: vi.fn() } });
+        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onReject: vi.fn() } });
         expect(screen.queryByTestId('key-hints')).not.toBeInTheDocument();
-        expect((await shortcutKeys()).map(([key]) => key)).toEqual(['J', 'K', 'A/R', 'X', 'U', 'E', 'C']);
+        expect((await shortcutKeys()).map(([key]) => key)).toEqual(['J', 'K', 'A', 'X', 'E', 'C']);
         expect(screen.getByRole('button', { name: /^ask/i })).toHaveAttribute('aria-keyshortcuts', 'C');
       });
 
       it('names the actions the way the buttons do', () => {
         renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onReject: vi.fn() } });
         return shortcutKeys().then((keys) => {
-          expect(keys).toContainEqual(['A/R', 'mark reviewed']);
+          expect(keys).toContainEqual(['A', 'mark reviewed']);
           expect(keys).toContainEqual(['X', 'exclude']);
         });
       });
@@ -585,31 +563,6 @@ describe('NodeDetailDialog', () => {
         await userEvent.keyboard('a');
         expect(onMark).not.toHaveBeenCalled();
         input.remove();
-      });
-
-      it('U runs the last undo, hint and key both gated by the shortcuts switch', async () => {
-        const onUndo = vi.fn();
-        const review = { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onUndo };
-        const { unmount } = renderDialog({ onNavigate: vi.fn(), reason, review });
-        const { default: userEvent } = await import('@testing-library/user-event');
-
-        expect(await shortcutKeys()).toContainEqual(['U', 'undo']);
-        await userEvent.keyboard('{Escape}');
-        await userEvent.keyboard('u');
-        expect(onUndo).toHaveBeenCalledTimes(1);
-        unmount();
-
-        const off = vi.fn();
-        renderDialog({ onNavigate: vi.fn(), reason, shortcutsEnabled: false, review: { ...review, onUndo: off } });
-        await userEvent.keyboard('u');
-        expect(off).not.toHaveBeenCalled();
-      });
-
-      it('shows no undo hint and ignores U when the page offers no undo', async () => {
-        renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn() } });
-        const { default: userEvent } = await import('@testing-library/user-event');
-        expect(screen.getByRole('note')).not.toHaveTextContent(/undo/i);
-        await userEvent.keyboard('u');
       });
 
       it('E opens the edit form of an editable item and shows the hint only then', async () => {
@@ -700,26 +653,13 @@ describe('NodeDetailDialog', () => {
         expect(onMark).toHaveBeenCalledTimes(2);
       });
 
-      it('lists the keys in the popover when there is no reason, with A/R for the mark', async () => {
+      it('lists the keys in the popover when there is no reason, with A for the mark', async () => {
         renderDialog({
           onNavigate: vi.fn(),
           review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onReject: vi.fn() },
         });
         expect(screen.queryByRole('note')).not.toBeInTheDocument();
-        expect((await shortcutKeys()).map(([key]) => key)).toEqual(['J', 'K', 'A/R', 'X', 'E', 'C']);
-      });
-
-      it('lists the keys a spot-check supports, worded as the button is', async () => {
-        renderDialog({
-          onNavigate: vi.fn(),
-          review: {
-            reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onReject: vi.fn(),
-            markLabel: 'Looks right and next', markHint: 'looks right',
-          },
-        });
-        const keys = await shortcutKeys();
-        expect(keys).toContainEqual(['A/R', 'looks right']);
-        expect(keys.map(([key]) => key)).toEqual(['J', 'K', 'A/R', 'X', 'E', 'C']);
+        expect((await shortcutKeys()).map(([key]) => key)).toEqual(['J', 'K', 'A', 'X', 'E', 'C']);
       });
 
       it('declares aria-keyshortcuts on the buttons only while shortcuts are on', () => {
@@ -731,13 +671,13 @@ describe('NodeDetailDialog', () => {
           review: { reviewed: false, onMark: vi.fn(), onUnmark: vi.fn(), onReject: vi.fn() },
         };
         const { unmount } = renderDialog(props);
-        expect(screen.getByRole('button', { name: 'Mark reviewed and next' })).toHaveAttribute('aria-keyshortcuts', 'A R');
-        expect(screen.getByRole('button', { name: 'Exclude and next' })).toHaveAttribute('aria-keyshortcuts', 'X');
+        expect(screen.getByRole('button', { name: 'Mark reviewed' })).toHaveAttribute('aria-keyshortcuts', 'A');
+        expect(screen.getByRole('button', { name: 'Exclude' })).toHaveAttribute('aria-keyshortcuts', 'X');
         expect(screen.getByRole('button', { name: /previous item/i })).toHaveAttribute('aria-keyshortcuts', 'K');
         expect(screen.getByRole('button', { name: /next item/i })).toHaveAttribute('aria-keyshortcuts', 'J');
         unmount();
         renderDialog({ ...props, shortcutsEnabled: false });
-        for (const name of ['Mark reviewed and next', 'Exclude and next', /previous item/i, /next item/i]) {
+        for (const name of ['Mark reviewed', 'Exclude', /previous item/i, /next item/i]) {
           expect(screen.getByRole('button', { name })).not.toHaveAttribute('aria-keyshortcuts');
         }
       });
@@ -753,7 +693,7 @@ describe('NodeDetailDialog', () => {
         });
         const { default: userEvent } = await import('@testing-library/user-event');
         let attempts = 0;
-        for (const name of ['Mark reviewed and next', 'Exclude and next']) {
+        for (const name of ['Mark reviewed', 'Exclude']) {
           const button = screen.getByRole('button', { name });
           expect(button).toHaveAttribute('aria-busy', 'true');
           expect(button).toHaveAttribute('aria-disabled', 'true');
@@ -761,7 +701,7 @@ describe('NodeDetailDialog', () => {
           await userEvent.click(button);
           expect(onBusyAttempt).toHaveBeenCalledTimes(++attempts);
         }
-        for (const key of ['a', 'r', 'x']) {
+        for (const key of ['a', 'x']) {
           await userEvent.keyboard(key);
           expect(onBusyAttempt).toHaveBeenCalledTimes(++attempts);
         }
@@ -787,7 +727,7 @@ describe('NodeDetailDialog', () => {
 
         const onMark = vi.fn();
         renderDialog({ onNavigate: vi.fn(), reason, review: { reviewed: false, busy: false, onMark, onUnmark } });
-        const button = screen.getByRole('button', { name: 'Mark reviewed and next' });
+        const button = screen.getByRole('button', { name: 'Mark reviewed' });
         expect(button).not.toHaveAttribute('aria-busy', 'true');
         expect(button).not.toHaveAttribute('aria-disabled', 'true');
         await userEvent.click(button);
@@ -815,7 +755,7 @@ describe('NodeDetailDialog', () => {
         expect(onNavigate).not.toHaveBeenCalled();
         expect(screen.getByRole('note').querySelector('kbd')).toBeNull();
         // The buttons still work with the mouse or Enter.
-        await userEvent.click(screen.getByRole('button', { name: 'Exclude and next' }));
+        await userEvent.click(screen.getByRole('button', { name: 'Exclude' }));
         expect(onReject).toHaveBeenCalledTimes(1);
       });
     });
@@ -878,6 +818,15 @@ describe('NodeDetailDialog', () => {
     it('renders nothing when the entry has no figureIds', () => {
       renderDialog({ entry: { ...ENTRY, figureIds: [] } });
       expect(screen.queryByText('Figures')).not.toBeInTheDocument();
+    });
+
+    it('opens a figure in the preview popover from its thumbnail (decision 17)', async () => {
+      const { default: userEvent } = await import('@testing-library/user-event');
+      renderDialog({ entry: { ...ENTRY, figureIds: ['f0'] }, nameByFigureId: { f0: 'Power tree' } });
+      await userEvent.click(screen.getByRole('button', { name: 'View Power tree' }));
+      const preview = document.querySelector('[data-asset-preview]') as HTMLElement;
+      expect(preview).toHaveTextContent('Power tree');
+      expect(preview.querySelector('[aria-label="Next figure or table"]')).toBeNull();
     });
 
     it('shows each referenced figure with its caption from captionByFigureId', () => {
@@ -984,6 +933,23 @@ describe('NodeDetailDialog', () => {
       });
       expect(screen.getByRole('button', { name: /move this feature to a different parent/i })).toBeEnabled();
     });
+  });
+});
+
+describe('NodeDetailDialog over the review wizard (decision 15)', () => {
+  beforeEach(() => {
+    vi.mocked(chatApi.getChatHistory).mockResolvedValue([]);
+    vi.mocked(chatApi.listModels).mockResolvedValue([]);
+    vi.mocked(jobsApi.getFigureFile).mockResolvedValue(null);
+  });
+
+  it('opened from the wizard it is the smaller stacked dialog; from the tree it keeps its own size', () => {
+    const { unmount } = renderDialog({ stacked: true });
+    expect(screen.getByRole('dialog').className).toContain('w-[min(1060px,calc(100vw-180px))]');
+    unmount();
+    renderDialog();
+    expect(screen.getByRole('dialog').className).toContain('max-w-[1180px]');
+    expect(screen.getByRole('dialog').className).not.toContain('w-[min(1060px');
   });
 });
 

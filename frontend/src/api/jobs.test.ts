@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import axios from 'axios';
 import { httpClient } from './httpClient';
-import { overrideDuplicate, undoDuplicateOverride, explainScore, listJobs, submitJob, confirmJob, editDiffEntry, addDiscussionEntry, removeDiscussionEntry, setDiffEntryExcluded, setProposalAccepted, setDiffEntriesReviewed, setWarningsAcknowledged, retryEnhancement, addDiffEntry, rescoreDiffEntry, getFigureFile, attachFigureToAdo, moveFigure, retryTraceLinkWrite, validateCreatedTree, previewSummary, getCachedResult, getEntrySource, chooseCustomerLink, setCustomerIdFill } from './jobs';
+import { overrideDuplicate, undoDuplicateOverride, explainScore, listJobs, submitJob, confirmJob, editDiffEntry, addDiscussionEntry, removeDiscussionEntry, setDiffEntryExcluded, setProposalAccepted, setDiffEntriesReviewed, setWarningsAcknowledged, retryEnhancement, addDiffEntry, rescoreDiffEntry, getFigureFile, attachFigureToAdo, moveFigure, retryTraceLinkWrite, validateCreatedTree, previewSummary, getCachedResult, getEntrySource, chooseCustomerLink, setCustomerIdFill, getLastWrite, waitForQueuedWrite, QueuedWriteFailedError, applyReviewDecision, readExistingItems, type ReviewDecisionRequest } from './jobs';
 
 vi.mock('./httpClient');
 vi.mock('./config', () => ({ loadRuntimeConfig: vi.fn().mockResolvedValue({ apiBaseUrl: '/api' }) }));
@@ -299,5 +299,110 @@ describe('duplicate override calls', () => {
 
     expect(del).toHaveBeenCalledWith('/jobs/job-1/diff/n1/duplicate-override');
   });
+
+  describe('queued write', () => {
+    it('getLastWrite reads GET /jobs/:id/last-write', async () => {
+      vi.mocked(httpClient.get).mockResolvedValue({ data: { outcome: 'succeeded', at: 't', createdCount: 2 } });
+      await expect(getLastWrite('j1')).resolves.toEqual({ outcome: 'succeeded', at: 't', createdCount: 2 });
+      expect(httpClient.get).toHaveBeenCalledWith('/jobs/j1/last-write');
+    });
+
+    it('waitForQueuedWrite keeps reading the job while it is writing, then returns the last write', async () => {
+      const get = vi.mocked(httpClient.get);
+      get.mockReset();
+      get
+        .mockResolvedValueOnce({ data: { id: 'j1', status: 'writing' } })
+        .mockRejectedValueOnce(new Error('network'))
+        .mockResolvedValueOnce({ data: { id: 'j1', status: 'succeeded' } })
+        .mockResolvedValueOnce({ data: { outcome: 'succeeded', at: 't', createdCount: 5, linkedInsteadCount: 1 } });
+      await expect(waitForQueuedWrite('j1', () => false, 0)).resolves.toEqual({
+        status: 'succeeded', createdCount: 5, linkedInsteadCount: 1, startStateNotes: undefined,
+      });
+      expect(get).toHaveBeenCalledTimes(4);
+    });
+
+    it('waitForQueuedWrite throws the reason when the write failed', async () => {
+      const get = vi.mocked(httpClient.get);
+      get.mockReset();
+      get
+        .mockResolvedValueOnce({ data: { id: 'j1', status: 'diff_ready' } })
+        .mockResolvedValueOnce({ data: { outcome: 'failed', at: 't', reason: 'Azure DevOps refused.' } });
+      const failure = await waitForQueuedWrite('j1', () => false, 0).catch((err: unknown) => err);
+      expect(failure).toBeInstanceOf(QueuedWriteFailedError);
+      expect((failure as QueuedWriteFailedError).reason).toBe('Azure DevOps refused.');
+    });
+
+    it('waitForQueuedWrite stops when the page went away', async () => {
+      const get = vi.mocked(httpClient.get);
+      get.mockReset();
+      await expect(waitForQueuedWrite('j1', () => true, 0)).resolves.toBeNull();
+      expect(get).not.toHaveBeenCalled();
+    });
+  });
 });
 
+describe('review decision calls (one decision for many items)', () => {
+  const refused = (status: number, message: string) =>
+    Object.assign(new Error(`Request failed with status code ${status}`), { isAxiosError: true, response: { status, data: { statusCode: status, message } } });
+
+  it('applyReviewDecision posts the decision as given, expectedCount included, and returns the changed entries', async () => {
+    const result = { decision: 'reviewed', applied: 2, entries: [{ localId: 'r1' }, { localId: 'r2' }] };
+    const post = vi.mocked(httpClient.post).mockResolvedValue({ data: result });
+
+    await expect(applyReviewDecision('job-1', { decision: 'reviewed', localIds: ['r1', 'r2'], expectedCount: 2 })).resolves.toEqual(result);
+
+    expect(post).toHaveBeenCalledWith('/jobs/job-1/review-decisions', { decision: 'reviewed', localIds: ['r1', 'r2'], expectedCount: 2 });
+  });
+
+  it('applyReviewDecision sends each request shape unchanged', async () => {
+    const post = vi.mocked(httpClient.post).mockResolvedValue({ data: { decision: 'x', applied: 1, entries: [] } });
+    const requests: ReviewDecisionRequest[] = [
+      { decision: 'create_as_new', localIds: ['s1'], params: { linkTree: true, relateToExisting: false }, expectedCount: 1 },
+      { decision: 'customer_link', items: [{ localId: 'r1', code: 'CR-1', adoIds: [] }], expectedCount: 1 },
+      { decision: 'attach_asset', items: [{ assetId: 'f1', targetLocalId: 'r1' }], expectedCount: 1 },
+      { decision: 'asset_undo', assetIds: ['f1', 't2'], expectedCount: 2 },
+      { decision: 'acknowledge', kind: 'customer_code_missing', raws: ['3 requirements have no customer code'], expectedCount: 1 },
+    ];
+
+    const before = post.mock.calls.length; // the mock is shared with the tests above
+    for (const request of requests) await applyReviewDecision('job-1', request);
+
+    expect(post.mock.calls.slice(before).map((call) => call[1])).toEqual(requests);
+  });
+
+  it('applyReviewDecision keeps a refused decision as the server sent it (status and message), so the caller can show why', async () => {
+    for (const [status, message] of [
+      [400, 'expectedCount 3 does not match the 2 distinct items named'],
+      [404, 'Diff entry r9 not found'],
+      [409, "Job job-1's review tree was changed by another request while this edit was being applied -- please retry."],
+    ] as const) {
+      const error = refused(status, message);
+      vi.mocked(httpClient.post).mockRejectedValueOnce(error);
+
+      const caught = await applyReviewDecision('job-1', { decision: 'exclude', localIds: ['r1'], expectedCount: 1 }).catch((e: unknown) => e);
+
+      expect(caught).toBe(error);
+      expect(axios.isAxiosError(caught) && caught.response?.status).toBe(status);
+      expect(axios.isAxiosError(caught) && (caught.response?.data as { message: string }).message).toBe(message);
+    }
+  });
+
+  it('readExistingItems posts the ids and returns the items and the ids Azure DevOps did not return', async () => {
+    const data = {
+      items: [{ id: 4537, title: 'Pump', description: null, customerId: 'CR-1', type: 'Requirement', areaPath: 'P\\A', parentId: 10, parentTitle: 'Water' }],
+      missing: [4999],
+    };
+    const post = vi.mocked(httpClient.post).mockResolvedValue({ data });
+
+    await expect(readExistingItems('job-1', [4537, 4999])).resolves.toEqual(data);
+
+    expect(post).toHaveBeenCalledWith('/jobs/job-1/existing-items/read', { adoIds: [4537, 4999] });
+  });
+
+  it('readExistingItems keeps a refused read as the server sent it', async () => {
+    const error = refused(400, 'adoIds must be at most 200 positive integers');
+    vi.mocked(httpClient.post).mockRejectedValueOnce(error);
+
+    await expect(readExistingItems('job-1', [0])).rejects.toBe(error);
+  });
+});

@@ -13,29 +13,28 @@ import {
 } from '@nestjs/common';
 import { Prisma, type Job, type PrismaClient } from '@prisma/client';
 import { Queue } from 'bullmq';
+import { CONFIRM_FAILED_PREFIX, confirmedMessage, confirmFailedMessage, lastWriteFrom, linkedInsteadMessage, startStateNote, WRITE_OUTCOME_MESSAGE_FILTERS, type LastWrite } from './write-outcome';
 import type { DocumentOverview } from './document-overview.service';
 import { closeWhenReady, logQueueErrors } from '../../common/queue-errors';
 import { createHash, randomUUID } from 'crypto';
 import type { McpClient } from './mcp.client';
-import { IngestionHttpError, type IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+import { IngestionHttpError, type EnhancementPass, type IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
-import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, QualityCheckResult, SuggestionDecision, TraceLink, WarningRecord } from '../writeback/dry-run.service';
+import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, QualityCheckResult, SuggestionDecision, WarningRecord } from '../writeback/dry-run.service';
 import { parentPathsOf } from '../writeback/dry-run.service';
 import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
+import { pairOrphans, type OrphanCandidate } from './write-orphans';
 import { buildExclusionChecker, filterExcludedDiffEntries, itemRelatives, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
-import { chooseCustomerLink } from './customer-links';
+import { acknowledgeRecords, chooseCustomerLinks, excludeEntries, overrideDuplicates, resolveAssets, setReviewed, setSkipApproval, undoOverrides } from './review-mutators';
 import { attachableFigureIds, buildWritePreview, checkExternalParentRoots, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
 import {
   ACKNOWLEDGE_ONLY_KINDS,
   COUNTED_ACK_KINDS,
-  type AssetResolution,
-  needsSkipApproval,
   openFixItems,
-  UNATTACHED_ASSETS_KIND,
 } from './write-gate';
 import { DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES } from '../../config/customer-id-fields';
 import {
@@ -62,6 +61,9 @@ export { buildFigureAttachmentFilename };
 // write loop, an automation storm), where a 409 telling the caller to back
 // off is more honest than spinning.
 const DIFF_WRITE_MAX_ATTEMPTS = 3;
+// The refusal of assertNotWritten / assertNoneWritten: one text for both.
+const alreadyWrittenMessage = (localId: string): string =>
+  `Diff entry ${localId} was already written to Azure DevOps by an earlier attempt, so it can no longer change`;
 // "To be discussed" entries one diff entry may carry (each becomes part of the work item's ADO Discussion comment).
 const MAX_DISCUSSION_ENTRIES_PER_NODE = 20;
 // A business impact is a sentence or two; the cap only stops a pasted document from landing in the field.
@@ -206,6 +208,45 @@ export function decorateDiffForRead<T extends WritePlanEntry>(
 // A stored diff value (unknown, may be null) decorated for a response; anything that is not a diff array is returned as it is.
 export function decorateStoredDiff(diff: unknown, writtenLocalIds: Iterable<string>): unknown {
   return Array.isArray(diff) ? decorateDiffForRead(diff as WritePlanEntry[], writtenLocalIds) : diff;
+}
+
+// An existing ADO item as the review's Compare shows it (Review wizard decision 12). A field ADO did not return is null, never guessed.
+export interface ExistingItem {
+  id: number;
+  title: string | null;
+  description: string | null;
+  customerId: string | null;
+  type: string | null;
+  areaPath: string | null;
+  parentId: number | null;
+  parentTitle: string | null;
+}
+
+export interface WriteResult {
+  status: string;
+  createdCount: number;
+  linkedInsteadCount?: number;
+  startStateNotes?: string[];
+  /** The Write was handed to the write worker; the page follows it on the event stream. */
+  queued?: boolean;
+  /** The worker found the job no longer in 'writing' and did nothing. */
+  skipped?: boolean;
+  /** The Write failed; the job is back in 'diff_ready', safe to retry. */
+  failed?: boolean;
+}
+
+/** Where a confirmed Write runs (BE-016): the write worker, through its queue. Without one (unit tests), confirm() runs the Write itself. */
+export interface WriteRunner {
+  enqueue(request: WriteRequest): Promise<void>;
+  /** Whether the write queue still holds a queued or running Write of this job. Absent: the start-up check cannot tell, and reverts as before. */
+  isWriteQueued?(jobId: string): Promise<boolean>;
+}
+
+/** What the write worker needs to run a claimed Write. Never the PAT: the worker resolves the user's credential itself. */
+export interface WriteRequest {
+  jobId: string;
+  userId: string;
+  selectedLocalIds?: string[];
 }
 
 export interface JobDetail {
@@ -386,6 +427,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly cachedResults?: { forget(jobId: string): Promise<void> },
     // Trailing, same placement reasoning as requirementTypeFieldCandidates above.
     private readonly disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
+    // Trailing, same placement reasoning as above. Absent: confirm() runs the Write in this process (unit tests).
+    private readonly writeRunner?: WriteRunner,
   ) {
     this.queue = logQueueErrors(new Queue('req2ado-pipeline', { connection: { url: redisUrl } as any }), 'req2ado-pipeline');
   }
@@ -455,6 +498,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         if (job.status === 'writing') {
+          // A Write lives in its own queue (BE-016), invisible to the pipeline-queue lookup above: one still queued or running there belongs to
+          // the write worker and is left alone. If the queue cannot be read, the job is left alone too: cutting a live write would let a retry
+          // run beside it (duplicates), and the write worker's own start-up recovers a write that is really gone.
+          if (this.writeRunner?.isWriteQueued) {
+            try {
+              if (await this.writeRunner.isWriteQueued(job.id)) continue;
+            } catch (error) {
+              // eslint-disable-next-line no-console -- no structured logger in this module yet
+              console.error(`JobsService.onModuleInit: could not read the write queue for job ${job.id}; leaving it as it is:`, error);
+              continue;
+            }
+          }
           // A write interrupted by a restart can be retried: CreatedItemMapping is written just after each create/link, so confirm() skips
           // those; only the creates in flight at the time of the crash can be duplicated (same recovery as confirm()'s own failure path).
           // confirm() runs in-process and leaves no queue entry, so this recovery assumes a single orchestrator replica (the Helm chart
@@ -1038,6 +1093,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return job?.model ?? null;
   }
 
+  /**
+   * The last Write's outcome, or null when the job was never written (BE-016). The Write runs in the write worker after POST /confirm has
+   * answered, so the page reads its result here once the job's event stream reports the end. Read from the audit entries the Write writes.
+   */
+  async getLastWrite(id: string): Promise<LastWrite | null> {
+    const entries = await this.prisma.auditEntry.findMany({
+      where: { jobId: id, OR: WRITE_OUTCOME_MESSAGE_FILTERS },
+      select: { message: true, createdAt: true },
+    });
+    return lastWriteFrom(entries);
+  }
+
   async getById(id: string): Promise<JobDetail | null> {
     const job = await this.prisma.job.findUnique({
       where: { id },
@@ -1227,6 +1294,35 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  // mutateDiffVersioned over the review tree AND the warnings, for a decision that changes both (a figure attached to an item changes its
+  // record and the item): both columns in one write under the same version/status guard, the version bumped once, so neither can be left
+  // half-done. The same rules hold: `mutate` is pure and may run up to three times on fresh reads; a throw from it is final. Public for the review-decisions service.
+  async mutateJobStateVersioned(
+    id: string,
+    mutate: (state: { diff: DryRunDiffEntry[]; warnings: (WarningRecord | string)[] }, job: Job) => { diff: DryRunDiffEntry[]; warnings: (WarningRecord | string)[] },
+  ): Promise<{ diff: DryRunDiffEntry[]; warnings: (WarningRecord | string)[] }> {
+    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
+      const job = await this.prisma.job.findUnique({ where: { id } });
+      if (!job) throw new NotFoundException(`Job ${id} not found`);
+      if (job.status !== 'diff_ready') {
+        throw new ConflictException(`Job ${id} is not in a diff-editable state`);
+      }
+      const next = mutate(
+        { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] },
+        job,
+      );
+      const written = await this.prisma.job.updateMany({
+        // status on the write, not only the read: see mutateDiffVersioned.
+        where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
+        data: { dryRunDiff: next.diff as any, warnings: next.warnings as any, diffVersion: { increment: 1 } },
+      });
+      if (written.count === 1) return next;
+    }
+    throw new ConflictException(
+      `Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`,
+    );
+  }
+
   // An entry with a CreatedItemMapping row is already in Azure DevOps (a
   // failed confirm() wrote it before failing) and resume skips it, so a change
   // to its stored proposal acceptance or text would never reach ADO. Read
@@ -1239,21 +1335,72 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     const mapping = await this.prisma.createdItemMapping.findUnique({
       where: { jobId_localId: { jobId: id, localId } },
     });
-    if (mapping) {
-      throw new BadRequestException(
-        `Diff entry ${localId} was already written to Azure DevOps by an earlier attempt, so it can no longer change`,
-      );
-    }
+    if (mapping) throw new BadRequestException(alreadyWrittenMessage(localId));
+  }
+
+  // assertNotWritten for a decision about many items: one query for all their mappings, never one per item. Refuses the whole decision when
+  // any item was written, naming the first written one in the order the caller listed them. Public for the review-decisions service.
+  async assertNoneWritten(id: string, localIds: string[]): Promise<void> {
+    const unique = [...new Set(localIds)];
+    if (unique.length === 0) return;
+    const mappings = await this.prisma.createdItemMapping.findMany({
+      where: { jobId: id, localId: { in: unique } },
+      select: { localId: true },
+    });
+    if (mappings.length === 0) return;
+    const written = new Set(mappings.map((mapping) => mapping.localId));
+    const first = unique.find((localId) => written.has(localId)) as string;
+    throw new BadRequestException(alreadyWrittenMessage(first));
+  }
+
+  // The fields of existing items a review compares with (Review wizard decision 12): one batch read for the items and, when any parent was not
+  // among them, one more for the parents' titles. Ids ADO does not return come back in `missing`. The Customer ID is read from the field the
+  // job's own run resolved (stamped as customerIdField on its existing-item entries, customer-links.ts); a job without one gets null. Read only.
+  async readExistingItems(
+    id: string,
+    adoIds: number[],
+    credential?: { orgUrl: string; pat: string },
+  ): Promise<{ items: ExistingItem[]; missing: number[] }> {
+    const job = await this.prisma.job.findUnique({ where: { id }, select: { dryRunDiff: true } });
+    if (!job) throw new NotFoundException(`Job ${id} not found`);
+    const diff = (job.dryRunDiff as { customerIdField?: unknown }[] | null) ?? [];
+    const stamped = diff.find((entry) => typeof entry.customerIdField === 'string' && entry.customerIdField.length > 0);
+    const customerIdField = stamped ? (stamped.customerIdField as string) : null;
+
+    const ids = [...new Set(adoIds)];
+    const read = await this.mcpClient.getWorkItemsBatch(ids, credential);
+    const byId = new Map(read.map((item) => [item.id, item]));
+    const parentIds = [...new Set(read.map((item) => item.parentId).filter((parentId): parentId is number => parentId != null && !byId.has(parentId)))];
+    const parents = parentIds.length > 0 ? await this.mcpClient.getWorkItemsBatch(parentIds, credential) : [];
+    const field = (fields: Record<string, unknown> | undefined, name: string): string | null => {
+      const value = fields?.[name];
+      return value === undefined || value === null ? null : String(value);
+    };
+    const titleById = new Map([...read, ...parents].map((item) => [item.id, field(item.fields, 'System.Title')]));
+
+    return {
+      items: ids.flatMap((adoId) => {
+        const item = byId.get(adoId);
+        if (!item) return [];
+        const parentId = item.parentId ?? null;
+        return [{
+          id: adoId,
+          title: field(item.fields, 'System.Title'),
+          description: field(item.fields, 'System.Description'),
+          customerId: customerIdField ? field(item.fields, customerIdField) : null,
+          type: item.type ?? null,
+          areaPath: field(item.fields, 'System.AreaPath'),
+          parentId,
+          parentTitle: parentId === null ? null : (titleById.get(parentId) ?? null),
+        }];
+      }),
+      missing: ids.filter((adoId) => !byId.has(adoId)),
+    };
   }
 
   async setDiffEntryExcluded(id: string, localId: string, excluded: boolean): Promise<DryRunDiffEntry[]> {
     await this.assertNotWritten(id, localId);
-    return this.mutateDiffVersioned(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      diff[index] = { ...diff[index], excluded };
-      return diff;
-    });
+    return this.mutateDiffVersioned(id, (diff) => excludeEntries(diff, [localId], excluded));
   }
 
   // "Create as new item" on a skipped near-duplicate: the item becomes a plain create that remembers what it matched, so the choice can be
@@ -1262,35 +1409,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // parent/child links (see selectEntriesToLink).
   async overrideDuplicate(id: string, localId: string, options: { linkTree: boolean; relateToExisting: boolean }): Promise<DryRunDiffEntry[]> {
     await this.assertNotWritten(id, localId);
-    const updated = await this.mutateDiffVersioned(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const entry = diff[index];
-      // A skipped near-duplicate, or a reuse flagged as changed since it was written (it matched an item by identity, but says something else
-      // now: if it is really a different requirement, the reviewer can create it). A plain exact reuse is not offered.
-      const changedMatch = entry.action === 'reuse' && entry.changedSinceWritten === true;
-      if ((entry.action !== 'dedup_skip' && !changedMatch) || entry.existingAdoId === null) {
-        throw new BadRequestException('only an item skipped as a near-duplicate, or one that changed since it was written, can be created anyway');
-      }
-      const alreadyRelated = (entry.traceLinks ?? []).some(
-        (link) => link.referenceName === 'System.LinkTypes.Related' && link.targetKind === 'crossJob' && link.resolvedAdoId === entry.existingAdoId,
-      );
-      const related: TraceLink[] = options.relateToExisting && !alreadyRelated
-        ? [{ sourceLocalId: entry.localId, referenceName: 'System.LinkTypes.Related', displayName: 'Related', targetKind: 'crossJob', resolvedAdoId: entry.existingAdoId, resolutionStatus: 'resolved' }]
-        : [];
-      // The skip's approval and its matched text belong to the skip, not to the item created in its place.
-      const { skipApproved: _approval, matchedText: _matched, ...rest } = entry;
-      diff[index] = {
-        ...rest,
-        action: 'create',
-        existingAdoId: null,
-        similarity: null,
-        duplicateOf: { existingAdoId: entry.existingAdoId, similarity: entry.similarity, ...(changedMatch ? { source: 'changed_since_written' as const } : {}) },
-        duplicateOverride: { linkTree: options.linkTree, relateToExisting: options.relateToExisting },
-        traceLinks: [...(entry.traceLinks ?? []), ...related],
-      };
-      return diff;
-    });
+    const updated = await this.mutateDiffVersioned(id, (diff) => overrideDuplicates(diff, [localId], options));
     // The decision log learns what the reviewer chose (best-effort: never fails the action).
     await setReviewerOutcomes(this.prisma, id, { createdAnyway: [localId] });
     return updated;
@@ -1306,21 +1425,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     for (const localId of unique) await this.assertNotWritten(id, localId);
     let changed = 0;
     const dryRunDiff = await this.mutateDiffVersioned(id, (diff) => {
-      changed = 0;
-      const indexById = new Map(diff.map((entry, index) => [entry.localId, index]));
-      for (const localId of unique) {
-        const index = indexById.get(localId);
-        if (index === undefined) throw new NotFoundException(`Diff entry ${localId} not found`);
-        if (!needsSkipApproval(diff[index])) {
-          throw new BadRequestException(`Diff entry ${localId} is not a skipped near-duplicate or an item changed since it was written`);
-        }
-      }
-      for (const localId of unique) {
-        const index = indexById.get(localId)!;
-        if ((diff[index].skipApproved === true) !== approved) changed += 1;
-        diff[index] = { ...diff[index], skipApproved: approved };
-      }
-      return diff;
+      const result = setSkipApproval(diff, unique, approved);
+      changed = result.changed;
+      return result.diff;
     });
     // The decision log learns what the reviewer chose (best-effort: never fails the action).
     await setReviewerOutcomes(this.prisma, id, approved ? { keptSkipped: unique } : { undone: unique });
@@ -1364,16 +1471,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // A code several items carry blocks the write until it is chosen (write-gate.ts); the choice can be made again until the write.
   async chooseCustomerLink(id: string, localId: string, code: string, adoIds: number[]): Promise<DryRunDiffEntry[]> {
     await this.assertNotWritten(id, localId);
-    return this.mutateDiffVersioned(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      try {
-        diff[index] = { ...diff[index], traceLinks: chooseCustomerLink(diff[index].traceLinks ?? [], { code, adoIds }) };
-      } catch (error) {
-        throw new BadRequestException(error instanceof Error ? error.message : 'that choice cannot be made');
-      }
-      return diff;
-    });
+    return this.mutateDiffVersioned(id, (diff) => chooseCustomerLinks(diff, [{ localId, code, adoIds }]));
   }
 
   // The reviewer's opt-in to fill an existing item's empty Customer ID (owner decision 2026-12-17): the value to write, or null to take it back.
@@ -1401,30 +1499,15 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
   async undoDuplicateOverride(id: string, localId: string): Promise<DryRunDiffEntry[]> {
     await this.assertNotWritten(id, localId);
-    const updated = await this.mutateDiffVersioned(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const { duplicateOf, duplicateOverride, ...entry } = diff[index];
-      if (!duplicateOf || !duplicateOverride) throw new BadRequestException('this item was not created anyway');
-      diff[index] = {
-        ...entry,
-        action: duplicateOf.source === 'changed_since_written' ? 'reuse' : 'dedup_skip',
-        existingAdoId: duplicateOf.existingAdoId,
-        similarity: duplicateOf.similarity,
-        // Only the Related link the override added goes (none when it was not asked for); every other link on the entry stays.
-        traceLinks: (entry.traceLinks ?? []).filter(
-          (link) => !(duplicateOverride.relateToExisting && link.referenceName === 'System.LinkTypes.Related' && link.targetKind === 'crossJob' && link.resolvedAdoId === duplicateOf.existingAdoId),
-        ),
-      };
-      return diff;
-    });
+    const updated = await this.mutateDiffVersioned(id, (diff) => undoOverrides(diff, [localId]));
     await setReviewerOutcomes(this.prisma, id, { undone: [localId] });
     return updated;
   }
 
   // Reviewer correction of figure placement before the write. The figure keeps its list kind (captioned stays captioned, an uncaptioned one
   // takes its insignificant marker along). A null target marks it detached on the source entry (`detachedFigureIds`, the lists stay as they are),
-  // so it is never attached automatically and the choice is undoable: a target equal to the source re-attaches a detached figure. Moving a detached
+  // so it is never attached automatically and the choice is undoable: a target equal to the source re-attaches a detached figure, or attaches
+  // one judged decorative (its insignificant marker is cleared). Moving a detached
   // figure elsewhere clears the marker. The stored bytes are not touched. Entry descriptions are not edited.
   // The reviewer's decision about a figure or table of a canonical reading that no item carries (an 'assets_unattached' record): attach it
   // to an item (a figure to its figure list, uploaded at the write like any other; a table written into the item's description as the table
@@ -1445,72 +1528,11 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       const job = await this.prisma.job.findUnique({ where: { id } });
       if (!job) throw new NotFoundException(`Job ${id} not found`);
       if (job.status !== 'diff_ready') throw new ConflictException(`Job ${id} is not in a diff-editable state`);
-      const warnings = (job.warnings as (WarningRecord | string)[] | null) ?? [];
-      const diff = [...((job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [])];
-      const index = warnings.findIndex((warning) => {
-        if (typeof warning === 'string' || warning.kind !== UNATTACHED_ASSETS_KIND) return false;
-        const ids = [...((warning.detail?.figure_ids as unknown[]) ?? []), ...((warning.detail?.table_ids as unknown[]) ?? [])];
-        return ids.includes(assetId);
-      });
-      if (index === -1) throw new NotFoundException(`No figure or table ${assetId} is waiting for a decision on job ${id}`);
-      const record = warnings[index] as WarningRecord;
-      const detail = record.detail ?? {};
-      const isTable = ((detail.table_ids as unknown[]) ?? []).includes(assetId);
-      const resolutions = { ...((detail.resolutions ?? {}) as Record<string, AssetResolution>) };
-      const current = resolutions[assetId];
-
-      const detachFrom = (resolution: AssetResolution | undefined): void => {
-        if (resolution?.decision !== 'attached' || !resolution.targetLocalId) return;
-        const at = diff.findIndex((entry) => entry.localId === resolution.targetLocalId);
-        if (at === -1) return; // the item is gone from the tree: nothing carries the asset any more
-        const entry = diff[at];
-        const without = (ids: string[] | undefined): string[] | undefined => (ids ? ids.filter((candidate) => candidate !== assetId) : ids);
-        diff[at] = isTable
-          ? {
-              ...entry,
-              tableIds: without(entry.tableIds),
-              description: resolution.appended ? entry.description.replace(`\n\n${resolution.appended}`, '').replace(resolution.appended, '') : entry.description,
-            }
-          : {
-              ...entry,
-              figureIds: without(entry.figureIds),
-              uncaptionedFigureIds: without(entry.uncaptionedFigureIds),
-              insignificantFigureIds: without(entry.insignificantFigureIds),
-            };
-      };
-
-      if (decision === 'undo') {
-        if (!current) throw new BadRequestException(`${assetId} has no decision to undo`);
-        detachFrom(current);
-        delete resolutions[assetId];
-      } else if (decision === 'not_needed') {
-        detachFrom(current);
-        resolutions[assetId] = { decision: 'not_needed' };
-      } else {
-        const at = diff.findIndex((entry) => entry.localId === targetLocalId);
-        if (at === -1) throw new NotFoundException(`Diff entry ${targetLocalId} not found`);
-        if (buildExclusionChecker(diff)(diff[at])) throw new BadRequestException(`Diff entry ${targetLocalId} is excluded, so it cannot take a figure or table`);
-        if (diff[at].action === 'reuse' || diff[at].action === 'dedup_skip') {
-          throw new BadRequestException('Figures and tables are not attached to items that already exist');
-        }
-        detachFrom(current);
-        const target = diff[at];
-        const withId = (ids: string[] | undefined): string[] => [...new Set([...(ids ?? []), assetId])];
-        if (isTable) {
-          const html = ((detail.table_html ?? {}) as Record<string, unknown>)[assetId];
-          if (typeof html !== 'string' || !html) throw new BadRequestException(`The content of table ${assetId} is not available, so it cannot be written`);
-          diff[at] = { ...target, tableIds: withId(target.tableIds), description: [target.description, html].filter(Boolean).join('\n\n') };
-          resolutions[assetId] = { decision: 'attached', targetLocalId: targetLocalId as string, appended: html };
-        } else {
-          const captioned = ((detail.figure_captioned ?? {}) as Record<string, unknown>)[assetId] === true;
-          diff[at] = captioned
-            ? { ...target, figureIds: withId(target.figureIds) }
-            : { ...target, uncaptionedFigureIds: withId(target.uncaptionedFigureIds) };
-          resolutions[assetId] = { decision: 'attached', targetLocalId: targetLocalId as string };
-        }
-      }
-      const nextWarnings = [...warnings];
-      nextWarnings[index] = { ...record, detail: { ...detail, resolutions } };
+      const { warnings: nextWarnings, diff } = resolveAssets(
+        { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] },
+        [{ assetId, decision, targetLocalId }],
+        { jobId: id },
+      );
       const written = await this.prisma.job.updateMany({
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
         data: { warnings: nextWarnings as any, dryRunDiff: diff as any, diffVersion: { increment: 1 } },
@@ -1541,9 +1563,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         return diff;
       }
       if (targetLocalId === sourceLocalId) {
-        // Re-attach: only meaningful for a figure the reviewer detached.
-        if (!wasDetached) throw new BadRequestException('the figure is already on this entry');
-        diff[sourceIndex] = { ...source, detachedFigureIds: without(source.detachedFigureIds) };
+        // Re-attach a figure the reviewer detached, or attach one the vision model judged decorative (owner, 2026-12-23: a misjudged
+        // diagram must not stay hidden): clearing the marker makes it written like any uncaptioned figure; "Don't attach" undoes it.
+        if (!wasDetached && !wasInsignificant) throw new BadRequestException('the figure is already on this entry');
+        diff[sourceIndex] = {
+          ...source,
+          detachedFigureIds: without(source.detachedFigureIds),
+          ...(wasDetached ? {} : { insignificantFigureIds: without(source.insignificantFigureIds) }),
+        };
         return diff;
       }
       const targetIndex = diff.findIndex((entry) => entry.localId === targetLocalId);
@@ -1708,20 +1735,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // one request and one version bump instead of 80 racing read-modify-writes.
   // Never read by confirm() -- see DryRunDiffEntry.reviewed.
   async setDiffEntriesReviewed(id: string, localIds: string[], reviewed: boolean): Promise<DryRunDiffEntry[]> {
-    return this.mutateDiffVersioned(id, (diff) => {
-      const wanted = new Set(localIds);
-      const found = new Set<string>();
-      const next = diff.map((entry) => {
-        if (!wanted.has(entry.localId)) return entry;
-        found.add(entry.localId);
-        return !!entry.reviewed === reviewed ? entry : { ...entry, reviewed };
-      });
-      if (found.size !== wanted.size) {
-        const missing = [...wanted].filter((localId) => !found.has(localId));
-        throw new NotFoundException(`Diff entries not found: ${missing.slice(0, 5).join(', ')}`);
-      }
-      return next;
-    });
+    return this.mutateDiffVersioned(id, (diff) => setReviewed(diff, localIds, reviewed));
   }
 
   // Re-runs ONE failed optional enhancement pass for a few of the items its
@@ -1736,7 +1750,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // never overwriting an edit made while the call was in flight.
   async retryEnhancement(
     id: string,
-    input: { kind: string; pass: 'title_tag' | 'synthesis' | 'parent_summary'; localIds: string[] },
+    input: { kind: string; pass: EnhancementPass; localIds: string[] },
   ): Promise<{
     dryRunDiff: DryRunDiffEntry[];
     warnings: (WarningRecord | string)[];
@@ -1816,6 +1830,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       return found.sort((x, y) => diff.indexOf(x) - diff.indexOf(y));
     };
     const isParentPass = input.pass === 'parent_summary';
+    // The "With AI review" suggestion passes (owner, 2026-12-23): the answer is offered as the item's pending suggestion, the same slot
+    // the run fills (dry-run.service fileReadFieldsOf); the item's own text is never changed. Same items the run offers one for
+    // (ingestion suggestions.write_suggestions): a summary for an Epic/Feature with no description and requirements underneath; a
+    // rewrite of a Requirement's statement (its first paragraph), the trace after it kept.
+    const isSuggestionPass = input.pass === 'summary_suggestions' || input.pass === 'wording_suggestions';
+    const firstParagraph = (text: string) => text.split('\n\n', 1)[0];
     // What each item was written from, so a result is only applied if that text is still what is on the
     // item (leaf passes: the description; parent_summary: the title).
     const sentText = new Map<string, string>();
@@ -1833,6 +1853,32 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       const entry = byId.get(localId);
       if (!entry || entry.action !== 'create' || entry.excluded || entry.isManual) {
         skipped.push(localId);
+        continue;
+      }
+      if (input.pass === 'summary_suggestions') {
+        const requirements = entry.type === 'Epic' || entry.type === 'Feature' ? descendantRequirements(entry) : [];
+        if (requirements.length === 0 || entry.description.trim() !== '') {
+          skipped.push(localId);
+          continue;
+        }
+        sentText.set(localId, entry.title);
+        items.push({
+          id: localId,
+          text: entry.title,
+          type: entry.type,
+          context: parentChain(entry),
+          requirement_titles: requirements.map((requirement) => requirement.title),
+          requirement_descriptions: requirements.map((requirement) => firstParagraph(requirement.description)),
+        });
+        continue;
+      }
+      if (input.pass === 'wording_suggestions') {
+        if (entry.type !== 'Requirement' || !entry.description.trim()) {
+          skipped.push(localId);
+          continue;
+        }
+        sentText.set(localId, entry.description);
+        items.push({ id: localId, text: firstParagraph(entry.description), type: entry.type, context: parentChain(entry) });
         continue;
       }
       if (isParentPass) {
@@ -1875,7 +1921,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
     // Phase 3: apply under the version/status guard. A pure re-derivation
     // from what it reads on each attempt -- the results above are fixed.
-    const passLabel = { title_tag: 'title/tag', synthesis: 'text synthesis', parent_summary: 'parent title/description' }[input.pass];
+    const passLabel = {
+      title_tag: 'title/tag',
+      synthesis: 'text synthesis',
+      parent_summary: 'parent title/description',
+      summary_suggestions: 'summary suggestion',
+      wording_suggestions: 'wording suggestion',
+    }[input.pass];
     for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
       const fresh = await this.prisma.job.findUnique({ where: { id } });
       if (!fresh) throw new NotFoundException(`Job ${id} not found`);
@@ -1888,8 +1940,24 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       for (const entry of freshDiff) {
         const result = outcome.results[entry.localId];
         if (!result || !sentText.has(entry.localId)) continue;
-        if (entry.excluded || (isParentPass ? entry.title : entry.description) !== sentText.get(entry.localId)) {
+        const sentFrom = isParentPass || input.pass === 'summary_suggestions' ? entry.title : entry.description;
+        // A suggestion the reviewer has not decided yet (the assistant's, or an earlier one) is never replaced.
+        if (entry.excluded || sentFrom !== sentText.get(entry.localId) || (isSuggestionPass && entry.suggestion?.decision === 'pending')) {
           changedSince.push(entry.localId);
+          continue;
+        }
+        if (isSuggestionPass) {
+          if (!result.descriptionSuggestion) continue;
+          const trace = input.pass === 'wording_suggestions' && entry.description.includes('\n\n') ? entry.description.slice(entry.description.indexOf('\n\n') + 2) : '';
+          entry.suggestion = {
+            id: `ai-review-${entry.localId}`,
+            proposedTitle: null,
+            proposedDescription: trace ? `${result.descriptionSuggestion}\n\n${trace}` : result.descriptionSuggestion,
+            decision: 'pending',
+            createdAt: new Date().toISOString(),
+            origin: 'ai_review',
+          };
+          enhanced.push(entry.localId);
           continue;
         }
         if (result.title) entry.title = result.title;
@@ -1977,21 +2045,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException(`Job ${id} is not in a diff-editable state`);
       }
       const warnings = (job.warnings as (WarningRecord | string)[] | null) ?? [];
-      const rawFilter = input.raws ? new Set(input.raws) : null;
-      let matched = 0;
-      // The items whose record actually flipped, for the audit line of a counted acceptance.
-      const changedNodeIds = new Set<string>();
-      let changedRecords = 0;
-      const next = warnings.map((warning) => {
-        if (typeof warning === 'string' || warning.kind !== input.kind) return warning;
-        if (rawFilter && !rawFilter.has(warning.raw)) return warning;
-        matched += 1;
-        if (!!warning.acknowledged === input.acknowledged) return warning;
-        changedRecords += 1;
-        for (const nodeId of warning.nodeIds ?? []) changedNodeIds.add(nodeId);
-        return { ...warning, acknowledged: input.acknowledged };
-      });
-      if (matched === 0) throw new NotFoundException(`No ${input.kind} warning found on job ${id}`);
+      const { warnings: next, changedRecords, changedNodeIds } = acknowledgeRecords(warnings, input, { jobId: id });
       const written = await this.prisma.job.updateMany({
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
         data: { warnings: next as any, diffVersion: { increment: 1 } },
@@ -1999,7 +2053,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       if (written.count === 1) {
         if (changedRecords > 0) {
           if (ACKNOWLEDGE_ONLY_KINDS.has(input.kind)) await this.auditAcknowledgement(id, input.kind, input.acknowledged, changedRecords);
-          else await this.auditCountedAcceptance(id, input.kind, input.acknowledged, changedNodeIds.size || changedRecords);
+          else await this.auditCountedAcceptance(id, input.kind, input.acknowledged, changedNodeIds.length || changedRecords);
         }
         return next;
       }
@@ -2010,8 +2064,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   }
 
   // A counted acceptance ("write these without a Customer ID") is a decision about many items at once, so it is on the audit trail: how many, and
-  // whether it was taken back. Best effort: the acknowledgement is already stored, and a missing audit line must not undo or fail it.
-  private async auditCountedAcceptance(id: string, kind: string, accepted: boolean, count: number): Promise<void> {
+  // whether it was taken back. Best effort: the acknowledgement is already stored, and a missing audit line must not undo or fail it. Public for the review-decisions service.
+  async auditCountedAcceptance(id: string, kind: string, accepted: boolean, count: number): Promise<void> {
     const label = COUNTED_ACK_KINDS.has(kind) ? COUNTED_ACCEPTANCE_LABELS[kind] : undefined;
     if (!label) return;
     const noun = count === 1 ? label.singular : label.plural;
@@ -2025,8 +2079,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  // An acknowledged conflict is a decision to write both items as they are: on the audit trail, like a counted acceptance. Best effort.
-  private async auditAcknowledgement(id: string, kind: string, acknowledged: boolean, count: number): Promise<void> {
+  // An acknowledged conflict is a decision to write both items as they are: on the audit trail, like a counted acceptance. Best effort. Public for the review-decisions service.
+  async auditAcknowledgement(id: string, kind: string, acknowledged: boolean, count: number): Promise<void> {
     const label = ACKNOWLEDGEMENT_LABELS[kind];
     if (!label) return;
     const noun = count === 1 ? label.singular : label.plural;
@@ -2474,6 +2528,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     id: string,
     localId: string,
     proposal: { proposedTitle?: string | null; proposedDescription: string; warningsOnly?: boolean },
+    // Aborted when the browser leaves before the answer: the call to ingestion (a model call) is stopped with it.
+    signal?: AbortSignal,
   ): Promise<RewriteComparison> {
     const job = await this.prisma.job.findUnique({ where: { id } });
     if (!job) throw new NotFoundException(`Job ${id} not found`);
@@ -2503,7 +2559,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         this.resolveCategoryChecklist(diff, index),
         job.userId ?? undefined,
         job.model ?? undefined,
-        { ...(proposal.warningsOnly ? { warningsOnly: true } : {}), relatives: itemRelatives(diff, localId) },
+        { ...(proposal.warningsOnly ? { warningsOnly: true } : {}), relatives: itemRelatives(diff, localId), ...(signal ? { signal } : {}) },
       );
       // Only an answer that carries a score is kept: one without (the scorer did not answer) is worth asking again.
       if (!proposal.warningsOnly && result.delta !== null) this.rewriteChecks.set(cacheKey, result);
@@ -3516,6 +3572,106 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return linked;
   }
 
+  /**
+   * On a retry after an interrupted Write: finds the items Azure DevOps created for it that no job recorded, records them for their planned
+   * items, and returns localId -> Azure DevOps id, so the create loop skips them. Only when this job has a Write behind it that was
+   * interrupted (an audit entry says so); a first Write never searches. A failure is reported on the job's audit trail and the Write goes on
+   * creating everything, as before this check existed.
+   */
+  private async keepItemsOfInterruptedWrite(
+    id: string,
+    job: Job,
+    toCreate: readonly { localId: string; type: string; title: string }[],
+    realType: (type: string) => string,
+    project: string,
+    credential: { orgUrl: string; pat: string } | undefined,
+  ): Promise<Map<string, number>> {
+    const none = new Map<string, number>();
+    let windowStart: Date | undefined;
+    try {
+      const interrupted = await this.prisma.auditEntry.count({
+        where: { jobId: id, OR: [{ message: { startsWith: CONFIRM_FAILED_PREFIX } }, { message: { startsWith: 'Write interrupted' } }] },
+      });
+      if (interrupted === 0) return none;
+      windowStart = (await this.prisma.jobEvent.findFirst({ where: { jobId: id, phase: 'writing' }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }))?.createdAt;
+    } catch {
+      // Whether a Write was interrupted cannot be read: treated as a first Write.
+      return none;
+    }
+    if (!windowStart) return none;
+    try {
+      const entries = toCreate.map((entry) => ({ localId: entry.localId, type: realType(entry.type), title: entry.title }));
+      const searches = [...new Map(entries.map((entry) => [`${entry.type}|${entry.title}`, { type: entry.type, title: entry.title }] as const)).values()];
+      const settled = await mapWithConcurrency(searches, this.writeConcurrency, async (search) =>
+        this.mcpClient.searchWorkItems({ project, titleEquals: search.title, types: [search.type], areaPath: job.areaPath, top: 10 }, credential),
+      );
+      const found: number[][] = [];
+      for (const result of settled) {
+        if (result.status === 'rejected') throw result.reason instanceof Error ? result.reason : new Error(String(result.reason));
+        found.push(result.value);
+      }
+      const ids = [...new Set(found.flat())];
+      if (ids.length === 0) return none;
+      const items = await this.mcpClient.getWorkItemsBatch(ids, credential);
+      const recorded = await this.prisma.createdItemMapping.findMany({ where: { adoWorkItemId: { in: ids } }, select: { adoWorkItemId: true } });
+      const candidates: OrphanCandidate[] = items.map((item) => {
+        const created = item.fields['System.CreatedDate'];
+        const createdAt = created ? new Date(created) : null;
+        return {
+          id: item.id,
+          type: item.fields['System.WorkItemType'] ?? item.type,
+          title: item.fields['System.Title'] ?? '',
+          areaPath: item.fields['System.AreaPath'] ?? '',
+          createdAt: createdAt && !Number.isNaN(createdAt.getTime()) ? createdAt : null,
+        };
+      });
+      const kept = pairOrphans(entries, candidates, { areaPath: job.areaPath, windowStart, mappedAdoIds: new Set(recorded.map((row) => row.adoWorkItemId)) });
+      for (const [localId, adoWorkItemId] of kept) {
+        await this.prisma.createdItemMapping.upsert({
+          where: { jobId_localId: { jobId: id, localId } },
+          create: { jobId: id, localId, adoWorkItemId },
+          update: { adoWorkItemId },
+        });
+      }
+      if (kept.size > 0) {
+        await this.prisma.auditEntry.create({
+          data: {
+            jobId: id,
+            message: `${kept.size} ${kept.size === 1 ? 'item' : 'items'} created by the interrupted write ${kept.size === 1 ? 'was' : 'were'} found and kept, not created again: ${[...kept.values()].map((adoId) => `#${adoId}`).join(', ')}.`,
+          },
+        });
+      }
+      return kept;
+    } catch (error) {
+      // eslint-disable-next-line no-console -- operational visibility; the audit entry below tells the person
+      console.warn(`Job ${id}: could not check for items the interrupted write had already created: ${error instanceof Error ? error.message : String(error)}`);
+      await this.prisma.auditEntry
+        .create({ data: { jobId: id, message: 'Write continues without it: could not check for items the interrupted write had already created, so an item it created last may exist twice in Azure DevOps (check by title).' } })
+        .catch(() => undefined);
+      return none;
+    }
+  }
+
+  /** Pauses between the retries of a failed dedup upsert (so a restarting service or a model being loaded has a moment). Overridable in tests. */
+  private dedupUpsertRetryDelaysMs: number[] = [2000, 5000];
+
+  /**
+   * The dedup index upsert is by item id, so repeating it is safe. A transient failure (the embedding service restarting, a model being
+   * loaded) is retried a few times before the caller records that the index may be only partly updated.
+   */
+  private async upsertDedupWithRetry(items: DedupUpsertItem[], userId: string | undefined): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.ingestionClient.upsertDedupEntriesBatch(items, userId);
+        return;
+      } catch (error) {
+        const pause = this.dedupUpsertRetryDelaysMs[attempt];
+        if (pause === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, pause));
+      }
+    }
+  }
+
   private static sameMappingSnapshot(
     a: { localId: string; adoWorkItemId: number; linked: boolean }[],
     b: { localId: string; adoWorkItemId: number; linked: boolean }[],
@@ -3542,7 +3698,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // Plan S2: the review the person approved (the diff and destination versions their page showed). A different current version means
     // the plan changed after they looked: nothing is written, and they are asked to check and approve again.
     approved?: { diffVersion: number; destinationVersion: number },
-  ): Promise<{ status: string; createdCount: number }> {
+    // Who confirms: the write worker resolves this user's credential (never carried in the queue). Required when a WriteRunner is set.
+    userId?: string,
+  ): Promise<WriteResult> {
     // Everything that can reject the request runs BEFORE the claim below: a throw after the claim and before the try (which reverts the status)
     // would leave the job stuck in 'writing'. The claim then pins the diffVersion read here, so a diff edit landing in between is not written.
     const toConfirm = await this.prisma.job.findUnique({ where: { id } });
@@ -3704,6 +3862,73 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       await revertClaim();
       throw error;
+    }
+
+    // BE-016: the Write itself runs in the write worker, so this request answers now instead of holding a connection open for minutes
+    // (an idle proxy cut it mid-write, and an orchestrator restart stopped the write). The page follows it on the job's event stream:
+    // 'succeeded', or 'diff_ready' with "Confirm failed (safe to retry)" in the audit log, both published by performWrite below.
+    if (this.writeRunner) {
+      if (!userId) {
+        await revertClaim();
+        throw new Error(`Job ${id}: a queued Write needs the confirming user`);
+      }
+      try {
+        await this.writeRunner.enqueue({ jobId: id, userId, ...(selectedLocalIds ? { selectedLocalIds } : {}) });
+      } catch (error) {
+        await revertClaim();
+        // eslint-disable-next-line no-console -- operational visibility; the caller gets a plain refusal
+        console.error(`Queueing the write for job ${id} failed:`, error);
+        throw new ServiceUnavailableException('The write could not be started. Nothing was written; try again.');
+      }
+      return { status: 'writing', createdCount: 0, queued: true };
+    }
+    return this.performWrite(id, credential, selectedLocalIds, { job, resumedAdoIdByLocalId, alreadyLinkedLocalIds, plannedDiff, revertClaim });
+  }
+
+  /**
+   * The Write of a claimed job (status 'writing'): creates, links, trace links, figures, then 'succeeded'; on failure back to 'diff_ready',
+   * safe to retry (CreatedItemMapping records every item already written). Called by confirm() itself without a WriteRunner, else by the
+   * write worker (write.processor.ts), which passes no `prepared` and has everything read again here. A job no longer in 'writing' (its
+   * Write already finished, or was put back) is left alone.
+   */
+  async performWrite(
+    id: string,
+    credential: { orgUrl: string; pat: string } | undefined,
+    selectedLocalIds: string[] | undefined,
+    prepared?: {
+      job: Job;
+      resumedAdoIdByLocalId: Map<string, number>;
+      alreadyLinkedLocalIds: Set<string>;
+      plannedDiff: WritePlanEntry[];
+      revertClaim: () => Promise<void>;
+    },
+  ): Promise<WriteResult> {
+    let job: Job;
+    let resumedAdoIdByLocalId: Map<string, number>;
+    let alreadyLinkedLocalIds: Set<string>;
+    let plannedDiff: WritePlanEntry[];
+    let revertClaim: () => Promise<void>;
+    if (prepared) {
+      ({ job, resumedAdoIdByLocalId, alreadyLinkedLocalIds, plannedDiff, revertClaim } = prepared);
+    } else {
+      const loaded = await this.prisma.job.findUnique({ where: { id } });
+      if (!loaded || loaded.status !== 'writing') return { status: loaded?.status ?? 'missing', createdCount: 0, skipped: true };
+      job = loaded;
+      const mappings = await this.prisma.createdItemMapping.findMany({ where: { jobId: id } });
+      resumedAdoIdByLocalId = new Map(mappings.map((m) => [m.localId, m.adoWorkItemId]));
+      alreadyLinkedLocalIds = new Set(mappings.filter((m) => m.linked).map((m) => m.localId));
+      // The claim pinned diffVersion, so the job's diff is the one confirm() checked.
+      plannedDiff = (job.dryRunDiff as unknown as WritePlanEntry[] | null) ?? [];
+      revertClaim = async () => {
+        try {
+          await this.prisma.job.updateMany({ where: { id, status: 'writing' }, data: { status: 'diff_ready' } });
+        } catch (revertError) {
+          // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
+          console.error(`Reverting job ${id} to diff_ready failed:`, revertError);
+          return;
+        }
+        await this.publishStageQuietly(id, 'diff_ready');
+      };
     }
 
     // Each diff entry carries its own sourceHash (per-node content hash),
@@ -3940,6 +4165,17 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         realType = (type: string): string => workItemTypeCategories[type as keyof typeof workItemTypeCategories] ?? type;
       }
 
+      // A retry first keeps the items the interrupted Write created but never recorded (write-orphans.ts), so they are not created twice.
+      if (toCreate.length > 0) {
+        const kept = await this.keepItemsOfInterruptedWrite(id, job, toCreate, realType, project, credential);
+        for (const [localId, adoId] of kept) {
+          adoIdByLocalId.set(localId, adoId);
+          figureEligibleAdoIdByLocalId.set(localId, adoId);
+          resumedAdoIdByLocalId.set(localId, adoId);
+        }
+        if (kept.size > 0) toCreate.splice(0, toCreate.length, ...toCreate.filter((entry) => !kept.has(entry.localId)));
+      }
+
       // Pre-resolve every distinct type's Customer ID field BEFORE the
       // concurrent create phase below -- discoverFields is idempotent, so a
       // race between concurrent creates of the same type would only be
@@ -3993,9 +4229,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             const match = allowed.find((name) => name.toLowerCase() === job.state.toLowerCase());
             startStateByType.set(type, match);
             if (match === undefined) {
-              startStateNotes.push(
-                `"${job.state}" is not a state of ${adoType} in this project (it has: ${allowed.join(', ') || 'none'}), so ${adoType} items start in their default state.`,
-              );
+              startStateNotes.push(startStateNote(job.state, adoType, allowed));
             }
           } catch (error) {
             startStateByType.set(type, job.state);
@@ -4302,7 +4536,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // for scattered individual items) is easier to notice and re-run.
       if (dedupUpsertItems.length > 0) {
         try {
-          await this.ingestionClient.upsertDedupEntriesBatch(dedupUpsertItems, job.userId ?? undefined);
+          await this.upsertDedupWithRetry(dedupUpsertItems, job.userId ?? undefined);
         } catch (error) {
           // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
           console.error(`Dedup batch upsert failed for ${dedupUpsertItems.length} newly-created item(s):`, error);
@@ -4559,7 +4793,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // be marked 'failed' to avoid duplicating already-written items.
       await this.prisma.job.update({ where: { id }, data: { status: 'diff_ready' } });
       await this.prisma.auditEntry.create({
-        data: { jobId: id, message: `Confirm failed (safe to retry): ${(error as Error).message}` },
+        data: { jobId: id, message: confirmFailedMessage((error as Error).message) },
       });
       // Tell every open page the write is over (the early rollback above does the same): a page that did not start it would otherwise stay
       // on 'writing' until reloaded. Best-effort: it must never replace the error the caller is about to see.
@@ -4703,13 +4937,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       },
     });
     await this.prisma.auditEntry.create({
-      data: { jobId: id, message: `Job confirmed: ${createdCount} work item(s) created` },
+      data: { jobId: id, message: confirmedMessage(createdCount) },
     });
     if (linkedInsteadCount > 0) {
       await this.prisma.auditEntry.create({
         data: {
           jobId: id,
-          message: `${linkedInsteadCount} ${linkedInsteadCount === 1 ? 'item was' : 'items were'} already written by another job and ${linkedInsteadCount === 1 ? 'was' : 'were'} linked instead of created again.`,
+          message: linkedInsteadMessage(linkedInsteadCount),
         },
       });
     }

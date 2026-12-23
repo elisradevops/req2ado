@@ -11,7 +11,7 @@ import { gradeTone, scoreBand } from '../utils/qualityBands';
 // area; the state that changes something (Score this item, Re-check, Try again) sits on the same row. Details opens the breakdown directly under
 // it, with no box around it. The bar is decoration: the numbers are in the text.
 // The grade's colour, on the number only (owner, 2026-12-16): the shared bands (utils/qualityBands), the same limits as the word beside it:
-// below 50 red, 50-74 amber, 75 and above green. The number itself says the grade.
+// below 50 red, 50-79 amber, 80 and above green. The number itself says the grade.
 function gradeInk(value: number): string {
   const tone = gradeTone(value);
   return tone === 'good' ? 'text-ok-ink' : tone === 'failing' ? 'text-danger-ink' : 'text-warning-ink';

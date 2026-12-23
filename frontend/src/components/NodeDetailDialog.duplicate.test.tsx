@@ -35,6 +35,7 @@ describe('NodeDetailDialog: a skipped near-duplicate', () => {
     vi.mocked(chatApi.getChatHistory).mockResolvedValue([]);
     vi.mocked(chatApi.listModels).mockResolvedValue([]);
     vi.mocked(jobsApi.getFigureFile).mockResolvedValue(null);
+    vi.mocked(jobsApi.readExistingItems).mockResolvedValue({ items: [], missing: [] });
   });
 
   it('says it already exists and links to the existing item', async () => {

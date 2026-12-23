@@ -49,6 +49,8 @@ export interface JobDetail {
   dedupScope?: 'area_path' | 'project';
   // The field Start chose for the business impact (Justification or Impact Assessment); null when the job drafts none, absent on an older server.
   businessImpactField?: { referenceName: string; name: string } | null;
+  // Plan P1 (review wizard): the item suggested for each figure no item carries (the one just before it); null = no suggestion. Absent on an older server.
+  assetSuggestions?: Record<string, string | null>;
   status: string;
   mode: string;
   dryRunDiff: unknown;

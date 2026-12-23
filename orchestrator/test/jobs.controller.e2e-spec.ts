@@ -36,6 +36,8 @@ describe('JobsController (e2e)', () => {
     list: jest.fn(),
     getById: jest.fn(),
     confirm: jest.fn(),
+    getLastWrite: jest.fn(),
+    checkRewrite: jest.fn(),
     reindexDedup: jest.fn(),
     reject: jest.fn(),
     cancel: jest.fn(),
@@ -213,6 +215,7 @@ describe('JobsController (e2e)', () => {
       requirementDisciplineField: null,
       externalParent: null,
       externalParentError: null,
+      assetSuggestions: {}, // no 'assets_unattached' record
     });
   });
 
@@ -226,6 +229,38 @@ describe('JobsController (e2e)', () => {
     fakeJobsService.getById.mockResolvedValue({ id: 'job-1', status: 'diff_ready', dryRunDiff: [], userId: 'someone-elses-descriptor' });
     const res = await authedRequest(app.getHttpServer()).get('/jobs/job-1');
     expect(res.status).toBe(404);
+  });
+
+  // The scored rewrite check is a model call that can take a minute: when the browser leaves (the reviewer moved to another item), the call to
+  // the service, and through it to ingestion, is stopped instead of running on.
+  it('POST /jobs/:id/diff/:localId/rewrite-check gives the service an abort signal, and leaves it alone once the answer has been sent', async () => {
+    let seen: AbortSignal | undefined;
+    fakeJobsService.checkRewrite.mockImplementation(async (_id: string, _localId: string, _proposal: unknown, signal?: AbortSignal) => {
+      seen = signal;
+      return { before: { score: 64 }, after: { score: 71 }, delta: 7, categoryDeltas: {}, warnings: [] };
+    });
+    const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/diff/n0/rewrite-check').send({ proposedTitle: null, proposedDescription: 'New text.' });
+    expect(res.status).toBe(201);
+    expect(res.body.delta).toBe(7);
+    expect(fakeJobsService.checkRewrite).toHaveBeenCalledWith('job-1', 'n0', { proposedTitle: null, proposedDescription: 'New text.' }, expect.any(AbortSignal));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(seen?.aborted).toBe(false); // the connection closing after a finished answer is not "the browser left"
+  });
+
+  it('POST /jobs/:id/diff/:localId/rewrite-check aborts the service call when the browser goes away before the answer', async () => {
+    let seen: AbortSignal | undefined;
+    fakeJobsService.checkRewrite.mockImplementation((_id: string, _localId: string, _proposal: unknown, signal?: AbortSignal) => {
+      seen = signal;
+      return new Promise(() => undefined); // the model has not answered
+    });
+    const pending = authedRequest(app.getHttpServer()).post('/jobs/job-1/diff/n0/rewrite-check').send({ proposedTitle: null, proposedDescription: 'New text.' });
+    pending.end(() => undefined);
+    for (let i = 0; i < 50 && !seen; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(seen).toBeDefined();
+    expect(seen?.aborted).toBe(false);
+    pending.abort();
+    for (let i = 0; i < 50 && !seen?.aborted; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(seen?.aborted).toBe(true);
   });
 
   it('POST /jobs/:id/dedup/reindex returns the service result', async () => {
@@ -281,7 +316,24 @@ describe('JobsController (e2e)', () => {
     const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
     expect(res.body).toEqual({ status: 'succeeded', createdCount: 2 });
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
+  });
+
+  // BE-016: the Write runs in the write worker; the page reads its outcome here once the event stream reports the end.
+  it('GET /jobs/:id/last-write returns the last Write of the caller\'s own job', async () => {
+    fakeJobsService.getLastWrite.mockResolvedValue({ outcome: 'succeeded', at: '2026-12-21T10:00:00.000Z', createdCount: 2 });
+    const res = await authedRequest(app.getHttpServer()).get('/jobs/job-1/last-write');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ outcome: 'succeeded', at: '2026-12-21T10:00:00.000Z', createdCount: 2 });
+    expect(fakeJobsService.getLastWrite).toHaveBeenCalledWith('job-1');
+  });
+
+  it('GET /jobs/:id/last-write is 404 for another user\'s job and reads nothing', async () => {
+    fakeJobsService.getById.mockResolvedValue({ id: 'job-1', status: 'succeeded', userId: 'someone-else' });
+    fakeJobsService.getLastWrite.mockClear();
+    const res = await authedRequest(app.getHttpServer()).get('/jobs/job-1/last-write');
+    expect(res.status).toBe(404);
+    expect(fakeJobsService.getLastWrite).not.toHaveBeenCalled();
   });
 
   it('POST /jobs/:id/confirm resolves the ADO credential from the vault by session userId, not request headers', async () => {
@@ -295,6 +347,7 @@ describe('JobsController (e2e)', () => {
       { orgUrl: 'https://ado.example.com/tfs', pat: 'secret-pat' },
       undefined,
       { diffVersion: 3, destinationVersion: 1 },
+      TEST_USER_ID,
     );
   });
 
@@ -302,7 +355,7 @@ describe('JobsController (e2e)', () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 0 });
     const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, undefined, { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
   });
 
   it('POST /jobs/:id/confirm forwards selectedLocalIds from the request body', async () => {
@@ -311,7 +364,7 @@ describe('JobsController (e2e)', () => {
       .post('/jobs/job-1/confirm')
       .send({ selectedLocalIds: ['n0', 'n2'], diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, ['n0', 'n2'], { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, ['n0', 'n2'], { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
   });
 
   // Plan S2: a confirm that does not name the review it approved is refused, and nothing is written.
@@ -429,7 +482,7 @@ describe('JobsController (e2e)', () => {
     fakeJobsService.confirm.mockResolvedValue({ status: 'succeeded', createdCount: 0 });
     const res = await authedRequest(app.getHttpServer()).post('/jobs/job-1/confirm').send({ selectedLocalIds: [], diffVersion: 3, destinationVersion: 1 });
     expect(res.status).toBe(201);
-    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, [], { diffVersion: 3, destinationVersion: 1 });
+    expect(fakeJobsService.confirm).toHaveBeenCalledWith('job-1', undefined, [], { diffVersion: 3, destinationVersion: 1 }, 'test-user-descriptor');
   });
 
   it('POST /jobs/:id/confirm rejects selectedLocalIds null with 400 and never writes', async () => {

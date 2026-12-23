@@ -29,6 +29,19 @@ class FakeEventSource {
   }
 }
 
+// Older tests here never unsubscribe. Their visibility listeners are removed after every test, so they cannot reopen streams in a later one.
+const visibilityListeners: EventListenerOrEventListenerObject[] = [];
+beforeEach(() => {
+  const add = document.addEventListener.bind(document);
+  vi.spyOn(document, 'addEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+    if (type === 'visibilitychange') visibilityListeners.push(listener);
+    add(type, listener, options);
+  });
+});
+afterEach(() => {
+  for (const listener of visibilityListeners.splice(0)) document.removeEventListener('visibilitychange', listener);
+});
+
 describe('subscribeToJobEvents', () => {
   beforeEach(() => {
     FakeEventSource.instances = [];
@@ -314,5 +327,192 @@ describe('model_progress live frames', () => {
   it('rejects one without a usable elapsed time or with a non-numeric token count', () => {
     expect(isValidLiveFrame({ ...base, elapsedS: 'soon', tokens: 1 })).toBe(false);
     expect(isValidLiveFrame({ ...base, elapsedS: 3, tokens: 'many' })).toBe(false);
+  });
+});
+
+// BE-016: the page, not the browser, decides when a dropped stream comes back, and a hidden tab holds no stream.
+describe('subscribeToJobEvents connection lifecycle', () => {
+  let visibility: DocumentVisibilityState = 'visible';
+  let subscriptions: (() => void)[] = [];
+  // Every subscription is ended after its test, so no listener from one test answers another test's visibility change.
+  const subscribe = (...args: Parameters<typeof subscribeToJobEvents>): (() => void) => {
+    const unsubscribe = subscribeToJobEvents(...args);
+    subscriptions.push(unsubscribe);
+    return unsubscribe;
+  };
+
+  function setVisibility(next: DocumentVisibilityState): void {
+    visibility = next;
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+
+  function openSources(): FakeEventSource[] {
+    return FakeEventSource.instances.filter((source) => !source.closed);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(1); // the longest wait of each step, so the timings below are exact
+    FakeEventSource.instances = [];
+    vi.stubGlobal('EventSource', FakeEventSource);
+    visibility = 'visible';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+  });
+
+  afterEach(() => {
+    for (const unsubscribe of subscriptions) unsubscribe();
+    subscriptions = [];
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('closes a dropped stream at once instead of leaving the browser to retry it', () => {
+    subscribe('job-1', '/api', vi.fn());
+    FakeEventSource.instances[0].emit('error', {});
+    expect(FakeEventSource.instances[0].closed).toBe(true);
+    expect(openSources()).toHaveLength(0);
+  });
+
+  it('waits longer after each failure (1 s, 2 s, 4 s ... at most 30 s) and keeps one stream at a time', async () => {
+    subscribe('job-1', '/api', vi.fn());
+    const waits = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+    for (const [index, wait] of waits.entries()) {
+      FakeEventSource.instances[index].emit('error', {});
+      await vi.advanceTimersByTimeAsync(wait - 1);
+      expect(FakeEventSource.instances).toHaveLength(index + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeEventSource.instances).toHaveLength(index + 2);
+      expect(openSources()).toHaveLength(1);
+    }
+  });
+
+  it('starts again from 1 s once an event arrives on the new stream', async () => {
+    subscribe('job-1', '/api', vi.fn());
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    FakeEventSource.instances[1].emit('error', {});
+    await vi.advanceTimersByTimeAsync(2_000);
+    FakeEventSource.instances[2].emit('stage', { stage: 'parse' });
+    FakeEventSource.instances[2].emit('error', {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeEventSource.instances).toHaveLength(4);
+  });
+
+  it('checks the job before reopening and reopens only while it still runs', async () => {
+    const reconcile = vi.fn().mockResolvedValue('live');
+    subscribe('job-1', '/api', vi.fn(), undefined, undefined, undefined, undefined, { reconcile });
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(openSources()).toHaveLength(1);
+  });
+
+  it('stays closed when the check finds the job finished', async () => {
+    const reconcile = vi.fn().mockResolvedValue('final');
+    subscribe('job-1', '/api', vi.fn(), undefined, undefined, undefined, undefined, { reconcile });
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 403, 404])('stops for good when the check is refused with %s (a 401 is sent to login by httpClient)', async (status) => {
+    const reconcile = vi.fn().mockRejectedValue({ response: { status } });
+    subscribe('job-1', '/api', vi.fn(), undefined, undefined, undefined, undefined, { reconcile });
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  it('keeps waiting, without opening a stream, while the check cannot reach the server', async () => {
+    const onError = vi.fn();
+    const reconcile = vi.fn().mockRejectedValueOnce(new Error('Network error')).mockResolvedValue('live');
+    subscribe('job-1', '/api', vi.fn(), undefined, onError, undefined, undefined, { reconcile });
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(onError).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+    expect(openSources()).toHaveLength(1);
+  });
+
+  it('closes the stream when the tab stays hidden, and checks then reopens when shown', async () => {
+    const reconcile = vi.fn().mockResolvedValue('live');
+    subscribe('job-1', '/api', vi.fn(), undefined, undefined, undefined, undefined, { reconcile });
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(15_000 - 1);
+    expect(openSources()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(openSources()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(openSources()).toHaveLength(1);
+  });
+
+  it('keeps the stream through a short switch away from the tab', async () => {
+    subscribe('job-1', '/api', vi.fn());
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(5_000);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(openSources()).toHaveLength(1);
+  });
+
+  it('does not reconnect while hidden after a drop, only once shown again', async () => {
+    subscribe('job-1', '/api', vi.fn());
+    setVisibility('hidden');
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(openSources()).toHaveLength(1);
+  });
+
+  it('opens nothing for a page loaded in a hidden tab until it is shown', async () => {
+    visibility = 'hidden';
+    subscribe('job-1', '/api', vi.fn());
+    expect(FakeEventSource.instances).toHaveLength(0);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(openSources()).toHaveLength(1);
+  });
+
+  it('a check still running when the page unsubscribes opens nothing', async () => {
+    let resolve: (state: 'live') => void = () => undefined;
+    const reconcile = vi.fn(() => new Promise<'live'>((r) => (resolve = r)));
+    const unsubscribe = subscribe('job-1', '/api', vi.fn(), undefined, undefined, undefined, undefined, { reconcile });
+    FakeEventSource.instances[0].emit('error', {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    unsubscribe();
+    resolve('live');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  it('unsubscribing stops listening for tab visibility', async () => {
+    const unsubscribe = subscribe('job-1', '/api', vi.fn());
+    unsubscribe();
+    setVisibility('hidden');
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  it('a final stage closes the stream and nothing reconnects afterwards', async () => {
+    subscribe('job-1', '/api', vi.fn());
+    FakeEventSource.instances[0].emit('stage', { stage: 'succeeded' });
+    FakeEventSource.instances[0].emit('error', {});
+    setVisibility('hidden');
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
   });
 });

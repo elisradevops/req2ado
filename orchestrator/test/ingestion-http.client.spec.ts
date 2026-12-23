@@ -847,6 +847,15 @@ describe('IngestionHttpClient.compareRewrite', () => {
     expect(body.children).toEqual([]);
   });
 
+  it('hands an abort signal to the request, so closing the caller\'s connection closes the one to ingestion', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({}) });
+    const controller = new AbortController();
+    await new IngestionHttpClient('http://ingestion.internal').compareRewrite(
+      { title: 'T', description: 'old' }, { title: null, description: 'new' }, null, 'u', 'm', { signal: controller.signal },
+    );
+    expect((global.fetch as jest.Mock).mock.calls[0][1].signal).toBe(controller.signal);
+  });
+
   const comparison = {
     before: { score: 64, issues: [], categoryScores: { Testable: 60 }, confidence: 'high' },
     after: { score: 71, issues: [], categoryScores: { Testable: 80 }, confidence: 'high' },

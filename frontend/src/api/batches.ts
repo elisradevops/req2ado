@@ -82,8 +82,11 @@ export interface BatchDetail {
   notes: BatchNote[];
 }
 
-export async function getBatch(batchId: string): Promise<BatchDetail> {
-  const response = await httpClient.get<BatchDetail>(`/batches/${batchId}`);
+// `timeoutMs`: see listJobs (BE-016).
+export async function getBatch(batchId: string, options: { timeoutMs?: number } = {}): Promise<BatchDetail> {
+  const response = options.timeoutMs
+    ? await httpClient.get<BatchDetail>(`/batches/${batchId}`, { timeout: options.timeoutMs })
+    : await httpClient.get<BatchDetail>(`/batches/${batchId}`);
   return response.data;
 }
 

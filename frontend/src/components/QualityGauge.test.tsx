@@ -252,7 +252,7 @@ describe('QualityGauge', () => {
     });
 
     it('never names a band crossing when the score moved but stayed in the same band', () => {
-      render(<QualityGauge score={80} previousScore={78} />); // both Solid
+      render(<QualityGauge score={84} previousScore={82} />); // both Solid
       expect(screen.queryByText(/^Moved from/)).not.toBeInTheDocument();
     });
 
