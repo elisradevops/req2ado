@@ -148,20 +148,18 @@ export function ItemDecisionStep({
   return (
     <div className="flex flex-col gap-3">
       {openIds.length > 0 && (
-        <div className="px-5">
-          <DoThisNowCard eyebrow="What to do" title={now.title} hint={now.hint}>
-            {decisionsOf(step.id).map((decision) => {
-              const Icon = DECISION_ICON[decision];
-              const request = requestOf(decision);
-              return (
-                <Button key={decision} variant={DECISION_VARIANT[decision]} disabled={busy || !request} onClick={() => request && run(request)}>
-                  <Icon className="h-4 w-4" aria-hidden="true" />
-                  {decisionButtonLabel(decision, targets.length, selectedCount)}
-                </Button>
-              );
-            })}
-          </DoThisNowCard>
-        </div>
+        <DoThisNowCard title={now.title} hint={now.hint}>
+          {decisionsOf(step.id).map((decision) => {
+            const Icon = DECISION_ICON[decision];
+            const request = requestOf(decision);
+            return (
+              <Button size="sm" key={decision} variant={DECISION_VARIANT[decision]} disabled={busy || !request} onClick={() => request && run(request)}>
+                <Icon className="h-4 w-4" aria-hidden="true" />
+                {decisionButtonLabel(decision, targets.length, selectedCount)}
+              </Button>
+            );
+          })}
+        </DoThisNowCard>
       )}
 
       {openIds.length > 0 && (

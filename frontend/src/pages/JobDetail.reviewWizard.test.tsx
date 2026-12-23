@@ -101,6 +101,26 @@ describe('the Review page opens the review wizard (U3, decision 10)', () => {
     expect(within(phases).getAllByRole('button').map((b) => b.textContent)).toEqual(['Final review · 1 to review']);
   });
 
+  it('shows every step\'s decision as the list\'s quiet toolbar: no "What to do" label, small buttons (owner, 2026-12-23)', async () => {
+    const asset = { kind: 'assets_unattached', raw: 'assets', severity: 'needs_review', nodeIds: [], detail: { figure_ids: ['f1'], table_ids: [], where: { f1: 'not_in_reading' }, relevance: {}, asset_places: { f1: { page: 2, section: 'Remote Control', caption: 'Panel' } } } };
+    const unmatched = { kind: 'customer_code_unmatched', raw: 'unmatched', severity: 'needs_review', nodeIds: ['r1'], detail: {} };
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue(job({ dryRunDiff: [req, skip], warnings: [asset, unmatched] }));
+    renderAt('job-wz');
+    await userEvent.click(await screen.findByRole('button', { name: /^Fixes ·/ }));
+    const dialog = await screen.findByRole('dialog', { name: /^Review/ });
+    const steps = within(within(dialog).getByRole('navigation', { name: /steps/i })).getAllByRole('button');
+    let bars = 0;
+    for (const step of steps) {
+      await userEvent.click(step);
+      const bar = within(dialog).queryByRole('region', { name: 'Do this now' });
+      if (!bar) continue;
+      bars += 1;
+      expect(bar).not.toHaveTextContent(/What to do/);
+      for (const button of within(bar).getAllByRole('button')) expect(button).toHaveClass('text-xs');
+    }
+    expect(bars).toBeGreaterThanOrEqual(3);
+  });
+
   it('opens the wizard at the phase of the chip clicked', async () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue(job({ dryRunDiff: [req, skip] }));
     renderAt('job-wz');

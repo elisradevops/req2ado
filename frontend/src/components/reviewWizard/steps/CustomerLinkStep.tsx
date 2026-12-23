@@ -203,48 +203,46 @@ export function CustomerLinkStep({
   return (
     <div className="flex flex-col gap-3">
       {action > 0 && (
-        <div className="px-5">
-          <DoThisNowCard
-            eyebrow={card.eyebrow}
-            title={card.title}
-            hint={card.hint}
-            extra={
-              action === 1 ? (
-                <div className="w-[360px]">
-                  <Select aria-label="Area path where the customer requirements live" value={area} onChange={(event) => fillFromArea(event.target.value)} fullWidth wrap>
-                    <option value="">Choose an area path…</option>
-                    {areaOptions.map((option) => (
-                      <option key={option.path} value={option.path}>
-                        {`${option.path} (fills ${option.fills} of ${rows.length})`}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-              ) : undefined
-            }
-          >
-            {action >= 2 && (
-              <Button
-                variant={DECISION_VARIANT.link}
-                disabled={busy || withChoice.length === 0}
-                onClick={() => run({ decision: 'customer_link', items: withChoice }, withChoice.map((item) => item.localId))}
-              >
-                <LinkIcon className="h-4 w-4" aria-hidden="true" />
-                {withChoice.length === 0 ? 'Link' : decisionButtonLabel('link', withChoice.length, selectedCount > 0 ? withChoice.length : 0)}
-              </Button>
-            )}
-            {action === 3 && (
-              <Button
-                variant={DECISION_VARIANT.nolink}
-                disabled={busy || targets.length === 0}
-                onClick={() => run({ decision: 'customer_link', items: targets.map((id) => ({ localId: id, code: rowById.get(id)!.code, adoIds: [] })) }, targets)}
-              >
-                <NoLinkIcon className="h-4 w-4" aria-hidden="true" />
-                {decisionButtonLabel('nolink', targets.length, selectedCount)}
-              </Button>
-            )}
-          </DoThisNowCard>
-        </div>
+        <DoThisNowCard
+          eyebrow={card.eyebrow}
+          title={card.title}
+          hint={card.hint}
+          extra={
+            action === 1 ? (
+              <div className="w-[360px]">
+                <Select aria-label="Area path where the customer requirements live" value={area} onChange={(event) => fillFromArea(event.target.value)} fullWidth wrap>
+                  <option value="">Choose an area path…</option>
+                  {areaOptions.map((option) => (
+                    <option key={option.path} value={option.path}>
+                      {`${option.path} (fills ${option.fills} of ${rows.length})`}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            ) : undefined
+          }
+        >
+          {action >= 2 && (
+            <Button size="sm"
+              variant={DECISION_VARIANT.link}
+              disabled={busy || withChoice.length === 0}
+              onClick={() => run({ decision: 'customer_link', items: withChoice }, withChoice.map((item) => item.localId))}
+            >
+              <LinkIcon className="h-4 w-4" aria-hidden="true" />
+              {withChoice.length === 0 ? 'Link' : decisionButtonLabel('link', withChoice.length, selectedCount > 0 ? withChoice.length : 0)}
+            </Button>
+          )}
+          {action === 3 && (
+            <Button size="sm"
+              variant={DECISION_VARIANT.nolink}
+              disabled={busy || targets.length === 0}
+              onClick={() => run({ decision: 'customer_link', items: targets.map((id) => ({ localId: id, code: rowById.get(id)!.code, adoIds: [] })) }, targets)}
+            >
+              <NoLinkIcon className="h-4 w-4" aria-hidden="true" />
+              {decisionButtonLabel('nolink', targets.length, selectedCount)}
+            </Button>
+          )}
+        </DoThisNowCard>
       )}
 
       {showing && <p className="px-5 text-meta text-ink-3">{showing}</p>}

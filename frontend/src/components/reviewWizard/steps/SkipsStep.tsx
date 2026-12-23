@@ -106,47 +106,44 @@ export function SkipsStep({
   return (
     <div className="flex flex-col gap-3">
       {openIds.length > 0 && (
-        <div className="px-5">
-          <DoThisNowCard
-            eyebrow="What to do"
-            title={now.title}
-            hint={now.hint}
-            extra={
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm text-ink-2">
-                <span className="font-semibold">If created as new:</span>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <Checkbox checked={linkTree} onCheckedChange={setLinkTree} ariaLabel="Join this job's tree" />
-                  Join this job's tree
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <Checkbox checked={relate} onCheckedChange={setRelate} ariaLabel="Related link to the existing item" />
-                  Related link to the existing item
-                </label>
-              </div>
-            }
-          >
-            {(['approve', 'create'] as const).map((kind) => {
-              const Icon = DECISION_ICON[kind];
-              return (
-                <Button
-                  key={kind}
-                  variant={DECISION_VARIANT[kind]}
-                  disabled={busy || targets.length === 0}
-                  onClick={() =>
-                    run(
-                      kind === 'approve'
-                        ? { decision: 'approve_skip', localIds: targets }
-                        : { decision: 'create_as_new', localIds: targets, params: { linkTree, relateToExisting: relate } },
-                    )
-                  }
-                >
-                  <Icon className="h-4 w-4" aria-hidden="true" />
-                  {decisionButtonLabel(kind, targets.length, selectedCount)}
-                </Button>
-              );
-            })}
-          </DoThisNowCard>
-        </div>
+        <DoThisNowCard
+          title={now.title}
+          hint={now.hint}
+          extra={
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <span className="font-semibold">If created as new:</span>
+              <label className="flex cursor-pointer items-center gap-2">
+                <Checkbox checked={linkTree} onCheckedChange={setLinkTree} ariaLabel="Join this job's tree" />
+                Join this job's tree
+              </label>
+              <label className="flex cursor-pointer items-center gap-2">
+                <Checkbox checked={relate} onCheckedChange={setRelate} ariaLabel="Related link to the existing item" />
+                Related link to the existing item
+              </label>
+            </div>
+          }
+        >
+          {(['approve', 'create'] as const).map((kind) => {
+            const Icon = DECISION_ICON[kind];
+            return (
+              <Button size="sm"
+                key={kind}
+                variant={DECISION_VARIANT[kind]}
+                disabled={busy || targets.length === 0}
+                onClick={() =>
+                  run(
+                    kind === 'approve'
+                      ? { decision: 'approve_skip', localIds: targets }
+                      : { decision: 'create_as_new', localIds: targets, params: { linkTree, relateToExisting: relate } },
+                  )
+                }
+              >
+                <Icon className="h-4 w-4" aria-hidden="true" />
+                {decisionButtonLabel(kind, targets.length, selectedCount)}
+              </Button>
+            );
+          })}
+        </DoThisNowCard>
       )}
 
       {openIds.length > 0 && (

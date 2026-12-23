@@ -188,18 +188,16 @@ export function AssetsStep({
   return (
     <div className="flex flex-col gap-3">
       {openIds.length > 0 && (
-        <div className="px-5">
-          <DoThisNowCard eyebrow="What to do" title={card.title} hint={card.hint}>
-            <Button variant={DECISION_VARIANT.attach} disabled={busy || withTarget.length === 0} onClick={() => run({ decision: 'attach_asset', items: withTarget })}>
-              <AttachIcon className="h-4 w-4" aria-hidden="true" />
-              {withTarget.length === 0 ? 'Attach' : decisionButtonLabel('attach', withTarget.length, selectedCount > 0 ? withTarget.length : 0)}
-            </Button>
-            <Button variant={DECISION_VARIANT.notneeded} disabled={busy || targets.length === 0} onClick={() => run({ decision: 'asset_not_needed', assetIds: targets })}>
-              <NotNeededIcon className="h-4 w-4" aria-hidden="true" />
-              {decisionButtonLabel('notneeded', targets.length, selectedCount)}
-            </Button>
-          </DoThisNowCard>
-        </div>
+        <DoThisNowCard title={card.title} hint={card.hint}>
+          <Button size="sm" variant={DECISION_VARIANT.attach} disabled={busy || withTarget.length === 0} onClick={() => run({ decision: 'attach_asset', items: withTarget })}>
+            <AttachIcon className="h-4 w-4" aria-hidden="true" />
+            {withTarget.length === 0 ? 'Attach' : decisionButtonLabel('attach', withTarget.length, selectedCount > 0 ? withTarget.length : 0)}
+          </Button>
+          <Button size="sm" variant={DECISION_VARIANT.notneeded} disabled={busy || targets.length === 0} onClick={() => run({ decision: 'asset_not_needed', assetIds: targets })}>
+            <NotNeededIcon className="h-4 w-4" aria-hidden="true" />
+            {decisionButtonLabel('notneeded', targets.length, selectedCount)}
+          </Button>
+        </DoThisNowCard>
       )}
 
       {openIds.length > 0 && (

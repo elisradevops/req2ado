@@ -85,17 +85,38 @@ describe('WizardRail (decision 2)', () => {
   });
 });
 
-describe('DoThisNowCard (decision 3)', () => {
-  it('shows one instruction, its hint and only the buttons given', () => {
+describe('DoThisNowCard (decision 3; owner 2026-12-23: the list\'s quiet toolbar, the items stay the focus)', () => {
+  it('shows one instruction, its hint and only the buttons given, as a quiet toolbar with no "What to do" label', () => {
     render(
-      <DoThisNowCard eyebrow="Decide" title="Decide all 3 items at once" hint="To decide only some, click their rows first.">
+      <DoThisNowCard title="Keep all 3 items as written, or exclude them" hint="To decide only some, click their rows first.">
         <button type="button">Exclude · all 3</button>
       </DoThisNowCard>,
     );
     const card = screen.getByRole('region', { name: 'Do this now' });
-    expect(within(card).getByText('Decide all 3 items at once')).toBeInTheDocument();
-    expect(within(card).getByText('To decide only some, click their rows first.')).toBeInTheDocument();
+    expect(within(card).getByRole('heading', { level: 3, name: 'Keep all 3 items as written, or exclude them' })).toBeInTheDocument();
+    const hint = within(card).getByText('To decide only some, click their rows first.');
+    expect(hint).toBeVisible();
+    expect(hint.className).not.toMatch(/\b(hidden|sr-only|invisible)\b/); // the test DOM has no styles: the class is what hides it in the app
     expect(within(card).getAllByRole('button')).toHaveLength(1);
+    expect(card).not.toHaveTextContent(/What to do/);
+    // Quiet: the list's grey toolbar surface, never the accent-tinted callout (the selected rows keep the only accent).
+    expect(card).toHaveClass('bg-surface-alt');
+    expect(card.className).not.toMatch(/accent/);
+  });
+
+  it('puts a step\'s count before the instruction in its heading, and its controls on their own line under it', () => {
+    render(
+      <DoThisNowCard eyebrow="Action 1 of 3" title="Choose where your customer requirements live" extra={<input aria-label="Area path" />}>
+        <button type="button">Link</button>
+      </DoThisNowCard>,
+    );
+    const card = screen.getByRole('region', { name: 'Do this now' });
+    // The count leads the line; the heading is the instruction alone.
+    expect(card.querySelector('[data-instruction]')).toHaveTextContent('Action 1 of 3 · Choose where your customer requirements live');
+    expect(within(card).getByRole('heading', { level: 3, name: 'Choose where your customer requirements live' })).toBeInTheDocument();
+    const controls = within(card).getByRole('group', { name: 'Options for this decision' });
+    expect(within(controls).getByRole('textbox', { name: 'Area path' })).toBeVisible();
+    expect(within(controls).queryByRole('button')).toBeNull();
   });
 });
 

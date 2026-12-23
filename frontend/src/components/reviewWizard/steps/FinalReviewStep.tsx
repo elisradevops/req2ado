@@ -110,22 +110,20 @@ export function FinalReviewStep({
   return (
     <div className="flex flex-col gap-3">
       {action > 0 && (
-        <div className="px-5">
-          <DoThisNowCard eyebrow={card.eyebrow} title={card.title} hint={card.hint}>
-            <Button variant={DECISION_VARIANT.approveFinal} disabled={busy} onClick={() => run({ decision: 'reviewed', localIds: targets })}>
-              <ApproveIcon className="h-4 w-4" aria-hidden="true" />
-              {decisionButtonLabel('approveFinal', targets.length, selectedCount)}
-            </Button>
-            <Button variant={DECISION_VARIANT.excludeFinal} disabled={busy} onClick={() => run({ decision: 'exclude', localIds: targets })}>
-              <ExcludeIcon className="h-4 w-4" aria-hidden="true" />
-              {decisionButtonLabel('excludeFinal', targets.length, selectedCount)}
-            </Button>
-            <Button variant="ghost" onClick={() => selection.setSelected(visibleIds)}>
-              <ListChecks className="h-4 w-4" aria-hidden="true" />
-              {`Select all ${n}`}
-            </Button>
-          </DoThisNowCard>
-        </div>
+        <DoThisNowCard eyebrow={card.eyebrow} title={card.title} hint={card.hint}>
+          <Button size="sm" variant={DECISION_VARIANT.approveFinal} disabled={busy} onClick={() => run({ decision: 'reviewed', localIds: targets })}>
+            <ApproveIcon className="h-4 w-4" aria-hidden="true" />
+            {decisionButtonLabel('approveFinal', targets.length, selectedCount)}
+          </Button>
+          <Button size="sm" variant={DECISION_VARIANT.excludeFinal} disabled={busy} onClick={() => run({ decision: 'exclude', localIds: targets })}>
+            <ExcludeIcon className="h-4 w-4" aria-hidden="true" />
+            {decisionButtonLabel('excludeFinal', targets.length, selectedCount)}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => selection.setSelected(visibleIds)}>
+            <ListChecks className="h-4 w-4" aria-hidden="true" />
+            {`Select all ${n}`}
+          </Button>
+        </DoThisNowCard>
       )}
 
       {showing && <p className="px-5 text-meta text-ink-3">{showing}</p>}
