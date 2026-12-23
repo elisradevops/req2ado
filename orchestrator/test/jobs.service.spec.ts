@@ -7935,6 +7935,22 @@ describe('JobsService.moveFigure', () => {
     expect(result[0]).toMatchObject({ figureIds: ['f0', 'f1'], detachedFigureIds: ['f1'] });
   });
 
+  it('attaching a figure judged decorative on its own item clears the marker, so it is written (owner, 2026-12-23: a misjudged diagram)', async () => {
+    const { service } = setup([e('a', { uncaptionedFigureIds: ['f0', 'f1'], insignificantFigureIds: ['f0', 'f1'] })]);
+
+    const result = await service.moveFigure('job-1', 'a', 'f0', 'a');
+
+    expect(result[0]).toMatchObject({ uncaptionedFigureIds: ['f0', 'f1'], insignificantFigureIds: ['f1'] });
+  });
+
+  it('"Don\'t attach" after "Attach anyway" keeps it out again (detached), undoable like any figure', async () => {
+    const { service } = setup([e('a', { uncaptionedFigureIds: ['f0'], insignificantFigureIds: [] })]);
+
+    const result = await service.moveFigure('job-1', 'a', 'f0', null);
+
+    expect(result[0]).toMatchObject({ detachedFigureIds: ['f0'] });
+  });
+
   it('the identical-target 400 still applies to a figure that is not detached', async () => {
     const { service, updateMany } = setup([e('a', { figureIds: ['f0', 'f1'], detachedFigureIds: ['f1'] })]);
 

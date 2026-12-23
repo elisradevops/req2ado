@@ -150,7 +150,7 @@ import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar
 import { SafetyLine } from '../components/SafetyLine';
 import { itemsCsv } from '../utils/itemsCsv';
 import { jobReport } from '../utils/jobReport';
-import { Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
+import { Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, X } from 'lucide-react';
 import { IconButton } from '../ui/IconButton';
 import { WriteBar } from '../components/WriteBar';
 import { ReviewWizardDialog } from '../components/reviewWizard/ReviewWizardDialog';

@@ -1506,7 +1506,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
   // Reviewer correction of figure placement before the write. The figure keeps its list kind (captioned stays captioned, an uncaptioned one
   // takes its insignificant marker along). A null target marks it detached on the source entry (`detachedFigureIds`, the lists stay as they are),
-  // so it is never attached automatically and the choice is undoable: a target equal to the source re-attaches a detached figure. Moving a detached
+  // so it is never attached automatically and the choice is undoable: a target equal to the source re-attaches a detached figure, or attaches
+  // one judged decorative (its insignificant marker is cleared). Moving a detached
   // figure elsewhere clears the marker. The stored bytes are not touched. Entry descriptions are not edited.
   // The reviewer's decision about a figure or table of a canonical reading that no item carries (an 'assets_unattached' record): attach it
   // to an item (a figure to its figure list, uploaded at the write like any other; a table written into the item's description as the table
@@ -1562,9 +1563,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         return diff;
       }
       if (targetLocalId === sourceLocalId) {
-        // Re-attach: only meaningful for a figure the reviewer detached.
-        if (!wasDetached) throw new BadRequestException('the figure is already on this entry');
-        diff[sourceIndex] = { ...source, detachedFigureIds: without(source.detachedFigureIds) };
+        // Re-attach a figure the reviewer detached, or attach one the vision model judged decorative (owner, 2026-12-23: a misjudged
+        // diagram must not stay hidden): clearing the marker makes it written like any uncaptioned figure; "Don't attach" undoes it.
+        if (!wasDetached && !wasInsignificant) throw new BadRequestException('the figure is already on this entry');
+        diff[sourceIndex] = {
+          ...source,
+          detachedFigureIds: without(source.detachedFigureIds),
+          ...(wasDetached ? {} : { insignificantFigureIds: without(source.insignificantFigureIds) }),
+        };
         return diff;
       }
       const targetIndex = diff.findIndex((entry) => entry.localId === targetLocalId);
