@@ -35,10 +35,19 @@ function stringIds(value: unknown): string[] {
 export function suggestAssetTargets(record: SuggestionRecord, diff: SuggestionEntry[]): Record<string, string | null> {
   const detail = record.detail ?? {};
   const figureBlocks = (detail.figure_blocks ?? {}) as Record<string, unknown>;
+  // An item with no block of its own (a requirement read from a table row carries its table's place): ingestion's position for it, half
+  // a block after the last block at or before its table (integration._item_positions), so it sorts between the blocks around the table.
+  const itemPositions = (detail.item_positions ?? {}) as Record<string, unknown>;
+  const positionOf = (entry: SuggestionEntry): number | null => {
+    const own = blockIndex(entry.sourceRef?.lastBlockId ?? entry.sourceRef?.blockId);
+    if (own !== null) return own;
+    const position = itemPositions[entry.localId];
+    return typeof position === 'number' && Number.isFinite(position) ? position : null;
+  };
   const isLeftOut = buildExclusionChecker(diff);
   const candidates = diff
     .filter((entry) => entry.action !== 'reuse' && entry.action !== 'dedup_skip' && !isLeftOut(entry))
-    .map((entry) => ({ entry, index: blockIndex(entry.sourceRef?.lastBlockId ?? entry.sourceRef?.blockId) }))
+    .map((entry) => ({ entry, index: positionOf(entry) }))
     .filter((c): c is { entry: SuggestionEntry; index: number } => c.index !== null);
   const requirements = candidates.filter((c) => c.entry.type === 'Requirement');
 

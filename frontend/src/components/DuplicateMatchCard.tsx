@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, Layers, Undo2 } from 'lucide-react';
 import { buildWorkItemUrl } from '../utils/adoLinks';
 import { Alert } from '../ui/Alert';
@@ -7,7 +7,8 @@ import { Checkbox } from '../ui/Checkbox';
 import { Dialog } from '../ui/Dialog';
 import { Disclosure } from '../ui/Disclosure';
 import { Spinner } from '../ui/Spinner';
-import { ComparePair } from './liveRun/ComparePair';
+import { readExistingItems, type ExistingItem } from '../api/jobs';
+import { FieldCompare, type ProposedFields } from './FieldCompare';
 
 // The review's answer to "this item already exists": which work item it matches and how alike they are, and the one thing the reviewer can do
 // about it, which is to create it as a new item anyway. The existing item is never changed (editing it could lose the links and attachments it
@@ -44,6 +45,9 @@ interface EntryLike {
 
 interface Props {
   entry: EntryLike;
+  // For the field-by-field comparison with the existing item (decision 12): the job, to read it from Azure DevOps, and this item's fields.
+  jobId: string;
+  proposed: ProposedFields;
   orgUrl: string | null | undefined;
   // The job's team project, for the link.
   project?: string | null;
@@ -58,12 +62,6 @@ interface Props {
 // A meaning score from embeddings of the title and text together, never the share of identical words: said where the number is shown.
 const percent = (similarity: number | null): string | null => (similarity === null ? null : `${Math.round(similarity * 100)}% similar in meaning`);
 
-// The proposed description is stored as HTML; the comparison reads its text, as the duplicate check did.
-function textOf(html: string): string {
-  if (typeof DOMParser === 'undefined') return html;
-  return new DOMParser().parseFromString(html, 'text/html').body.textContent ?? '';
-}
-
 function ExistingLink({ id, orgUrl, project }: { id: number; orgUrl: string | null | undefined; project?: string | null }): React.ReactElement {
   if (!orgUrl) return <span className="font-mono">work item {id}</span>;
   return (
@@ -74,12 +72,28 @@ function ExistingLink({ id, orgUrl, project }: { id: number; orgUrl: string | nu
   );
 }
 
-export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverride, onUndo, onApproveSkip }: Props): React.ReactElement | null {
+export function DuplicateMatchCard({ entry, jobId, proposed, orgUrl, project, canDecide, onOverride, onUndo, onApproveSkip }: Props): React.ReactElement | null {
   const [open, setOpen] = useState(false);
   const [linkTree, setLinkTree] = useState(true);
   const [relate, setRelate] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The existing item of a proposed skip, read once from Azure DevOps for the comparison; null until read, and when it could not be
+  // (every field then says "not read", never a guess).
+  const readId = entry.duplicateOf === undefined && entry.action === 'dedup_skip' ? entry.existingAdoId : null;
+  const [existing, setExisting] = useState<ExistingItem | null>(null);
+  useEffect(() => {
+    if (readId === null) return undefined;
+    let cancelled = false;
+    readExistingItems(jobId, [readId])
+      .then(({ items }) => {
+        if (!cancelled) setExisting(items.find((item) => item.id === readId) ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, readId]);
 
   const overridden = entry.duplicateOf !== undefined;
   const changed = entry.action === 'reuse' && entry.changedSinceWritten === true && entry.existingAdoId !== null;
@@ -183,18 +197,14 @@ export function DuplicateMatchCard({ entry, orgUrl, project, canDecide, onOverri
         </Disclosure>
       )}
 
-      {proposedSkip && entry.matchedText != null && (
-        <ComparePair
-          compare={{
-            kind: 'duplicate',
-            similarity: entry.similarity ?? 0,
-            a: { ref: 'proposed', text: textOf(entry.description ?? ''), title: entry.title ?? null },
-            b: { ref: String(matchId), text: entry.matchedText, title: null },
-          }}
+      {proposedSkip && (
+        <FieldCompare
+          proposed={proposed}
+          proposedLabel={`Proposed · ${proposed.customerId ?? 'no Customer ID'}`}
+          existing={existing}
+          existingId={matchId}
+          similarity={entry.similarity}
         />
-      )}
-      {proposedSkip && entry.matchedText === null && (
-        <p className="text-xs text-ink-3">The existing item's text was not stored with the match, so it cannot be compared here. Open the work item to compare.</p>
       )}
 
       {overridden && entry.duplicateOverride && (

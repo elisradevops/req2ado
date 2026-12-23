@@ -174,15 +174,13 @@ export function writeSummaryLines(preview: WritePreview, review: ApprovalBreakdo
     const parts = [
       review.edited > 0 ? `${review.edited.toLocaleString()} edited` : null,
       review.single > 0 ? `${review.single.toLocaleString()} approved one by one` : null,
-      review.group > 0 ? `${review.group.toLocaleString()} marked reviewed from a warning list` : null,
-      review.bulkSpotChecked > 0 ? `${review.bulkSpotChecked.toLocaleString()} approved in bulk after you looked at them` : null,
-      review.bulk > 0 ? `${review.bulk.toLocaleString()} approved in bulk without being looked at` : null,
+      review.group > 0 ? `${review.group.toLocaleString()} approved together in the review` : null,
       review.earlier > 0 ? `${review.earlier.toLocaleString()} reviewed earlier` : null,
       review.notReviewed > 0 && !listedApart ? `${review.notReviewed.toLocaleString()} not reviewed` : null,
     ].filter((part): part is string => part !== null);
     // Only a summary of review that has happened, or an unreviewed gap, is worth a line.
     if (parts.length > 0) {
-      lines.push({ id: 'review', text: `Review: ${parts.join(', ')}.`, tone: (review.notReviewed > 0 && !listedApart) || review.bulk > 0 ? 'notice' : 'plain' });
+      lines.push({ id: 'review', text: `Review: ${parts.join(', ')}.`, tone: review.notReviewed > 0 && !listedApart ? 'notice' : 'plain' });
     }
   }
   return lines;

@@ -35,6 +35,16 @@ describe('motion contract', () => {
     expect(block).toMatch(/scroll-behavior:\s*auto\s*!important/);
   });
 
+  // Decision 15: the item dialog over the review wizard is an owner-approved exception to the Entrance/Exit limits, recorded in §8.2
+  // and built in one place. Its reduced-motion skip is asserted in ui/dialogStack.test.tsx.
+  it('records the stacked dialog in section 8.2 and builds it with useDialogStack in ui/motion.ts', () => {
+    const review = motionSection.slice(motionSection.indexOf('### §8.2'), motionSection.indexOf('### §8.3'));
+    expect(review).toMatch(/\|\s*\*\*Stacked dialog\*\*\s*\|[^\n]*useDialogStack[^\n]*\|/);
+    const motionTs = readFileSync(join(__dirname, '..', 'ui', 'motion.ts'), 'utf8');
+    expect(motionTs).toMatch(/export function useDialogStack\(/);
+    expect(motionTs).toMatch(/prefers-reduced-motion: reduce/);
+  });
+
   it('no longer defines the looping or per-row keyframes the research removed', () => {
     expect(keyframeNames).not.toContain('pulse-ring');
     expect(keyframeNames).not.toContain('listItemIn');

@@ -302,6 +302,11 @@ async function readStructureStream(response: Response, onProgress?: (progress: S
   throw new StructureReadingError(502, 'error', 'The reading ended without an answer.');
 }
 
+// The optional passes "Retry enhancement" can run again (ingestion POST /enhance-items). The two suggestion passes answer with a suggestion
+// for the reviewer only (descriptionSuggestion), never a new title or description.
+export type EnhancementPass = 'title_tag' | 'synthesis' | 'parent_summary' | 'summary_suggestions' | 'wording_suggestions';
+export const ENHANCEMENT_PASSES: readonly EnhancementPass[] = ['title_tag', 'synthesis', 'parent_summary', 'summary_suggestions', 'wording_suggestions'];
+
 export class IngestionHttpClient {
   private readonly longRunningAgent: Agent;
   /** /level only: its limit on a silent body is the idle timeout, not the whole request's, because the stream proves the run is alive. */
@@ -930,7 +935,7 @@ export class IngestionHttpClient {
   // `omitted` lists ids the model returned nothing usable for. A non-2xx
   // (including the 502 ingestion uses for a failed LLM call) throws.
   async enhanceItems(
-    enhancementPass: 'title_tag' | 'synthesis' | 'parent_summary',
+    enhancementPass: EnhancementPass,
     // parent_summary: `text` is the node's current title and the three optional fields carry what its
     // summary is written from (every descendant Requirement's title/description, the direct children's titles).
     items: {
@@ -947,7 +952,7 @@ export class IngestionHttpClient {
   ): Promise<{
     results: Record<
       string,
-      { title?: string; tags?: string[]; description?: string; groundingScore?: number; titleCollision?: boolean }
+      { title?: string; tags?: string[]; description?: string; groundingScore?: number; titleCollision?: boolean; descriptionSuggestion?: string }
     >;
     omitted: string[];
   }> {
@@ -970,13 +975,14 @@ export class IngestionHttpClient {
           description: string | null;
           grounding_score: number | null;
           title_collision?: boolean;
+          description_suggestion?: string | null;
         }
       >;
       omitted: string[];
     };
     const results: Record<
       string,
-      { title?: string; tags?: string[]; description?: string; groundingScore?: number; titleCollision?: boolean }
+      { title?: string; tags?: string[]; description?: string; groundingScore?: number; titleCollision?: boolean; descriptionSuggestion?: string }
     > = {};
     for (const [id, entry] of Object.entries(body.results)) {
       results[id] = {
@@ -985,6 +991,7 @@ export class IngestionHttpClient {
         ...(entry.tags != null ? { tags: entry.tags } : {}),
         ...(entry.description != null ? { description: entry.description } : {}),
         ...(entry.grounding_score != null ? { groundingScore: entry.grounding_score } : {}),
+        ...(entry.description_suggestion != null ? { descriptionSuggestion: entry.description_suggestion } : {}),
       };
     }
     return { results, omitted: body.omitted };

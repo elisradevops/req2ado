@@ -102,6 +102,7 @@ export function NodeDetailDialog({
   open,
   onOpenChange,
   jobId,
+  areaPath,
   entry,
   jobMode,
   jobStatus,
@@ -154,10 +155,13 @@ export function NodeDetailDialog({
   categoryLabels,
   requirementClassificationField,
   fallbackFocusRef,
+  stacked = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   jobId: string;
+  // The job's area path: the proposed item's own, for the field-by-field comparison with an existing item.
+  areaPath?: string | null;
   entry: DryRunDiffEntry | null;
   jobMode?: 'baseline' | 'survey' | null;
   jobStatus?: string | null;
@@ -268,20 +272,17 @@ export function NodeDetailDialog({
   // focused integrity warning -- shown as a banner above the item so the
   // reviewer doesn't have to remember what they're checking for.
   reason?: { title: string; todo: string; group: WarningGroup } | null;
-  // Marks this item as reviewed and steps on (A or R). Present only when the
-  // item was opened from a fix/review warning, or from the risk-ordered
-  // queue, on a job still awaiting review. `reviewed` swaps the primary
-  // action for an undo. `onReject` (X) excludes the item and steps on; only
-  // the queue offers it.
+  // Marks this item as reviewed (A or R). Present only for an item opened from the tree on a job still awaiting review (decision 10: the
+  // page's review queue is gone, so nothing steps on). `reviewed` swaps the primary action for "Mark not reviewed". `onReject` (X)
+  // excludes the item.
   review?: {
     reviewed: boolean;
     onMark: () => void;
     onUnmark: () => void;
     onReject?: () => void;
-    onUndo?: () => void;
-    // Wording for the mark when it is not "mark reviewed" (the spot-check's "Looks right and next").
+    // Wording for the mark when it is not "Mark reviewed" ("Keep as written" on an item that blocks the write).
     markLabel?: string;
-    // The exclude button's wording; "Exclude and next" in a queue, plain "Exclude" when the item was opened from the tree.
+    // The exclude button's wording when it is not "Exclude".
     rejectLabel?: string;
     markHint?: string;
     // The open item is a "Fix before writing" item: keeping it as it is must be a deliberate click, so A and R do nothing (a held key could
@@ -292,13 +293,11 @@ export function NodeDetailDialog({
     busy?: boolean;
     // Called instead of the action when it is pressed while busy (the page says "Still saving").
     onBusyAttempt?: () => void;
-    // Where the open item is in the list being worked through (the review queue): "3 of 17" in the note above the item.
-    position?: { index: number; total: number };
   } | null;
-  // The single-key shortcuts (J K A R X U E). Off turns every one of them off
+  // The single-key shortcuts (J K A X E C). Off turns every one of them off
   // (WCAG 2.1.4); the buttons keep working.
   shortcutsEnabled?: boolean;
-  // What the review queue just did ("Marked reviewed. 2 left."). Spoken from inside the dialog:
+  // What the page just said ("Still saving. Try again."). Spoken from inside the dialog:
   // the page behind a modal dialog is hidden from screen readers, so the page's own region is not.
   announcement?: string;
   typeCatalog?: Record<string, WorkItemTypeCatalogEntry>;
@@ -307,6 +306,8 @@ export function NodeDetailDialog({
   categoryLabels?: Record<'Epic' | 'Feature' | 'Requirement', string>;
   // Fallback focus target when the dialog closes and its opener row is no longer connected (for example, virtualized out).
   fallbackFocusRef?: React.RefObject<HTMLElement | null>;
+  // Opened above the review wizard: the stacked dialog (DESIGN.md §8.2). From the page tree it is a normal dialog.
+  stacked?: boolean;
 }): React.ReactElement | null {
   // The assistant is a drawer, closed to begin with. ChatPanel is mounted only while it is open, so stepping through items fetches no chat
   // history, and the one-mount rule of §11.4.0 holds. It stays open across J / K.
@@ -430,8 +431,8 @@ export function NodeDetailDialog({
       // A letter typed to pick an option or menu entry is not a review shortcut.
       if (target?.closest?.(WIDGET_ROLE_SELECTOR)) return;
       const is = (letter: string): boolean => matchesShortcutLetter(event, letter);
-      // A held A, R or X must not mark or exclude the whole queue at key-repeat speed.
-      if (event.repeat && (is('r') || is('a') || is('x') || is('u') || is('e') || is('c'))) return;
+      // A held A or X must not mark or exclude at key-repeat speed.
+      if (event.repeat && (is('a') || is('x') || is('e') || is('c'))) return;
       if (is('c') && entryAskable) {
         event.preventDefault();
         setAssistantOpen((value) => !value);
@@ -441,7 +442,7 @@ export function NodeDetailDialog({
       } else if (is('k') && hasPrev && onNavigate) {
         event.preventDefault();
         onNavigate('prev');
-      } else if ((is('r') || is('a')) && review && !review.reviewed) {
+      } else if (is('a') && review && !review.reviewed) {
         event.preventDefault();
         if (review.keepAsWritten) review.onKeyBlocked?.();
         else if (review.busy) review.onBusyAttempt?.();
@@ -450,9 +451,6 @@ export function NodeDetailDialog({
         event.preventDefault();
         if (review.busy) review.onBusyAttempt?.();
         else review.onReject();
-      } else if (is('u') && review?.onUndo) {
-        event.preventDefault();
-        review.onUndo();
       } else if (is('e') && entryEditable) {
         event.preventDefault();
         setEditRequest((count) => count + 1);
@@ -529,6 +527,15 @@ export function NodeDetailDialog({
     entry.action === 'dedup_skip' || entry.duplicateOf || (entry.action === 'reuse' && entry.changedSinceWritten) ? (
       <DuplicateMatchCard
         entry={{ ...entry, existingAdoId: entry.existingAdoId ?? null, similarity: entry.similarity ?? null }}
+        jobId={jobId}
+        proposed={{
+          title: entry.title,
+          description: entry.description,
+          customerId: entry.customerId,
+          type: entry.type,
+          areaPath: areaPath ?? null,
+          parent: entry.parentLocalId ? (diffByLocalId?.[entry.parentLocalId]?.title ?? null) : null,
+        }}
         orgUrl={orgUrl}
         project={project}
         canDecide={jobStatus === 'diff_ready' && !written && !!onOverrideDuplicate && !!onUndoDuplicateOverride}
@@ -593,9 +600,8 @@ export function NodeDetailDialog({
   const keyHints: Array<[string, string]> = [
     ['J', 'next'],
     ['K', 'previous'],
-    ...(review && !review.reviewed && !review.keepAsWritten ? ([['A/R', review.markHint ?? 'mark reviewed']] as Array<[string, string]>) : []),
+    ...(review && !review.reviewed && !review.keepAsWritten ? ([['A', review.markHint ?? 'mark reviewed']] as Array<[string, string]>) : []),
     ...(review && !review.reviewed && review.onReject ? ([['X', 'exclude']] as Array<[string, string]>) : []),
-    ...(review?.onUndo ? ([['U', 'undo']] as Array<[string, string]>) : []),
     ...(entryEditable ? ([['E', 'edit']] as Array<[string, string]>) : []),
     ...(entryAskable ? ([['C', 'assistant']] as Array<[string, string]>) : []),
   ];
@@ -782,6 +788,7 @@ export function NodeDetailDialog({
       open={open}
       onOpenChange={onOpenChange}
       fallbackFocusRef={fallbackFocusRef}
+      stacked={stacked}
       unpadded
       // Escape closes the assistant first and the dialog only when it is already closed, so the reviewer keeps their place.
       onEscapeKeyDown={(event) => {
@@ -906,11 +913,6 @@ export function NodeDetailDialog({
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
             {/* basis-56: below that width the buttons wrap onto their own line instead of squeezing the text. */}
             <span className="min-w-0 flex-1 basis-56">
-              {review?.position && (
-                <span className="me-2 font-semibold tabular-nums">
-                  {review.position.index.toLocaleString()} of {review.position.total.toLocaleString()}
-                </span>
-              )}
               <span className="font-semibold">{reason.title}.</span> {reason.todo}
             </span>
           </div>
@@ -976,7 +978,7 @@ export function NodeDetailDialog({
                         else review.onReject?.();
                       }}
                     >
-                      {review.rejectLabel ?? 'Exclude and next'}
+                      {review.rejectLabel ?? 'Exclude'}
                     </Button>
                   )}
                   <Button
@@ -985,13 +987,13 @@ export function NodeDetailDialog({
                     className={cn(review.busy && BUSY_BUTTON_CLASS)}
                     aria-busy={review.busy || undefined}
                     aria-disabled={review.busy || undefined}
-                    aria-keyshortcuts={onNavigate && shortcutsEnabled && !review.keepAsWritten ? 'A R' : undefined}
+                    aria-keyshortcuts={onNavigate && shortcutsEnabled && !review.keepAsWritten ? 'A' : undefined}
                     onClick={() => {
                       if (review.busy) review.onBusyAttempt?.();
                       else review.onMark();
                     }}
                   >
-                    {review.markLabel ?? 'Mark reviewed and next'}
+                    {review.markLabel ?? 'Mark reviewed'}
                   </Button>
                 </div>
               ))}

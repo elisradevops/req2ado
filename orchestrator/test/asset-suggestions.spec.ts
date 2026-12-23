@@ -19,6 +19,17 @@ const e = (localId: string, blockId: string | null, extra: Record<string, unknow
 });
 
 describe('suggestAssetTargets', () => {
+  it('places an item with no block (a table row) by the record\'s item_positions: a figure after its table finds it, one before does not', () => {
+    const rec = { kind: 'assets_unattached', detail: { figure_ids: ['after', 'before'], table_ids: [], figure_blocks: { after: 'b6', before: 'b5' }, item_positions: { row: 5.5 } } };
+    const diff = [e('r1', 'b2'), e('row', null)];
+    expect(suggestAssetTargets(rec, diff)).toEqual({ after: 'row', before: 'r1' });
+  });
+
+  it('an item with its own block keeps it, whatever item_positions says', () => {
+    const rec = { kind: 'assets_unattached', detail: { figure_ids: ['f0'], table_ids: [], figure_blocks: { f0: 'b4' }, item_positions: { r1: 9.5 } } };
+    expect(suggestAssetTargets(rec, [e('r1', 'b3')])).toEqual({ f0: 'r1' });
+  });
+
   it('a figure before the first item gets no suggestion', () => {
     expect(suggestAssetTargets(record({ f0: 'b1' }), [e('r1', 'b3'), e('r2', 'b8')])).toEqual({ f0: null });
   });

@@ -315,3 +315,44 @@ def test_parent_summary_sends_the_descendants_text_to_the_model(monkeypatch) -> 
         "requirement_titles": ["Overcurrent shutdown"],
         "requirement_descriptions": ["The unit shall shut down on overcurrent."],
     }
+
+
+# The two "With AI review" suggestion passes (owner, 2026-12-23: "Retry enhancement" for them too). Each answer is held to the run's own
+# checks (checked_summary / checked_rewrite) and comes back only as a suggestion: the item's text is never changed here.
+def test_summary_suggestions_returns_a_checked_suggestion_and_never_a_new_title_or_description(monkeypatch) -> None:
+    _patch_llm(monkeypatch, _reply({"p": {"title": "Ignored", "description": "Shuts the unit down on overcurrent within 10 ms."}}))
+    item = _parent("p", requirement_descriptions=["The unit shall shut down on overcurrent within 10 ms."])
+    response = client.post("/enhance-items", json={"enhancement_pass": "summary_suggestions", "items": [item]})
+    assert response.status_code == 200
+    result = response.json()["results"]["p"]
+    assert result["description_suggestion"] == "Shuts the unit down on overcurrent within 10 ms."
+    assert result["title"] is None and result["description"] is None
+
+
+def test_summary_suggestions_drops_an_ungrounded_or_title_only_answer(monkeypatch) -> None:
+    _patch_llm(monkeypatch, _reply({"p": {"description": "Power"}, "q": {"description": "Paints the hull blue."}}))
+    items = [_parent("p", requirement_descriptions=["The unit shall shut down on overcurrent."]), _parent("q", requirement_descriptions=["The unit shall shut down on overcurrent."])]
+    body = client.post("/enhance-items", json={"enhancement_pass": "summary_suggestions", "items": items}).json()
+    assert body["results"] == {}
+    assert sorted(body["omitted"]) == ["p", "q"]
+
+
+def test_summary_suggestions_applies_to_epics_and_features_only() -> None:
+    response = client.post("/enhance-items", json={"enhancement_pass": "summary_suggestions", "items": [_item("a")]})
+    assert response.status_code == 400
+
+
+def test_wording_suggestions_returns_a_checked_rewrite_of_the_statement(monkeypatch) -> None:
+    _patch_llm(monkeypatch, _reply({"a": {"text": "The chassis shall be 3U high."}}))
+    item = _item("a", text="The chassis shall be 3U high and fit the rack.")
+    body = client.post("/enhance-items", json={"enhancement_pass": "wording_suggestions", "items": [item]}).json()
+    assert body["omitted"] == []
+    assert body["results"]["a"]["description_suggestion"] == "The chassis shall be 3U high."
+    assert body["results"]["a"]["description"] is None
+
+
+def test_wording_suggestions_drops_a_rewrite_that_invents_an_obligation(monkeypatch) -> None:
+    _patch_llm(monkeypatch, _reply({"a": {"text": "The chassis shall be 3U high and shall be painted red."}}))
+    body = client.post("/enhance-items", json={"enhancement_pass": "wording_suggestions", "items": [_item("a", text="The chassis shall be 3U high.")]}).json()
+    assert body["results"] == {}
+    assert body["omitted"] == ["a"]

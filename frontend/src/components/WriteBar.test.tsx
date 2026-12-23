@@ -5,7 +5,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const renderBar = (overrides: Partial<React.ComponentProps<typeof WriteBar>> = {}) =>
-  render(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo {...overrides} />);
+  render(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo review={REVIEW} {...overrides} />);
+const REVIEW = { label: 'Continue review · 2 to fix', nextStepTitle: 'Skips to approve', onOpen: vi.fn() };
 
 describe('WriteBar', () => {
   it('is its own panel at the end of the review, sticky to the bottom of the screen (owner decision, 2026-11-25), inset from the edges of the card above it, with a full border, rounded corners and its own shadow (DESIGN.md section 5)', () => {
@@ -79,9 +80,11 @@ describe('WriteBar', () => {
     expect(screen.queryByText(/Sign in with an Azure DevOps org URL/)).toBeNull();
     unmount();
     renderBar({ canWriteToAdo: false, blockedCount: 2 });
-    const write = screen.getByRole('button', { name: 'Fix 2 items' }); // blocked: the bar names the next step
-    const described = (write.getAttribute('aria-describedby') ?? '').split(' ');
-    expect(described).toEqual(expect.arrayContaining(['write-blocked-reason', 'write-ado-reason']));
+    // blocked: no Write at all; the review button is the way on and carries the reason
+    expect(screen.queryByRole('button', { name: /^Write\b/i })).toBeNull();
+    const review = screen.getByRole('button', { name: 'Continue review · 2 to fix' });
+    expect((review.getAttribute('aria-describedby') ?? '').split(' ')).toContain('write-blocked-reason');
+    expect(screen.getByText('Sign in with an Azure DevOps org URL and PAT to write')).toBeVisible();
   });
 
   it('says there is nothing left to write when no new item remains, and keeps Write available for the dialog to confirm', () => {
@@ -103,17 +106,22 @@ describe('WriteBar', () => {
     expect(screen.queryByText(/Nothing left to write/)).toBeNull();
   });
 
-  it('names the next step: "Fix N items" while blocked (not the yellow control), then the yellow "Write N items", the number it will create', () => {
-    const { rerender } = renderBar({ blockedCount: 1, toCreateCount: 156 });
-    expect(screen.getByRole('button', { name: 'Fix 1 item' })).not.toHaveClass('bg-signal');
+  it('opens the review while blocked (no Write), then puts the yellow "Write N items" beside it, the number it will create (decision 10)', () => {
+    const onOpen = vi.fn();
+    const { rerender } = renderBar({ blockedCount: 1, toCreateCount: 156, review: { ...REVIEW, onOpen } });
+    const review = screen.getByRole('button', { name: 'Continue review · 2 to fix' });
+    expect(review).not.toHaveClass('bg-signal');
     expect(screen.queryByRole('button', { name: /^Write /i })).toBeNull();
-    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={156} />);
+    review.click();
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={156} review={{ ...REVIEW, label: 'Continue review' }} />);
+    expect(screen.getByRole('button', { name: 'Continue review' })).toBeInTheDocument();
     const write = screen.getByRole('button', { name: 'Write 156 items to Azure DevOps' });
     expect(write).toHaveTextContent('Write 156 items');
     // Skipped duplicates and left-out items are not written, so they never change the number on the button.
-    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={21} skippedCount={4} leftOutCount={3} />);
+    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo review={REVIEW} toCreateCount={21} skippedCount={4} leftOutCount={3} />);
     expect(screen.getByRole('button', { name: 'Write 21 items to Azure DevOps' })).toBeInTheDocument();
-    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo toCreateCount={1} />);
+    rerender(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo review={REVIEW} toCreateCount={1} />);
     expect(screen.getByRole('button', { name: 'Write 1 item to Azure DevOps' })).toBeInTheDocument();
   });
 });
@@ -121,27 +129,39 @@ describe('WriteBar', () => {
 describe('WriteBar: conflicts are counted apart from items (R2)', () => {
   it('names items and conflicts separately, with the items a conflict covers', () => {
     renderBar({ blockedCount: 1, blockedConflicts: 1, blockedConflictItems: 2 });
-    expect(screen.getByRole('button', { name: /fix 1 item, 1 conflict/i })).toBeInTheDocument();
     expect(screen.getByText(/to acknowledge/)).toHaveTextContent('1 item to fix and 1 conflict to acknowledge (2 items) before writing');
   });
 
-  // #7 (owner finding 2026-12-15): a count alone does not say which item holds the write back.
-  it('names the first item that blocks the write and why, and ties it to the button', () => {
-    renderBar({ blockedCount: 2, nextItem: { title: 'PWR-010 Receiver lock', reason: 'Unmet conditions' } });
+  // Owner, 2026-12-23: "Next:" names the next open step of the review (prototype barNext), not an item.
+  it('names the next open step of the review while blocked, and ties it to the review button', () => {
+    renderBar({ blockedCount: 2 });
     const next = screen.getByText(/^Next:/);
-    expect(next).toHaveTextContent('Next: PWR-010 Receiver lock · Unmet conditions');
-    const described = (screen.getByRole('button', { name: /fix 2 items/i }).getAttribute('aria-describedby') ?? '').split(' ');
+    expect(next).toHaveTextContent('Next: Skips to approve');
+    const described = (screen.getByRole('button', { name: 'Continue review · 2 to fix' }).getAttribute('aria-describedby') ?? '').split(' ');
     expect(described).toContain(next.id);
   });
 
-  it('names no item when nothing blocks the write', () => {
-    renderBar({ blockedCount: 0, nextItem: { title: 'PWR-010 Receiver lock', reason: 'Unmet conditions' } });
+  it('names no step when nothing blocks the write, or when no step is open', () => {
+    const { unmount } = renderBar({ blockedCount: 0, toCreateCount: 5 });
+    expect(screen.getByText(/5 to create/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Next:/)).not.toBeInTheDocument();
+    unmount();
+    renderBar({ blockedCount: 2, review: { ...REVIEW, nextStepTitle: null } });
     expect(screen.queryByText(/^Next:/)).not.toBeInTheDocument();
   });
 
-  it('asks only for the acknowledgement when no item is left', () => {
+  it('shows no Write while only a conflict is left to acknowledge, and says so', () => {
     renderBar({ blockedCount: 0, blockedConflicts: 1, blockedConflictItems: 2 });
-    expect(screen.getByRole('button', { name: /acknowledge 1 conflict/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Write\b/i })).toBeNull();
+    expect(screen.getByText(/to acknowledge/)).toHaveTextContent('1 conflict to acknowledge (2 items) before writing');
+  });
+});
+
+describe('WriteBar: no review to open', () => {
+  it('shows no review button when the review has no step', () => {
+    renderBar({ review: undefined });
+    expect(screen.queryByRole('button', { name: /review/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /^Write\b/ })).toBeInTheDocument();
   });
 });
 
@@ -184,9 +204,11 @@ describe('WriteBar: top-level items under a parent', () => {
 // Owner-approved colour table, 2026-12-17: one yellow control (Write). A blocked Write is a neutral outline, never the black primary; Reject is a
 // red-text ghost, not a red outline beside the yellow button.
 describe('WriteBar colours', () => {
-  it('draws a blocked "Fix N items" as a neutral outline, not the black primary and not the yellow control', () => {
+  it('draws the review button as a neutral outline with a leading icon, not the black primary and not the yellow control', () => {
     renderBar({ blockedCount: 2 });
-    const c = screen.getByRole('button', { name: 'Fix 2 items' }).className;
+    const button = screen.getByRole('button', { name: 'Continue review · 2 to fix' });
+    expect(button.querySelector('svg')).not.toBeNull();
+    const c = button.className;
     expect(c).toContain('border-field-border');
     expect(c).not.toContain('bg-action');
     expect(c).not.toContain('bg-signal');

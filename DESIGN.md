@@ -981,14 +981,15 @@ normative, plus three clauses:
 
 ### §8.2 — Review-feedback motion
 
-Three effects exist to confirm that a reviewer's action landed. Each is one of
-§8's five roles, and each is skipped under `prefers-reduced-motion` and where
+Three effects exist to confirm that a reviewer's action landed, and one marks a
+second dialog arriving over the review wizard. Each is one of §8's five roles, and each is skipped under `prefers-reduced-motion` and where
 the Web Animations API is missing (so the content just appears).
 
 | Effect | Role | What moves | Where |
 |---|---|---|---|
 | **Count roll** | State-change | The digits of a count roll to the new value. Only counts the reviewer is driving down: the warnings card's gate line, the focus chip's "left of N", a row's "reviewed" count. | `ui/AnimatedNumber.tsx` (`@number-flow/react`) |
 | **Done pop** | Entrance | A *Done* chip scales 0.6 → 1 on a spring when a kind completes. Exceeds Entrance's `scale(0.97→1)` allowance on purpose: it is a completion confirmation. | `ui/DoneChip.tsx` |
+| **Stacked dialog** | Entrance / Exit | The item dialog opened above the review wizard. Owner-approved exception (decision 15): it must read as a different dialog. It is smaller and lower (`min(1060px, 100vw−180px)` × `min(720px, 100vh−160px)`, centre +32 px) and has its own backdrop colour `rgba(11,18,32,0.32)` over the review, which is pushed back `translateY(-10px) scale(0.94)`. Open: it rises `translateY(48px) scale(0.98)` → none over 320ms on a slight overshoot (`[0.34, 1.3, 0.64, 1]`); the review recedes over 320ms ease-out; the backdrop colour fades in over 240ms. Close: it drops back over 200ms ease-in; the review returns over 280ms ease-out; the backdrop fades out over 200ms. Esc, a backdrop click and X all play the exit before the dialog unmounts. Opened from the page tree it is a normal dialog. Under reduced motion, or without the Web Animations API, nothing moves and the layering is set at once. | `ui/motion.ts` `useDialogStack`, `ui/Dialog.tsx` `stacked` |
 | **Item settle** | State-change | The details dialog's content fades 0.7 → 1 over 110ms, with no movement, when J/K/R moves to another item. Not on first open (the dialog's own entrance covers that), and not on a repeat within 300ms (§8.3). | `NodeDetailDialog.tsx` |
 
 The Done pop and Item settle use `motion/react-mini` (the Web Animations API,

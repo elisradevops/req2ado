@@ -59,7 +59,7 @@ export interface WizardEntry {
   changedSinceWritten?: boolean;
   statement?: string | null;
   // Set on a skipped near-duplicate the reviewer created as new (orchestrator review-mutators overrideDuplicates).
-  duplicateOf?: number | null;
+  duplicateOf?: { existingAdoId: number } | null;
   duplicateOverride?: { linkTree: boolean; relateToExisting: boolean } | null;
   traceLinks?: { origin?: string; resolutionStatus: string; candidates?: unknown[]; targetCustomerId?: string | null }[];
   qualityScore?: number | null;

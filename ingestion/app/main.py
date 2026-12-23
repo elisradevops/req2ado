@@ -111,7 +111,7 @@ from app.leveling.study import (
     study_result_version,
 )
 from app.leveling.study_store import StudyStore
-from app.leveling.suggestions import write_suggestions
+from app.leveling.suggestions import checked_rewrite, checked_summary, write_suggestions
 from app.leveling.tree_builder import build_baseline_tree, figure_id_by_block_id
 from app.leveling.tree_proof import proof_warnings
 from app.loaders.docx_pagination import annotate_docx_pages
@@ -3531,7 +3531,9 @@ class EnhanceItemsRequest(BaseModel):
     (EnhanceItem.requirement_titles / requirement_descriptions), which the
     caller -- it holds the whole tree -- sends."""
 
-    enhancement_pass: Literal["title_tag", "synthesis", "parent_summary"]
+    # summary_suggestions / wording_suggestions: the "With AI review" suggestion passes (app.leveling.suggestions). Their answer is only a
+    # suggestion for the reviewer (`description_suggestion`); the item's text is never changed.
+    enhancement_pass: Literal["title_tag", "synthesis", "parent_summary", "summary_suggestions", "wording_suggestions"]
     items: list[EnhanceItem]
     user_id: str | None = None
     model: str | None = None
@@ -3548,6 +3550,8 @@ class EnhancedItem(BaseModel):
     description: str | None = None
     grounding_score: float | None = None
     fidelity_hash: str | None = None
+    # The suggestion passes only: the checked summary or rewrite, offered to the reviewer as the item's pending suggestion.
+    description_suggestion: str | None = None
 
 
 class EnhanceItemsResponse(BaseModel):
@@ -3566,23 +3570,20 @@ _ENHANCE_PARENT_ITEMS_MAX = 25
 async def enhance_items(body: EnhanceItemsRequest) -> EnhanceItemsResponse:
     if not body.items:
         raise HTTPException(status_code=400, detail="items must not be empty")
-    max_items = (
-        _ENHANCE_PARENT_ITEMS_MAX
-        if body.enhancement_pass == "parent_summary"
-        else _ENHANCE_ITEMS_MAX
-    )
+    parent_pass = body.enhancement_pass in ("parent_summary", "summary_suggestions")
+    max_items = _ENHANCE_PARENT_ITEMS_MAX if parent_pass else _ENHANCE_ITEMS_MAX
     if len(body.items) > max_items:
         raise HTTPException(status_code=400, detail=f"at most {max_items} items per request")
     try:
         node_types = {item.id: WorkItemType(item.type) for item in body.items}
     except ValueError as error:
         raise HTTPException(status_code=400, detail=f"unknown item type: {error}") from error
-    if body.enhancement_pass == "parent_summary" and any(
+    if parent_pass and any(
         node_type not in (WorkItemType.EPIC, WorkItemType.FEATURE)
         for node_type in node_types.values()
     ):
         raise HTTPException(
-            status_code=400, detail="parent_summary applies to Epic and Feature items only"
+            status_code=400, detail=f"{body.enhancement_pass} applies to Epic and Feature items only"
         )
 
     # Blank text can't be enhanced; report it rather than spend a call on it.
@@ -3620,7 +3621,7 @@ async def enhance_items(body: EnhanceItemsRequest) -> EnhanceItemsResponse:
                 {item.id: item.text for item in sendable},
                 body.user_id,
             )
-        elif body.enhancement_pass == "parent_summary":
+        elif parent_pass:
             raw = await run_in_threadpool(
                 client.summarize_parent_nodes,
                 {
@@ -3652,6 +3653,19 @@ async def enhance_items(body: EnhanceItemsRequest) -> EnhanceItemsResponse:
         entry = (raw or {}).get(item.id)
         if not isinstance(entry, dict) or not entry:
             omitted.append(item.id)
+            continue
+        if body.enhancement_pass in ("summary_suggestions", "wording_suggestions"):
+            # The run's own checks (write_suggestions): a summary grounded in the requirements under it and not just the title; a rewrite
+            # that keeps the statement's obligations.
+            suggestion = (
+                checked_summary(entry.get("description"), item.text, item.requirement_descriptions or [])
+                if body.enhancement_pass == "summary_suggestions"
+                else checked_rewrite(entry.get("text"), item.text)
+            )
+            if suggestion is None:
+                omitted.append(item.id)
+            else:
+                results[item.id] = EnhancedItem(description_suggestion=suggestion)
             continue
         if body.enhancement_pass == "parent_summary":
             parent_updates = parent_summary_updates(

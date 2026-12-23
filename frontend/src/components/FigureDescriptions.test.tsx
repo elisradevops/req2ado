@@ -12,6 +12,9 @@ vi.mock('./FigureImage', () => ({
   ),
 }));
 
+// The panel's own header (the thumbnails are buttons too, since they open the figure preview).
+const headerButton = () => screen.getAllByRole('button').find((button) => button.hasAttribute('aria-expanded')) as HTMLElement;
+
 describe('FigureDescriptions', () => {
   it('returns null when items is empty', () => {
     const { container } = render(<FigureDescriptions jobId="job-1" items={[]} />);
@@ -39,7 +42,7 @@ describe('FigureDescriptions', () => {
     const items: FigureDescriptionEntry[] = [{ figureIndex: 1, caption: 'A figure', figureId: 'f0' }];
     render(<FigureDescriptions jobId="job-1" items={items} />);
 
-    const button = screen.getByRole('button');
+    const button = headerButton();
     expect(button).toHaveAttribute('aria-expanded', 'false');
 
     await user.click(button);
@@ -52,7 +55,7 @@ describe('FigureDescriptions', () => {
     const items: FigureDescriptionEntry[] = [{ figureIndex: 1, caption: 'A figure', figureId: 'f0' }];
     render(<FigureDescriptions jobId="job-1" items={items} />);
 
-    const button = screen.getByRole('button');
+    const button = headerButton();
 
     await user.click(button);
     expect(button).toHaveAttribute('aria-expanded', 'true');
@@ -213,7 +216,7 @@ describe('FigureDescriptions', () => {
 
     expect(screen.getByTestId('figure-f0')).toHaveAttribute('data-active', 'false');
 
-    await user.click(screen.getByRole('button'));
+    await user.click(headerButton());
     expect(screen.getByTestId('figure-f0')).toHaveAttribute('data-active', 'true');
   });
 
@@ -223,10 +226,10 @@ describe('FigureDescriptions', () => {
     const items: FigureDescriptionEntry[] = [{ figureIndex: 1, caption: 'A figure', figureId: 'f0' }];
     render(<FigureDescriptions jobId="job-1" items={items} />);
 
-    await user.click(screen.getByRole('button'));
+    await user.click(headerButton());
     expect(screen.getByTestId('figure-f0')).toHaveAttribute('data-active', 'true');
 
-    await user.click(screen.getByRole('button'));
+    await user.click(headerButton());
     // hasExpandedOnce is still true, so active stays true even though the panel is collapsed
     expect(screen.getByTestId('figure-f0')).toHaveAttribute('data-active', 'true');
   });
@@ -243,7 +246,7 @@ describe('FigureDescriptions: figures without a description', () => {
 
   it('lists each outcome with a plain reason once expanded', () => {
     render(<FigureDescriptions jobId="j" items={described} outcomes={{ 2: 'insignificant', 4: 'vision_failed' }} />);
-    fireEvent.click(screen.getByRole('button'));
+    fireEvent.click(headerButton());
     expect(screen.getByText(/Figure 2 in the document/)).toBeInTheDocument();
     expect(screen.getByText(/not significant, no description needed/i)).toBeInTheDocument();
     expect(screen.getByText(/Figure 4 in the document/)).toBeInTheDocument();
@@ -259,7 +262,7 @@ describe('FigureDescriptions: figures without a description', () => {
     render(<FigureDescriptions jobId="j" items={[{ figureIndex: 4, caption: 'Now described.', name: null, figureId: 'f3' }]} outcomes={{ 4: 'vision_failed', 6: 'insignificant' }} />);
     expect(screen.getByText(/1 described · 1 not significant/)).toBeInTheDocument();
     expect(screen.queryByText(/failed/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button'));
+    fireEvent.click(headerButton());
     expect(screen.queryByText(/Figure 4 in the document/)).not.toBeInTheDocument();
     expect(screen.getByText(/Figure 6 in the document/)).toBeInTheDocument();
   });
@@ -312,5 +315,28 @@ describe('FigureDescriptions: figures without a description', () => {
     render(<FigureDescriptions jobId="j" items={[]} outcomes={{ 4: 'insignificant' }} />);
     expect(screen.getByText(/what the vision model made of each embedded figure/i)).toBeInTheDocument();
     expect(screen.queryByText(/full vision-model output/i)).not.toBeInTheDocument();
+  });
+
+});
+
+describe('FigureDescriptions: the figure preview (decision 17)', () => {
+  it('opens a figure in the preview popover from its thumbnail, and Esc gives focus back to the thumbnail (decision 17)', async () => {
+    const { default: userEvent } = await import('@testing-library/user-event');
+    const user = userEvent.setup();
+    const items: FigureDescriptionEntry[] = [{ figureIndex: 1, name: 'Panel Layout Diagram', caption: 'A block diagram.', figureId: 'f0' }];
+    render(<FigureDescriptions jobId="job-1" items={items} />);
+    // Collapsed, the list is only squeezed to no height: it is inert, so its thumbnail is never reached by Tab while hidden.
+    expect(document.querySelector('[aria-label="View Panel Layout Diagram"]')!.closest('[inert]')).not.toBeNull();
+    await user.click(screen.getByRole('button', { name: /figure/i }));
+    const thumbnail = screen.getByRole('button', { name: 'View Panel Layout Diagram' });
+    expect(thumbnail.closest('[inert]')).toBeNull();
+    await user.click(thumbnail);
+    const preview = document.querySelector('[data-asset-preview]') as HTMLElement;
+    expect(preview).toHaveTextContent('Panel Layout Diagram');
+    // Not a list to step through: no "N of M", no Previous / Next.
+    expect(preview.querySelector('[aria-label="Previous figure or table"]')).toBeNull();
+    await user.keyboard('{Escape}');
+    expect(document.querySelector('[data-asset-preview]')).toBeNull();
+    expect(thumbnail).toHaveFocus();
   });
 });

@@ -4,6 +4,7 @@ import { loadRuntimeConfig } from './config';
 import { useAuthStore } from '../store/authStore';
 import type { JobSummary, JobDetail } from '../store/jobsStore';
 import type { WarningRecord } from '../utils/warnings';
+import type { RetryablePass } from '../utils/warningKinds';
 
 export interface AuditEntry {
   id: string;
@@ -962,7 +963,7 @@ export interface RetryEnhancementResult {
 
 export async function retryEnhancement(
   jobId: string,
-  input: { kind: string; pass: 'title_tag' | 'synthesis' | 'parent_summary'; localIds: string[] },
+  input: { kind: string; pass: RetryablePass; localIds: string[] },
 ): Promise<RetryEnhancementResult> {
   const response = await httpClient.post(`/jobs/${jobId}/warnings/retry-enhancement`, input);
   return response.data;

@@ -18,7 +18,7 @@ import type { DocumentOverview } from './document-overview.service';
 import { closeWhenReady, logQueueErrors } from '../../common/queue-errors';
 import { createHash, randomUUID } from 'crypto';
 import type { McpClient } from './mcp.client';
-import { IngestionHttpError, type IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+import { IngestionHttpError, type EnhancementPass, type IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
@@ -1744,7 +1744,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // never overwriting an edit made while the call was in flight.
   async retryEnhancement(
     id: string,
-    input: { kind: string; pass: 'title_tag' | 'synthesis' | 'parent_summary'; localIds: string[] },
+    input: { kind: string; pass: EnhancementPass; localIds: string[] },
   ): Promise<{
     dryRunDiff: DryRunDiffEntry[];
     warnings: (WarningRecord | string)[];
@@ -1824,6 +1824,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       return found.sort((x, y) => diff.indexOf(x) - diff.indexOf(y));
     };
     const isParentPass = input.pass === 'parent_summary';
+    // The "With AI review" suggestion passes (owner, 2026-12-23): the answer is offered as the item's pending suggestion, the same slot
+    // the run fills (dry-run.service fileReadFieldsOf); the item's own text is never changed. Same items the run offers one for
+    // (ingestion suggestions.write_suggestions): a summary for an Epic/Feature with no description and requirements underneath; a
+    // rewrite of a Requirement's statement (its first paragraph), the trace after it kept.
+    const isSuggestionPass = input.pass === 'summary_suggestions' || input.pass === 'wording_suggestions';
+    const firstParagraph = (text: string) => text.split('\n\n', 1)[0];
     // What each item was written from, so a result is only applied if that text is still what is on the
     // item (leaf passes: the description; parent_summary: the title).
     const sentText = new Map<string, string>();
@@ -1841,6 +1847,32 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       const entry = byId.get(localId);
       if (!entry || entry.action !== 'create' || entry.excluded || entry.isManual) {
         skipped.push(localId);
+        continue;
+      }
+      if (input.pass === 'summary_suggestions') {
+        const requirements = entry.type === 'Epic' || entry.type === 'Feature' ? descendantRequirements(entry) : [];
+        if (requirements.length === 0 || entry.description.trim() !== '') {
+          skipped.push(localId);
+          continue;
+        }
+        sentText.set(localId, entry.title);
+        items.push({
+          id: localId,
+          text: entry.title,
+          type: entry.type,
+          context: parentChain(entry),
+          requirement_titles: requirements.map((requirement) => requirement.title),
+          requirement_descriptions: requirements.map((requirement) => firstParagraph(requirement.description)),
+        });
+        continue;
+      }
+      if (input.pass === 'wording_suggestions') {
+        if (entry.type !== 'Requirement' || !entry.description.trim()) {
+          skipped.push(localId);
+          continue;
+        }
+        sentText.set(localId, entry.description);
+        items.push({ id: localId, text: firstParagraph(entry.description), type: entry.type, context: parentChain(entry) });
         continue;
       }
       if (isParentPass) {
@@ -1883,7 +1915,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
     // Phase 3: apply under the version/status guard. A pure re-derivation
     // from what it reads on each attempt -- the results above are fixed.
-    const passLabel = { title_tag: 'title/tag', synthesis: 'text synthesis', parent_summary: 'parent title/description' }[input.pass];
+    const passLabel = {
+      title_tag: 'title/tag',
+      synthesis: 'text synthesis',
+      parent_summary: 'parent title/description',
+      summary_suggestions: 'summary suggestion',
+      wording_suggestions: 'wording suggestion',
+    }[input.pass];
     for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
       const fresh = await this.prisma.job.findUnique({ where: { id } });
       if (!fresh) throw new NotFoundException(`Job ${id} not found`);
@@ -1896,8 +1934,24 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       for (const entry of freshDiff) {
         const result = outcome.results[entry.localId];
         if (!result || !sentText.has(entry.localId)) continue;
-        if (entry.excluded || (isParentPass ? entry.title : entry.description) !== sentText.get(entry.localId)) {
+        const sentFrom = isParentPass || input.pass === 'summary_suggestions' ? entry.title : entry.description;
+        // A suggestion the reviewer has not decided yet (the assistant's, or an earlier one) is never replaced.
+        if (entry.excluded || sentFrom !== sentText.get(entry.localId) || (isSuggestionPass && entry.suggestion?.decision === 'pending')) {
           changedSince.push(entry.localId);
+          continue;
+        }
+        if (isSuggestionPass) {
+          if (!result.descriptionSuggestion) continue;
+          const trace = input.pass === 'wording_suggestions' && entry.description.includes('\n\n') ? entry.description.slice(entry.description.indexOf('\n\n') + 2) : '';
+          entry.suggestion = {
+            id: `ai-review-${entry.localId}`,
+            proposedTitle: null,
+            proposedDescription: trace ? `${result.descriptionSuggestion}\n\n${trace}` : result.descriptionSuggestion,
+            decision: 'pending',
+            createdAt: new Date().toISOString(),
+            origin: 'ai_review',
+          };
+          enhanced.push(entry.localId);
           continue;
         }
         if (result.title) entry.title = result.title;

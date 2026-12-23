@@ -20,7 +20,7 @@ const preview = (overrides: Partial<WritePreview> = {}): WritePreview => ({
   figuresOnly: false,
   ...overrides,
 });
-const noBreakdown = { edited: 0, single: 0, bulk: 0, bulkSpotChecked: 0, group: 0, earlier: 0, notReviewed: 0 };
+const noBreakdown = { edited: 0, single: 0, group: 0, earlier: 0, notReviewed: 0 };
 
 describe('writeSummaryLines', () => {
   it('lists new items by type in tree order with the parent links', () => {
@@ -63,10 +63,8 @@ describe('writeSummaryLines', () => {
   });
 
   it('describes how the items were reviewed in this session', () => {
-    const lines = writeSummaryLines(preview(), { edited: 1, single: 2, bulk: 1, bulkSpotChecked: 3, group: 0, earlier: 0, notReviewed: 4 });
-    expect(lines.find((l) => l.id === 'review')?.text).toBe(
-      'Review: 1 edited, 2 approved one by one, 3 approved in bulk after you looked at them, 1 approved in bulk without being looked at, 4 not reviewed.',
-    );
+    const lines = writeSummaryLines(preview(), { edited: 1, single: 2, group: 0, earlier: 0, notReviewed: 4 });
+    expect(lines.find((l) => l.id === 'review')?.text).toBe('Review: 1 edited, 2 approved one by one, 4 not reviewed.');
     expect(lines.find((l) => l.id === 'review')?.tone).toBe('notice');
   });
 
@@ -74,11 +72,9 @@ describe('writeSummaryLines', () => {
     expect(writeSummaryLines(preview({ createdTotal: 0, createdLocalIds: [], createdByType: {} }), noBreakdown).some((l) => l.id === 'review')).toBe(false);
   });
 
-  it('words the group method as marked reviewed from a warning list, between single and bulk', () => {
-    const lines = writeSummaryLines(preview(), { ...noBreakdown, single: 1, group: 2, bulk: 1 });
-    expect(lines.find((l) => l.id === 'review')?.text).toBe(
-      'Review: 1 approved one by one, 2 marked reviewed from a warning list, 1 approved in bulk without being looked at.',
-    );
+  it('words the group method as approved together in the review (the wizard), after one by one', () => {
+    const lines = writeSummaryLines(preview(), { ...noBreakdown, single: 1, group: 2 });
+    expect(lines.find((l) => l.id === 'review')?.text).toBe('Review: 1 approved one by one, 2 approved together in the review.');
     const groupOnly = writeSummaryLines(preview(), { ...noBreakdown, group: 2 }).find((l) => l.id === 'review');
     expect(groupOnly?.tone).toBe('plain');
   });

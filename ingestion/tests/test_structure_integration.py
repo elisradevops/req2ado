@@ -596,6 +596,56 @@ def test_a_figure_or_table_no_node_contains_is_listed_for_review_never_attached_
     assert warning.detail["where"] == {"F4": "left_out", "F5": "document_context", "T-lost": "not_in_reading"}
 
 
+def test_each_unattached_asset_says_where_it_is_page_section_and_caption_and_never_guesses_one() -> None:
+    """The figures step shows "Page N · under <section>" and the caption as the title (owner, 2026-12-24): from the asset's own source
+    reference and name, else the heading it sits under in the file; never from a neighbour."""
+    from app.workitem.model import WorkItemMode
+
+    doc, contract = _asset_doc()
+    placed = lambda ref, page, path: ref.model_copy(update={"page": page, "section_path": path})  # noqa: E731
+    doc.figures[4] = doc.figures[4].model_copy(update={"name": "Unrelated photo", "source_ref": placed(doc.figures[4].source_ref, 11, ["Power", "Grinding"])})
+    doc.tables[2] = doc.tables[2].model_copy(update={"caption": "Grind settings", "source_ref": placed(doc.tables[2].source_ref, 12, ["Power"])})
+    tree = I.canonical_tree(_with_reading(doc, contract), WorkItemMode.BASELINE)
+    [warning] = [w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED]
+    assert warning.detail["asset_places"] == {
+        # No page or section path of its own: the heading it sits under in the file.
+        "F4": {"page": None, "section": "Power", "caption": None},
+        "F5": {"page": 11, "section": "Grinding", "caption": "Unrelated photo"},
+        "T-lost": {"page": 12, "section": "Power", "caption": "Grind settings"},
+    }
+
+
+def test_an_item_with_no_block_of_its_own_is_placed_between_blocks_for_the_figure_suggestion() -> None:
+    """A requirement read from a table row has its table's place, not a block (owner finding 2026-12-13), so the figure suggestion could
+    not see it. Its position is half a block after the last block at or before its table: a figure after the table finds it, one
+    before does not."""
+    from app.workitem.model import WorkItemMode
+
+    doc, contract = _asset_doc()
+    tree = I.canonical_tree(_with_reading(doc, contract), WorkItemMode.BASELINE)
+    row = next(n for n in tree.nodes if n.local_id == "c_r1")
+    row.source_ref = row.source_ref.model_copy(update={"block_id": None, "last_block_id": None, "start_offset": 3})
+    # Blocks h, p, fig-wiring, fig-blank (offsets 0..3) are at or before it: the 4th block (index 3), so 3.5.
+    assert I._item_positions(tree.nodes, doc) == {"c_r1": 3.5}
+    row.source_ref = row.source_ref.model_copy(update={"start_offset": 0})
+    assert I._item_positions(tree.nodes, doc) == {"c_r1": 0.5}
+    # An item with its own block needs none.
+    assert "c_s1" not in I._item_positions(tree.nodes, doc)
+    # With pages on both sides, the page decides first: blocks on a later page are after it, whatever their offset.
+    paged = doc.model_copy(update={"blocks": [b.model_copy(update={"source_ref": b.source_ref.model_copy(update={"page": 1 if i < 2 else 2})}) for i, b in enumerate(doc.blocks)]})
+    row.source_ref = row.source_ref.model_copy(update={"page": 1, "start_offset": 99})
+    assert I._item_positions(tree.nodes, paged) == {"c_r1": 1.5}
+
+
+def test_the_unattached_assets_record_carries_the_positions_of_items_with_no_block() -> None:
+    from app.workitem.model import WorkItemMode
+
+    doc, contract = _asset_doc()
+    tree = I.canonical_tree(_with_reading(doc, contract), WorkItemMode.BASELINE)
+    [warning] = [w for w in tree.warnings if w.kind == WarningKind.ASSETS_UNATTACHED]
+    assert warning.detail["item_positions"] == I._item_positions(tree.nodes, doc)
+
+
 def test_enrichment_cannot_move_or_drop_an_attached_asset_and_both_modes_attach_the_same(engine_on) -> None:  # noqa: ANN001
     doc, contract = _asset_doc()
     baseline = build_baseline_tree(_with_reading(doc, contract))

@@ -1,6 +1,6 @@
 import { plural } from '../utils/plural';
 import { reviewTotals, reviewTotalsLine } from '../utils/reviewTotals';
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { foldRepeatedEntries } from '../utils/foldRepeatedEntries';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import axios from 'axios';
@@ -24,12 +24,9 @@ import {
   setDuplicateSkipApproval,
   chooseCustomerLink,
   setCustomerIdFill,
-  approveDuplicateSkips,
   setProposalAccepted,
   setImpact,
   setDiffEntriesReviewed,
-  setWarningsAcknowledged,
-  resolveAsset,
   retryEnhancement,
   addDiffEntry,
   moveDiffEntry,
@@ -100,29 +97,21 @@ import { getServerMessage } from '../lib/errorDetails';
 import {
   blockedSummary,
   computeWriteGate,
-  firstBlockedItem,
   openReviewRecordCount,
-  UNAPPROVED_DUPLICATE_SKIP,
-  UNCHOSEN_CUSTOMER_LINK,
   unchosenCustomerLinkIds,
-  UNRESOLVED_ASSET,
   unapprovedSkipIds,
   unresolvedAssetCount,
 } from '../utils/writeGate';
 import { structureFindingsFor } from '../utils/itemIssues';
-import { DuplicateSkipApprovals } from '../components/DuplicateSkipApprovals';
-import { UnattachedAssets, type AssetDecision } from '../components/UnattachedAssets';
 import { QUEUED_COPY } from '../utils/labels';
 import { describeFailureCause, describeStoredFailure, failureAuditMessage } from '../utils/failureCause';
-import { REVIEW_GROUP_META } from '../components/reviewGroupMeta';
-import { buildReviewQueue, cleanApproval, countStillToCheck, groupReviewQueue, isExcludedWithAncestors, nextInQueue, REVIEW_GROUP_ORDER, reviewProgress, reviewQueueModeReducer, type ReviewGroup, riskReason, spotCheckSample } from '../utils/reviewQueue';
-import { BulkApproveDialog } from '../components/BulkApproveDialog';
+import { isExcludedWithAncestors, reviewProgress } from '../utils/reviewQueue';
 import { WriteSummary, type WriteSummaryState } from '../components/WriteSummary';
 import { approvalBreakdown, type ApprovalMethod } from '../utils/approvalBreakdown';
 import { countWarningsForWrite, isFiguresOnlyWrite, writeHasWork } from '../utils/writeSummary';
 import { orderLikeTree } from '../utils/diffTreeOrder';
 import { useKeyboardShortcuts } from '../store/uiPreferencesStore';
-import { useUndoAnnouncement, type QueueUndo } from '../hooks/useUndoAnnouncement';
+import { useAnnouncement } from '../hooks/useAnnouncement';
 import { useToast } from '../components/ToastProvider';
 import type { KbCitation } from '../components/KbCitationChips';
 import type { TraceLinkFailure } from '../store/jobsStore';
@@ -144,7 +133,6 @@ import { normalizeWarning, type WarningRecord } from '../utils/warnings';
 import {
   buildKindGroups,
   kindMeta,
-  kindProgress,
   RETRY_ENHANCEMENT_BATCH_SIZE,
   type ReasonTone,
   type RetryablePass,
@@ -162,9 +150,14 @@ import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar
 import { SafetyLine } from '../components/SafetyLine';
 import { itemsCsv } from '../utils/itemsCsv';
 import { jobReport } from '../utils/jobReport';
-import { Check, Download, Ellipsis, FileX2, ListOrdered, RotateCw, Sheet, ShieldCheck, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
+import { Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
 import { IconButton } from '../ui/IconButton';
 import { WriteBar } from '../components/WriteBar';
+import { ReviewWizardDialog } from '../components/reviewWizard/ReviewWizardDialog';
+import { PhaseChips } from '../components/reviewWizard/PhaseChips';
+import { firstOpenStep, reviewCtaLabel } from '../components/reviewWizard/wizardLabels';
+import { RunNotes, runNotesSummary } from '../components/RunNotes';
+import { buildWizardModel, type WizardPhaseId, type WizardStepId } from '../utils/reviewWizard';
 import { EmptyState } from '../ui/EmptyState';
 import { DocumentOverviewCard } from '../components/DocumentOverviewCard';
 import { TokenUsagePanel } from '../components/TokenUsagePanel';
@@ -243,11 +236,6 @@ export function JobDetail(): React.ReactElement {
   const [documentOverview, setDocumentOverview] = useState<DocumentOverview | null>(null);
   const [kbCitations, setKbCitations] = useState<KbCitation[]>([]);
   const [kbCoverage, setKbCoverage] = useState<KbCoverage | null>(null);
-  // STAGE 2 mapping's own excluded lists (see jobsStore.JobDetail's own
-  // comment) -- same load/refetch lifecycle as kbCitations above (only
-  // known once the tree exists, so seeded at mount and refreshed once the
-  // job reaches a terminal narration stage).
-  const [excludedFigureIds, setExcludedFigureIds] = useState<string[]>([]);
   // Items an earlier failed write already created in Azure DevOps (the server refuses changes to them): locks them in the details dialog.
   const [writtenLocalIds, setWrittenLocalIds] = useState<string[]>([]);
   const [writtenItems, setWrittenItems] = useState<{ localId: string; adoId: number }[]>([]);
@@ -280,7 +268,6 @@ export function JobDetail(): React.ReactElement {
   }, [id, status]);
   // DESIGN.md §11.3.5: null = follow the live phase; a key = the user is reading that phase and nothing moves the view.
   const [pickedPhase, setPickedPhase] = useState<LifecycleKey | null>(null);
-  const [excludedTableIds, setExcludedTableIds] = useState<string[]>([]);
   const [warnings, setWarnings] = useState<(WarningRecord | string)[]>([]);
   // Task 4: JobTraceLinkFailure rows -- see NodeDetailPanel's own doc
   // comment for how these gate the per-link retry control. Not removed
@@ -296,9 +283,6 @@ export function JobDetail(): React.ReactElement {
   // load (a real ADO round-trip per created item, not a free check).
   const [validationResult, setValidationResult] = useState<ValidationResult | null>(null);
   const [isValidating, setIsValidating] = useState(false);
-  const [warningsOpenRequest, setWarningsOpenRequest] = useState(0);
-  const [assetsOpenRequest, setAssetsOpenRequest] = useState(0);
-  const [treeJumpRequest, setTreeJumpRequest] = useState<{ localId: string; seq: number } | null>(null);
   const [collapseRequest, setCollapseRequest] = useState<{ mode: 'expand' | 'collapse'; seq: number } | null>(null);
   const treeElementRef = useRef<HTMLDivElement | null>(null);
   // Populated directly from the SSE callback on 'chunk_warning' events --
@@ -325,36 +309,15 @@ export function JobDetail(): React.ReactElement {
     setSelectedIdState(next);
   }
   const [dialogOpen, setDialogOpen] = useState(false);
-  // The risk-ordered review queue (P17a): while on, the details dialog steps through
-  // `reviewQueue` instead of the tree, and A / X act on the open item. `done` is the queue worked
-  // through to its end: the queue button it was opened from is gone by then, so a "done" row takes
-  // focus when the dialog closes (focus is never dropped).
-  const [queueState, dispatchQueueState] = useReducer(reviewQueueModeReducer, { kind: 'off' });
-  const queueMode = queueState.kind === 'queue';
-  const queueFinished = queueState.kind === 'done';
-  const spotCheckMode = queueState.kind === 'spotCheck';
-  // "Approve clean items" (P17c): the confirmation, the sample items the reviewer has said look right
-  // (UI session only, never saved or sent), a note for the confirmation, and the save in flight.
-  const [bulkOpen, setBulkOpen] = useState(false);
-  const [spotChecked, setSpotChecked] = useState<ReadonlySet<string>>(new Set());
   // How each reviewed item was approved in THIS page session, for the final write summary (P17d). Never saved or sent: a reload
   // starts every approved item as "reviewed earlier".
   const [approvalMethods, setApprovalMethodsState] = useState<ReadonlyMap<string, ApprovalMethod>>(new Map());
-  const [bulkCheckedIds, setBulkCheckedIdsState] = useState<ReadonlySet<string>>(new Set());
   const approvalMethodsRef = useRef<ReadonlyMap<string, ApprovalMethod>>(new Map());
-  const bulkCheckedIdsRef = useRef<ReadonlySet<string>>(new Set());
   function setApprovalMethods(update: (prev: ReadonlyMap<string, ApprovalMethod>) => ReadonlyMap<string, ApprovalMethod>): void {
     const next = update(approvalMethodsRef.current);
     approvalMethodsRef.current = next;
     setApprovalMethodsState(next);
   }
-  function setBulkCheckedIds(update: (prev: ReadonlySet<string>) => ReadonlySet<string>): void {
-    const next = update(bulkCheckedIdsRef.current);
-    bulkCheckedIdsRef.current = next;
-    setBulkCheckedIdsState(next);
-  }
-  // A second click on "Approve N clean items" in the same tick would otherwise save twice (state is too slow).
-  const approveCleanInFlightRef = useRef(false);
   // Review-flag saves go out one at a time, in the order they were made, so an Undo can never reach the server before the mark it undoes.
   // Each link settles whether its save worked or not, so a failed one never blocks the next.
   const reviewWriteChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -362,7 +325,7 @@ export function JobDetail(): React.ReactElement {
   // A failed save only rolls back items whose newest write it still is, and to the confirmed state (not to a guess).
   const reviewSeqRef = useRef(new Map<string, number>());
   const reviewPendingRef = useRef(new Map<string, number>());
-  const reviewConfirmedRef = useRef(new Map<string, { reviewed: boolean; method?: ApprovalMethod; bulk: boolean }>());
+  const reviewConfirmedRef = useRef(new Map<string, { reviewed: boolean; method?: ApprovalMethod }>());
   // The route's job id as of the latest render, for saves that finish after the page moved to another job.
   const currentJobIdRef = useRef(id);
   currentJobIdRef.current = id;
@@ -375,37 +338,17 @@ export function JobDetail(): React.ReactElement {
     };
   }, []);
   const [editedIds, setEditedIds] = useState<ReadonlySet<string>>(new Set());
-  const [bulkNotice, setBulkNotice] = useState('');
-  // The announcement is read out by the polite live region next to the tree ("Accepted. 2 left.").
+  // The announcement is read out by the polite live region next to the tree ("Write is blocked: …").
   const {
-    lastUndoRef,
-    hasUndo,
-    setLastUndo,
-    clearLastUndoIf,
     announcement: queueAnnouncement,
     setAnnouncement: setQueueAnnouncement,
     announceAgain,
-  } = useUndoAnnouncement();
-  const queueDoneRef = useRef<HTMLDivElement>(null);
-  const queueButtonRef = useRef<HTMLButtonElement>(null);
-  // Where the bulk confirmation returns focus when it closes: its opener can sit inside the details dialog
-  // (the spot-check hands back to it), which is gone by then.
-  const approveCleanButtonRef = useRef<HTMLButtonElement>(null);
-  // True only for the close that starts the spot-check: the details dialog takes focus, so the closing confirmation must not.
-  const [bulkHandOver, setBulkHandOver] = useState(false);
+  } = useAnnouncement();
   // The write confirmation closed to take the reviewer somewhere: focus must not go back to the header button (which scrolls the page up).
   const [writeHandOver, setWriteHandOver] = useState(false);
-  // Set while the dialog was opened by the queue, so closing it can hand focus back.
-  const queueOpenedRef = useRef(false);
-  // Kept in step with `dialogOpen` by updateDialogOpen, so async code (a failed save) reads the
-  // current value rather than the one from the last commit.
-  const dialogOpenRef = useRef(false);
   function updateDialogOpen(open: boolean): void {
-    dialogOpenRef.current = open;
     setDialogOpen(open);
   }
-  // Set when a failed save leaves the dialog closed: focus goes to the queue button once it renders.
-  const [refocusQueueButton, setRefocusQueueButton] = useState(false);
   const keyboardShortcuts = useKeyboardShortcuts();
   const [stage, setStage] = useState<JobStage | null>(null);
   const [narrations, setNarrations] = useState<NarrationEvent[]>([]);
@@ -466,6 +409,11 @@ export function JobDetail(): React.ReactElement {
   // The Azure DevOps field the business impact is written to (Justification or Impact Assessment); null when the job drafts none.
   const [impactFieldName, setImpactFieldName] = useState<string | null>(null);
   const [sourceFilename, setSourceFilename] = useState<string | null>(null);
+  // Where the server suggests each unplaced figure or table goes (GET jobs/:id), for the wizard's figures step.
+  const [assetSuggestions, setAssetSuggestions] = useState<Record<string, string | null>>({});
+  // The review wizard (decision 10). `seq` remounts it on each open, so it starts at the phase or step it was opened at.
+  const [wizard, setWizard] = useState<{ open: boolean; seq: number; initialPhase?: WizardPhaseId; initialStepId?: WizardStepId }>({ open: false, seq: 0 });
+  const wizardOpenerRef = useRef<HTMLElement | null>(null);
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
   const [writeSummaryState, setWriteSummaryState] = useState<WriteSummaryState>({ status: 'loading' });
   const [rejectDialogOpen, setRejectDialogOpen] = useState(false);
@@ -476,8 +424,6 @@ export function JobDetail(): React.ReactElement {
   const [isReindexing, setIsReindexing] = useState(false);
   const [filterAction, setFilterAction] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
-  // The review group the tree is narrowed to (Fix before writing, Check, Clean, Structure); one at a time.
-  const [reviewGroup, setReviewGroup] = useState<ReviewGroup | null>(null);
   // A review mark the tree is narrowed to (TBD, Should, Will, No obligation): read from the requirements' own text, for filtering only.
   const [markFilter, setMarkFilter] = useState<string | null>(null);
   // How the file was read, from the rulebook the job was built from: "About this file", each Epic/Feature's decision and "Spelling fixed".
@@ -565,8 +511,6 @@ export function JobDetail(): React.ReactElement {
         setDocumentOverview(job.documentOverview ?? null);
         setKbCitations(job.kbCitations ?? []);
         setKbCoverage(job.kbCoverage ?? null);
-        setExcludedFigureIds(job.excludedFigureIds ?? []);
-        setExcludedTableIds(job.excludedTableIds ?? []);
         setWrittenLocalIds(job.writtenLocalIds ?? []);
         setWrittenItems(job.writtenItems ?? []);
         setStoredFailure({ failureClass: job.failureClass, failureMessage: job.failureMessage, failedStage: job.failedStage });
@@ -623,6 +567,7 @@ export function JobDetail(): React.ReactElement {
         setDiff((job.dryRunDiff as DryRunDiffEntry[] | null) ?? []);
         setStartedAt(job.createdAt);
         setAreaPath(job.areaPath);
+        setAssetSuggestions(job.assetSuggestions ?? {});
         setAdoProject(job.adoProject ?? null);
         setParentWorkItemId(job.parentWorkItemId ?? null);
         setExternalParent(job.externalParent ?? null);
@@ -784,8 +729,6 @@ export function JobDetail(): React.ReactElement {
       setCreatedItemCount(job.createdItemCount ?? 0);
       setKbCitations(job.kbCitations ?? []);
       setKbCoverage(job.kbCoverage ?? null);
-      setExcludedFigureIds(job.excludedFigureIds ?? []);
-      setExcludedTableIds(job.excludedTableIds ?? []);
       setWrittenLocalIds(job.writtenLocalIds ?? []);
       // No live-narration counterpart (tables are never narrated
       // during a run, see tableDescriptions' own useState doc
@@ -1106,25 +1049,6 @@ export function JobDetail(): React.ReactElement {
     return [...normalizedPersisted, ...normalizedLive];
   }, [warnings, liveWarnings]);
 
-  // STAGE 2 mapping's own excluded-as-decorative counts (B4 wired
-  // excludedFigureIds/excludedTableIds onto the Job response; this is their
-  // first frontend consumer). Deliberately phrased as a real, named count
-  // ("N excluded as decorative"), NOT an exhaustive accounting -- a table
-  // dropped for WarningKind.EMPTY_TABLE_CONTENT (a separate, pre-existing
-  // warning surfaced via CollapsibleWarnings) lands in neither a node's
-  // table_ids nor this list, so "N of M total" phrasing would be false.
-  // null (not a "0 excluded" line) when both lists are empty.
-  const excludedSummaryText = useMemo(() => {
-    const parts: string[] = [];
-    if (excludedFigureIds.length > 0) {
-      parts.push(`${excludedFigureIds.length} figure${excludedFigureIds.length === 1 ? '' : 's'}`);
-    }
-    if (excludedTableIds.length > 0) {
-      parts.push(`${excludedTableIds.length} table${excludedTableIds.length === 1 ? '' : 's'}`);
-    }
-    return parts.length > 0 ? `${parts.join(' and ')} excluded as decorative` : null;
-  }, [excludedFigureIds, excludedTableIds]);
-
   // The final write summary (P17d): what the write would do, asked of the server each time the confirmation opens, so it is never older
   // than the dialog. A reply for an earlier opening is dropped.
   useEffect(() => {
@@ -1163,7 +1087,7 @@ export function JobDetail(): React.ReactElement {
           setWriteSummaryState({ status: 'error' });
           return;
         }
-        setWriteSummaryState({ status: 'ready', preview, review: { edited: 0, single: 0, bulk: 0, bulkSpotChecked: 0, group: 0, earlier: 0, notReviewed: 0 } });
+        setWriteSummaryState({ status: 'ready', preview, review: { edited: 0, single: 0, group: 0, earlier: 0, notReviewed: 0 } });
       } catch {
         if (!cancelled) setWriteSummaryState({ status: 'error' });
       } finally {
@@ -1201,11 +1125,10 @@ export function JobDetail(): React.ReactElement {
         createdLocalIds: writeSummaryState.preview.createdLocalIds,
         reviewedIds: new Set(diff.filter((entry) => entry.reviewed).map((entry) => entry.localId)),
         methods: approvalMethods as Map<string, ApprovalMethod>,
-        spotCheckedIds: bulkCheckedIds as Set<string>,
         editedIds: editedIds as Set<string>,
       }),
     };
-  }, [writeSummaryState, diff, approvalMethods, bulkCheckedIds, editedIds]);
+  }, [writeSummaryState, diff, approvalMethods, editedIds]);
   // Items left out by default as a document notice that are still excluded: the Write dialog words them apart from the reviewer's own.
   const noticeExcludedCount = useMemo(() => {
     const noticeIds = new Set(mergedWarnings.filter((warning) => warning.kind === 'boilerplate_excluded').flatMap((warning) => warning.nodeIds ?? []));
@@ -1319,6 +1242,7 @@ export function JobDetail(): React.ReactElement {
     if (!id) return;
     const job = await getJob(id);
     setAreaPath(job.areaPath);
+    setAssetSuggestions(job.assetSuggestions ?? {});
     setParentWorkItemId(job.parentWorkItemId ?? null);
     setExternalParent(job.externalParent ?? null);
     setExternalParentError(job.externalParentError ?? null);
@@ -1545,14 +1469,6 @@ export function JobDetail(): React.ReactElement {
       }
       return next;
     });
-    if (method !== 'bulk') {
-      setBulkCheckedIds((prev) => {
-        if (!localIds.some((localId) => prev.has(localId))) return prev;
-        const next = new Set(prev);
-        for (const localId of localIds) next.delete(localId);
-        return next;
-      });
-    }
   }
 
   // The ids among `ids` that are still reviewed, not excluded and were approved with `method`: what an Undo of that
@@ -1575,7 +1491,7 @@ export function JobDetail(): React.ReactElement {
   async function handleSetReviewed(
     localIds: string[],
     reviewed: boolean,
-    options?: { force?: boolean; onToastUndo?: () => void; method?: ApprovalMethod; spotCheckedIds?: string[] },
+    options?: { force?: boolean; onToastUndo?: () => void; method?: ApprovalMethod },
   ): Promise<boolean> {
     if (!id) return false;
     const wanted = new Set(localIds);
@@ -1598,7 +1514,6 @@ export function JobDetail(): React.ReactElement {
         reviewConfirmedRef.current.set(localId, {
           reviewed: reviewedNow.get(localId) ?? false,
           method: approvalMethodsRef.current.get(localId),
-          bulk: bulkCheckedIdsRef.current.has(localId),
         });
       }
       reviewPendingRef.current.set(localId, pending + 1);
@@ -1606,9 +1521,6 @@ export function JobDetail(): React.ReactElement {
     try {
       setDiff((prev) => prev.map((entry) => (changedSet.has(entry.localId) ? { ...entry, reviewed } : entry)));
       recordApprovalMethod(changed, reviewed ? (options?.method ?? 'single') : null);
-      // The items the reviewer looked at count as "looked at" from the moment of the mark, not once the save is back.
-      const lookedAt = (options?.spotCheckedIds ?? []).filter((localId) => changedSet.has(localId));
-      if (reviewed && lookedAt.length > 0) setBulkCheckedIds((prev) => new Set([...prev, ...lookedAt]));
       const save = reviewWriteChainRef.current.then(() => setDiffEntriesReviewed(id, changed, reviewed));
       reviewWriteChainRef.current = save.then(
         () => undefined,
@@ -1619,7 +1531,6 @@ export function JobDetail(): React.ReactElement {
         reviewConfirmedRef.current.set(localId, {
           reviewed,
           method: targetMethod,
-          bulk: !!targetMethod && bulkCheckedIdsRef.current.has(localId),
         });
       }
       // The page has moved to another job: its state is not this save's to touch.
@@ -1664,14 +1575,6 @@ export function JobDetail(): React.ReactElement {
         }
         return next;
       });
-      setBulkCheckedIds((prev) => {
-        const next = new Set(prev);
-        for (const localId of rollBack) {
-          if (confirmed.get(localId)?.bulk) next.add(localId);
-          else next.delete(localId);
-        }
-        return next;
-      });
       showErrorToast('Failed to update review state — please try again.', err);
       return false;
     } finally {
@@ -1681,38 +1584,6 @@ export function JobDetail(): React.ReactElement {
         else reviewPendingRef.current.set(localId, pending);
       }
     }
-  }
-
-  // Marks the open item reviewed and moves to the next one still to do,
-  // wrapping around the focused list. With none left, closes the dialog.
-  function handleMarkSelectedReviewedAndNext(): void {
-    if (!selectedId) return;
-    const currentIndex = filteredForNav.findIndex((entry) => entry.localId === selectedId);
-    const after = currentIndex === -1 ? filteredForNav : [...filteredForNav.slice(currentIndex + 1), ...filteredForNav.slice(0, currentIndex)];
-    const next = after.find((entry) => entry.localId !== selectedId && !entry.reviewed);
-    void handleSetReviewed([selectedId], true);
-    if (next) {
-      setSelectedId(next.localId);
-    } else {
-      updateDialogOpen(false);
-    }
-  }
-
-  // Steps the queue on after an accept or exclude: `rest` is what is left once the
-  // open item is gone. Ends queue mode, and closes the dialog, when nothing is.
-  function advanceReviewQueue(rest: DryRunDiffEntry[], verb: string, fromId?: string): void {
-    if (rest.length === 0) {
-      // 'finish' ends a running queue; markDone covers a dialog the reviewer closed while the save ran.
-      dispatchQueueState('finish');
-      dispatchQueueState('markDone');
-      updateDialogOpen(false);
-      setQueueAnnouncement(`${verb}. Review queue done.`);
-      return;
-    }
-    // The item after the one just dealt with, not the top of what is left: a reviewer who stepped on with J keeps moving forward.
-    const next = (fromId ? nextInQueue(reviewQueue, fromId, rest) : undefined) ?? rest[0];
-    setSelectedId(next.localId);
-    setQueueAnnouncement(`${verb}. ${rest.length} left.`);
   }
 
   // Scroll to an element and put focus on it, once the closing dialog has finished (two frames), so Radix's own focus work
@@ -1732,19 +1603,20 @@ export function JobDetail(): React.ReactElement {
   function handleWriteReviewUnreviewed(): void {
     setWriteHandOver(true);
     setConfirmDialogOpen(false);
-    if (reviewQueue.length > 0) {
-      handleStartReviewQueue();
+    // The items still to review are the review wizard's Final review (decision 10: the page's queue is gone).
+    if (wizardModel.steps.length > 0) {
+      openWizard({ phase: 3 }, null);
       return;
     }
     setTab('tree');
     goAndFocus('proposed-tree');
   }
 
+  // The warnings to fix are decided in the review wizard (decision 10): the write dialog's link opens it at the Fixes.
   function handleWriteShowWarnings(): void {
     setWriteHandOver(true);
     setConfirmDialogOpen(false);
-    setTab('tree');
-    goAndFocus('integrity-warnings');
+    openWizard({ phase: 1 }, null);
   }
 
   // Entries left out of the write, directly or through an excluded ancestor: the preview's "excluded" count.
@@ -1757,244 +1629,6 @@ export function JobDetail(): React.ReactElement {
     setTab('tree');
     setFocusWarning({ kind: 'excluded_items', label: 'Left out of the write', nodeIds });
     goAndFocus('proposed-tree');
-  }
-
-  function handleStartReviewQueue(): void {
-    if (reviewQueue.length === 0) return;
-    setQueueAnnouncement('');
-    setLastUndo(null);
-    setSelectedId(reviewQueue[0].localId);
-    dispatchQueueState('open');
-    queueOpenedRef.current = true;
-    updateDialogOpen(true);
-  }
-
-  // Back to an item whose save failed: the queue steps on at once (marking is optimistic), so a
-  // failure has to bring the reviewer back, not leave them past it with "done" already said.
-  // A dialog the reviewer has already left (or the queue closed at its end) is not reopened:
-  // the queue button, the error toast and the announcement carry the failure, and focus moves
-  // to that button, since the "done" row it was on is gone.
-  function returnToQueueItem(localId: string, message: string): void {
-    setSelectedId(localId);
-    setQueueAnnouncement(message);
-    if (dialogOpenRef.current) {
-      dispatchQueueState('open');
-      queueOpenedRef.current = true;
-      updateDialogOpen(true);
-    } else {
-      dispatchQueueState('clearDone');
-      setRefocusQueueButton(true);
-    }
-  }
-
-  async function handleQueueAccept(): Promise<void> {
-    if (!selectedId) return;
-    if (isDiffMutatingRef.current) {
-      announceAgain('Still saving. Try again.');
-      return;
-    }
-    const markedId = selectedId;
-    const markedTitle = diff.find((entry) => entry.localId === markedId)?.title ?? 'item';
-    const rest = reviewQueue.filter((entry) => entry.localId !== markedId);
-    // Recorded before the save, so accepts that finish out of order cannot make U undo an older one.
-    const undo: QueueUndo = {
-      label: markedTitle,
-      run: () => handleSetReviewed(idsStillApproved([markedId], 'single'), false, { force: true }),
-    };
-    setLastUndo(undo);
-    const saved = handleSetReviewed([markedId], true, { onToastUndo: () => clearLastUndoIf(undo) });
-    advanceReviewQueue(rest, 'Marked reviewed', markedId);
-    if (!(await saved)) {
-      clearLastUndoIf(undo);
-      returnToQueueItem(markedId, `Couldn't mark "${markedTitle}" reviewed. Try again.`);
-    }
-  }
-
-  // Exclude is the reject: it takes the item's whole subtree out of the write, so what
-  // is left is worked out as if it were already excluded, not just minus this item. Unlike
-  // marking it waits for the server (the tree is replaced by its reply) and offers Undo.
-  async function handleQueueReject(): Promise<void> {
-    if (!selectedId) return;
-    if (isDiffMutatingRef.current) {
-      announceAgain('Still saving. Try again.');
-      return;
-    }
-    const excludedId = selectedId;
-    setQueueAnnouncement('');
-    const afterExclude = diff.map((entry) => (entry.localId === excludedId ? { ...entry, excluded: true } : entry));
-    // With a group chip pressed the queue is that group, so "left" counts it; once the group has emptied it is everything left (as reviewQueue).
-    const groupRest = activeReviewGroup ? groupReviewQueue(afterExclude, warningKindGroups)[activeReviewGroup] : [];
-    const rest = groupRest.length > 0 ? groupRest : buildReviewQueue(afterExclude, warningKindGroups);
-    if (!(await excludeWithUndo(excludedId))) return;
-    // Step on only if the reviewer is still on the excluded item; one who moved on (J/K) keeps their place.
-    if (selectedIdRef.current === excludedId) advanceReviewQueue(rest, 'Excluded', excludedId);
-    else setQueueAnnouncement(`Excluded. ${rest.length} left.`);
-  }
-
-  // Excludes the item and offers Undo (toast and the U key); says so when the save fails.
-  async function excludeWithUndo(excludedId: string): Promise<boolean> {
-    const excludedEntry = diff.find((entry) => entry.localId === excludedId);
-    if (!(await excludeEntry(excludedId, true))) {
-      setQueueAnnouncement(`Couldn't exclude "${excludedEntry?.title ?? 'item'}". Try again.`);
-      return false;
-    }
-    const below = descendantCountsByLocalId[excludedId];
-    const belowCount = below ? below.epics + below.features + below.requirements : 0;
-    const undo: QueueUndo = { label: excludedEntry?.title ?? 'item', run: () => excludeEntry(excludedId, false) };
-    // While another save is in flight the Undo cannot run: say so and put the same toast back, keeping U set.
-    function showExcludedToast(): void {
-      showToast(
-        `Excluded "${excludedEntry?.title ?? 'item'}"${belowCount > 0 ? ` and ${belowCount.toLocaleString()} below it` : ''}.`,
-        'success',
-        {
-          label: 'Undo',
-          onAction: () => {
-            if (isDiffMutatingRef.current) {
-              announceAgain('Still saving. Try again.');
-              showExcludedToast();
-              return;
-            }
-            clearLastUndoIf(undo);
-            void excludeEntry(excludedId, false);
-          },
-        },
-      );
-    }
-    showExcludedToast();
-    setLastUndo(undo);
-    return true;
-  }
-
-  // The mandatory look before "approve clean items": a sample of the clean items, stepped through
-  // in the details dialog. The confirmation comes back when the dialog closes (see the effect below).
-  function handleOpenBulkApprove(): void {
-    setSpotChecked(new Set());
-    setBulkNotice('');
-    setBulkHandOver(false);
-    setBulkOpen(true);
-  }
-
-  function handleStartSpotCheck(): void {
-    const next = spotCheckSampleItems.find((entry) => !spotChecked.has(entry.localId));
-    if (!next) return;
-    setQueueAnnouncement('');
-    setSelectedId(next.localId);
-    setBulkHandOver(true);
-    setBulkOpen(false);
-    dispatchQueueState('startSpotCheck');
-    updateDialogOpen(true);
-  }
-
-  function handleSpotCheckLooksRight(): void {
-    if (!selectedId) return;
-    const checked = new Set(spotChecked).add(selectedId);
-    setSpotChecked(checked);
-    const checkedCount = spotCheckSampleItems.filter((entry) => checked.has(entry.localId)).length;
-    const next = spotCheckSampleItems.find((entry) => !checked.has(entry.localId));
-    setQueueAnnouncement(
-      next
-        ? `Looks right. ${checkedCount} of ${spotCheckSampleItems.length} checked.`
-        : `Spot-check done. ${checkedCount} of ${spotCheckSampleItems.length} checked.`,
-    );
-    if (next) setSelectedId(next.localId);
-    else updateDialogOpen(false);
-  }
-
-  // Exclude from inside the spot-check: the sample is worked out again from what is left, and the
-  // effect below moves on to the next unchecked item (or ends the spot-check).
-  async function handleSpotCheckExclude(): Promise<void> {
-    if (!selectedId) return;
-    if (isDiffMutatingRef.current) {
-      announceAgain('Still saving. Try again.');
-      return;
-    }
-    setQueueAnnouncement('');
-    const excludedId = selectedId;
-    if (await excludeWithUndo(excludedId)) {
-      // Restored by Undo later, it is a fresh item: it has to be looked at again.
-      setSpotChecked((prev) => {
-        if (!prev.has(excludedId)) return prev;
-        const next = new Set(prev);
-        next.delete(excludedId);
-        return next;
-      });
-      setQueueAnnouncement('Excluded. The sample is worked out again.');
-    }
-  }
-
-  // Shows the clean items in the tree (the same filter a warning chip uses), so the reviewer can read them.
-  function handleShowCleanList(): void {
-    setFocusWarning({ kind: 'clean_items', label: 'Clean items', nodeIds: new Set(bulk.items.map((entry) => entry.localId)) });
-    setBulkOpen(false);
-    setQueueAnnouncement(`Showing ${bulkLabel} in the tree.`);
-  }
-
-  // ONE version-guarded call for every clean item, undoable as one step. Only the reviewed mark is
-  // set: nothing reaches Azure DevOps until the write is confirmed. The list is the one this render
-  // shows in the confirmation, so what is approved is what the reviewer was looking at.
-  async function handleApproveClean(): Promise<void> {
-    if (approveCleanInFlightRef.current) return;
-    approveCleanInFlightRef.current = true;
-    try {
-      await approveCleanItems();
-    } finally {
-      approveCleanInFlightRef.current = false;
-    }
-  }
-
-  async function approveCleanItems(): Promise<void> {
-    const ids = bulk.items.map((entry) => entry.localId);
-    if (ids.length === 0 || spotCheckCheckedCount < spotCheckSampleItems.length) return;
-    if (isDiffMutatingRef.current) {
-      setBulkNotice('Still saving. Try again.');
-      return;
-    }
-    const label = `${ids.length.toLocaleString()} clean ${ids.length === 1 ? 'item' : 'items'}`;
-    let undo: QueueUndo | undefined;
-    // Marking is optimistic, so the confirmation closes at once and comes back only if the save fails.
-    setBulkNotice('');
-    setBulkOpen(false);
-    const sampledIds = spotCheckSampleItems.map((entry) => entry.localId);
-    const saved = await handleSetReviewed(ids, true, {
-      onToastUndo: () => clearLastUndoIf(undo),
-      method: 'bulk',
-      spotCheckedIds: sampledIds.filter((localId) => spotChecked.has(localId)),
-    });
-    if (!mountedRef.current) return;
-    if (!saved) {
-      setBulkNotice(`Couldn't approve ${label}. Try again.`);
-      setQueueAnnouncement(`Couldn't approve ${label}. Try again.`);
-      setBulkOpen(true);
-      return;
-    }
-    undo = { label, run: () => handleSetReviewed(idsStillApproved(ids, 'bulk'), false, { force: true }) };
-    setLastUndo(undo);
-    setQueueAnnouncement(`Approved ${label}. Undo available.`);
-    // The list filter was a snapshot of the clean items; they are reviewed now, so it has nothing left to say.
-    setFocusWarning((current) => (current?.kind === 'clean_items' ? null : current));
-    // The action and its dialog are gone: focus goes to what is left to review, or to the "done" row.
-    if (reviewQueue.length === ids.length) dispatchQueueState('markDone');
-    setRefocusQueueButton(true);
-  }
-
-  // U: the toast's Undo is out of reach while the modal dialog is open, so the key runs the same step.
-  function handleQueueUndo(): void {
-    const undo = lastUndoRef.current;
-    if (!undo) return;
-    if (isDiffMutatingRef.current) {
-      announceAgain('Still saving. Try again.');
-      return;
-    }
-    setLastUndo(null);
-    setQueueAnnouncement('');
-    void undo.run().then((done) => {
-      if (done) {
-        setQueueAnnouncement(`Undone: "${undo.label}".`);
-      } else {
-        setLastUndo(undo);
-        announceAgain(`Couldn't undo "${undo.label}". Try again.`);
-      }
-    });
   }
 
   // Re-runs a failed enhancement pass for the items its warning lists, a
@@ -2056,143 +1690,31 @@ export function JobDetail(): React.ReactElement {
   // Marks integrity warnings handled. Optimistic, like handleSetReviewed;
   // a failure puts back each affected record's own prior value.
   // Narrow the tree to a warning's items and bring it into view. A prior name/action filter would silently hide some of the items
-  // the row's count promises, so those are reset. Also what Write does while a "Fix before writing" kind is open.
+  // the row's count promises, so those are reset.
   function handleFocusKind(kind: string, nodeIds: string[], label: string): void {
     setFocusWarning({ kind, label, nodeIds: new Set(nodeIds) });
     setFilterAction(null);
     setFilterText('');
-    setReviewGroup(null);
     setTab('tree');
     requestAnimationFrame(() =>
       document.getElementById('proposed-tree')?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }),
     );
   }
 
-  // Write while blocked takes the reviewer to the first thing that blocks it, in the same narrowed tree "Fix in tree" gives.
+  // Write while blocked opens the review at its next open step (decision 10); the live region says why the write dialog did not open.
   function handleWriteClick(): void {
     if (externalParentBlockedReason) {
       setQueueAnnouncement(`Write is blocked: ${externalParentBlockedReason}`);
       goAndFocus('external-parent-gate');
       return;
     }
-    const blocker = writeGate.firstBlocker;
-    if (blocker) {
-      const entry = warningKindGroups.find((group) => group.kind === blocker.kind);
-      const waiting = blockedSummary(writeGate);
-      const pronoun = writeGate.openItems + writeGate.openConflicts === 1 ? 'it' : 'them';
-      if (blocker.kind === UNAPPROVED_DUPLICATE_SKIP || blocker.kind === UNCHOSEN_CUSTOMER_LINK) {
-        // Not a warning record: the skips and the links to choose are items of the diff, shown in the tree like any other blocker's items.
-        handleFocusKind(blocker.kind, blocker.nodeIds, blocker.title);
-        setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing ${pronoun}.`);
-        goAndFocus('proposed-tree');
-        return;
-      }
-      if (blocker.kind === UNRESOLVED_ASSET) {
-        setAssetsOpenRequest((count) => count + 1);
-        setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing unattached figures and tables.`);
-        return;
-      }
-      if (!entry || entry.nodeIds.length === 0) {
-        // A blocker with no items in the tree (a section that produced nothing, say): the warning is the place to go, not an empty tree.
-        setWarningsOpenRequest((count) => count + 1);
-        setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing the warning.`);
-        goAndFocus('integrity-warnings');
-        return;
-      }
-      handleFocusKind(blocker.kind, blocker.nodeIds.length > 0 ? blocker.nodeIds : entry.nodeIds, blocker.title);
-      // Said and shown: the jump scrolls the page away from Write, so the live region says why, and focus follows the reviewer to the tree.
-      setQueueAnnouncement(`Write is blocked: ${waiting} before writing. Showing ${pronoun}.`);
-      goAndFocus('proposed-tree');
+    if (writeGate.firstBlocker) {
+      setQueueAnnouncement(`Write is blocked: ${blockedSummary(writeGate)} before writing. Opening the review.`);
+      openWizard({ stepId: firstOpenStep(wizardModel)?.id }, null);
       return;
     }
     setWriteHandOver(false);
     setConfirmDialogOpen(true);
-  }
-
-  // A decision about a figure or table no item carries. The server stores it on the record and changes the tree in one write; both come back.
-  async function handleResolveAsset(assetId: string, decision: AssetDecision, targetLocalId: string | null): Promise<void> {
-    if (!id) return;
-    const result = await resolveAsset(id, assetId, decision, targetLocalId);
-    setWarnings((result.warnings as (WarningRecord | string)[] | null) ?? []);
-    setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
-    showToast(decision === 'undo' ? 'Decision undone.' : decision === 'attach' ? 'Attached.' : 'Marked not needed.', 'success');
-  }
-
-  async function handleAcknowledge(kind: string, raws: string[] | undefined, acknowledged: boolean): Promise<void> {
-    if (!id) return;
-    const matches = (warning: WarningRecord | string): warning is WarningRecord =>
-      typeof warning !== 'string' && warning.kind === kind && (!raws || raws.includes(warning.raw));
-    const prior = new Map<string, boolean>();
-    for (const warning of warnings) if (matches(warning)) prior.set(warning.raw, !!warning.acknowledged);
-    if (prior.size === 0) return;
-    setWarnings((prev) => prev.map((warning) => (matches(warning) ? { ...warning, acknowledged } : warning)));
-    try {
-      await setWarningsAcknowledged(id, { kind, raws, acknowledged });
-      // A counted acceptance says what was accepted ("Accepted 7 without a Customer ID."), not a generic "handled".
-      const counted = warningKindGroups.find((group) => group.kind === kind);
-      const acceptedLabel = counted?.meta.ackPolicy === 'kind_counted' ? counted.meta.countedAckLabel : undefined;
-      const acceptedCount = counted ? (counted.nodeIds.length > 0 ? counted.nodeIds.length : counted.records.length) : 0;
-      // Accepting a kind returns its items to the tier their other signals give them, so say how many still need a check: the Check count
-      // growing after an acceptance would otherwise look like a bug.
-      const stillToCheck = acknowledged && acceptedLabel ? countStillToCheck(diff, warningKindGroups, kind) : 0;
-      showToast(
-        acknowledged
-          ? acceptedLabel
-            ? `Accepted ${acceptedCount.toLocaleString()} ${acceptedLabel}.${stillToCheck > 0 ? ` ${stillToCheck.toLocaleString()} of them still need a check.` : ''}`
-            : 'Marked handled.'
-          : acceptedLabel ? 'Acceptance undone.' : 'Marked not handled.',
-        'success',
-        {
-        label: 'Undo',
-        onAction: () => void handleAcknowledge(kind, raws, !acknowledged),
-      });
-    } catch (err) {
-      setWarnings((prev) =>
-        prev.map((warning) => (matches(warning) ? { ...warning, acknowledged: prior.get(warning.raw) ?? false } : warning)),
-      );
-      showErrorToast('Failed to update — please try again.', err);
-    }
-  }
-
-  // Sequential, not Promise.all: setDiffEntryExcluded is a read-modify-write
-  // against the job's whole dryRunDiff array server-side (jobs.service.ts)
-  // -- concurrent calls would race and drop updates, not just be slower.
-  async function handleBulkExclude(excluded: boolean): Promise<void> {
-    if (!id || isDiffMutatingRef.current) return;
-    const query = filterText.trim().toLowerCase();
-    const targets = diff.filter(
-      (entry) =>
-        matchesDiffFilter(entry, filterAction, query) &&
-        (!focusVisibleIds || focusVisibleIds.has(entry.localId)) &&
-        !!entry.excluded !== excluded,
-    );
-    if (targets.length === 0) return;
-    isDiffMutatingRef.current = true;
-    setIsDiffMutating(true);
-    let succeeded = 0;
-    try {
-      for (const entry of targets) {
-        const result = await setDiffEntryExcluded(id, entry.localId, excluded);
-        setDiff(mergeServerDiff((result.dryRunDiff as DryRunDiffEntry[] | null) ?? []));
-        succeeded += 1;
-      }
-      try {
-        setSummary(await getSummary(id));
-      } catch {
-        // Best-effort, same as handleToggleExclude -- the stat tiles and
-        // confirm dialog just keep showing the pre-exclusion count until
-        // the next successful refetch, rather than blocking on this.
-      }
-      showToast(`${excluded ? 'Excluded' : 'Included'} ${succeeded} item${succeeded === 1 ? '' : 's'}.`, 'success');
-    } catch (err) {
-      showErrorToast(
-        `Stopped after updating ${succeeded} of ${plural(targets.length, 'item')} — ${getServerMessage(err) ?? 'please retry.'}`,
-        err,
-      );
-    } finally {
-      isDiffMutatingRef.current = false;
-      setIsDiffMutating(false);
-    }
   }
 
   // Reparent/reorder -- guarded by isDiffMutatingRef same as
@@ -2246,8 +1768,8 @@ export function JobDetail(): React.ReactElement {
     }
   }
 
-  // isDiffMutatingRef/isDiffMutating are shared with handleToggleExclude,
-  // handleBulkExclude, and handleMoveEntry above, not just with
+  // isDiffMutatingRef/isDiffMutating are shared with handleToggleExclude
+  // and handleMoveEntry above, not just with
   // handleAddChild below -- this serializes Save against ALL of those
   // sibling handlers, which has one remaining, currently-unaddressed
   // consequence: the Bulk Include/Exclude buttons' `disabled` prop reads
@@ -2311,10 +1833,6 @@ export function JobDetail(): React.ReactElement {
 
   async function handleSetCustomerIdFill(localId: string, value: string | null): Promise<void> {
     await changeDuplicateChoice(() => setCustomerIdFill(id!, localId, value));
-  }
-
-  async function handleApproveAllSkips(localIds: string[]): Promise<void> {
-    await changeDuplicateChoice(() => approveDuplicateSkips(id!, localIds));
   }
 
   async function changeDuplicateChoice(call: () => Promise<{ dryRunDiff: unknown }>): Promise<void> {
@@ -2614,9 +2132,8 @@ export function JobDetail(): React.ReactElement {
   }
 
   // Same shared isDiffMutatingRef/isDiffMutating gap as handleSaveEdit
-  // above: this also serializes against handleToggleExclude,
-  // handleBulkExclude, and handleMoveEntry, so the Bulk buttons disable
-  // while an add is in flight. See handleSaveEdit's comment above.
+  // above: this also serializes against handleToggleExclude
+  // and handleMoveEntry. See handleSaveEdit's comment above.
   async function handleAddChild(parentLocalId: string | null, input: { type: string; title: string; description: string }): Promise<void> {
     if (!id) return;
     if (isDiffMutatingRef.current) {
@@ -2895,11 +2412,6 @@ export function JobDetail(): React.ReactElement {
     () => structureFindingsFor(trackableKinds, handledIds, leftOutIds),
     [trackableKinds, handledIds, leftOutIds],
   );
-  const actionableWarningCount = trackableKinds.filter((entry) => !kindProgress(entry, handledIds, leftOutIds).complete).length;
-  // Hard block: Write is not available while a "Fix before writing" kind is open (only while the diff is still awaiting the write).
-  // A "Fix before writing" kind is cleared item by item (or, where the source has nothing to correct, by its counted acknowledgement):
-  // never by marking the whole list reviewed.
-  const focusIsFixKind = !!focusWarning && warningKindGroups.some((group) => group.kind === focusWarning.kind && group.group === 'fix');
   // Proposed duplicate skips the reviewer has not approved: they block the write like a "Fix before writing" kind (the server applies the
   // same rule). Marking an item reviewed does not approve its skip; leaving it out of the write does decide it.
   const skipsToApprove = useMemo(() => {
@@ -2914,6 +2426,17 @@ export function JobDetail(): React.ReactElement {
     const cache = new Map<string, boolean>();
     return unchosenCustomerLinkIds(diff, (entry) => isExcludedWithAncestors(entry, byId, cache));
   }, [diff]);
+  // The review wizard's phases and steps, for the page's phase chips and the Write bar (decision 10). The dialog builds its own from the same
+  // inputs while open.
+  const wizardModel = useMemo(
+    () => buildWizardModel({ diff, kindGroups: warningKindGroups, reviewedIds, leftOutIds, warnings }),
+    [diff, warningKindGroups, reviewedIds, leftOutIds, warnings],
+  );
+  function openWizard(at: { phase?: WizardPhaseId; stepId?: WizardStepId }, opener: HTMLElement | null): void {
+    wizardOpenerRef.current = opener;
+    setWizard((prev) => ({ open: true, seq: prev.seq + 1, initialPhase: at.phase, initialStepId: at.stepId }));
+  }
+
   const writeGate = useMemo(
     () =>
       computeWriteGate(
@@ -2940,10 +2463,7 @@ export function JobDetail(): React.ReactElement {
   const focusGroup = focusWarning
     ? (warningKindGroups.find((entry) => entry.kind === focusWarning.kind)?.group ?? kindMeta(focusWarning.kind).group)
     : null;
-  // The skips and the links to choose block the write until they are decided, however often the reviewer has looked at them: being "reviewed"
-  // neither hides them from the tree nor shows as done (the reviewer pressed Fix to reach exactly these).
-  const focusIsWriteBlocker = !!focusWarning && (focusWarning.kind === UNAPPROVED_DUPLICATE_SKIP || focusWarning.kind === UNCHOSEN_CUSTOMER_LINK);
-  const focusReviewable = !!focusWarning && focusGroup !== 'info' && !focusIsWriteBlocker;
+  const focusReviewable = !!focusWarning && focusGroup !== 'info';
 
   // The focused warning's items still to be shown: its own set, minus the
   // ones already reviewed while "hide reviewed" is on. Drives the tree, the
@@ -2953,15 +2473,7 @@ export function JobDetail(): React.ReactElement {
     if (!hideReviewed || !focusReviewable) return focusWarning.nodeIds;
     return new Set([...focusWarning.nodeIds].filter((localId) => !reviewedIds.has(localId)));
   }, [focusWarning, focusReviewable, hideReviewed, reviewedIds]);
-  // What is still to decide, by group (Fix before writing, Check, Clean, Structure), classified once per change of the diff or warnings.
-  const reviewGroups = useMemo(
-    () => (status === 'diff_ready' ? groupReviewQueue(diff, warningKindGroups) : { fix: [], check: [], clean: [], structure: [] }),
-    [status, diff, warningKindGroups],
-  );
-  // The pressed group, unless it has emptied (its last item was decided or excluded): its chip is gone then, so the filter goes with it
-  // rather than leaving a tree filtered to nothing and no control to clear it.
-  const activeReviewGroup = reviewGroup && reviewGroups[reviewGroup].length > 0 ? reviewGroup : null;
-  // The review chips after the group chips (the approved mockup, 2026-11-25): each review mark, then "Suggestion" (a suggestion waiting for a
+  // The review chips (the approved mockup, 2026-11-25): each review mark, then "Suggestion" (a suggestion waiting for a
   // decision) and "Left out" (left out itself or under a left-out parent, as the Write bar counts it). A chip with no item has no chip.
   const markChips = useMemo(() => {
     const byId = new Map(diff.map((entry) => [entry.localId, entry]));
@@ -3011,11 +2523,10 @@ export function JobDetail(): React.ReactElement {
   const focusVisibleIds = useMemo(() => {
     const sets: Set<string>[] = [];
     if (warningVisibleIds) sets.push(warningVisibleIds);
-    if (activeReviewGroup) sets.push(new Set(reviewGroups[activeReviewGroup].map((entry) => entry.localId)));
     if (activeChip) sets.push(activeChip.ids);
     if (sets.length === 0) return undefined;
     return sets.reduce((acc, next) => new Set([...acc].filter((localId) => next.has(localId))));
-  }, [activeReviewGroup, reviewGroups, warningVisibleIds, activeChip]);
+  }, [warningVisibleIds, activeChip]);
   const focusReviewedCount = focusWarning ? [...focusWarning.nodeIds].filter((localId) => reviewedIds.has(localId)).length : 0;
 
   // Per-item reason shown as a chip on tree rows while a warning is
@@ -3024,122 +2535,24 @@ export function JobDetail(): React.ReactElement {
     if (!focusWarning) return undefined;
     const meta = kindMeta(focusWarning.kind);
     const result: Record<string, { chip: string; tip: string; group: ReasonTone }> = {};
-    // A link to choose or a skip to approve stops blocking the write once it is decided: its chip then says so, instead of still asking.
-    const stillBlocking = new Set(writeGate.blockers.flatMap((blocker) => blocker.nodeIds));
     for (const localId of focusWarning.nodeIds) {
       result[localId] =
         focusReviewable && reviewedIds.has(localId)
           ? { chip: 'Reviewed', tip: 'You marked this reviewed.', group: 'done' }
-          : focusIsWriteBlocker && !stillBlocking.has(localId)
-            ? { chip: 'Decided', tip: 'This no longer blocks the write.', group: 'done' }
-            : { chip: meta.chip, tip: meta.means, group: meta.group };
+          : { chip: meta.chip, tip: meta.means, group: meta.group };
     }
     return result;
-  }, [focusWarning, focusReviewable, focusIsWriteBlocker, reviewedIds, writeGate]);
+  }, [focusWarning, focusReviewable, reviewedIds]);
 
-  // The clean items "Approve clean items" would mark reviewed, and the sample to look at first. BASELINE carries no scores (its text
-  // is verbatim), so there clean means no warning only; the dialog says so (DESIGN.md §11.6).
-  const bulkMode = mode === 'baseline' ? 'baseline' : 'survey';
-  const bulk = useMemo(
-    () => cleanApproval(status === 'diff_ready' ? diff : [], warningKindGroups, bulkMode),
-    [bulkMode, status, diff, warningKindGroups],
-  );
-  const spotCheckSampleItems = useMemo(() => spotCheckSample(bulk.items), [bulk]);
-  // Only sample items that are still clean count: one that was excluded since drops out, and a new member must be checked.
-  const spotCheckCheckedCount = spotCheckSampleItems.filter((entry) => spotChecked.has(entry.localId)).length;
-  const bulkLabel = `${bulk.items.length.toLocaleString()} clean ${bulk.items.length === 1 ? 'item' : 'items'}`;
   // Banner for the details dialog: only while the open item is one of the
   // focused warning's own items (a reviewer who stepped outside the set, or
   // opened an unrelated row, shouldn't see a stale reason).
   const dialogReason = useMemo(() => {
-    const queueEntry = queueMode && selectedId ? diff.find((entry) => entry.localId === selectedId) : undefined;
-    if (queueEntry) return riskReason(queueEntry, warningKindGroups);
-    if (spotCheckMode && selectedId && spotCheckSampleItems.some((entry) => entry.localId === selectedId)) {
-      return {
-        title: `Spot-check: ${spotCheckCheckedCount.toLocaleString()} of ${spotCheckSampleItems.length.toLocaleString()} checked`,
-        todo: 'Read it against its source. If it looks right, say so; if not, exclude it or edit it. Nothing is approved until you confirm.',
-        group: 'info' as const,
-      };
-    }
     if (!focusWarning || !selectedId || !focusWarning.nodeIds.has(selectedId)) return null;
     const meta = kindMeta(focusWarning.kind);
     return { title: meta.title, todo: meta.todo, group: meta.group };
-  }, [queueMode, spotCheckMode, spotCheckSampleItems, spotCheckCheckedCount, diff, warningKindGroups, focusWarning, selectedId]);
+  }, [focusWarning, selectedId]);
 
-  // What is still to review, riskiest first. Only built for a job still awaiting review.
-  // With a group chip pressed, the queue is that group: "n of N", J / K and A / X all stay inside it. When its last item is decided the chip
-  // goes (see activeReviewGroup) and the queue is the whole of what is left again.
-  const reviewQueue = useMemo(
-    () => (status === 'diff_ready' ? (activeReviewGroup ? reviewGroups[activeReviewGroup] : buildReviewQueue(diff, warningKindGroups)) : []),
-    [status, diff, warningKindGroups, activeReviewGroup, reviewGroups],
-  );
-  // Leaving the dialog (Escape, the close button) ends queue mode. A spot-check ends too, and hands back to its confirmation.
-  useEffect(() => {
-    if (dialogOpen) return;
-    dispatchQueueState('close');
-    if (spotCheckMode) {
-      dispatchQueueState('endSpotCheck');
-      setBulkHandOver(false);
-      setBulkOpen(true);
-    }
-  }, [dialogOpen, spotCheckMode]);
-  // The spot-check follows the sample the same way: an open item that has dropped out (excluded, or the sample moved)
-  // hands over to the first unchecked one, and with none left the dialog closes, which returns to the confirmation.
-  useEffect(() => {
-    if (!spotCheckMode || isDiffMutating) return;
-    if (status !== 'diff_ready' || spotCheckSampleItems.length === 0) {
-      updateDialogOpen(false);
-    } else if (!selectedId || !spotCheckSampleItems.some((entry) => entry.localId === selectedId)) {
-      const next = spotCheckSampleItems.find((entry) => !spotChecked.has(entry.localId));
-      if (next) setSelectedId(next.localId);
-      else updateDialogOpen(false);
-    }
-  }, [spotCheckMode, isDiffMutating, status, spotCheckSampleItems, spotChecked, selectedId]);
-  // Nothing left to approve (all reviewed, excluded or flagged since): the confirmation has nothing to say.
-  useEffect(() => {
-    if (bulkOpen && bulk.items.length === 0) setBulkOpen(false);
-  }, [bulkOpen, bulk.items.length]);
-  // The app's dialogs have no Radix trigger to hand focus back to, so on close it falls to the
-  // page body. After the queue's dialog closes, focus goes to the "done" row when the queue is
-  // finished, otherwise back to the queue button. After a tick, so it lands once the dialog is gone.
-  // Where the open item sat in the queue, so one that drops out hands over to the item that took its place.
-  const queueSlotRef = useRef<number | null>(null);
-  const showQueueDone = queueFinished && !dialogOpen && status === 'diff_ready' && reviewQueue.length === 0;
-  // Queue mode follows the queue: it ends when the job leaves review or nothing is left, and
-  // an open item that has dropped out of the queue (a refresh, an undo) hands over to the first.
-  useEffect(() => {
-    // Not while an exclude is saving: its reply empties the queue a render before the queue steps on.
-    if (!queueMode || isDiffMutating) return;
-    if (status !== 'diff_ready' || reviewQueue.length === 0) {
-      dispatchQueueState('close');
-      return;
-    }
-    const position = selectedId ? reviewQueue.findIndex((entry) => entry.localId === selectedId) : -1;
-    if (position !== -1) {
-      queueSlotRef.current = position;
-    } else {
-      // Dropped out (a refresh, an undo): the item now in its place is the next one; the first only when the place is unknown.
-      const slot = queueSlotRef.current;
-      setSelectedId(reviewQueue[slot == null ? 0 : Math.min(slot, reviewQueue.length - 1)].localId);
-    }
-  }, [queueMode, isDiffMutating, status, reviewQueue, selectedId]);
-  // After a failed save with the dialog already closed: wait for the refilled queue to render its button.
-  useEffect(() => {
-    const target = queueDoneRef.current ?? queueButtonRef.current;
-    if (!refocusQueueButton || !target) return;
-    target.focus();
-    setRefocusQueueButton(false);
-  }, [refocusQueueButton, reviewQueue.length]);
-  // A "done" row is only true until the queue refills.
-  useEffect(() => {
-    if (queueFinished && reviewQueue.length > 0) dispatchQueueState('clearDone');
-  }, [queueFinished, reviewQueue.length]);
-  useEffect(() => {
-    if (dialogOpen || !queueOpenedRef.current) return undefined;
-    queueOpenedRef.current = false;
-    const timer = setTimeout(() => (queueDoneRef.current ?? queueButtonRef.current)?.focus(), 0);
-    return () => clearTimeout(timer);
-  }, [dialogOpen]);
 
   // Same filter predicate DiffTree applies internally (see its own `rows`
   // useMemo) -- NOT collapse-aware, since collapse state is internal to
@@ -3155,7 +2568,7 @@ export function JobDetail(): React.ReactElement {
   }, [diff, filterAction, filterText, focusVisibleIds]);
 
   // Prev / next follow the risk order in queue mode, the filtered tree order otherwise.
-  const navList = queueMode ? reviewQueue : spotCheckMode ? spotCheckSampleItems : filteredForNav;
+  const navList = filteredForNav;
 
   function handleNavigateDialog(direction: 'prev' | 'next'): void {
     const currentIndex = navList.findIndex((entry) => entry.localId === selectedId);
@@ -3322,15 +2735,13 @@ export function JobDetail(): React.ReactElement {
 
   // Review controls for the open item: only while a fix/review warning is
   // focused, the item belongs to it, and the job still accepts marking.
-  // 1-based place of the open item in the review queue (0 when it is not in it).
-  const queuePosition = queueMode && selectedId ? reviewQueue.findIndex((entry) => entry.localId === selectedId) + 1 : 0;
   // An item still blocking the write: keeping it as it is has to be a deliberate click, never the A or R key (DESIGN.md §11.3.6).
   const openFixIds = new Set(writeGate.blockers.flatMap((blocker) => blocker.nodeIds));
   const keepAsWrittenProps = (localId: string) =>
     openFixIds.has(localId)
       ? {
           keepAsWritten: true,
-          markLabel: 'Keep as written and next',
+          markLabel: 'Keep as written',
           onKeyBlocked: () => announceAgain('This item has to be fixed or kept as written. Press the Keep as written button, or edit it.'),
         }
       : {};
@@ -3343,40 +2754,7 @@ export function JobDetail(): React.ReactElement {
     return isExcludedWithAncestors(entry, byId, new Map()) ? undefined : entry;
   })();
   const dialogReview =
-    queueMode && selectedId && status === 'diff_ready'
-      ? {
-          ...keepAsWrittenProps(selectedId),
-          reviewed: reviewedIds.has(selectedId),
-          busy: isDiffMutating,
-          onBusyAttempt: () => announceAgain('Still saving. Try again.'),
-          onMark: () => void handleQueueAccept(),
-          onUnmark: () => void handleSetReviewed([selectedId], false),
-          position: queuePosition > 0 ? { index: queuePosition, total: reviewQueue.length } : undefined,
-          onReject: () => void handleQueueReject(),
-          onUndo: hasUndo ? handleQueueUndo : undefined,
-        }
-      : spotCheckMode && selectedId && status === 'diff_ready'
-      ? {
-          // Nothing is marked reviewed here: "looks right" only counts toward the sample.
-          reviewed: false,
-          busy: isDiffMutating,
-          onBusyAttempt: () => announceAgain('Still saving. Try again.'),
-          onMark: handleSpotCheckLooksRight,
-          onUnmark: () => undefined,
-          onReject: () => void handleSpotCheckExclude(),
-          markLabel: 'Looks right and next',
-          markHint: 'looks right',
-        }
-      : focusReviewable && focusWarning && selectedId && focusWarning.nodeIds.has(selectedId) && status === 'diff_ready'
-      ? {
-          ...keepAsWrittenProps(selectedId),
-          reviewed: reviewedIds.has(selectedId),
-          busy: isDiffMutating,
-          onBusyAttempt: () => announceAgain('Still saving. Try again.'),
-          onMark: handleMarkSelectedReviewedAndNext,
-          onUnmark: () => void handleSetReviewed([selectedId], false),
-        }
-      : treeReviewEntry
+    treeReviewEntry
       ? {
           // Opened from the tree: the same two decisions, in the same place, without the queue's stepping on.
           ...keepAsWrittenProps(selectedId!),
@@ -3415,14 +2793,8 @@ export function JobDetail(): React.ReactElement {
           </div>
           {/* The guided way through the review is here, where the task is stated, not only in the tree toolbar below the panels. The toolbar
               button stays: it names an active group and is where focus returns to when the item dialog closes. */}
-          {status === 'diff_ready' && reviewQueue.length > 0 && !queueMode && !activeReviewGroup && (
-            <div className="mt-2 flex flex-wrap items-center gap-3" data-testid="review-start">
-              <p className="text-sm text-ink-2">{`${reviewQueue.length.toLocaleString()} still to review, riskiest first.`}</p>
-              <Button size="sm" variant="outlineAccent" onClick={handleStartReviewQueue}>
-                <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
-                Start review
-              </Button>
-            </div>
+          {status === 'diff_ready' && wizardModel.phases.length > 0 && (
+            <PhaseChips model={wizardModel} onOpen={(phase, opener) => openWizard({ phase }, opener)} />
           )}
         </div>
       )}
@@ -3434,6 +2806,7 @@ export function JobDetail(): React.ReactElement {
           // Where a run stopped is the first thing to read about a job that did not finish.
           defaultOpen={status === 'failed' || status === 'cancelled'}
           title="Run details"
+          summary={status === 'diff_ready' ? runNotesSummary(warningKindGroups) : undefined}
         >
           {/* DESIGN.md §11.3.5, review state: the task comes first. The phase rail beside it is the stepper; the run's record lives here. */}
           {!liveLayout && runLogEvents.length > 0 && (
@@ -3452,6 +2825,16 @@ export function JobDetail(): React.ReactElement {
               heading={RUN_SUMMARY_HEADING}
               storageKey={`${id}.summary`}
               titleByRef={titleByLocalIdMap}
+            />
+          )}
+          {status === 'diff_ready' && (
+            <RunNotes
+              kindGroups={warningKindGroups}
+              onRetryEnhancement={handleRetryEnhancement}
+              onCancelRetry={() => {
+                retryCancelRef.current = true;
+              }}
+              retryProgress={retryProgress}
             />
           )}
         </Disclosure>
@@ -3548,11 +2931,6 @@ export function JobDetail(): React.ReactElement {
       })()}
         </div>
       )}
-      {actionableWarningCount === 0 && trackableKinds.length > 0 && (
-        <Alert severity="success" className="mb-4">
-          All warnings handled. You can write.
-        </Alert>
-      )}
       {status === 'pending' && !liveLayout && (
         <Alert severity="info">
           <span className="flex items-center gap-2">
@@ -3570,74 +2948,35 @@ export function JobDetail(): React.ReactElement {
           jobId={id}
         />
       )}
-      {status === 'diff_ready' && (
-        <DuplicateSkipApprovals
-          localIds={skipsToApprove}
-          onShow={() => {
-            handleFocusKind(UNAPPROVED_DUPLICATE_SKIP, skipsToApprove, kindMeta(UNAPPROVED_DUPLICATE_SKIP).title);
-            goAndFocus('proposed-tree');
-          }}
-          onApproveAll={handleApproveAllSkips}
-        />
+      {/* Decision 10: in review the warnings are decided in the review wizard; other statuses keep the read-only list. */}
+      {status !== 'diff_ready' && (
+        <div id="integrity-warnings" tabIndex={-1} className="outline-none">
+          <CollapsibleWarnings
+            warnings={mergedWarnings}
+            foldable={false}
+            fixGroupTitle={status !== null && ['succeeded', 'failed', 'rejected', 'cancelled'].includes(status) ? 'Flagged before writing' : undefined}
+            readOnly
+            focusedKind={focusWarning?.kind ?? null}
+            reviewedIds={handledIds}
+            leftOutIds={leftOutIds}
+            onFocusKind={handleFocusKind}
+            onJumpToNode={(localId) => {
+              setTab('tree');
+              setSelectedId(localId);
+              updateDialogOpen(true);
+            }}
+            adoIdByLocalId={adoIdByLocalId}
+            titleByLocalId={titleByLocalId}
+            orgUrl={orgUrl}
+            project={teamProject}
+          />
+        </div>
       )}
-      <div id="integrity-warnings" tabIndex={-1} className="outline-none">
-        <CollapsibleWarnings
-          warnings={mergedWarnings}
-          foldable={status === 'diff_ready'}
-          openRequest={warningsOpenRequest}
-          gateCount={status === 'diff_ready' ? actionableWarningCount : undefined}
-          fixGroupTitle={status !== null && ['succeeded', 'failed', 'rejected', 'cancelled'].includes(status) ? 'Flagged before writing' : undefined}
-          readOnly={status !== null && status !== 'diff_ready'}
-          focusedKind={focusWarning?.kind ?? null}
-          reviewedIds={handledIds}
-          leftOutIds={leftOutIds}
-          // Marking is advisory review state on a still-editable job; once
-          // the job leaves diff_ready the server refuses it.
-          onAcknowledge={status === 'diff_ready' ? handleAcknowledge : undefined}
-          onRetryEnhancement={status === 'diff_ready' ? handleRetryEnhancement : undefined}
-          onCancelRetry={() => {
-            retryCancelRef.current = true;
-          }}
-          retryProgress={retryProgress}
-          onFocusKind={handleFocusKind}
-          onJumpToNode={(localId) => {
-            // Matches onOpenDetails below exactly -- previously this only
-            // switched tabs and set selection, which (a) never scrolled the
-            // target into view (DiffTree's own useEffect on selectedId below
-            // handles that) and (b) never opened the dialog, so "Review item"
-            // looked like it did nothing on any list of real size.
-            setTab('tree');
-            setSelectedId(localId);
-            updateDialogOpen(true);
-          }}
-          adoIdByLocalId={adoIdByLocalId}
-          titleByLocalId={titleByLocalId}
-          orgUrl={orgUrl}
-          project={teamProject}
-        />
-      </div>
       {externalParentBlockedReason && (
         <Alert id="external-parent-gate" tabIndex={-1} severity="warning" data-testid="external-parent-gate-alert">
           {externalParentBlockedReason}
         </Alert>
       )}
-      {status === 'diff_ready' && id && (
-        <UnattachedAssets
-          jobId={id}
-          warnings={warnings}
-          diff={diff}
-          foldable
-          openRequest={assetsOpenRequest}
-          onResolve={handleResolveAsset}
-          onJumpToNode={(localId) => {
-            setTab('tree');
-            setSelectedId(localId);
-            setTreeJumpRequest((prev) => ({ localId, seq: (prev?.seq ?? 0) + 1 }));
-            goAndFocus('proposed-tree');
-          }}
-        />
-      )}
-      {excludedSummaryText && <p className="text-sm text-ink-3">{excludedSummaryText}</p>}
       {showTabs ? (
         <TreeFold
           folded={shouldFoldTree(status)}
@@ -3685,30 +3024,9 @@ export function JobDetail(): React.ReactElement {
                 <div role="status" aria-live="polite" className="sr-only" data-testid="review-queue-status">
                   {queueAnnouncement}
                 </div>
-                {showQueueDone && (
-                  <div className="flex border-b border-hairline p-3">
-                    <div ref={queueDoneRef} tabIndex={-1} className="text-sm font-medium text-ink-2 outline-none">
-                      Review queue done.
-                    </div>
-                  </div>
-                )}
-                {/* Stays mounted in queue mode: it is where focus returns when the dialog closes. */}
-                {((status === 'diff_ready' && reviewQueue.length > 0) || showFilterBar || focusWarning) && (
+                {(showFilterBar || focusWarning) && (
                   // One row for the review actions, the filters and the bulk actions (DESIGN.md §11.3.5, review state).
                   <div className="flex flex-wrap items-center gap-2 border-b border-hairline p-3">
-                    {status === 'diff_ready' && reviewQueue.length > 0 && (
-                      <>
-                    <Button ref={queueButtonRef} size="sm" variant="outlineAccent" onClick={handleStartReviewQueue}>
-                      <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
-                      {activeReviewGroup ? `Review in ${REVIEW_GROUP_META[activeReviewGroup].title} · ` : 'Review in risk order · '}{reviewQueue.length.toLocaleString()}
-                    </Button>
-                    {bulk.items.length > 0 && (
-                      <Button ref={approveCleanButtonRef} size="sm" variant="outline" onClick={handleOpenBulkApprove}>
-                        Approve {bulkLabel}
-                      </Button>
-                    )}
-                      </>
-                    )}
                     {(showFilterBar || focusWarning) && (
                       <>
                     {/* A visible label, not the placeholder alone: the placeholder goes away as soon as the reviewer types. The hidden
@@ -3731,30 +3049,6 @@ export function JobDetail(): React.ReactElement {
                       <option value="reuse">Reused</option>
                       <option value="dedup_skip">Skipped as duplicate</option>
                     </Select>
-                    {REVIEW_GROUP_ORDER.map((group) => {
-                      if (reviewGroups[group].length === 0) return null;
-                      const meta = REVIEW_GROUP_META[group];
-                      const GroupIcon = meta.icon;
-                      return (
-                        <Tooltip key={group} content={meta.rule}>
-                          <button
-                            type="button"
-                            onClick={() => setReviewGroup(activeReviewGroup === group ? null : group)}
-                            aria-pressed={activeReviewGroup === group}
-                            className={cn(
-                              'flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold',
-                              activeReviewGroup === group ? meta.onClass : meta.offClass,
-                            )}
-                          >
-                            <GroupIcon className={cn('h-3.5 w-3.5 flex-none', activeReviewGroup === group ? 'text-accent-ink' : meta.iconClass)} aria-hidden="true" />
-                            {/* the count ticks as items are decided (research #2); the button's name carries the number as text */}
-                            {meta.title} · <AnimatedNumber value={reviewGroups[group].length} />
-                            {/* Selected is a check as well as a tint: colour is never the only cue (WCAG 1.4.1) */}
-                            {activeReviewGroup === group && <Check className="h-3.5 w-3.5 flex-none" strokeWidth={2.5} aria-hidden="true" />}
-                          </button>
-                        </Tooltip>
-                      );
-                    })}
                     {markChips.map(({ key: mark, ids, tip }) => (
                       <Tooltip key={mark} content={tip}>
                         <button
@@ -3802,16 +3096,6 @@ export function JobDetail(): React.ReactElement {
                         Hide reviewed
                       </label>
                     )}
-                    {focusWarning && focusReviewable && status === 'diff_ready' && !focusIsFixKind && focusReviewedCount < focusWarning.nodeIds.size && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        // Items that still block the write are left out: each needs its own deliberate decision, even when it also carries this Check.
-                        onClick={() => void handleSetReviewed([...focusWarning.nodeIds].filter((nodeId) => !openFixIds.has(nodeId)), true, { method: 'group' })}
-                      >
-                        Mark all reviewed
-                      </Button>
-                    )}
                     {status === 'diff_ready' && (
                       <div className="ml-auto">
                         {/* The bulk exclude/include are rare and sweeping: one menu, not two buttons in the row (DESIGN.md §11.3.5). */}
@@ -3825,12 +3109,6 @@ export function JobDetail(): React.ReactElement {
                         >
                           <DropdownMenuItem onSelect={() => setCollapseRequest((prev) => ({ mode: 'expand', seq: (prev?.seq ?? 0) + 1 }))}>Expand all</DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => setCollapseRequest((prev) => ({ mode: 'collapse', seq: (prev?.seq ?? 0) + 1 }))}>Collapse all</DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => void handleBulkExclude(true)}>
-                            Exclude {filterAction || filterText || activeReviewGroup || focusWarning ? 'matching' : 'all'}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => void handleBulkExclude(false)}>
-                            Include {filterAction || filterText || activeReviewGroup || focusWarning ? 'matching' : 'all'}
-                          </DropdownMenuItem>
                         </DropdownMenu>
                       </div>
                     )}
@@ -3867,7 +3145,6 @@ export function JobDetail(): React.ReactElement {
                     writtenAdoIds={writtenAdoIds}
                     onMove={handleMoveEntry}
                     canMove={status === 'diff_ready'}
-                    jumpRequest={treeJumpRequest}
                     collapseRequest={collapseRequest}
                     treeElementRef={treeElementRef}
                   />
@@ -3876,8 +3153,10 @@ export function JobDetail(): React.ReactElement {
               <NodeDetailDialog
                 open={dialogOpen}
                 onOpenChange={updateDialogOpen}
+                stacked={wizard.open}
                 fallbackFocusRef={treeElementRef}
                 jobId={id!}
+                areaPath={areaPath}
                 entry={selectedEntry}
                 structureFindings={selectedEntry ? structureFindingsByItem.get(selectedEntry.localId) : undefined}
                 written={!!selectedEntry && writtenLocalIdSet.has(selectedEntry.localId)}
@@ -4068,7 +3347,15 @@ export function JobDetail(): React.ReactElement {
         blockedCount={writeGate.blocked ? writeGate.openItems : 0}
         blockedConflicts={writeGate.blocked ? writeGate.openConflicts : 0}
         blockedConflictItems={writeGate.blocked ? writeGate.openConflictItems : 0}
-        nextItem={firstBlockedItem(writeGate, (id) => diffByLocalId[id]?.title)}
+        review={
+          wizardModel.steps.length > 0
+            ? {
+                label: reviewCtaLabel(wizardModel),
+                nextStepTitle: firstOpenStep(wizardModel)?.title ?? null,
+                onOpen: () => openWizard({ stepId: firstOpenStep(wizardModel)?.id }, null),
+              }
+            : undefined
+        }
         onWrite={handleWriteClick}
         onReject={() => setRejectDialogOpen(true)}
         busy={isMutating}
@@ -4096,6 +3383,40 @@ export function JobDetail(): React.ReactElement {
               }
             : null
         }
+      />
+    ) : null;
+
+  // The review wizard (decision 10): opened from the phase chips and the Write bar. Details opens the page's own item dialog stacked above it.
+  // Mounted only when the review has a step: with none there is nothing to show (every item reused, say).
+  const reviewWizard =
+    status === 'diff_ready' && id && wizardModel.steps.length > 0 ? (
+      <ReviewWizardDialog
+        key={wizard.seq}
+        open={wizard.open}
+        onOpenChange={(open) => setWizard((prev) => ({ ...prev, open }))}
+        jobId={id}
+        fileName={sourceFilename ?? ''}
+        diff={diff}
+        setDiff={setDiff}
+        warnings={warnings}
+        setWarnings={setWarnings}
+        kindGroups={warningKindGroups}
+        reviewedIds={reviewedIds}
+        leftOutIds={leftOutIds}
+        assetSuggestions={assetSuggestions}
+        areaPath={areaPath}
+        recordApprovalMethod={recordApprovalMethod}
+        initialPhase={wizard.initialPhase}
+        initialStepId={wizard.initialStepId}
+        onOpenDetails={(localId) => {
+          setSelectedId(localId);
+          updateDialogOpen(true);
+        }}
+        onCloseAndWrite={() => {
+          setWizard((prev) => ({ ...prev, open: false }));
+          handleWriteClick();
+        }}
+        returnFocusRef={wizardOpenerRef}
       />
     ) : null;
 
@@ -4297,23 +3618,6 @@ export function JobDetail(): React.ReactElement {
           onShowExcluded={handleWriteShowExcluded}
         />
       </ConfirmDialog>
-      <BulkApproveDialog
-        open={bulkOpen}
-        onOpenChange={setBulkOpen}
-        count={bulk.items.length}
-        lowestScore={bulk.lowestScore}
-        highestScore={bulk.highestScore}
-        mode={bulkMode}
-        leftOut={{ flagged: bulk.flagged, unscored: bulk.unscored, stale: bulk.stale, structure: bulk.structure }}
-        sampleSize={spotCheckSampleItems.length}
-        checkedCount={spotCheckCheckedCount}
-        notice={bulkNotice}
-        onStartSpotCheck={handleStartSpotCheck}
-        onShowList={handleShowCleanList}
-        onApprove={() => void handleApproveClean()}
-        returnFocusRef={approveCleanButtonRef}
-        restoreFocus={!bulkHandOver}
-      />
       <ConfirmDialog
         open={rejectDialogOpen}
         onOpenChange={setRejectDialogOpen}
@@ -4556,12 +3860,14 @@ export function JobDetail(): React.ReactElement {
               {reviewMain}
             </div>
             {writeBar}
+            {reviewWizard}
           </div>
         </div>
       ) : (
         <>
           {reviewMain}
           {writeBar}
+          {reviewWizard}
         </>
       )}
     </div>

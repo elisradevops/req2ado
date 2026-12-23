@@ -21,7 +21,7 @@ const preview: WritePreview = {
   hasWork: true,
   figuresOnly: false,
 };
-const review = { edited: 0, single: 3, bulk: 0, bulkSpotChecked: 0, group: 0, earlier: 0, notReviewed: 0 };
+const review = { edited: 0, single: 3, group: 0, earlier: 0, notReviewed: 0 };
 const props = {
   warnings: { open: { fix: 0, review: 0, info: 0 }, handled: 0 },
 };

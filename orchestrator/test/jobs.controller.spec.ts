@@ -677,10 +677,18 @@ describe('JobsController.retryEnhancement', () => {
     expect(jobsService.retryEnhancement).toHaveBeenCalledWith('job-1', { kind: 'enhancement_call_failed', pass: 'parent_summary', localIds: ['p'] });
   });
 
+  it.each(['summary_suggestions', 'wording_suggestions'])('accepts the %s pass (the With AI review suggestions)', async (pass) => {
+    const jobsService = { getById: jest.fn().mockResolvedValue(TEST_JOB), modelOf: jest.fn().mockResolvedValue(null), retryEnhancement: jest.fn().mockResolvedValue({ enhanced: ['p'] }) };
+    await make(jobsService).retryEnhancement('job-1', TEST_USER, 'enhancement_call_failed', pass, ['p']);
+    expect(jobsService.retryEnhancement).toHaveBeenCalledWith('job-1', { kind: 'enhancement_call_failed', pass, localIds: ['p'] });
+  });
+
   it.each([
     ['another kind', 'low_grounding', 'synthesis', ['a'], 'kind must be'],
     ['an unknown pass', 'enhancement_call_failed', 'scoring', ['a'], 'pass must be'],
     ['more than 25 parent_summary ids', 'enhancement_call_failed', 'parent_summary', Array.from({ length: 26 }, (_, i) => `p${i}`), 'at most 25'],
+    ['more than 25 summary_suggestions ids', 'enhancement_call_failed', 'summary_suggestions', Array.from({ length: 26 }, (_, i) => `p${i}`), 'at most 25'],
+    ['more than 100 wording_suggestions ids', 'enhancement_call_failed', 'wording_suggestions', Array.from({ length: 101 }, (_, i) => `n${i}`), 'at most 100'],
     ['no ids', 'enhancement_call_failed', 'synthesis', [], 'localIds must be'],
     ['more than 100 ids', 'enhancement_call_failed', 'synthesis', Array.from({ length: 101 }, (_, i) => `n${i}`), 'at most 100'],
     ['non-string ids', 'enhancement_call_failed', 'synthesis', ['a', 3], 'localIds must be'],

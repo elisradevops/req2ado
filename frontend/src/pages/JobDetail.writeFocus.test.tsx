@@ -134,25 +134,5 @@ describe('the closed strips in review', () => {
 // Owner-approved colour table, 2026-12-17.
 describe('review actions and filter chips', () => {
   const flagged = { localId: 'r2', parentLocalId: null, type: 'Requirement', title: 'Flagged req', description: '', action: 'create', customerId: null, tags: [], qualityScore: 20 };
-  it('draws "Review in risk order" as the one accent outline, with an icon', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue(job({ status: 'diff_ready', dryRunDiff: [flagged] }));
-    renderAt('job-wf');
-    const button = await screen.findByRole('button', { name: /^Review in risk order/ });
-    expect(button.className).toContain('border-accent');
-    expect(button.className).toContain('text-accent-ink');
-    expect(button.querySelector('svg')).not.toBeNull();
-  });
-
-  it('marks a selected group chip with a check, in addition to its tint', async () => {
-    vi.spyOn(jobsApi, 'getJob').mockResolvedValue(job({ status: 'diff_ready', dryRunDiff: [flagged] }));
-    renderAt('job-wf');
-    const chip = await screen.findByRole('button', { name: /^Check/ });
-    const before = chip.querySelectorAll('svg').length;
-    expect(chip.className).not.toContain('bg-warning-soft');
-    fireEvent.click(chip);
-    expect(chip).toHaveAttribute('aria-pressed', 'true');
-    expect(chip.querySelectorAll('svg').length).toBe(before + 1);
-    expect(chip.className).toContain('bg-accent-soft');
-  });
 });
 

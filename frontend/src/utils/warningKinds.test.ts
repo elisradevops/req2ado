@@ -221,6 +221,19 @@ describe('warningKinds', () => {
       expect(RETRY_ENHANCEMENT_BATCH_SIZE.parent_summary).toBeLessThanOrEqual(25); // the server's cap
     });
 
+    it('offers the With AI review suggestion passes too, summaries in the smaller batches (owner, 2026-12-23)', () => {
+      const [entry] = buildKindGroups([
+        rec('enhancement_call_failed', 'summary_suggestions', ['p']),
+        rec('enhancement_call_failed', 'wording_suggestions', ['r1', 'r2']),
+      ]);
+      expect(retryableEnhancementBatches(entry)).toEqual([
+        { pass: 'summary_suggestions', localIds: ['p'] },
+        { pass: 'wording_suggestions', localIds: ['r1', 'r2'] },
+      ]);
+      expect(RETRY_ENHANCEMENT_BATCH_SIZE.summary_suggestions).toBeLessThanOrEqual(25); // the server's cap
+      expect(RETRY_ENHANCEMENT_BATCH_SIZE.wording_suggestions).toBeLessThanOrEqual(100);
+    });
+
     it('offers nothing for any other kind', () => {
       const [entry] = buildKindGroups([rec('scoring_failed', 'title_tag', ['a'])]);
 

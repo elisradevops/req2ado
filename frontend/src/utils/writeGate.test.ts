@@ -230,7 +230,7 @@ describe('firstBlockedItem (#7)', () => {
 
 
 describe('a customer code several existing items carry (the server holds the write to the same rule)', () => {
-  const choose = { resolutionStatus: 'needs_choice' };
+  const choose = { origin: 'customer_code', targetCustomerId: 'CR-1', resolutionStatus: 'needs_choice', candidates: [{ adoId: 1 }, { adoId: 2 }] };
   const entry = (localId: string, extra: Record<string, unknown> = {}) => ({ localId, action: 'create', traceLinks: [choose], ...extra });
 
   it('lists the items to create that still need a choice, left-out and existing ones excepted', () => {
@@ -244,6 +244,16 @@ describe('a customer code several existing items carry (the server holds the wri
       { localId: 'g', action: 'create' },
     ];
     expect(unchosenCustomerLinkIds(diff, (e) => !!(e as { excluded?: boolean }).excluded)).toEqual(['a']);
+  });
+
+  it('holds only a choice the wizard can offer and the server accepts: a customer code with candidates', () => {
+    const diff = [
+      entry('none', { traceLinks: [{ ...choose, candidates: [] }] }),
+      entry('missing', { traceLinks: [{ ...choose, candidates: undefined }] }),
+      entry('other', { traceLinks: [{ ...choose, origin: 'explicit' }] }),
+      entry('one', { traceLinks: [{ ...choose, candidates: [{ adoId: 1 }] }] }),
+    ];
+    expect(unchosenCustomerLinkIds(diff, () => false)).toEqual(['one']);
   });
 
   it('blocks the write, counting items, with its own title', () => {

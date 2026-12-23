@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Upload, X } from 'lucide-react';
+import { ListChecks, Upload, X } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { Tooltip } from '../ui/Tooltip';
 import { AnimatedNumber } from '../ui/AnimatedNumber';
@@ -12,7 +12,7 @@ export function WriteBar({
   blockedCount,
   blockedConflicts = 0,
   blockedConflictItems = 0,
-  nextItem = null,
+  review,
   externalBlocker = null,
   onWrite,
   onReject,
@@ -33,8 +33,10 @@ export function WriteBar({
   // Confirmed conflicts still to acknowledge (one per conflict), and the items they cover: counted apart from the items above.
   blockedConflicts?: number;
   blockedConflictItems?: number;
-  // The item Write takes the reviewer to first, by its title, and why (#7). Shown only while an item blocks the write.
-  nextItem?: { title: string; reason: string } | null;
+  // The way into the review wizard (decision 10): "Start / Continue review · N to fix", and the next open step's title for "Next:" (owner,
+  // 2026-12-23: the step, not an item). While an item or a conflict blocks the write there is no Write button: this is the way on.
+  // Omitted when the review has no step (every item reused, say): no button.
+  review?: { label: string; nextStepTitle: string | null; onOpen: () => void };
   // Blocker at the destination / external-parent boundary (e.g. the parent work item is not eligible or could not be read).
   externalBlocker?: { buttonLabel: string; reason: string } | null;
   onWrite: () => void;
@@ -61,38 +63,31 @@ export function WriteBar({
 }): React.ReactElement {
   const itemBlocked = blockedCount + blockedConflicts > 0;
   const blocked = itemBlocked || Boolean(externalBlocker);
-  const itemsText = blockedCount > 0 ? `${blockedCount.toLocaleString()} ${blockedCount === 1 ? 'item' : 'items'}` : '';
-  const conflictsText =
-    blockedConflicts > 0 ? `${blockedConflicts.toLocaleString()} ${blockedConflicts === 1 ? 'conflict' : 'conflicts'}` : '';
-  const buttonText = externalBlocker
-    ? externalBlocker.buttonLabel
-    : blockedCount > 0
-      ? `Fix ${[itemsText, conflictsText].filter(Boolean).join(', ')}`
-      : `Acknowledge ${conflictsText}`;
   const showNothingToWrite = nothingToWrite && !blocked && canWriteToAdo;
-  const showNext = itemBlocked && !externalBlocker && !!nextItem;
+  const showNext = itemBlocked && !externalBlocker && !!review?.nextStepTitle;
   const describedBy =
     [
       externalBlocker ? 'write-external-reason' : null,
       itemBlocked ? 'write-blocked-reason' : null,
-      showNext ? 'write-next-item' : null,
+      showNext ? 'write-next-step' : null,
       !canWriteToAdo ? 'write-ado-reason' : null,
       showNothingToWrite ? 'write-nothing-reason' : null,
     ]
       .filter(Boolean)
       .join(' ') || undefined;
-  // One button that names the next step (owner decision, 2026-11-25): "Fix 1 item" while something blocks the write -- plain, not the yellow
-  // control, because it does not write (a neutral outline, not the black primary: owner-approved 2026-12-17); it takes the reviewer to the first blocker -- then "Write 156 items", the one yellow control. Its
-  // accessible name says where the items go; the visible words stay part of it (WCAG 2.5.3).
+  // Decision 10: the review button opens the wizard (a neutral outline, owner-approved 2026-12-17); Write, the one yellow control, sits beside
+  // it once nothing blocks the write. A destination blocker keeps its own outline button in Write's place. Write's accessible name says where
+  // the items go; the visible words stay part of it (WCAG 2.5.3).
+  const reviewDescribedBy = [itemBlocked ? 'write-blocked-reason' : null, showNext ? 'write-next-step' : null].filter(Boolean).join(' ') || undefined;
   const writeLabel =
     toCreateCount === undefined ? 'Write to Azure DevOps' : `Write ${toCreateCount.toLocaleString()} ${toCreateCount === 1 ? 'item' : 'items'}`;
-  const writeButton = blocked ? (
+  const writeButton = externalBlocker ? (
     <span className="max-md:flex-1">
       <Button variant="outline" onClick={onWrite} aria-describedby={describedBy} disabled={busy} className="max-md:min-h-11 max-md:w-full">
-        {buttonText}
+        {externalBlocker.buttonLabel}
       </Button>
     </span>
-  ) : (
+  ) : itemBlocked ? null : (
     <span className="max-md:flex-1">
       <Button
         variant="cta"
@@ -186,9 +181,9 @@ export function WriteBar({
               before writing
             </p>
           )}
-          {showNext && nextItem && (
-            <p id="write-next-item" className="min-w-0 text-xs text-ink-2 max-md:break-words md:truncate" title={`${nextItem.title} · ${nextItem.reason}`}>
-              Next: <bdi className="font-medium text-ink-1">{nextItem.title}</bdi> · {nextItem.reason}
+          {showNext && (
+            <p id="write-next-step" className="min-w-0 text-xs text-ink-2 max-md:break-words md:truncate" title={review?.nextStepTitle ?? undefined}>
+              Next: <span className="font-medium text-ink-1">{review?.nextStepTitle}</span>
             </p>
           )}
           {!canWriteToAdo && (
@@ -209,6 +204,14 @@ export function WriteBar({
           <X className="h-3.5 w-3.5" />
           Reject
         </Button>
+        {review && (
+        <span className="max-md:flex-1">
+          <Button variant="outline" onClick={review.onOpen} aria-describedby={reviewDescribedBy} className="max-md:min-h-11 max-md:w-full">
+            <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
+            {review.label}
+          </Button>
+        </span>
+        )}
         {canWriteToAdo && !blocked ? <Tooltip content="Write the reviewed items to Azure DevOps">{writeButton}</Tooltip> : writeButton}
       </div>
     </section>

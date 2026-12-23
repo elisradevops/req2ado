@@ -13,6 +13,7 @@ import { TraceLinkChips } from './TraceLinkChips';
 import { SourceProvenance } from './SourceProvenance';
 import type { KbCitation } from './KbCitationChips';
 import { FigureImage } from './FigureImage';
+import { FigurePreview } from './reviewWizard/AssetPreviewPopover';
 import type { DryRunDiffEntry } from './DiffTree';
 import { attachFigureIdsOf } from '../utils/figures';
 import type { TraceLinkFailure } from '../store/jobsStore';
@@ -651,12 +652,14 @@ export function NodeDetailPanel({
         className="flex flex-col gap-2 rounded-sm border border-hairline bg-surface-alt p-2.5 sm:flex-row sm:items-start"
       >
         <div className={detached ? 'opacity-50' : undefined}>
-          <FigureImage
-            jobId={jobId}
-            figureId={figureId}
-            active
-            alt={uncaptioned ? positionAlt : nameByFigureId?.[figureId] || positionAlt}
-          />
+          <FigurePreview jobId={jobId} figureId={figureId} title={uncaptioned ? positionAlt : nameByFigureId?.[figureId] || positionAlt}>
+            <FigureImage
+              jobId={jobId}
+              figureId={figureId}
+              active
+              alt={uncaptioned ? positionAlt : nameByFigureId?.[figureId] || positionAlt}
+            />
+          </FigurePreview>
         </div>
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           {captionByFigureId?.[figureId] && (

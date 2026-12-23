@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Dialog as RadixDialog } from 'radix-ui';
 import { X } from 'lucide-react';
+import { useDialogStack } from './motion';
 
 // Tracks where the user last pressed down, so ANY Dialog instance can grow
 // from/shrink into whatever button actually opened it (user-requested: "the
@@ -61,6 +62,9 @@ export function Dialog({
   onEscapeKeyDown,
   // 'right': a panel along the right edge, full height (full width on a phone), for reading beside the page rather than a decision.
   placement = 'center',
+  // Opened above another dialog (the item dialog over the review wizard, DESIGN.md §8.2 "Stacked dialog"): smaller and lower, its own
+  // dimmer backdrop over the dialog behind, which is pushed back; opens and closes with useDialogStack instead of the CSS entrance/exit.
+  stacked = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -82,8 +86,46 @@ export function Dialog({
   // Called before Escape closes the dialog; `preventDefault()` keeps it open (a caller with a layer of its own to close first).
   onEscapeKeyDown?: (event: KeyboardEvent) => void;
   placement?: 'center' | 'right';
+  stacked?: boolean;
 }): React.ReactElement {
   const contentRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const behindRef = useRef<HTMLElement | null>(null);
+  const closingRef = useRef(false);
+  const stack = useDialogStack();
+  // The content node as state: Radix's Portal inserts it after this component's first layout effect, so the stacked open motion
+  // starts when the node arrives (decision 15: "catching the node on insert").
+  const [contentNode, setContentNode] = useState<HTMLDivElement | null>(null);
+  const setContent = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node;
+    setContentNode(node);
+  }, []);
+
+  // Started from this dialog's own mount (never a parent's after-update hook), so the first frame is the motion's first frame.
+  useLayoutEffect(() => {
+    const item = contentNode;
+    if (!stacked || !open || !item) return;
+    const others = Array.from(document.querySelectorAll<HTMLElement>('[data-dialog-content][data-state="open"]')).filter((el) => el !== item);
+    behindRef.current = others.at(-1) ?? null;
+    closingRef.current = false;
+    void stack.open({ item, backdrop: overlayRef.current, behind: behindRef.current });
+    return () => {
+      // Closed without the exit (the caller flipped `open` itself): the dialog behind still returns to its place.
+      if (behindRef.current) behindRef.current.style.transform = '';
+    };
+  }, [stacked, open, stack, contentNode]);
+
+  // Esc, a backdrop click and the X all come here: a stacked dialog plays its exit first and only then tells the caller.
+  function handleOpenChange(next: boolean): void {
+    const item = contentRef.current;
+    if (!stacked || next || !item) {
+      onOpenChange(next);
+      return;
+    }
+    if (closingRef.current) return;
+    closingRef.current = true;
+    void stack.close({ item, backdrop: overlayRef.current, behind: behindRef.current }).then(() => onOpenChange(false));
+  }
   const openerRef = useRef<HTMLElement | null>(null);
 
   // Radix only returns focus to a Dialog.Trigger, and every caller here
@@ -111,11 +153,20 @@ export function Dialog({
   }, [open]);
 
   return (
-    <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
+    <RadixDialog.Root open={open} onOpenChange={handleOpenChange}>
       <RadixDialog.Portal>
-        <RadixDialog.Overlay className="fixed inset-0 z-40 bg-scrim data-[state=open]:animate-[fadeIn_var(--duration-base)_var(--ease-out)] data-[state=closed]:animate-[fadeOut_var(--duration-exit)_var(--ease-in)]" />
+        <RadixDialog.Overlay
+          ref={overlayRef}
+          className={
+            stacked
+              ? // Later in the DOM than the dialog behind, and on its layer, so it dims that dialog; its colour fades, never its opacity.
+                'fixed inset-0 z-50 bg-[rgba(11,18,32,0.32)]'
+              : 'fixed inset-0 z-40 bg-scrim data-[state=open]:animate-[fadeIn_var(--duration-base)_var(--ease-out)] data-[state=closed]:animate-[fadeOut_var(--duration-exit)_var(--ease-in)]'
+          }
+        />
         <RadixDialog.Content
-          ref={contentRef}
+          ref={setContent}
+          data-dialog-content=""
           // Spread only when given: an explicit undefined would override Radix's own link to the description.
           {...(describedById ? { 'aria-describedby': describedById } : {})}
           {...(labelledById ? { 'aria-labelledby': labelledById } : {})}
@@ -145,7 +196,9 @@ export function Dialog({
           // click anchored this open -- keyboard-triggered opens, or the
           // very first render before any pointerdown has ever fired.
           className={
-            placement === 'right'
+            stacked
+              ? 'fixed left-1/2 top-[calc(50%+32px)] z-50 flex h-[min(720px,calc(100vh-160px))] w-[min(1060px,calc(100vw-180px))] -translate-x-1/2 -translate-y-1/2 flex-col rounded-md bg-surface shadow-dialog focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent focus-visible:outline-offset-2'
+              : placement === 'right'
               ? `fixed inset-y-0 right-0 z-50 flex w-full flex-col bg-surface shadow-dialog focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent focus-visible:outline-offset-2 data-[state=open]:animate-[fadeIn_var(--duration-base)_var(--ease-out)] data-[state=closed]:animate-[fadeOut_var(--duration-exit)_var(--ease-in)] sm:max-w-[460px]`
               : `fixed left-1/2 top-1/2 z-50 flex w-[calc(100%-36px)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-md bg-surface shadow-dialog [transform-origin:var(--dialog-origin-x,50%)_var(--dialog-origin-y,50%)] focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent focus-visible:outline-offset-2 data-[state=open]:animate-[dialogIn_var(--duration-base)_var(--ease-out)] data-[state=closed]:animate-[dialogOut_var(--duration-exit)_var(--ease-in)] ${maxWidthClassName} ${maxHeightClassName ?? ''}`
           }

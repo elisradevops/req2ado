@@ -9626,3 +9626,65 @@ describe('JobsService.confirm — filling an existing item\'s empty Customer ID'
     expect(JSON.stringify(failing.mock.calls)).toMatch(/#612.*could not be filled/);
   });
 });
+
+// The "With AI review" suggestion passes (owner, 2026-12-23: Retry enhancement for them too): the answer becomes the item's pending
+// suggestion (the same slot the run fills), never its title or description.
+describe('JobsService.retryEnhancement (summary_suggestions, wording_suggestions)', () => {
+  const node = (localId: string, type: string, parentLocalId: string | null, extra: object = {}) => ({
+    localId, parentLocalId, type, title: `title ${localId}`, description: `desc ${localId}`,
+    action: 'create', existingAdoId: null, sourceHash: `h-${localId}`, customerId: null, tags: [], ...extra,
+  });
+  const warn = (pass: string, nodeIds: string[]) => ({ kind: 'enhancement_call_failed', severity: 'pipeline_issue', nodeIds, detail: { pass }, raw: 'old raw' });
+  const tree = (extra: Record<string, object> = {}) => [
+    node('f', 'Feature', null, { description: '', ...extra.f }),
+    node('r1', 'Requirement', 'f', { description: 'The unit shall stop.\n\nTrace: §4.1', ...extra.r1 }),
+  ];
+  const makeService = (diff: object[], warnings: object[], enhanceItems: jest.Mock) => {
+    const job = { id: 'job-1', status: 'diff_ready', diffVersion: 3, userId: 'u1', model: 'm1', dryRunDiff: diff, warnings };
+    const prisma = { job: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn().mockResolvedValue(job) }, createdItemMapping: { findMany: jest.fn().mockResolvedValue([]) } };
+    return new JobsService(prisma as any, {} as any, {} as any, { enhanceItems } as any, 'redis://unused');
+  };
+
+  it('summary: sends the node title with its requirements first paragraphs, and offers the answer as a pending suggestion', async () => {
+    const enhanceItems = jest.fn().mockResolvedValue({ results: { f: { descriptionSuggestion: 'Stops the unit.' } }, omitted: [] });
+    const service = makeService(tree(), [warn('summary_suggestions', ['f'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'summary_suggestions', localIds: ['f'] });
+    const [pass, items] = enhanceItems.mock.calls[0];
+    expect(pass).toBe('summary_suggestions');
+    expect(items[0]).toEqual(expect.objectContaining({ id: 'f', text: 'title f', type: 'Feature', requirement_titles: ['title r1'], requirement_descriptions: ['The unit shall stop.'] }));
+    const f = result.dryRunDiff.find((e) => e.localId === 'f')!;
+    expect(f.description).toBe('');
+    expect(f.title).toBe('title f');
+    expect(f.suggestion).toEqual(expect.objectContaining({ id: 'ai-review-f', proposedTitle: null, proposedDescription: 'Stops the unit.', decision: 'pending', origin: 'ai_review' }));
+    expect(result.enhanced).toEqual(['f']);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('wording: sends the statement (first paragraph) and keeps the trace after the rewrite in the suggestion', async () => {
+    const enhanceItems = jest.fn().mockResolvedValue({ results: { r1: { descriptionSuggestion: 'The unit shall stop at once.' } }, omitted: [] });
+    const service = makeService(tree(), [warn('wording_suggestions', ['r1'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'wording_suggestions', localIds: ['r1'] });
+    expect(enhanceItems.mock.calls[0][1][0]).toEqual(expect.objectContaining({ id: 'r1', text: 'The unit shall stop.', context: 'title f' }));
+    const r1 = result.dryRunDiff.find((e) => e.localId === 'r1')!;
+    expect(r1.description).toBe('The unit shall stop.\n\nTrace: §4.1');
+    expect(r1.suggestion?.proposedDescription).toBe('The unit shall stop at once.\n\nTrace: §4.1');
+  });
+
+  it('never overwrites a suggestion the reviewer has not decided yet, and leaves that item on the warning', async () => {
+    const pending = { id: 's-1', proposedTitle: null, proposedDescription: 'from the assistant', decision: 'pending', createdAt: 'x' };
+    const enhanceItems = jest.fn().mockResolvedValue({ results: { r1: { descriptionSuggestion: 'The unit shall stop at once.' } }, omitted: [] });
+    const service = makeService(tree({ r1: { suggestion: pending } }), [warn('wording_suggestions', ['r1'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'wording_suggestions', localIds: ['r1'] });
+    expect(result.dryRunDiff.find((e) => e.localId === 'r1')!.suggestion).toEqual(pending);
+    expect(result.enhanced).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+  });
+
+  it('summary: skips a node that already has a description or nothing underneath (the run offers none there either)', async () => {
+    const enhanceItems = jest.fn();
+    const service = makeService([node('f', 'Feature', null, { description: 'Has text' }), node('g', 'Feature', null, { description: '' })], [warn('summary_suggestions', ['f', 'g'])], enhanceItems);
+    const result = await service.retryEnhancement('job-1', { kind: 'enhancement_call_failed', pass: 'summary_suggestions', localIds: ['f', 'g'] });
+    expect(enhanceItems).not.toHaveBeenCalled();
+    expect(result.skipped).toEqual(['f', 'g']);
+  });
+});

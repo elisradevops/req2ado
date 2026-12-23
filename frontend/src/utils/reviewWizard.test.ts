@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildKindGroups } from './warningKinds';
 import type { WarningRecord } from './warnings';
 import { gradeTone } from './qualityBands';
+import { unchosenCustomerLinkIds } from './writeGate';
 import { buildWizardModel, decisionTargets, finalGroups, mergeChangedEntries, nextOpenStep, type WizardEntry } from './reviewWizard';
 
 // The review wizard's model (plan P2 C2): its phases and steps, built from the job as it stands, so every count is read from the diff and the
@@ -102,7 +103,7 @@ describe('buildWizardModel', () => {
       diff: [
         e('s1', { action: 'dedup_skip' }),
         e('s2', { action: 'dedup_skip', skipApproved: true }),
-        e('s3', { action: 'create', duplicateOf: 4537, duplicateOverride: { linkTree: true, relateToExisting: false } }),
+        e('s3', { action: 'create', duplicateOf: { existingAdoId: 4537 }, duplicateOverride: { linkTree: true, relateToExisting: false } }),
         e('s4', { action: 'dedup_skip' }),
         e('s5', { action: 'reuse', changedSinceWritten: true, statement: 'changed text' }),
         e('r1'),
@@ -123,6 +124,20 @@ describe('buildWizardModel', () => {
       diff: [linkable('r1', 'needs_choice'), linkable('r2', 'resolved'), linkable('r3', 'skipped'), linkable('r4', 'needs_choice', { action: 'reuse' })],
     });
     expect(statuses(m, 'customerLinks')).toEqual({ r1: 'open', r2: 'here', r3: 'here' });
+  });
+
+  it('customer links: every item the write gate holds has an open row here, and a link with nothing to choose holds nothing (one rule)', () => {
+    const empty = linkable('r2', 'needs_choice');
+    const other = linkable('r3', 'needs_choice');
+    const diff = [
+      linkable('r1', 'needs_choice'),
+      { ...empty, traceLinks: empty.traceLinks!.map((link) => ({ ...link, candidates: [] })) },
+      { ...other, traceLinks: other.traceLinks!.map((link) => ({ ...link, origin: 'explicit' })) },
+    ];
+    const m = model({ diff });
+    const held = unchosenCustomerLinkIds(diff, () => false);
+    expect(held).toEqual(['r1']);
+    for (const id of held) expect(statuses(m, 'customerLinks')[id]).toBe('open');
   });
 
   it('figures: one row per figure or table that may hold content; a decorative one has none; a decided one is decided', () => {

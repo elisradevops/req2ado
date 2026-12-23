@@ -117,6 +117,13 @@ export interface OpenFixItems {
   blockers: { kind: string; remaining: number }[];
 }
 
+// A link that waits for the reviewer's choice: a customer code several existing items carry, with its candidates. Any other 'needs_choice'
+// link has nothing to choose from (chooseCustomerLink refuses it) and is never written, so holding the write on it would block it for good.
+// The frontend's write gate and review wizard use the same rule (writeGate.ts awaitsCustomerChoice).
+export function awaitsCustomerChoice(link: { resolutionStatus?: string; origin?: string; candidates?: unknown[] }): boolean {
+  return link.resolutionStatus === 'needs_choice' && link.origin === 'customer_code' && (link.candidates?.length ?? 0) > 0;
+}
+
 export function openFixItems(
   warnings: ReadonlyArray<GateWarning | string>,
   diff: ReadonlyArray<GateEntry>,
@@ -174,9 +181,7 @@ export function openFixItems(
   const unapprovedSkips = diff.filter((entry) => needsSkipApproval(entry) && entry.skipApproved !== true && !isExcluded(entry)).length;
   if (unapprovedSkips > 0) blockers.push({ kind: UNAPPROVED_DUPLICATE_SKIP, remaining: unapprovedSkips });
   // A customer link is written from an item this job creates, so only a created item that is written is held to it.
-  const unchosenLinks = diff.filter(
-    (entry) => entry.action === 'create' && !isLeftOut(entry.localId) && (entry.traceLinks ?? []).some((link) => link.resolutionStatus === 'needs_choice'),
-  ).length;
+  const unchosenLinks = diff.filter((entry) => entry.action === 'create' && !isLeftOut(entry.localId) && (entry.traceLinks ?? []).some(awaitsCustomerChoice)).length;
   if (unchosenLinks > 0) blockers.push({ kind: UNCHOSEN_CUSTOMER_LINK, remaining: unchosenLinks });
   // The selection is not consulted either: an asset no item carries is decided on its own, whatever is written.
   const unresolvedAssets = warnings.reduce(

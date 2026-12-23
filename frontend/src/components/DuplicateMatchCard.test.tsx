@@ -1,14 +1,24 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DuplicateMatchCard } from './DuplicateMatchCard';
+import * as jobsApi from '../api/jobs';
+
+vi.mock('../api/jobs');
+
+const proposed = { title: 'Fault logging', description: 'The system shall log faults.', customerId: 'X-1', type: 'Requirement', areaPath: 'Proj\\Area', parent: null };
+
+beforeEach(() => {
+  vi.mocked(jobsApi.readExistingItems).mockReset();
+  vi.mocked(jobsApi.readExistingItems).mockResolvedValue({ items: [], missing: [] });
+});
 
 const skipped = { action: 'dedup_skip' as const, existingAdoId: 123, similarity: 0.926 };
 const overridden = { action: 'create' as const, existingAdoId: null, similarity: null, duplicateOf: { existingAdoId: 123, similarity: 0.926 }, duplicateOverride: { linkTree: true, relateToExisting: false } };
 
 function renderCard(entry: Parameters<typeof DuplicateMatchCard>[0]['entry'], props: Partial<Parameters<typeof DuplicateMatchCard>[0]> = {}) {
   const handlers = { onOverride: vi.fn().mockResolvedValue(undefined), onUndo: vi.fn().mockResolvedValue(undefined) };
-  render(<DuplicateMatchCard entry={entry} orgUrl="https://dev.azure.com/org" project="Proj" canDecide {...handlers} {...props} />);
+  render(<DuplicateMatchCard entry={entry} jobId="job-1" proposed={proposed} orgUrl="https://dev.azure.com/org" project="Proj" canDecide {...handlers} {...props} />);
   return handlers;
 }
 
@@ -195,17 +205,26 @@ describe('DuplicateMatchCard: a proposed skip needs the reviewer\'s approval', (
     expect(screen.queryByRole('button', { name: 'Approve skip' })).toBeNull();
   });
 
-  it('compares the proposed text with the matched one, with both measures, when the match kept its text', () => {
-    renderCard({ ...skipped, title: 'Fault logging', description: '<p>The system shall log faults.</p>', matchedText: 'The system shall log every fault.' });
-    expect(screen.getByTestId('compare-metrics')).toHaveTextContent('Meaning similarity93%');
-    expect(screen.getByTestId('compare-overlap')).not.toHaveTextContent('93%');
-    expect(screen.getAllByTestId('compare-title').map((n) => n.textContent)).toEqual(['Title: Fault logging', 'Title: not recorded with the match']);
+  it('compares the item field by field with the existing one, read from Azure DevOps once (decision 12)', async () => {
+    vi.mocked(jobsApi.readExistingItems).mockResolvedValue({
+      items: [{ id: 123, title: 'Fault logging', description: 'The system shall log every fault.', customerId: 'X-1', type: 'Requirement', areaPath: 'Proj\\Area', parentId: null, parentTitle: null }],
+      missing: [],
+    });
+    renderCard({ ...skipped, matchedText: 'stored text is no longer what is compared' });
+    const table = await screen.findByRole('table', { name: 'Field by field: this file vs WI-123' });
+    expect(await within(table).findByRole('row', { name: 'Title: same' })).toBeInTheDocument();
+    expect(within(table).getByRole('row', { name: 'Description: differs' })).toBeInTheDocument();
+    expect(screen.getByText(/Meaning similarity 93%/)).toBeInTheDocument();
+    expect(jobsApi.readExistingItems).toHaveBeenCalledTimes(1);
+    expect(jobsApi.readExistingItems).toHaveBeenCalledWith('job-1', [123]);
   });
 
-  it('says plainly when the matched text was not stored, instead of a comparison', () => {
+  it('says "not read" for every field when the existing item could not be read, never a guess', async () => {
+    vi.mocked(jobsApi.readExistingItems).mockRejectedValue(new Error('network'));
     renderCard({ ...skipped, matchedText: null });
-    expect(screen.getByText(/was not stored with the match/i)).toBeInTheDocument();
-    expect(screen.queryByTestId('compare-metrics')).toBeNull();
+    const table = await screen.findByRole('table', { name: 'Field by field: this file vs WI-123' });
+    expect(within(table).getByRole('row', { name: 'Title: not read' })).toBeInTheDocument();
+    expect(screen.queryByText(/was not stored with the match/i)).toBeNull();
   });
 
   it('says the percentage is about meaning, not identical words, once "How this was matched" is opened', async () => {

@@ -37,7 +37,7 @@ import type { CanonicalDoc } from '@req2ado/shared-ts';
 import { decorateStoredDiff, JobsService, JobSummary, type ExistingItem, type JobDetail, type WriteResult } from './jobs.service';
 import type { LastWrite } from './write-outcome';
 import { IngestionHttpClient, StructureReadingError,
-  type StructureProgress, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
+  type StructureProgress, type RewriteComparison, type ScoreExplanation, ENHANCEMENT_PASSES, type EnhancementPass } from './ingestion-http.client';
 import { engineFor, type EngineDecision, type StructureStatus } from './structure-engine';
 
 // What an administrator does when SSE cannot keep its reading (ingestion's own message says the same).
@@ -1245,10 +1245,11 @@ export class JobsController {
     if (kind !== 'enhancement_call_failed' && kind !== 'enhancement_response_incomplete') {
       throw new BadRequestException("kind must be 'enhancement_call_failed' or 'enhancement_response_incomplete'");
     }
-    if (pass !== 'title_tag' && pass !== 'synthesis' && pass !== 'parent_summary') {
-      throw new BadRequestException("pass must be 'title_tag', 'synthesis' or 'parent_summary'");
+    if (typeof pass !== 'string' || !ENHANCEMENT_PASSES.includes(pass as EnhancementPass)) {
+      throw new BadRequestException(`pass must be one of ${ENHANCEMENT_PASSES.map((p) => `'${p}'`).join(', ')}`);
     }
-    const maxItems = pass === 'parent_summary' ? MAX_RETRY_PARENT_SUMMARY_ITEMS : MAX_RETRY_ENHANCEMENT_ITEMS;
+    // A summary carries every requirement under its node, so far fewer fit in one call (ingestion's own cap).
+    const maxItems = pass === 'parent_summary' || pass === 'summary_suggestions' ? MAX_RETRY_PARENT_SUMMARY_ITEMS : MAX_RETRY_ENHANCEMENT_ITEMS;
     if (
       !Array.isArray(localIds) ||
       localIds.length === 0 ||
@@ -1259,7 +1260,7 @@ export class JobsController {
     }
     const { writtenLocalIds } = await this.ownedJob(id, user);
     await this.assertModelAllowed(await this.jobsService.modelOf(id));
-    const result = await this.jobsService.retryEnhancement(id, { kind, pass, localIds: [...new Set(localIds as string[])] });
+    const result = await this.jobsService.retryEnhancement(id, { kind, pass: pass as EnhancementPass, localIds: [...new Set(localIds as string[])] });
     return { ...result, dryRunDiff: decorateStoredDiff(result.dryRunDiff, writtenLocalIds) };
   }
 

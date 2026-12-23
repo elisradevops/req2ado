@@ -1189,6 +1189,10 @@ def test_d11_the_reading_keeps_every_section_and_azure_devops_gets_only_the_requ
         assert set(assets.detail["where"].values()) == {"container_left_out"}
         assert set(assets.detail["relevance"].values()) == {"uncertain"}  # each one blocks Write until the reviewer decides it
         assert all(html.startswith("<table") for html in assets.detail["table_html"].values())
+        # Where each one is, for the figures step (owner, 2026-12-24): a place for every listed asset, its page from the file.
+        assert set(assets.detail["asset_places"]) == {*assets.detail["table_ids"], *assets.detail["figure_ids"]}
+        # A docx has no pages; each one is under the left-out section that holds it.
+        assert {place["section"] for place in assets.detail["asset_places"].values()} <= D11_LEFT_OUT, assets.detail["asset_places"]
         kinds = {w.kind for w in proof_warnings(read, tree)}
         assert WarningKind.TEXT_UNACCOUNTED not in kinds and WarningKind.OBLIGATION_UNACCOUNTED not in kinds
         # Left-out text is never excluded without a decision: the sections that still hold text of their own block Write until handled
