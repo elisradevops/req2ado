@@ -1159,6 +1159,49 @@ describe('JobDetail', () => {
     await expect(connection!.reconcile!()).resolves.toBe('final');
   });
 
+  // Owner bug 2026-12-23: a live chunk_warning from a run that was later cancelled stayed on the page after a newer run finished. The
+  // finished run's own list did not carry it, so keeping it in the review failed with "No other warning ... found on job".
+  describe('live chunk warnings once the run is over', () => {
+    const STALE = 'Requirement quality scoring failed for 14 node(s): the run was cancelled: its caller is gone';
+
+    async function runThenFinish(finalStatus: string) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+      const getJob = vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+        id: 'job-lw', status: 'running', mode: 'survey', dryRunDiff: null, createdAt: new Date().toISOString(),
+      } as any);
+      const events = await import('../api/events');
+      let connection: Parameters<typeof events.subscribeToJobEvents>[7];
+      vi.mocked(events.subscribeToJobEvents).mockImplementation((...args) => {
+        connection = args[7];
+        args[3]?.({
+          phase: 'chunk_warning', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0,
+          kbGrounded: false, kbCitations: [], message: STALE, warningMessage: STALE,
+        } as any);
+        return () => {};
+      });
+      renderAt('job-lw');
+      // The live warning is listed under the read-only list's "Other analysis notices" group (the only warning on this job).
+      await waitFor(() => expect(screen.getByText('Other analysis notices')).toBeInTheDocument());
+      getJob.mockResolvedValue({
+        id: 'job-lw', status: finalStatus, mode: 'survey', dryRunDiff: [], warnings: [], createdAt: new Date().toISOString(),
+      } as any);
+      await act(async () => {
+        await connection!.reconcile!();
+      });
+    }
+
+    it('drops a live warning the finished run\'s own list does not carry, once there is a result', async () => {
+      await runThenFinish('succeeded');
+      await waitFor(() => expect(screen.queryByText('Other analysis notices')).not.toBeInTheDocument());
+    });
+
+    it('keeps a live warning on a failed run, which has no result list of its own to replace it', async () => {
+      await runThenFinish('failed');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(screen.getByText('Other analysis notices')).toBeInTheDocument();
+    });
+  });
+
   it('shows a section_complete narration\'s nodes in the expandable section-results panel', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({

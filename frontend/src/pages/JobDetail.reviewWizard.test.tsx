@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { JobDetail } from './JobDetail';
@@ -79,6 +79,26 @@ describe('the Review page opens the review wizard (U3, decision 10)', () => {
       await userEvent.click(step);
       expect([...dialog.querySelectorAll('.truncate, [class*="line-clamp"]')].map((el) => el.textContent)).toEqual([]);
     }
+  });
+
+  it('offers no live warning from an earlier, unfinished run once the review opens: only the finished run\'s own list (owner bug 2026-12-23)', async () => {
+    const stale = 'Requirement quality scoring failed for 14 node(s): the run was cancelled: its caller is gone';
+    const getJob = vi.spyOn(jobsApi, 'getJob').mockResolvedValue(job({ status: 'running', dryRunDiff: null }));
+    const events = await import('../api/events');
+    let connection: Parameters<typeof events.subscribeToJobEvents>[7];
+    vi.mocked(events.subscribeToJobEvents).mockImplementation((...args) => {
+      connection = args[7];
+      args[3]?.({ phase: 'chunk_warning', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0, kbGrounded: false, kbCitations: [], message: stale, warningMessage: stale } as never);
+      return () => {};
+    });
+    renderAt('job-wz');
+    await waitFor(() => expect(connection?.reconcile).toBeTypeOf('function'));
+    getJob.mockResolvedValue(job({ dryRunDiff: [req], warnings: [] }));
+    await act(async () => {
+      await connection!.reconcile!();
+    });
+    const phases = await screen.findByRole('group', { name: 'Review in three phases' });
+    expect(within(phases).getAllByRole('button').map((b) => b.textContent)).toEqual(['Final review · 1 to review']);
   });
 
   it('opens the wizard at the phase of the chip clicked', async () => {

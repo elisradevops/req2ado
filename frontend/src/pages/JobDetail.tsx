@@ -1042,12 +1042,18 @@ export function JobDetail(): React.ReactElement {
   // legacy string[] job; liveWarnings is always plain strings, see its own
   // doc comment above) so the rest of the page only ever handles one shape.
   const kbCoverageNote = describeJobKbCoverage(kbCoverage);
+  // A job with a result (review, write, written, rejected) has its run's complete list stored, and that list alone counts: a live warning
+  // it does not carry came from an earlier run that never finished (owner bug 2026-12-23: a cancelled run's scoring failure stayed on
+  // the page, and keeping it failed because the job has no such warning). A failed or cancelled run stores no such list, so its live
+  // warnings stay shown.
+  const hasStoredResult = status === 'diff_ready' || status === 'writing' || status === 'succeeded' || status === 'rejected';
   const mergedWarnings = useMemo<WarningRecord[]>(() => {
     const normalizedPersisted = warnings.map(normalizeWarning);
+    if (hasStoredResult) return normalizedPersisted;
     const persistedRawTexts = new Set(normalizedPersisted.map((w) => w.raw));
     const normalizedLive = liveWarnings.filter((raw) => !persistedRawTexts.has(raw)).map(normalizeWarning);
     return [...normalizedPersisted, ...normalizedLive];
-  }, [warnings, liveWarnings]);
+  }, [warnings, liveWarnings, hasStoredResult]);
 
   // The final write summary (P17d): what the write would do, asked of the server each time the confirmation opens, so it is never older
   // than the dialog. A reply for an earlier opening is dropped.
