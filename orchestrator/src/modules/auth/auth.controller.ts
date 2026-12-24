@@ -6,9 +6,16 @@ import { loginRequestSchema } from './login.dto';
 import { SessionService, type SessionUser } from './session.service';
 import { Public } from './public.decorator';
 import { CurrentUser } from './current-user.decorator';
+import { extractSessionToken } from './auth.guard';
 import { CredentialVaultService, userOwnerKey } from './credential-vault.service';
 import { SESSION_COOKIE_NAME, SESSION_TTL_MS } from './session.constants';
 import { AdminService } from '../admins/admin.service';
+import { z } from 'zod';
+
+const adoSsoRequestSchema = z.object({
+  adoOrgUrl: z.string().url(),
+  accessToken: z.string().min(1),
+});
 
 // `Secure` behind a config flag -- this deploys over plain HTTP on-prem
 // (see docs/architecture.md), so hardcoding Secure would break every
@@ -133,16 +140,81 @@ export class AuthController {
   }
 
   /**
+   * Automatic SSO sign-in for the Azure DevOps Server extension iframe.
+   * Validates the short-lived Bearer token from `SDK.getAccessToken()` against
+   * ADO's `connectionData`, vaults it with `authType: 'bearer'`, and returns an
+   * opaque server `sessionToken` for in-memory Bearer transport (no third-party
+   * cookie required).
+   */
+  @Public()
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Post('ado-sso')
+  async adoSso(
+    @Body() rawBody: unknown,
+  ): Promise<{ sessionToken: string; displayName: string; userId: string; email?: string; accountName?: string }> {
+    const parseResult = adoSsoRequestSchema.safeParse(rawBody);
+    if (!parseResult.success) {
+      throw new BadRequestException('Invalid request body: adoOrgUrl must be a valid URL, accessToken must be non-empty');
+    }
+    const body = parseResult.data;
+    const cleanedToken = body.accessToken.replace(/^Bearer\s+/i, '').trim();
+
+    let identity: AdoIdentity;
+    try {
+      identity = await this.adoPatProvider.validateAndIdentify(body.adoOrgUrl, cleanedToken, 'bearer');
+    } catch {
+      throw new UnauthorizedException('Invalid or expired Azure DevOps SSO access token');
+    }
+
+    try {
+      const { email, accountName, adoUserGuid } = identity;
+      const sessionToken = await this.sessionService.create(identity.identity, identity.displayName, {
+        ...(email ? { email } : {}),
+        ...(accountName ? { accountName } : {}),
+        ...(adoUserGuid ? { adoUserGuid } : {}),
+      });
+      const ownerKey = userOwnerKey(identity.identity);
+      await this.credentialVault.set(
+        ownerKey,
+        'ado_pat',
+        JSON.stringify({ orgUrl: body.adoOrgUrl, pat: cleanedToken, authType: 'bearer' }),
+      );
+      await this.admins
+        ?.recordSignIn({ userId: identity.identity, displayName: identity.displayName, ...(email ? { email } : {}) })
+        .catch((err) => this.logger.warn(`could not record the sign-in for the Administrators list: ${err}`));
+      return {
+        sessionToken,
+        displayName: identity.displayName,
+        userId: identity.identity,
+        ...(email ? { email } : {}),
+        ...(accountName ? { accountName } : {}),
+      };
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('ADO SSO succeeded against ADO but session/credential setup failed:', err);
+      throw new UnauthorizedException('SSO succeeded but the server failed to establish a session. Please try again.');
+    }
+  }
+
+  /**
+   * Issues a short-lived (30s) single-use ticket for WebSocket handshakes in
+   * ADO Bearer mode (where cross-origin cookies are unavailable).
+   */
+  @Post('ws-ticket')
+  createWsTicket(@CurrentUser() user: SessionUser): { ticket: string } {
+    return { ticket: this.sessionService.createWsTicket(user) };
+  }
+
+  /**
    * Public (no AuthGuard) -- this IS the bootstrap check RouteGuard calls
    * on every app load, so it must never itself require a valid session to
    * answer. Returns `authenticated: false` for a missing/expired/invalid
-   * cookie, never a 401 -- an absent session is this route's normal,
-   * expected response, not an error.
+   * session token (Bearer or cookie), never a 401.
    */
   @Public()
   @Get('me')
   async me(@Req() req: Request): Promise<{ authenticated: boolean; userId?: string; displayName?: string; email?: string; accountName?: string }> {
-    const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const token = extractSessionToken(req);
     if (!token) return { authenticated: false };
     const user = await this.sessionService.validate(token);
     if (!user) return { authenticated: false };
@@ -163,7 +235,7 @@ export class AuthController {
   @Public()
   @Post('logout')
   async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<{ ok: true }> {
-    const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const token = extractSessionToken(req);
     if (token) {
       await this.sessionService.revoke(token);
     }

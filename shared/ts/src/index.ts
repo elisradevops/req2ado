@@ -17,3 +17,10 @@ export type {
 } from './generated/JobLive.js';
 export type { DocumentOverview } from './generated/DocumentOverview.js';
 export type { WritePreview } from './generated/WritePreview.js';
+export type {
+  WorkItemTreeContext,
+  WorkItemContextTarget,
+  WorkItemContextAncestor,
+  WorkItemContextSummary,
+  WorkItemContextLink,
+} from './generated/WorkItemTreeContext.js';

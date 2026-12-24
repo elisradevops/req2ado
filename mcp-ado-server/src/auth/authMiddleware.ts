@@ -8,6 +8,10 @@ export function readCredential(req: express.Request): AdoCredential | undefined 
   const orgUrl = req.header('x-ado-org-url');
   const pat = req.header('x-ado-pat');
   if (!orgUrl || !pat) return undefined;
+  const rawAuthType = req.header('x-ado-auth-type')?.toLowerCase();
+  if (rawAuthType === 'bearer') {
+    return { orgUrl, pat, authType: 'bearer' };
+  }
   return { orgUrl, pat };
 }
 

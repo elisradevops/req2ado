@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Req2ADO Work Item Action</title>
+  </head>
+  <body>
+    <script src="./lib/require.js"></script>
+    <script>
+      (function () {
+        var req = window.requirejs || window.require;
+        if (!req) return;
+        var baseUrl = new URL('.', window.location.href).toString();
+        req.config({
+          baseUrl: baseUrl,
+          paths: { VSS: 'lib', XDM: 'lib/XDM', tslib: 'lib/tslib' },
+        });
+        req(['VSS/SDK'], function (SDK) {
+          if (!SDK) return;
+          SDK.init({ loaded: false });
+          SDK.register('req2ado-improve-work-item-action', function () {
+            return {
+              execute: function (actionContext) {
+                var id =
+                  (actionContext && (actionContext.workItemId || actionContext.id)) ||
+                  (actionContext && Array.isArray(actionContext.workItemIds) && actionContext.workItemIds[0]) ||
+                  null;
+                if (!id) return;
+                var webContext = typeof SDK.getWebContext === 'function' ? SDK.getWebContext() : null;
+                var extCtx = typeof SDK.getExtensionContext === 'function' ? SDK.getExtensionContext() : null;
+                var publisher = (extCtx && extCtx.publisherId) || 'elisradeveops';
+                var extensionId = (extCtx && extCtx.extensionId) || 'req2ado-ado-extension';
+                var hubContribution = publisher + '.' + extensionId + '.req2ado-hub';
+                var collectionUri = (webContext && webContext.collection && webContext.collection.uri) || '';
+                var projectName = (webContext && webContext.project && webContext.project.name) || '';
+                var targetUrl =
+                  collectionUri.replace(/\/+$/, '') +
+                  '/' +
+                  encodeURIComponent(projectName) +
+                  '/_apps/hub/' +
+                  encodeURIComponent(hubContribution) +
+                  '#/improve/' +
+                  encodeURIComponent(String(id));
+
+                if (typeof SDK.getService === 'function') {
+                  SDK.getService('ms.vss-features.host-navigation-service')
+                    .then(function (nav) {
+                      if (nav && typeof nav.navigate === 'function') {
+                        nav.navigate(targetUrl);
+                      } else {
+                        window.open(targetUrl, '_top');
+                      }
+                    })
+                    .catch(function () {
+                      window.open(targetUrl, '_top');
+                    });
+                } else {
+                  window.open(targetUrl, '_top');
+                }
+              },
+            };
+          });
+          SDK.notifyLoadSucceeded();
+        });
+      })();
+    </script>
+  </body>
+</html>

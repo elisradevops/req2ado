@@ -7,6 +7,7 @@ import { ParentWorkItemPicker, type ParentPlacementMode } from '../components/Pa
 import { cn } from '../lib/cn';
 import { leftOutNames, pagesPhrase } from '../utils/leftOut';
 import { restorableDraft, useNewJobDraftStore } from '../store/newJobDraftStore';
+import { useAdoProject } from '../store/adoContextStore';
 import { loadLastJobChoices, loadProjectChoices, rememberJobChoices, withRememberedChoices } from '../utils/lastJobChoices';
 import { FileTypeIcon } from '../components/FileTypeIcon';
 import { FileDropzone, type FileDropzoneStatus } from '../components/FileDropzone';
@@ -549,7 +550,8 @@ export function NewJobWizard(): React.ReactElement {
       cancelled = true;
     };
   }, [parsedFileName]);
-  const [project, setProject] = useState(initial.project);
+  const adoProject = useAdoProject();
+  const [project, setProject] = useState(() => initial.project || adoProject?.name || '');
   // The picked project's work-item types as Azure DevOps draws them, so "What it will build" shows the same icons the review tree does
   // (owner finding, 2026-11-26). Read again when the project changes; a stale answer is dropped; a failed read keeps the built-in icons.
   const [typeIcons, setTypeIcons] = useState<Awaited<ReturnType<typeof getWorkItemTypes>> | null>(null);

@@ -10,6 +10,7 @@ import { startConnectionStatusPolling } from '../store/connectionStatusStore';
 import { ConnectionStatusItem } from './ConnectionStatusItem';
 import { RailNavItem } from './RailNavItem';
 import { useUiPreferencesStore } from '../store/uiPreferencesStore';
+import { useIsAdoMode, useAdoProject } from '../store/adoContextStore';
 import { Tooltip } from '../ui/Tooltip';
 import { ARRIVE, useReplayOnChange } from '../ui/motion';
 import { DropdownMenu, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel } from '../ui/DropdownMenu';
@@ -65,6 +66,10 @@ const ROUTE_CRUMBS: { prefix: string; crumbs: (pathname: string, jobLabels: Crum
   { prefix: '/knowledge-base', crumbs: () => [{ label: 'Knowledge base' }] },
   { prefix: '/help', crumbs: () => [{ label: 'Help' }] },
   { prefix: '/settings', crumbs: () => [{ label: 'Profile and connections' }] },
+  {
+    prefix: '/improve/',
+    crumbs: (pathname) => [{ label: 'Jobs', to: '/jobs' }, { label: `WI-${pathname.slice('/improve/'.length)}`, mono: true }],
+  },
 ];
 
 function crumbsForPath(pathname: string, jobLabels: CrumbLabels): Crumb[] {
@@ -87,6 +92,8 @@ export function AppShell({ children }: { children: ReactNode }): React.ReactElem
   const navigate = useNavigate();
   const displayName = useDisplayName();
   const jobLabels = usePageLabelStore((state) => state.jobLabels);
+  const isAdoMode = useIsAdoMode();
+  const adoProject = useAdoProject();
   // The collapsed (icon-only) rail is a desktop state: below md the rail is the drawer and always shows full labels. This is derived from the
   // breakpoint, not written back, so the desktop rail keeps the collapse choice made before the window was narrowed, and the drawer never
   // shrinks while it slides out.
@@ -161,6 +168,113 @@ export function AppShell({ children }: { children: ReactNode }): React.ReactElem
     }
     useAuthStore.getState().logout();
     navigate('/login');
+  }
+
+  // Option A — Compact 44px Top Bar for Azure DevOps Server iframe form factor:
+  // eliminates the 220px left dark rail so ADO's own sidebar isn't double-nested,
+  // giving 100% of the iframe width to split panes (JobDetail / Diff / AI Chat).
+  if (isAdoMode) {
+    const crumbs = crumbsForPath(location.pathname, jobLabels);
+    return (
+      <div className="flex h-screen flex-col overflow-hidden bg-canvas" data-testid="ado-compact-shell">
+        <a
+          href="#main-content"
+          onClick={(event) => {
+            event.preventDefault();
+            mainRef.current?.focus();
+          }}
+          className="sr-only rounded-sm bg-surface px-3 py-1.5 text-sm font-semibold text-action focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:border focus:border-field-border"
+        >
+          Skip to main content
+        </a>
+        <header className="flex h-11 flex-none items-center gap-2 border-b border-hairline-strong bg-surface px-3">
+          <div className="flex items-center gap-1.5">
+            <span className="grid h-6 w-6 flex-none place-items-center rounded-sm bg-accent text-meta font-bold tracking-wide text-white">R2</span>
+            <nav aria-label="Main" className="flex items-center gap-0.5">
+              {NAV_ITEMS.map((item) => {
+                const active = location.pathname === item.to || (item.to !== '/jobs' && location.pathname.startsWith(item.to));
+                const Icon = item.icon;
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    aria-current={active ? 'page' : undefined}
+                    className={cn(
+                      'inline-flex h-8 items-center gap-1.5 rounded-sm px-2.5 text-xs font-medium transition-colors duration-instant whitespace-nowrap',
+                      active
+                        ? 'bg-accent-soft text-accent-ink font-semibold'
+                        : 'text-ink-2 hover:bg-canvas hover:text-ink-1',
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </Link>
+                );
+              })}
+            </nav>
+          </div>
+
+          {crumbs.length > 1 && (
+            <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1.5 truncate border-l border-hairline pl-2.5 text-xs lg:flex">
+              {crumbs.map((crumb, index, all) => {
+                const isLast = index === all.length - 1;
+                const label = crumb.mono ? (
+                  <Tooltip content={crumb.label}>
+                    <span className="font-mono">{truncateId(crumb.label)}</span>
+                  </Tooltip>
+                ) : (
+                  crumb.label
+                );
+                return (
+                  <span key={`${crumb.label}-${index}`} className="flex items-center gap-1.5">
+                    {index > 0 && <span className="text-ink-3" aria-hidden="true">/</span>}
+                    {crumb.to ? (
+                      <Link to={crumb.to} className="font-medium text-ink-3 hover:text-ink-1 hover:underline">
+                        {label}
+                      </Link>
+                    ) : (
+                      <span className="truncate font-semibold text-ink-1" aria-current={isLast ? 'page' : undefined}>
+                        {label}
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
+            </nav>
+          )}
+
+          <div className="ml-auto flex items-center gap-2">
+            {adoProject?.name && (
+              <span
+                className="hidden rounded-sm bg-surface-sunken px-2 py-0.5 font-mono text-meta text-ink-2 sm:inline-block"
+                title={`Active Azure DevOps project: ${adoProject.name}`}
+              >
+                {adoProject.name}
+              </span>
+            )}
+            <Link
+              to="/settings"
+              aria-label="Profile and connections"
+              className={cn(
+                'inline-flex h-8 items-center gap-1.5 rounded-sm border border-hairline-strong bg-surface px-2.5 text-xs font-medium text-ink-2 hover:bg-canvas hover:text-ink-1',
+                location.pathname === '/settings' && 'border-accent bg-accent-soft text-accent-ink',
+              )}
+            >
+              <UserCog className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+              <span className="max-sm:hidden">{displayName ?? 'Settings'}</span>
+            </Link>
+          </div>
+        </header>
+        <main
+          id="main-content"
+          ref={mainRef}
+          tabIndex={-1}
+          className="flex-1 overflow-y-auto scroll-pb-[calc(var(--dock-h,0px)+0.5rem)] p-2.5 focus:outline-none md:p-3.5"
+        >
+          {children}
+        </main>
+      </div>
+    );
   }
 
   return (

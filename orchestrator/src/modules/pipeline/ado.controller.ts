@@ -1,4 +1,5 @@
-import { BadRequestException, Controller, DefaultValuePipe, Get, ParseIntPipe, Query } from '@nestjs/common';
+import { BadRequestException, Controller, DefaultValuePipe, Get, NotFoundException, Param, ParseIntPipe, Query } from '@nestjs/common';
+import type { WorkItemTreeContext } from '@req2ado/shared-ts';
 import { McpClient, type AdoProject } from './mcp.client';
 import type { AreaPathNode } from './area-path.types';
 import { CurrentUser } from '../auth/current-user.decorator';
@@ -211,6 +212,44 @@ export class AdoController {
       match === 'words' ? 'words' : 'exact',
     );
     return { mode: 'title', ...result };
+  }
+
+  /**
+   * Groundwork for improving existing ADO Requirements: fetches a single work
+   * item along with its bounded tree context (ancestors, siblings, children,
+   * and trace/related links). Read-only.
+   */
+  @Get('work-items/:id/context')
+  async getWorkItemTreeContext(
+    @CurrentUser() user: SessionUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('maxDepth') maxDepthRaw?: string,
+    @Query('maxSiblings') maxSiblingsRaw?: string,
+    @Query('maxChildren') maxChildrenRaw?: string,
+    @Query('maxLinks') maxLinksRaw?: string,
+  ): Promise<WorkItemTreeContext> {
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new BadRequestException('Work item ID must be a positive integer');
+    }
+    const parseBound = (raw: string | undefined, name: string, max: number): number | undefined => {
+      if (raw === undefined || raw === '') return undefined;
+      if (!/^\d+$/.test(raw)) throw new BadRequestException(`${name} must be a non-negative integer`);
+      const n = Number(raw);
+      if (n < 0 || n > max) throw new BadRequestException(`${name} must be between 0 and ${max}`);
+      return n;
+    };
+    const options = {
+      maxDepth: parseBound(maxDepthRaw, 'maxDepth', 10),
+      maxSiblings: parseBound(maxSiblingsRaw, 'maxSiblings', 50),
+      maxChildren: parseBound(maxChildrenRaw, 'maxChildren', 50),
+      maxLinks: parseBound(maxLinksRaw, 'maxLinks', 50),
+    };
+    const credential = await this.adoCredentialResolver.resolve(user.userId);
+    const ctx = await this.mcpClient.getWorkItemTreeContext(id, options, credential);
+    if (!ctx) {
+      throw new NotFoundException(`Work item ${id} not found`);
+    }
+    return ctx;
   }
 
 }

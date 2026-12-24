@@ -32,7 +32,13 @@ export function originAllowed(origin: string | undefined, host: string | undefin
   } catch {
     return false;
   }
-  if (devOrigin && originUrl.origin === devOrigin) return true;
+  if (devOrigin) {
+    const allowed = devOrigin
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (allowed.includes(originUrl.origin)) return true;
+  }
   if (!host) return false;
   const wanted = host.toLowerCase();
   // A Host with a port must match host and port; one without (the proxy dropped it) must match the host name.
@@ -128,15 +134,19 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       client.close(1008, 'Origin not allowed');
       return;
     }
-    const cookieHeader = request.headers?.cookie;
-    const token = readSessionCookie(Array.isArray(cookieHeader) ? cookieHeader[0] : cookieHeader);
-    const user = token ? await this.sessionService.validate(token) : null;
+    const url = new URL(request.url ?? '', 'http://localhost');
+    const ticket = url.searchParams.get('ticket');
+    let user = ticket ? this.sessionService.consumeWsTicket(ticket) : null;
+    if (!user) {
+      const cookieHeader = request.headers?.cookie;
+      const token = readSessionCookie(Array.isArray(cookieHeader) ? cookieHeader[0] : cookieHeader);
+      user = token ? await this.sessionService.validate(token) : null;
+    }
     if (!user) {
       client.close(1008, 'Not signed in');
       return;
     }
 
-    const url = new URL(request.url ?? '', 'http://localhost');
     const jobId = url.searchParams.get('jobId');
     const localId = url.searchParams.get('localId');
     if (!jobId || !localId) {

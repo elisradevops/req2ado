@@ -29,8 +29,13 @@ function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+const WS_TICKET_TTL_MS = 30_000;
+const WS_TICKET_MAX_ENTRIES = 10_000;
+
 @Injectable()
 export class SessionService {
+  private readonly wsTickets = new Map<string, { user: SessionUser; expiresAt: number }>();
+
   constructor(private readonly prisma: PrismaClient) {}
 
   /** Issues a new session for a just-validated ADO identity, returns the raw token to set in the cookie. */
@@ -66,5 +71,32 @@ export class SessionService {
   /** Revokes a session by its raw token (logout) -- a real DELETE, not a TTL wait; this is the whole reason sessions aren't a JWT. */
   async revoke(token: string): Promise<void> {
     await this.prisma.session.deleteMany({ where: { tokenHash: hashToken(token) } });
+  }
+
+  /**
+   * Issues a single-use, short-lived (30s) opaque ticket for authenticating a
+   * WebSocket handshake when running in ADO Bearer mode (where cookies are not
+   * sent cross-origin and long-lived session tokens must not appear in URLs).
+   */
+  createWsTicket(user: SessionUser): string {
+    const now = Date.now();
+    if (this.wsTickets.size >= WS_TICKET_MAX_ENTRIES) {
+      for (const [k, v] of this.wsTickets) {
+        if (v.expiresAt <= now) this.wsTickets.delete(k);
+      }
+      if (this.wsTickets.size >= WS_TICKET_MAX_ENTRIES) this.wsTickets.clear();
+    }
+    const ticket = randomBytes(24).toString('hex');
+    this.wsTickets.set(ticket, { user, expiresAt: now + WS_TICKET_TTL_MS });
+    return ticket;
+  }
+
+  /** Validates and immediately consumes a single-use WebSocket ticket. */
+  consumeWsTicket(ticket: string): SessionUser | null {
+    const entry = this.wsTickets.get(ticket);
+    if (!entry) return null;
+    this.wsTickets.delete(ticket);
+    if (entry.expiresAt <= Date.now()) return null;
+    return entry.user;
   }
 }

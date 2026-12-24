@@ -1,0 +1,69 @@
+{
+  "manifestVersion": 1,
+  "id": "req2ado-ado-extension",
+  "version": "0.1.0",
+  "name": "Req2ADO",
+  "publisher": "elisradeveops",
+  "description": "Req2ADO — Requirements-to-Azure DevOps ingestion and requirement improvement platform.",
+  "public": false,
+  "categories": [
+    "Azure Boards"
+  ],
+  "scopes": [
+    "vso.profile",
+    "vso.identity",
+    "vso.project",
+    "vso.work_write"
+  ],
+  "targets": [
+    {
+      "id": "Microsoft.VisualStudio.Services"
+    }
+  ],
+  "contributions": [
+    {
+      "id": "req2ado-hub-group",
+      "type": "ms.vss-web.hub-group",
+      "targets": [
+        "ms.vss-web.project-hub-groups-collection"
+      ],
+      "properties": {
+        "name": "Req2ADO",
+        "order": 125
+      }
+    },
+    {
+      "id": "req2ado-hub",
+      "type": "ms.vss-web.hub",
+      "targets": [
+        ".req2ado-hub-group"
+      ],
+      "properties": {
+        "name": "Req2ADO",
+        "order": 99,
+        "uri": "dist/index.html"
+      }
+    },
+    {
+      "id": "req2ado-improve-work-item-action",
+      "type": "ms.vss-web.action",
+      "targets": [
+        "ms.vss-work-web.work-item-context-menu",
+        "ms.vss-work-web.work-item-toolbar-menu"
+      ],
+      "properties": {
+        "text": "Improve in Req2ADO",
+        "title": "Open this Requirement and its tree context in Req2ADO",
+        "groupId": "actions",
+        "uri": "dist/work-item-action.html",
+        "registeredObjectId": "req2ado-improve-work-item-action"
+      }
+    }
+  ],
+  "files": [
+    {
+      "path": "dist",
+      "addressable": true
+    }
+  ]
+}

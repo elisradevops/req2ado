@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:ado": "node scripts/copy-ado-assets.mjs && tsc -b && VITE_ADO_EXTENSION=true vite build",
     "test": "vitest run"
   },
   "dependencies": {

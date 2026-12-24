@@ -12,12 +12,25 @@ export function buildBasicAuthHeader(pat: string): string {
   return `Basic ${Buffer.from(`:${pat}`).toString('base64')}`;
 }
 
+export type AdoAuthType = 'pat' | 'bearer';
+
 /**
- * The PAT never comes from env/config in this app — it is supplied per-request
- * by the orchestrator (which in turn got it from the user's login-screen
- * session). This type documents that contract at the MCP boundary.
+ * The credential never comes from env/config in this app — it is supplied
+ * per-request by the orchestrator. `authType` defaults to `'pat'` (HTTP Basic);
+ * `'bearer'` is used when running inside the Azure DevOps Server extension via
+ * `SDK.getAccessToken()`.
  */
 export interface AdoCredential {
   orgUrl: string;
   pat: string;
+  authType?: AdoAuthType;
+}
+
+/** Builds the `Authorization` header value for either a PAT (Basic) or ADO SSO token (Bearer). */
+export function buildAdoAuthHeader(credential: Pick<AdoCredential, 'pat' | 'authType'>): string {
+  if (credential.authType === 'bearer' || credential.pat.startsWith('Bearer ')) {
+    const raw = credential.pat.replace(/^Bearer\s+/i, '').trim();
+    return `Bearer ${raw}`;
+  }
+  return buildBasicAuthHeader(credential.pat);
 }

@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { loadRuntimeConfig } from '../api/config';
+import { getTransportMode } from '../api/authTransport';
+import { requestWsTicket } from '../api/auth';
 
 export interface StreamEvent {
   type: 'chunk' | 'reasoning_chunk' | 'done' | 'error';
@@ -41,11 +43,23 @@ export function useChatSocket(
     // nodes) so no live WebSocket is ever opened for chat-inert entries.
     if (!enabled) return () => {};
 
-    loadRuntimeConfig().then((config) => {
+    loadRuntimeConfig().then(async (config) => {
       if (cancelled) return;
+      let ticketParam = '';
+      if (getTransportMode() === 'bearer') {
+        try {
+          const ticket = await requestWsTicket();
+          if (cancelled) return;
+          ticketParam = `&ticket=${encodeURIComponent(ticket)}`;
+        } catch {
+          if (cancelled) return;
+          onEventRef.current({ type: 'error', reason: 'Could not authenticate chat session.' });
+          return;
+        }
+      }
       let wsUrl: string;
       try {
-        wsUrl = `${toWsUrl(config.apiBaseUrl)}?jobId=${encodeURIComponent(jobId)}&localId=${encodeURIComponent(localId)}`;
+        wsUrl = `${toWsUrl(config.apiBaseUrl)}?jobId=${encodeURIComponent(jobId)}&localId=${encodeURIComponent(localId)}${ticketParam}`;
       } catch {
         // A base url that cannot be used: say so (ChatPanel shows it) instead of leaving the panel waiting on a socket that never opens.
         onEventRef.current({ type: 'error', reason: 'Chat is not available: the server address is not valid.' });

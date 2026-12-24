@@ -35,7 +35,20 @@ async function bootstrap(): Promise<void> {
   // SIGTERM/SIGINT before the process actually exits.
   app.enableShutdownHooks();
   app.useGlobalFilters(new HttpExceptionFilter());
-  app.use(helmet());
+  // Multi-origin CORS allowlist (comma-separated, e.g. dev Vite origin or on-prem
+  // Azure DevOps Server origins hosting the VSIX extension iframe). Unset in
+  // same-origin standalone production behind nginx so CORS stays closed by default.
+  const corsOrigins = (process.env.CORS_ORIGIN ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  app.use(
+    helmet(
+      corsOrigins.length > 0
+        ? { crossOriginResourcePolicy: { policy: 'cross-origin' } }
+        : undefined,
+    ),
+  );
   // Session cookie (AuthGuard, auth.controller.ts) is read via
   // req.cookies -- must run before any guard/route handler.
   app.use(cookieParser());
@@ -43,11 +56,13 @@ async function bootstrap(): Promise<void> {
   // default platform (socket.io) is a different wire protocol the frontend's
   // chat client doesn't speak.
   app.useWebSocketAdapter(new WsAdapter(app));
-  // Only enabled when CORS_ORIGIN is set (local dev with the frontend on
-  // its own Vite origin/port) — unset in the intended production topology
-  // (frontend same-origin behind nginx), so this never opens CORS by default.
-  if (process.env.CORS_ORIGIN) {
-    app.enableCors({ origin: process.env.CORS_ORIGIN, credentials: true });
+  if (corsOrigins.length > 0) {
+    app.enableCors({
+      origin: corsOrigins.length === 1 ? corsOrigins[0] : corsOrigins,
+      credentials: true,
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Ado-Access-Token'],
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    });
   }
   // Backstop: Node 22 exits with code 1 on any unhandled rejection, and with
   // a single `Recreate` replica that kills in-flight jobs for every user.

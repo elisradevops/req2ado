@@ -27,6 +27,13 @@ function buildBasicAuthHeader(pat: string): string {
   return `Basic ${Buffer.from(`:${pat}`).toString('base64')}`;
 }
 
+function buildAuthHeader(token: string, authType: 'pat' | 'bearer'): string {
+  if (authType === 'bearer') {
+    return `Bearer ${token.replace(/^Bearer\s+/i, '').trim()}`;
+  }
+  return buildBasicAuthHeader(token);
+}
+
 // connectionData is a PREVIEW-classified resource in the ADO Location service —
 // it requires the -preview suffix regardless of server version. Requesting it
 // with a plain GA version (e.g. 7.1) returns 400 VssInvalidPreviewVersionException
@@ -62,8 +69,8 @@ export class AdoPatProvider {
    * (see mcp-ado-server/src/config/env.ts). A custom TLS agent/dispatcher is
    * out of scope for this round.
    */
-  async validateAndIdentify(orgUrl: string, pat: string): Promise<AdoIdentity> {
-    const authHeader = buildBasicAuthHeader(pat);
+  async validateAndIdentify(orgUrl: string, pat: string, authType: 'pat' | 'bearer' = 'pat'): Promise<AdoIdentity> {
+    const authHeader = buildAuthHeader(pat, authType);
     let lastFailure: { status: number; url: string; bodyText: string } | null = null;
 
     for (const version of CONNECTION_DATA_VERSION_LADDER) {

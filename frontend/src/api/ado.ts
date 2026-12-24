@@ -1,4 +1,5 @@
 import { httpClient } from './httpClient';
+import { getFreshAdoAccessToken } from '../lib/adoSdk';
 
 export interface AreaPathNode {
   path: string;
@@ -158,6 +159,74 @@ export async function getRequirementFields(
   const response = await httpClient.get('/ado/requirement-fields', {
     params: { project },
     signal,
+  });
+  return response.data;
+}
+
+export interface WorkItemContextTarget {
+  id: number;
+  rev: number;
+  title: string;
+  workItemType: string;
+  state: string;
+  areaPath: string;
+  iterationPath: string;
+  descriptionHtml: string;
+  acceptanceCriteriaHtml?: string | null;
+  businessImpactHtml?: string | null;
+  tags: string[];
+  url?: string | null;
+}
+
+export interface WorkItemContextAncestor {
+  id: number;
+  title: string;
+  workItemType: string;
+  state: string;
+  descriptionSnippet?: string | null;
+}
+
+export interface WorkItemContextSummary {
+  id: number;
+  title: string;
+  workItemType: string;
+  state: string;
+}
+
+export interface WorkItemContextLink {
+  relationType: string;
+  relationLabel: string;
+  id: number;
+  title: string;
+  workItemType: string;
+  state: string;
+}
+
+export interface WorkItemTreeContext {
+  target: WorkItemContextTarget;
+  ancestors: WorkItemContextAncestor[];
+  siblings: WorkItemContextSummary[];
+  totalSiblingCount: number;
+  siblingsTruncated: boolean;
+  children: WorkItemContextSummary[];
+  totalChildCount: number;
+  childrenTruncated: boolean;
+  links: WorkItemContextLink[];
+  totalLinkCount: number;
+  linksTruncated: boolean;
+  fetchedAt: string;
+}
+
+export async function getWorkItemTreeContext(
+  id: number,
+  options?: { maxDepth?: number; maxSiblings?: number; maxChildren?: number; maxLinks?: number },
+  signal?: AbortSignal,
+): Promise<WorkItemTreeContext> {
+  const freshToken = await getFreshAdoAccessToken();
+  const response = await httpClient.get<WorkItemTreeContext>(`/ado/work-items/${id}/context`, {
+    params: options,
+    ...(freshToken ? { headers: { 'X-Ado-Access-Token': freshToken } } : {}),
+    ...(signal ? { signal } : {}),
   });
   return response.data;
 }

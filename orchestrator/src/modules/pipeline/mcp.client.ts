@@ -1,13 +1,15 @@
 import { Injectable } from '@nestjs/common';
+import type { WorkItemTreeContext } from '@req2ado/shared-ts';
 
 /**
  * Per-request ADO credential forwarded to mcp-ado-server as the
- * X-Ado-Org-Url / X-Ado-Pat headers. Optional on every McpClient method —
- * omitted entirely when the backend is mock (no credential needed).
+ * X-Ado-Org-Url / X-Ado-Pat (and optional X-Ado-Auth-Type) headers. Optional
+ * on every McpClient method — omitted entirely when the backend is mock.
  */
 export interface AdoRequestCredential {
   orgUrl: string;
   pat: string;
+  authType?: 'pat' | 'bearer';
 }
 
 export interface AdoLinkType {
@@ -108,6 +110,9 @@ export class McpClient {
     if (credential) {
       headers['X-Ado-Org-Url'] = credential.orgUrl;
       headers['X-Ado-Pat'] = credential.pat;
+      if (credential.authType === 'bearer') {
+        headers['X-Ado-Auth-Type'] = 'bearer';
+      }
     }
 
     const controller = new AbortController();
@@ -274,6 +279,24 @@ export class McpClient {
     credential?: AdoRequestCredential,
   ): Promise<void> {
     await this.call('ado_upload_attachment', { workItemId, fileName, dataBase64, mimeType, project }, credential);
+  }
+
+  async getWorkItemTreeContext(
+    id: number,
+    options?: { maxDepth?: number; maxSiblings?: number; maxChildren?: number; maxLinks?: number },
+    credential?: AdoRequestCredential,
+  ): Promise<WorkItemTreeContext | null> {
+    return this.call(
+      'ado_get_work_item_tree_context',
+      {
+        id,
+        ...(options?.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+        ...(options?.maxSiblings !== undefined ? { maxSiblings: options.maxSiblings } : {}),
+        ...(options?.maxChildren !== undefined ? { maxChildren: options.maxChildren } : {}),
+        ...(options?.maxLinks !== undefined ? { maxLinks: options.maxLinks } : {}),
+      },
+      credential,
+    );
   }
 
 }

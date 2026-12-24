@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { httpClient } from './httpClient';
+import { getFreshAdoAccessToken } from '../lib/adoSdk';
 import { loadRuntimeConfig } from './config';
 import { useAuthStore } from '../store/authStore';
 import type { JobSummary, JobDetail } from '../store/jobsStore';
@@ -702,7 +703,13 @@ export async function confirmJob(
   id: string,
   reviewed: { diffVersion: number; destinationVersion: number },
 ): Promise<ConfirmResult> {
-  const response = await httpClient.post(`/jobs/${id}/confirm`, { diffVersion: reviewed.diffVersion, destinationVersion: reviewed.destinationVersion });
+  // In ADO extension mode, refresh the short-lived SSO Bearer token right before writeback.
+  const freshToken = await getFreshAdoAccessToken();
+  const response = await httpClient.post(
+    `/jobs/${id}/confirm`,
+    { diffVersion: reviewed.diffVersion, destinationVersion: reviewed.destinationVersion },
+    ...(freshToken ? [{ headers: { 'X-Ado-Access-Token': freshToken } }] : []),
+  );
   return response.data;
 }
 

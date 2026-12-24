@@ -229,6 +229,29 @@ export const adoOperations: AdoOperation[] = [
       },
     ) => callBackend(() => backend.uploadAttachment(workItemId, fileName, dataBase64, mimeType, project)).then(() => ({ ok: true })),
   },
+  {
+    name: 'ado_get_work_item_tree_context',
+    title: 'Get ADO work-item tree context',
+    description:
+      'Fetches an existing ADO work item along with its bounded tree context: ancestor chain (Epic -> Feature), sibling items under the same parent, direct children, and non-hierarchy trace/related links.',
+    inputSchema: {
+      id: z.number().int().positive(),
+      maxDepth: z.number().int().min(0).max(10).optional(),
+      maxSiblings: z.number().int().min(0).max(50).optional(),
+      maxChildren: z.number().int().min(0).max(50).optional(),
+      maxLinks: z.number().int().min(0).max(50).optional(),
+    },
+    handler: (
+      backend,
+      { id, maxDepth, maxSiblings, maxChildren, maxLinks }: {
+        id: number;
+        maxDepth?: number;
+        maxSiblings?: number;
+        maxChildren?: number;
+        maxLinks?: number;
+      },
+    ) => callBackend(() => backend.getWorkItemTreeContext(id, { maxDepth, maxSiblings, maxChildren, maxLinks })),
+  },
 ];
 
 export function getOperation(name: string): AdoOperation | undefined {

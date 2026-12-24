@@ -11,6 +11,8 @@ import {
   type Notice,
   type ProgressEvent,
 } from './liveTypes';
+import { getSessionBearerToken, getTransportMode } from './authTransport';
+import { BearerEventSource } from './bearerEventSource';
 
 export type JobStage =
   | 'parse'
@@ -515,7 +517,7 @@ export function subscribeToJobEvents(
     return typeof attempt === 'number' && typeof current === 'number' && attempt < current;
   };
   const hasDocument = typeof document !== 'undefined';
-  let source: EventSource | undefined;
+  let source: EventSource | BearerEventSource | undefined;
   let stopped = false;
   let failures = 0;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -622,7 +624,10 @@ export function subscribeToJobEvents(
     // introduced) and the frontend never receives a single stage/narration
     // event -- the job silently looks stuck at whatever status it last had,
     // even though it's genuinely progressing server-side.
-    const current = new EventSource(`${baseUrl}/jobs/${jobId}/events`, { withCredentials: true });
+    const current: EventSource | BearerEventSource =
+      getTransportMode() === 'bearer'
+        ? new BearerEventSource(`${baseUrl}/jobs/${jobId}/events`, getSessionBearerToken())
+        : new EventSource(`${baseUrl}/jobs/${jobId}/events`, { withCredentials: true });
     source = current;
     current.addEventListener('stage', (event) => {
       healthy();

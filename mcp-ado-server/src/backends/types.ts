@@ -249,6 +249,73 @@ export interface AdoBackend {
   // previously missing here, so an attachment could be created into the
   // wrong project's attachment store on a job outside the server's default.
   uploadAttachment(workItemId: number, fileName: string, dataBase64: string, mimeType: string, project?: string): Promise<void>;
+  /**
+   * Fetches a work item and its bounded tree neighborhood (ancestors, siblings,
+   * direct children, and non-hierarchy trace/related links). Returns null if the
+   * target work item does not exist.
+   */
+  getWorkItemTreeContext(id: number, options?: TreeContextOptions): Promise<WorkItemTreeContext | null>;
+}
+
+export interface TreeContextOptions {
+  maxDepth?: number;
+  maxSiblings?: number;
+  maxChildren?: number;
+  maxLinks?: number;
+}
+
+export interface WorkItemContextTarget {
+  id: number;
+  rev: number;
+  title: string;
+  workItemType: string;
+  state: string;
+  areaPath: string;
+  iterationPath: string;
+  descriptionHtml: string;
+  acceptanceCriteriaHtml?: string | null;
+  businessImpactHtml?: string | null;
+  tags: string[];
+  url?: string | null;
+}
+
+export interface WorkItemContextAncestor {
+  id: number;
+  title: string;
+  workItemType: string;
+  state: string;
+  descriptionSnippet?: string | null;
+}
+
+export interface WorkItemContextSummary {
+  id: number;
+  title: string;
+  workItemType: string;
+  state: string;
+}
+
+export interface WorkItemContextLink {
+  relationType: string;
+  relationLabel: string;
+  id: number;
+  title: string;
+  workItemType: string;
+  state: string;
+}
+
+export interface WorkItemTreeContext {
+  target: WorkItemContextTarget;
+  ancestors: WorkItemContextAncestor[];
+  siblings: WorkItemContextSummary[];
+  totalSiblingCount: number;
+  siblingsTruncated: boolean;
+  children: WorkItemContextSummary[];
+  totalChildCount: number;
+  childrenTruncated: boolean;
+  links: WorkItemContextLink[];
+  totalLinkCount: number;
+  linksTruncated: boolean;
+  fetchedAt: string;
 }
 
 export interface SearchWorkItemsQuery {

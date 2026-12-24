@@ -24,7 +24,8 @@ describe('REST ADO router', () => {
     expect(names).toContain('ado_discover_field_types');
     expect(names).toContain('ado_search_work_items');
     expect(names).toContain('ado_set_field_if_empty');
-    expect(names.length).toBe(21);
+    expect(names).toContain('ado_get_work_item_tree_context');
+    expect(names.length).toBe(22);
   });
 
   it('POST /:operation 404s for an unknown operation', async () => {

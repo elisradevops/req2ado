@@ -6,13 +6,25 @@ import type {
   AdoProject,
   AreaPathNode,
   CreateWorkItemInput,
+  TreeContextOptions,
+  WorkItemContextAncestor,
+  WorkItemContextLink,
+  WorkItemContextSummary,
   WorkItemIcon,
   WorkItemRecord,
+  WorkItemTreeContext,
   WorkItemTypeCategoryMap,
   WorkItemTypeDefinition,
   SearchWorkItemsQuery,
 } from './types.js';
 import { SEED_LINK_TYPES, type AdoLinkType } from '../domain/adoLinkTypes.js';
+import {
+  relationLabelFromType,
+  resolveTreeContextLimits,
+  toAncestor,
+  toSummary,
+  toTarget,
+} from './treeContextHelpers.js';
 
 /**
  * SQLite-backed ADO stand-in for off-network development and tests.
@@ -31,6 +43,11 @@ export class MockAdoBackend implements AdoBackend {
         type TEXT NOT NULL,
         fields TEXT NOT NULL,
         parent_id INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS work_item_links (
+        from_id INTEGER NOT NULL,
+        to_id INTEGER NOT NULL,
+        relation_type TEXT NOT NULL
       );
     `);
   }
@@ -64,10 +81,10 @@ export class MockAdoBackend implements AdoBackend {
     this.db.prepare('UPDATE work_items SET parent_id = ? WHERE id = ?').run(parentId, childId);
   }
 
-  async linkWorkItems(_fromId: number, _toId: number, _referenceName: string): Promise<void> {
-    // No-op: the mock's flat schema has no generic relations table (only
-    // parent_id). Good enough to exercise the tool contract in tests; the
-    // real backend is what actually needs to write the relation.
+  async linkWorkItems(fromId: number, toId: number, referenceName: string): Promise<void> {
+    this.db
+      .prepare('INSERT INTO work_item_links (from_id, to_id, relation_type) VALUES (?, ?, ?)')
+      .run(fromId, toId, referenceName);
   }
 
   async uploadAttachment(
@@ -272,5 +289,77 @@ export class MockAdoBackend implements AdoBackend {
 
   async discoverLinkTypes(_project?: string): Promise<AdoLinkType[]> {
     return SEED_LINK_TYPES;
+  }
+
+  async getWorkItemTreeContext(id: number, options?: TreeContextOptions): Promise<WorkItemTreeContext | null> {
+    const limits = resolveTreeContextLimits(options);
+    const targetRecord = await this.getWorkItem(id);
+    if (!targetRecord) return null;
+
+    // Walk ancestors upward, guarding against cycles.
+    const ancestorRecords: WorkItemRecord[] = [];
+    const visited = new Set<number>([id]);
+    let cursorParentId = targetRecord.parentId;
+    while (cursorParentId !== null && ancestorRecords.length < limits.maxDepth && !visited.has(cursorParentId)) {
+      visited.add(cursorParentId);
+      const parentRec = await this.getWorkItem(cursorParentId);
+      if (!parentRec) break;
+      ancestorRecords.push(parentRec);
+      cursorParentId = parentRec.parentId;
+    }
+
+    const ancestors: WorkItemContextAncestor[] = ancestorRecords
+      .reverse()
+      .map((r) => toAncestor(r.id, r.type, r.fields));
+
+    // Siblings under immediate parent.
+    let siblingRows: { id: number; type: string; fields: string }[] = [];
+    if (targetRecord.parentId !== null) {
+      siblingRows = this.db
+        .prepare('SELECT id, type, fields FROM work_items WHERE parent_id = ? AND id != ? ORDER BY id ASC')
+        .all(targetRecord.parentId, id) as { id: number; type: string; fields: string }[];
+    }
+    const siblings: WorkItemContextSummary[] = siblingRows
+      .slice(0, limits.maxSiblings)
+      .map((r) => toSummary(r.id, r.type, JSON.parse(r.fields)));
+
+    // Direct children.
+    const childRows = this.db
+      .prepare('SELECT id, type, fields FROM work_items WHERE parent_id = ? ORDER BY id ASC')
+      .all(id) as { id: number; type: string; fields: string }[];
+    const children: WorkItemContextSummary[] = childRows
+      .slice(0, limits.maxChildren)
+      .map((r) => toSummary(r.id, r.type, JSON.parse(r.fields)));
+
+    // Non-hierarchy trace/related links.
+    const linkRows = this.db
+      .prepare('SELECT to_id as toId, relation_type as relationType FROM work_item_links WHERE from_id = ?')
+      .all(id) as { toId: number; relationType: string }[];
+    const boundedLinkRows = linkRows.slice(0, limits.maxLinks);
+    const links: WorkItemContextLink[] = [];
+    for (const row of boundedLinkRows) {
+      const rec = await this.getWorkItem(row.toId);
+      if (!rec) continue;
+      links.push({
+        relationType: row.relationType,
+        relationLabel: relationLabelFromType(row.relationType),
+        ...toSummary(rec.id, rec.type, rec.fields),
+      });
+    }
+
+    return {
+      target: toTarget(targetRecord.id, 1, targetRecord.type, targetRecord.fields, null),
+      ancestors,
+      siblings,
+      totalSiblingCount: siblingRows.length,
+      siblingsTruncated: siblingRows.length > siblings.length,
+      children,
+      totalChildCount: childRows.length,
+      childrenTruncated: childRows.length > children.length,
+      links,
+      totalLinkCount: linkRows.length,
+      linksTruncated: linkRows.length > boundedLinkRows.length,
+      fetchedAt: new Date().toISOString(),
+    };
   }
 }

@@ -3,7 +3,15 @@ import axios from 'axios';
 import { createHash } from 'crypto';
 import { readFileSync } from 'fs';
 import https from 'https';
-import { buildBasicAuthHeader, type AdoCredential } from '../auth/patAuth.js';
+import { buildAdoAuthHeader, type AdoCredential } from '../auth/patAuth.js';
+import {
+  extractWorkItemIdFromUrl,
+  relationLabelFromType,
+  resolveTreeContextLimits,
+  toAncestor,
+  toSummary,
+  toTarget,
+} from './treeContextHelpers.js';
 import type {
   AdoBackend,
   AdoFieldDescriptor,
@@ -11,8 +19,13 @@ import type {
   AdoProject,
   AreaPathNode,
   CreateWorkItemInput,
+  TreeContextOptions,
+  WorkItemContextAncestor,
+  WorkItemContextLink,
+  WorkItemContextSummary,
   WorkItemIcon,
   WorkItemRecord,
+  WorkItemTreeContext,
   WorkItemTypeCategoryMap,
   WorkItemTypeDefinition,
   SearchWorkItemsQuery,
@@ -69,7 +82,7 @@ export async function resolveApiVersion(
   // was made, which broke discoverProjects/ping (collection-level calls that
   // run before any project is known). The collection-level endpoint returns
   // the same api-version behaviour and needs no ADO_PROJECT fallback.
-  const authHeader = buildBasicAuthHeader(credential.pat);
+  const authHeader = buildAdoAuthHeader(credential);
   let lastFailure: { status: number; url: string } | null = null;
   for (const version of apiVersionLadder) {
     const base = `${orgUrl.replace(/\/$/, '')}/_apis/wit/fields`;
@@ -210,7 +223,7 @@ export class RealAdoBackend implements AdoBackend {
   }
 
   private authHeader(): string {
-    return buildBasicAuthHeader(this.credential.pat);
+    return buildAdoAuthHeader(this.credential);
   }
 
   // Resolves the effective project for one call: the per-request override
@@ -758,5 +771,133 @@ export class RealAdoBackend implements AdoBackend {
       // itself. Matches resolveCustomerIdField's discover-then-fallback shape.
       return SEED_LINK_TYPES;
     }
+  }
+
+  private async fetchRawWorkItemWithRelations(
+    id: number,
+    version: string,
+  ): Promise<{ id: number; rev?: number; fields: Record<string, unknown>; relations?: { rel: string; url?: string }[]; _links?: { html?: { href?: string } } } | null> {
+    const url = `${this.credential.orgUrl.replace(/\/$/, '')}/_apis/wit/workitems/${id}?$expand=relations${version === 'none' ? '' : `&api-version=${version}`}`;
+    try {
+      const response = await retryWithBackoff(() =>
+        this.httpClient.get(url, { headers: { Authorization: this.authHeader() } }),
+      );
+      return response.data;
+    } catch (error: any) {
+      if (error?.response?.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async getWorkItemTreeContext(id: number, options?: TreeContextOptions): Promise<WorkItemTreeContext | null> {
+    const limits = resolveTreeContextLimits(options);
+    const version = await this.getApiVersion();
+    const targetRaw = await this.fetchRawWorkItemWithRelations(id, version);
+    if (!targetRaw) return null;
+
+    const targetRelations = targetRaw.relations ?? [];
+    const targetChildIds: number[] = [];
+    const targetLinks: { rel: string; id: number }[] = [];
+    let immediateParentId: number | null = null;
+
+    for (const rel of targetRelations) {
+      const linkedId = extractWorkItemIdFromUrl(rel.url);
+      if (!linkedId) continue;
+      if (rel.rel === 'System.LinkTypes.Hierarchy-Reverse') {
+        if (immediateParentId === null) immediateParentId = linkedId;
+      } else if (rel.rel === 'System.LinkTypes.Hierarchy-Forward') {
+        targetChildIds.push(linkedId);
+      } else if (isWorkItemRelationType(rel.rel)) {
+        targetLinks.push({ rel: rel.rel, id: linkedId });
+      }
+    }
+
+    // Walk ancestors upward from immediate parent up to maxDepth, guarding against cycles.
+    const ancestorRawList: { id: number; fields: Record<string, unknown> }[] = [];
+    const visited = new Set<number>([id]);
+    let siblingAllIds: number[] = [];
+    let cursorParentId = immediateParentId;
+
+    while (cursorParentId !== null && ancestorRawList.length < limits.maxDepth && !visited.has(cursorParentId)) {
+      visited.add(cursorParentId);
+      const parentRaw = await this.fetchRawWorkItemWithRelations(cursorParentId, version);
+      if (!parentRaw) break;
+      ancestorRawList.push({ id: parentRaw.id, fields: parentRaw.fields });
+
+      // Siblings come from the immediate parent's Hierarchy-Forward relations.
+      if (cursorParentId === immediateParentId) {
+        for (const rel of parentRaw.relations ?? []) {
+          if (rel.rel !== 'System.LinkTypes.Hierarchy-Forward') continue;
+          const sibId = extractWorkItemIdFromUrl(rel.url);
+          if (sibId && sibId !== id) siblingAllIds.push(sibId);
+        }
+      }
+
+      let nextParentId: number | null = null;
+      for (const rel of parentRaw.relations ?? []) {
+        if (rel.rel === 'System.LinkTypes.Hierarchy-Reverse') {
+          nextParentId = extractWorkItemIdFromUrl(rel.url);
+          if (nextParentId !== null) break;
+        }
+      }
+      cursorParentId = nextParentId;
+    }
+
+    const boundedSiblingIds = siblingAllIds.slice(0, limits.maxSiblings);
+    const boundedChildIds = targetChildIds.slice(0, limits.maxChildren);
+    const boundedLinks = targetLinks.slice(0, limits.maxLinks);
+
+    // Fetch all neighbor summaries in one batched call.
+    const neighborIds = Array.from(new Set([...boundedSiblingIds, ...boundedChildIds, ...boundedLinks.map((l) => l.id)]));
+    const neighborRecords = neighborIds.length > 0 ? await this.getWorkItemsBatch(neighborIds) : [];
+    const neighborById = new Map(neighborRecords.map((r) => [r.id, r]));
+
+    // Reverse ancestors so they are ordered root (Epic) -> immediate parent (Feature).
+    const ancestors: WorkItemContextAncestor[] = ancestorRawList
+      .reverse()
+      .map((a) => toAncestor(a.id, String(a.fields['System.WorkItemType'] ?? ''), a.fields));
+
+    const siblings: WorkItemContextSummary[] = boundedSiblingIds
+      .map((sid) => neighborById.get(sid))
+      .filter((r): r is WorkItemRecord => r !== undefined)
+      .map((r) => toSummary(r.id, r.type, r.fields));
+
+    const children: WorkItemContextSummary[] = boundedChildIds
+      .map((cid) => neighborById.get(cid))
+      .filter((r): r is WorkItemRecord => r !== undefined)
+      .map((r) => toSummary(r.id, r.type, r.fields));
+
+    const links: WorkItemContextLink[] = boundedLinks
+      .map((l) => {
+        const rec = neighborById.get(l.id);
+        if (!rec) return null;
+        return {
+          relationType: l.rel,
+          relationLabel: relationLabelFromType(l.rel),
+          ...toSummary(rec.id, rec.type, rec.fields),
+        };
+      })
+      .filter((x): x is WorkItemContextLink => x !== null);
+
+    return {
+      target: toTarget(
+        targetRaw.id,
+        typeof targetRaw.rev === 'number' ? targetRaw.rev : 1,
+        String(targetRaw.fields['System.WorkItemType'] ?? ''),
+        targetRaw.fields,
+        targetRaw._links?.html?.href ?? null,
+      ),
+      ancestors,
+      siblings,
+      totalSiblingCount: siblingAllIds.length,
+      siblingsTruncated: siblingAllIds.length > boundedSiblingIds.length,
+      children,
+      totalChildCount: targetChildIds.length,
+      childrenTruncated: targetChildIds.length > boundedChildIds.length,
+      links,
+      totalLinkCount: targetLinks.length,
+      linksTruncated: targetLinks.length > boundedLinks.length,
+      fetchedAt: new Date().toISOString(),
+    };
   }
 }
