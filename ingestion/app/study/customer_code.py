@@ -14,7 +14,14 @@ from __future__ import annotations
 from dataclasses import replace
 
 from app.canonical.model import CanonicalDoc, Table, plain_text_rows
-from app.leveling.customer_code_pattern import CodeShape, ColumnStudy, Segment, fold_label, header_labels, study_code_columns
+from app.leveling.customer_code_pattern import (
+    CodeShape,
+    ColumnStudy,
+    Segment,
+    fold_label,
+    header_labels,
+    study_code_columns,
+)
 from app.study.rulebook import CustomerCodeRule, FileRulebook, customer_code_to_json
 
 PROPOSE_MIN_SHARE = 0.5

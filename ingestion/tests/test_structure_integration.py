@@ -935,3 +935,60 @@ def test_leaving_out_the_front_matter_takes_each_figure_with_its_own_block() -> 
     body = without_front_matter(doc, front)
     assert [f.id for f in body.figures] == ["F-wiring", "F-block"] and [t.id for t in body.tables] == []
     assert figure_id_by_block_id(body) == {"fig-wiring": "F-wiring", "fig-block": "F-block"}
+
+
+@pytest.mark.parametrize(
+    ("given", "title"),
+    [
+        ("Power Input", "Power Input"),
+        ("4 Power Input", "Power Input"),
+        ("Section 4: Power Input", "Power Input"),
+        ("28 VDC Input", "28 VDC Input"),
+        ("4G Modem", "4G Modem"),
+        ("4.2 Interfaces", "4.2 Interfaces"),  # not this section's number: left as the model wrote it
+        ("4", "Section 4"),  # nothing but the number: the container stays as it was
+    ],
+)
+def test_a_named_section_never_carries_its_section_number(given: str, title: str) -> None:
+    from app.canonical.model import SourceRef
+    from app.workitem.model import WorkItemMode, WorkItemNode, WorkItemTree
+
+    class Namer:
+        def name_root_groups(self, titles_by_group_id: dict, user_id: str | None = None) -> dict:
+            return dict.fromkeys(titles_by_group_id, given)
+
+    def node(local_id: str, kind: WorkItemType, parent: str | None, name: str) -> WorkItemNode:
+        return WorkItemNode(
+            local_id=local_id, type=kind, parent_local_id=parent, title=name, description=name,
+            source_ref=SourceRef(document_path="d.xlsx", start_offset=0, end_offset=1, page=1), fidelity_hash=local_id, identity_hash=local_id,
+            mode=WorkItemMode.SURVEY,
+        )
+
+    section = node("s", WorkItemType.EPIC, None, "Section 4")
+    tree = WorkItemTree(nodes=[section, node("r", WorkItemType.REQUIREMENT, "s", "Req")])
+    I.name_synthetic_sections(tree, Namer())
+    assert section.title == title
+
+
+def test_a_section_named_when_the_file_was_studied_is_not_asked_about_again() -> None:
+    from app.canonical.model import SourceRef
+    from app.workitem.model import WorkItemMode, WorkItemNode, WorkItemTree
+
+    asked: list[str] = []
+
+    class Namer:
+        def name_root_groups(self, titles_by_group_id: dict, user_id: str | None = None) -> dict:
+            asked.extend(titles_by_group_id)
+            return dict.fromkeys(titles_by_group_id, "Asked now")
+
+    def node(local_id: str, kind: WorkItemType, parent: str | None, name: str) -> WorkItemNode:
+        return WorkItemNode(
+            local_id=local_id, type=kind, parent_local_id=parent, title=name, description=name,
+            source_ref=SourceRef(document_path="d.xlsx", start_offset=0, end_offset=1, page=1), fidelity_hash=local_id, identity_hash=local_id,
+            mode=WorkItemMode.SURVEY,
+        )
+
+    known, unknown = node("a", WorkItemType.EPIC, None, "Section 4"), node("b", WorkItemType.FEATURE, "a", "Section 4.1")
+    tree = WorkItemTree(nodes=[known, unknown, node("r", WorkItemType.REQUIREMENT, "b", "Req")])
+    I.name_synthetic_sections(tree, Namer(), known={"4": "Power"})
+    assert (known.title, unknown.title, asked) == ("Power", "Asked now", ["b"])

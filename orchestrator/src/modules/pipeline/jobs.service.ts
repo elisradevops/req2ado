@@ -15,6 +15,7 @@ import { Prisma, type Job, type PrismaClient } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { CONFIRM_FAILED_PREFIX, confirmedMessage, confirmFailedMessage, lastWriteFrom, linkedInsteadMessage, startStateNote, WRITE_OUTCOME_MESSAGE_FILTERS, type LastWrite } from './write-outcome';
 import type { DocumentOverview } from './document-overview.service';
+import type { FileContext } from '@req2ado/shared-ts';
 import { closeWhenReady, logQueueErrors } from '../../common/queue-errors';
 import { createHash, randomUUID } from 'crypto';
 import type { McpClient } from './mcp.client';
@@ -86,6 +87,7 @@ export interface SubmitJobInput {
   mode: 'baseline' | 'survey';
   // How wide the duplicate check looks: the area path and the ones under it (the default), or the whole project.
   dedupScope?: 'area_path' | 'project';
+  fileNotes?: string | null;
   fileBuffer: Buffer;
   filename: string;
   sourceHash: string;
@@ -133,7 +135,7 @@ export interface SubmitJobInput {
 // queued again with exactly what Start gave it. The structure reading is the one exception: it is never stored (D1), so a re-queued SSE
 // job reads the structure itself (plan S3).
 export function queuePayloadOf(
-  job: Pick<Job, 'id' | 'areaPath' | 'adoProject' | 'parentWorkItemId' | 'userId' | 'dedupScope' | 'mode' | 'originalFilename' | 'requestedModel' | 'documentOverview' | 'fileRulebook' | 'fileRulebookHash' | 'attempt'> & { targetProfile?: Job['targetProfile'] },
+  job: Pick<Job, 'id' | 'areaPath' | 'adoProject' | 'parentWorkItemId' | 'userId' | 'dedupScope' | 'mode' | 'originalFilename' | 'requestedModel' | 'documentOverview' | 'fileRulebook' | 'fileRulebookHash' | 'attempt'> & { fileNotes?: Job['fileNotes']; targetProfile?: Job['targetProfile'] },
   file: Buffer,
   structureReading?: Record<string, unknown> | null,
 ): Record<string, unknown> {
@@ -150,6 +152,7 @@ export function queuePayloadOf(
     fileBufferBase64: file.toString('base64'),
     filename: job.originalFilename,
     ...(job.requestedModel ? { model: job.requestedModel } : {}),
+    ...(job.mode === 'survey' && job.fileNotes ? { fileNotes: job.fileNotes } : {}),
     ...(job.mode === 'survey' && overview?.structureHint ? { structureHint: overview.structureHint } : {}),
     ...(job.fileRulebook ? { fileRulebook: job.fileRulebook, fileRulebookHash: job.fileRulebookHash ?? null } : {}),
     ...(structureReading ? { structureReading } : {}),
@@ -250,6 +253,7 @@ export interface WriteRequest {
 }
 
 export interface JobDetail {
+  fileContext: FileContext | null;
   id: string;
   status: string;
   // Plan S1/S2: the run this page shows (events of older attempts are ignored), the review versions Confirm must name, whether the
@@ -384,6 +388,12 @@ const ACKNOWLEDGEMENT_LABELS: Record<string, { singular: string; plural: string;
 // Identifies the text of an item (title and description), so an Undo can tell whether the item was edited since a suggestion was applied.
 function textHash(title: string, description: string): string {
   return createHash('sha256').update(`${title}\u0000${description}`).digest('hex');
+}
+
+/** The job's scoring background as the argument to pass, or none: spread into the call, so a job without one calls as before. */
+function scoringBackgroundOf(fileContext: unknown): string[] {
+  const text = (fileContext as { scoringText?: unknown } | null | undefined)?.scoringText;
+  return typeof text === 'string' && text ? [text] : [];
 }
 
 @Injectable()
@@ -579,6 +589,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           parentWorkItemId: input.parentWorkItemId ?? null,
           userId: input.userId,
           dedupScope: input.dedupScope ?? 'area_path',
+          ...(input.fileNotes ? { fileNotes: input.fileNotes } : {}),
           // '' = the user chose "Default": no state is sent, so every created item starts in ITS OWN type's default state from the project's
           // process (a single hard-coded state is wrong for most processes, and the three types' workflows differ).
           state: input.state ?? '',
@@ -750,6 +761,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       userId: job.userId,
       dedupScope: job.dedupScope === 'project' ? 'project' : 'area_path',
       ...(job.parentWorkItemId != null ? { parentWorkItemId: job.parentWorkItemId } : {}),
+      ...(job.fileNotes ? { fileNotes: job.fileNotes } : {}),
       mode: job.mode as 'baseline' | 'survey',
       fileBuffer: Buffer.from(sourceFile.bytes),
       filename: job.originalFilename,
@@ -1121,6 +1133,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       id: job.id,
       status: job.status,
       mode: job.mode,
+      // What the AI was told about the file (With AI review on a spreadsheet); null otherwise.
+      fileContext: (job.fileContext as FileContext | null) ?? null,
       dryRunDiff: decorateStoredDiff(job.dryRunDiff, writtenLocalIds),
       warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [],
       kbCitations: job.kbCitations,
@@ -2311,6 +2325,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         job.model ?? undefined,
         // The model grades the item with its parents and children, as the job did (owner rule, 2026-12-16).
         itemRelatives(diff, localId),
+        // ...and with the same background about the file, when the job has one.
+        ...scoringBackgroundOf(job.fileContext),
       );
     } catch (err) {
       // Preserve the real reason (a real ingestion 5xx/timeout/etc.) instead

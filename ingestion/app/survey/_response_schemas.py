@@ -950,3 +950,23 @@ def document_orientation_schema() -> dict:
             "additionalProperties": False,
         },
     }
+
+
+def spreadsheet_orientation_schema() -> dict:
+    """orient_spreadsheet: the four orientation sentences, the topics the rows cover and a short name for each numbered section."""
+    text = {"type": "string"}
+
+    def closed(**properties: dict) -> dict:
+        return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+    return {
+        "name": "spreadsheet_orientation",
+        "schema": closed(
+            document_type=text,
+            purpose=text,
+            system=text,
+            conventions=text,
+            themes={"type": "array", "items": closed(title=text, detail=text, sections={"type": "array", "items": text})},
+            section_names={"type": "array", "items": closed(number=text, name=text)},
+        ),
+    }

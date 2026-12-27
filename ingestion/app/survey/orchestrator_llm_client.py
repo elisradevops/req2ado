@@ -35,6 +35,7 @@ from app.language_policy import (
 )
 from app.leveling.checks.grading import TRACE_LOGGER, CategoryCheckSet, grade_item, plan_item
 from app.leveling.checks.model import valid_weight
+from app.leveling.file_context import current_scoring_background
 from app.leveling.live_context import current_stage_counter, live_emitter_for, notice
 from app.leveling.live_stream import DraftingDisplay
 from app.leveling.llm_call_gate import gated
@@ -76,6 +77,7 @@ from app.survey._response_schemas import (
     rule_conformance_schema,
     score_explanation_schema,
     sheet_study_schema,
+    spreadsheet_orientation_schema,
     standard_requirements_schema,
     trace_links_schema,
 )
@@ -1546,10 +1548,13 @@ class OrchestratorLlmClient:
         are sent in calls of at most _CHECK_QUESTIONS_PER_CALL questions."""
         spec = CHECK_ANSWERS_SPEC
         prompt = load_prompt("judge_requirement_checks")
+        background = current_scoring_background()
+        # Added only when there is a background, so an answer given without one keeps its cache key.
+        given = {"background": background, "background_rule": load_prompt("fragment_scoring_background")} if background else {}
 
         def key(item: dict) -> str:
             return payload_key(
-                {"pass": spec.name, "version": self.CHECKS_PASS_VERSION, "prompt": prompt, "model": self._model, "item": item, "rubric": rubric},
+                {"pass": spec.name, "version": self.CHECKS_PASS_VERSION, "prompt": prompt, "model": self._model, "item": item, "rubric": rubric, **given},
                 user_id,
             )
 
@@ -1568,8 +1573,10 @@ class OrchestratorLlmClient:
                 markers={"item_count": str(len(payload)), "output_format": describe_output(spec, mode)},
                 blocks=[
                     *([DataBlock("rubric", rubric)] if isinstance(rubric, RubricText) else []),
+                    *([DataBlock("background", background)] if background else []),
                     DataBlock("source", json.dumps(payload, ensure_ascii=False)),
                 ],
+                after=[Fragment("fragment_scoring_background")] if background else [],
             )
             return self._chat_json(call, self._params(schema=schema_for(spec, mode)), user_id=user_id)
 
@@ -1602,9 +1609,12 @@ class OrchestratorLlmClient:
         def suspect(answers: dict[str, dict]) -> bool:
             return len(answers) >= self._SUSPECT_ALL_NO_MIN_QUESTIONS and not any(a["answer"] == "yes" for a in answers.values())
 
-        for chunk in (c for c in chunks if c):
+        non_empty_chunks = [c for c in chunks if c]
+
+        def run_one_chunk(chunk: dict[str, dict]) -> dict[str, dict[str, dict]]:
             with model_call_pass("quality checks"):
                 entries = run_keyed(send, chunk, spec, model=self._model)
+            chunk_out: dict[str, dict[str, dict]] = {}
             for item_id, entry in dict(entries).items():
                 if item_id not in chunk or not isinstance(entry, dict):
                     continue
@@ -1624,11 +1634,24 @@ class OrchestratorLlmClient:
                         raise
                     except Exception:  # noqa: BLE001 - the first answer stands; the grade is never lost to a failed second look
                         logger.warning("judge_requirement_checks: the second look at %s failed; its first answer stands", item_id, exc_info=True)
-                out[item_id] = answers
+                chunk_out[item_id] = answers
                 # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run. An answer with no "yes"
                 # at all is never reused: the same file would then be graded 0% again by a run that may have simply not read it.
                 if self._cache is not None and user_id and len(answers) == len(asked) and not doubted:
                     self._cache.set(key(chunk[item_id]), answers)
+            return chunk_out
+
+        if len(non_empty_chunks) <= 1:
+            for chunk in non_empty_chunks:
+                out.update(run_one_chunk(chunk))
+        else:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            from app.job_cancel import submit_in_context
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for future in as_completed([submit_in_context(pool, run_one_chunk, chunk) for chunk in non_empty_chunks]):
+                    out.update(future.result())
         return out
 
     def extract_quality_checklist(
@@ -2094,6 +2117,21 @@ class OrchestratorLlmClient:
         parsed = self._chat_json(
             call,
             self._params(schema=document_orientation_schema(), max_tokens=800, budget_kind="study"),
+            user_id=user_id,
+        )
+        if not isinstance(parsed, dict):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return parsed
+
+    def orient_spreadsheet(self, outline: str, first_rows: str, user_id: str | None = None) -> dict:
+        """orient_document for a spreadsheet, in the same single call: also its topics and a name for each numbered section. The caller
+        drops whatever the file does not bear out (app.leveling.file_context.add_ai). Not cached here: the caller caches the whole Study."""
+        source = json.dumps({"outline": outline, "text": first_rows}, ensure_ascii=False)
+        after, _ = self._language(script=dominant_script(first_rows))
+        call = build_call("orient_spreadsheet", blocks=[DataBlock("source", source)], after=after)
+        parsed = self._chat_json(
+            call,
+            self._params(schema=spreadsheet_orientation_schema(), max_tokens=2000, budget_kind="study"),
             user_id=user_id,
         )
         if not isinstance(parsed, dict):

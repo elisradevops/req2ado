@@ -46,7 +46,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from app.config import settings
-from app.survey.orchestrator_llm_client import last_queue_wait_seconds, llm_call_id
 from app.job_cancel import (
     CancelToken,
     JobCancelled,
@@ -69,6 +68,7 @@ from app.leveling.document_study import (
     read_window,
 )
 from app.leveling.live_context import notice
+from app.survey.orchestrator_llm_client import last_queue_wait_seconds, llm_call_id
 
 if TYPE_CHECKING:
     from app.leveling.llm_lease_limiter import LeaseLimiter

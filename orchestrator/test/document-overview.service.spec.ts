@@ -81,7 +81,7 @@ describe('the overview contract', () => {
   const schema = require('../../shared/schemas/document-overview.schema.json');
 
   it('the parser accepts exactly what the shared schema describes, with the same bounds', () => {
-    expect(Object.keys(schema.properties).sort()).toEqual(['aiSummary', 'caveat', 'lines', 'structureHint', 'synopsis']);
+    expect(Object.keys(schema.properties).sort()).toEqual(['aiSummary', 'caveat', 'lines', 'spreadsheetSummary', 'structureHint', 'synopsis']);
     const full = parseDocumentOverview(JSON.stringify({ synopsis: 's', caveat: 'c', lines: Array.from({ length: schema.properties.lines.maxItems }, () => 'x'.repeat(schema.properties.lines.items.maxLength)), structureHint: 'h'.repeat(schema.properties.structureHint.maxLength) }))!;
     expect(full.lines).toHaveLength(schema.properties.lines.maxItems);
     expect(full.structureHint).toHaveLength(schema.properties.structureHint.maxLength);

@@ -455,6 +455,8 @@ export class JobsController {
     @Body('businessImpactField') businessImpactField?: string,
     // The customer-code rule the wizard chose (preview/customer-code gave it): the column the code is read from and its shape, or switched off.
     @Body('customerCode') customerCodeRaw?: string,
+    // Facts the file does not state (customer, platform, phase), in the person's words. Used by With AI review only.
+    @Body('fileNotes') fileNotesRaw?: string,
   ): Promise<{ jobId: string }> {
     if (intakeKey !== undefined && !/^[A-Za-z0-9-]{8,64}$/.test(intakeKey)) {
       throw new BadRequestException('intakeKey must be 8 to 64 letters, digits or hyphens');
@@ -497,6 +499,8 @@ export class JobsController {
     if (dedupScope !== undefined && dedupScope !== 'area_path' && dedupScope !== 'project') {
       throw new BadRequestException(`dedupScope must be 'area_path' or 'project', got: ${dedupScope}`);
     }
+    const fileNotes = typeof fileNotesRaw === 'string' ? fileNotesRaw.trim() : '';
+    if (fileNotes.length > 1000) throw new BadRequestException('fileNotes must be at most 1000 characters');
     let parentWorkItemId: number | null = null;
     if (parentWorkItemIdRaw !== undefined && parentWorkItemIdRaw.trim() !== '') {
       if (!/^\d+$/.test(parentWorkItemIdRaw.trim())) {
@@ -595,6 +599,7 @@ export class JobsController {
       model: effectiveModel,
       documentOverview,
       ...(dedupScope ? { dedupScope } : {}),
+      ...(fileNotes && mode === 'survey' ? { fileNotes } : {}),
       ...(storedRulebook ? { fileRulebook: storedRulebook.rulebook, fileRulebookHash: storedRulebook.hash } : {}),
       ...(intakeKey ? { intakeKey } : {}),
       readsStructure: engine.engine === 'sse',
@@ -823,6 +828,8 @@ export class JobsController {
     // read") and the "Worth knowing before you run it" card both need real,
     // derivable-from-the-parse data beyond the 4 aggregate stat tiles.
     tableCount: number;
+    rowCount: number;
+    columnCount: number;
     openTbdCount: number;
     documentMap: DocumentMapSection[];
     // The step-3 overview and the document profile, from the parsed document alone.
@@ -872,6 +879,11 @@ export class JobsController {
     const blockCount = content.blocks.length;
     const figureCount = content.figures.length;
     const tableCount = content.tables.length;
+    const rowCount = content.tables.reduce((n, t) => n + Math.max(0, t.cells.length - 1), 0);
+    const columnCount = content.tables.reduce(
+      (max, t) => t.cells.reduce((rm, row) => Math.max(rm, row.length), max),
+      0,
+    );
     const cellCount = content.tables.reduce((n, t) => n + t.cells.reduce((rn, row) => rn + row.length, 0), 0);
     // The estimate is of the work the job does, which leaves the front matter out too.
     const estimate = await this.etaService.estimate({
@@ -893,6 +905,8 @@ export class JobsController {
       fileType,
       estimate,
       tableCount,
+      rowCount,
+      columnCount,
       // A bare "TBD"/open placeholder left in the source text -- a real,
       // pre-existing content gap worth flagging before the reviewer commits
       // to a mode, not something SURVEY/BASELINE processing introduces.

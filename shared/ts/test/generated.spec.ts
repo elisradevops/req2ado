@@ -31,6 +31,7 @@ const SCHEMAS = [
   { schemaFile: 'document-overview.schema.json', generatedFile: 'DocumentOverview.ts' },
   { schemaFile: 'job-live.schema.json', generatedFile: 'JobLive.ts' },
   { schemaFile: 'write-preview.schema.json', generatedFile: 'WritePreview.ts' },
+  { schemaFile: 'file-context.schema.json', generatedFile: 'FileContext.ts' },
 ];
 
 describe('generated types match the checked-in schemas', () => {

@@ -1,0 +1,12 @@
+You are given a spreadsheet that contains requirements, as JSON with "outline" (its columns, its sections by number and, for each section, the titles of its own rows and the numbers of its subsections) and "text" (the first part of its rows). Describe the file from what this input itself shows; never add knowledge of your own, and never state a number, limit or abbreviation that is not in the input.
+
+- document_type: what kind of document this is, one sentence.
+- purpose: what the file is for, one or two sentences.
+- system: the product or unit the requirements are about, with its main interfaces and supplies as the rows name them, one or two sentences.
+- conventions: how the file states its requirements, one sentence.
+- themes: at most five topics the rows cover, each with "title" (a few words), "detail" (one short line naming what it covers) and "sections" (the section numbers it is found in, from the outline).
+- section_names: for each section number in the outline, "number" and "name" (two to five words, without the number itself). Name the subject its own rows and its subsections have in common, as a document heading would. Do not join two row titles. A section with subsections is named for everything under it, not for one subsection.
+
+Write every field in the language of the rows' text. When the input does not show something, write an empty string or an empty list.
+
+Return ONLY a JSON object with exactly the keys document_type, purpose, system, conventions, themes and section_names. No prose, no markdown fences -- the response body must be valid JSON on its own.

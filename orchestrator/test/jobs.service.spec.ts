@@ -6526,6 +6526,7 @@ describe('JobsService.getById', () => {
       id: 'job-1',
       status: 'diff_ready',
       mode: 'survey',
+      fileContext: null,
       dryRunDiff: [{ localId: 'n0', attachFigureIds: [] }],
       warnings: [],
       kbCitations: ['doc-a.docx'],

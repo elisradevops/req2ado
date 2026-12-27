@@ -106,6 +106,8 @@ async function maybeBackfillAreaPath(
 }
 
 export interface PipelineJobInput {
+  // What the person starting the job said about the file (With AI review only).
+  fileNotes?: string;
   id: string;
   areaPath: string;
   // The ADO project this job writes into -- see Job.adoProject's own
@@ -909,6 +911,7 @@ export async function runPipelineJob(
             rulebookHash: fileRulebookHash,
             studyPhase,
             impactFraming,
+            ...(job.fileNotes ? { fileNotes: job.fileNotes } : {}),
           })
         : null;
     // A job built from a claimed reading never reads or stores the result cache: a cached tree of another engine or reading must not stand in.
@@ -1044,8 +1047,14 @@ export async function runPipelineJob(
               model,
               jobId: job.id,
               signal: studySignal,
+              ...(job.mode === 'survey' ? { fileContext: true } : {}),
+              ...(job.mode === 'survey' && job.fileNotes ? { notes: job.fileNotes } : {}),
             }),
           );
+          // What the AI is told about the file, kept for the job page: saved as soon as it is read, before /level.
+          if (study.file_context) {
+            await updateUnlessCancelled(deps.prisma, job.id, { fileContext: study.file_context as Prisma.InputJsonValue });
+          }
         } catch (error) {
           if (error instanceof JobCancelledError) throw error;
           // eslint-disable-next-line no-console -- worker process logging

@@ -36,10 +36,35 @@ export interface BaselineTreeShape {
   roots: number;
 }
 
+export interface SpreadsheetColumnRole {
+  role: 'ID' | 'Section' | 'Title' | 'Details' | 'Type' | 'Group' | 'Column';
+  header: string;
+}
+
+export interface SpreadsheetSectionCount {
+  section: string;
+  count: number;
+}
+
+export interface SpreadsheetOverviewSummary {
+  sheetName: string | null;
+  rowCount: number;
+  columnCount: number;
+  columnRoles: SpreadsheetColumnRole[];
+  sections: SpreadsheetSectionCount[];
+  idPattern: string | null;
+  codedRowCount: number;
+  obligationRowCount: number;
+  standards: string[];
+  unresolvedCount: number;
+}
+
 export interface DocumentProfile {
   format: string;
   /** Absent when the baseline tree could not be had in time (the overview is shown without it). */
   baselineTree?: BaselineTreeShape;
+  /** Present for table-only files (spreadsheets/CSVs with no heading blocks). */
+  spreadsheetSummary?: SpreadsheetOverviewSummary;
   /** The bounded text the optional AI summary is written from (and checked against): purpose, outline, each section's opening sentence, cited standards. */
   summaryInput: string;
   purpose: ProfilePurpose | null;
@@ -360,7 +385,7 @@ function firstSentence(text: string): string {
 /** What a summary may be written from, and is checked against: only text the document itself contains, plus its section titles and counts. */
 function composeSummaryInput(blocks: Block[], purpose: ProfilePurpose | null, outline: ProfileOutlineEntry[], standards: string[], structure: DocumentProfile['structure'], requirements: string[] = []): string {
   const lines: string[] = [];
-  if (purpose) lines.push(purpose.number ? `§${purpose.number} ${purpose.title}: ${purpose.text}` : `Opening text: ${purpose.text}`);
+  if (purpose) lines.push(purpose.number ? `Section ${purpose.number} ${purpose.title}: ${purpose.text}` : `Opening text: ${purpose.text}`);
   // The real size of the file, so a summary that says "36 figures" is quoting the file, not inventing a number.
   lines.push(`Structure: ${structure.sectionCount} sections, ${structure.depth} levels deep, ${structure.tables} tables, ${structure.figures} figures`);
   // Early, so a long section list cut at SUMMARY_INPUT_CHARS never cuts the requirements away.
@@ -390,6 +415,139 @@ function composeSummaryInput(blocks: Block[], purpose: ProfilePurpose | null, ou
   return points.length <= SUMMARY_INPUT_CHARS ? joined : points.slice(0, SUMMARY_INPUT_CHARS).join('').trimEnd();
 }
 
+const DOTTED_SECTION_CELL = /^\d+(?:\.\d+)+\.?$/;
+const CODED_ID_CELL = /^[A-Za-z]{2,}(?:[-_][A-Za-z0-9]+)*[-_]\d+$/;
+const PLAIN_INT_CELL = /^\d+$/;
+const TYPE_VALUE_CELL = /^(?:epic|feature|requirement|user story|bug|task|test case)$/i;
+const SHEET_OBLIGATION = /\b(?:shall|must)\b/i;
+
+function deriveIdPattern(code: string): string {
+  return code.replace(/\d+/g, (digits) => '#'.repeat(digits.length));
+}
+
+function buildSpreadsheetSummary(tables: Table[]): SpreadsheetOverviewSummary | undefined {
+  if (tables.length === 0) return undefined;
+  const primary = tables[0];
+  const headerRow = (primary.cells[0] ?? []).map((cell) => (cell?.text ?? '').trim());
+  const dataRows = primary.cells.slice(1);
+  const columnCount = Math.max(headerRow.length, ...dataRows.map((r) => r.length), 0);
+  const rowCount = tables.reduce((sum, t) => sum + Math.max(0, t.cells.length - 1), 0);
+
+  let idCol = -1;
+  let idPattern: string | null = null;
+  let codedRowCount = 0;
+  let sectionCol = -1;
+  let typeCol = -1;
+  let detailsCol = -1;
+  let detailsAvg = 0;
+  const sectionCounts = new Map<string, number>();
+
+  for (let c = 0; c < columnCount; c += 1) {
+    const vals = dataRows.map((r) => (r[c]?.text ?? '').trim()).filter(Boolean);
+    if (vals.length === 0) continue;
+    const avgLen = vals.reduce((s, v) => s + v.length, 0) / vals.length;
+
+    const coded = vals.filter((v) => CODED_ID_CELL.test(v));
+    if (idCol === -1 && coded.length / vals.length >= 0.5) {
+      idCol = c;
+      codedRowCount = coded.length;
+      idPattern = deriveIdPattern(coded[0]);
+      continue;
+    }
+
+    const dotted = vals.filter((v) => DOTTED_SECTION_CELL.test(v));
+    if (sectionCol === -1 && dotted.length / vals.length >= 0.5) {
+      sectionCol = c;
+      for (const v of dotted) {
+        const parts = v.replace(/\.$/, '').split('.');
+        const parent = parts.slice(0, -1).join('.');
+        if (parent) sectionCounts.set(parent, (sectionCounts.get(parent) ?? 0) + 1);
+      }
+      continue;
+    }
+
+    const typed = vals.filter((v) => TYPE_VALUE_CELL.test(v));
+    if (typeCol === -1 && typed.length / vals.length >= 0.5) {
+      typeCol = c;
+      continue;
+    }
+
+    const hasObligation = vals.some((v) => SHEET_OBLIGATION.test(v));
+    if ((avgLen >= 60 || hasObligation) && avgLen > detailsAvg) {
+      detailsCol = c;
+      detailsAvg = avgLen;
+    }
+  }
+
+  let titleCol = -1;
+  let bestTitleScore = -1;
+  for (let c = 0; c < columnCount; c += 1) {
+    if (c === idCol || c === sectionCol || c === typeCol || c === detailsCol) continue;
+    const vals = dataRows.map((r) => (r[c]?.text ?? '').trim()).filter(Boolean);
+    if (vals.length === 0) continue;
+    if (vals.every((v) => PLAIN_INT_CELL.test(v))) continue;
+    const avgLen = vals.reduce((s, v) => s + v.length, 0) / vals.length;
+    const distinctRatio = new Set(vals).size / vals.length;
+    if (avgLen >= 6 && avgLen <= 80 && distinctRatio >= 0.5 && avgLen > bestTitleScore) {
+      titleCol = c;
+      bestTitleScore = avgLen;
+    }
+  }
+
+  const columnRoles: SpreadsheetColumnRole[] = [];
+  for (let c = 0; c < columnCount; c += 1) {
+    const header = headerRow[c] || `Column ${c + 1}`;
+    let role: SpreadsheetColumnRole['role'] = 'Column';
+    if (c === idCol) role = 'ID';
+    else if (c === sectionCol) role = 'Section';
+    else if (c === typeCol) role = 'Type';
+    else if (c === detailsCol) role = 'Details';
+    else if (c === titleCol) role = 'Title';
+    else {
+      const vals = dataRows.map((r) => (r[c]?.text ?? '').trim()).filter(Boolean);
+      const distinct = new Set(vals).size;
+      if (vals.length >= 4 && distinct >= 1 && distinct <= Math.floor(vals.length * 0.5) && !vals.every((v) => PLAIN_INT_CELL.test(v))) {
+        role = 'Group';
+      }
+    }
+    columnRoles.push({ role, header: header.slice(0, 200) });
+  }
+
+  let obligationRowCount = 0;
+  let unresolvedCount = 0;
+  const standardSet = new Set<string>();
+  for (const table of tables) {
+    for (const row of table.cells.slice(1)) {
+      if (row.some((cell) => cell && SHEET_OBLIGATION.test(cell.text ?? ''))) obligationRowCount += 1;
+      for (const cell of row) {
+        const text = cell?.text ?? '';
+        if (!text) continue;
+        unresolvedCount += markersIn(text).length;
+        for (const match of text.matchAll(STANDARD)) {
+          standardSet.add(match[0].replace(/\s+/g, ' ').trim());
+        }
+      }
+    }
+  }
+
+  const sections: SpreadsheetSectionCount[] = Array.from(sectionCounts.entries())
+    .slice(0, 60)
+    .map(([section, count]) => ({ section, count }));
+
+  return {
+    sheetName: primary.caption ?? null,
+    rowCount,
+    columnCount,
+    columnRoles: columnRoles.slice(0, 30),
+    sections,
+    idPattern,
+    codedRowCount,
+    obligationRowCount,
+    standards: Array.from(standardSet).slice(0, 30),
+    unresolvedCount,
+  };
+}
+
 export function buildDocumentProfile(doc: CanonicalDoc): DocumentProfile {
   const blocks = doc.blocks ?? [];
   const standards = findStandards(blocks);
@@ -408,6 +566,10 @@ export function buildDocumentProfile(doc: CanonicalDoc): DocumentProfile {
   }
   const purpose = findPurpose(blocks);
   const structure = describeStructure(doc, blocks);
+  const spreadsheetSummary =
+    blocks.filter((b) => b.kind === 'heading').length === 0 && (doc.tables ?? []).length > 0
+      ? buildSpreadsheetSummary(doc.tables ?? [])
+      : undefined;
   return {
     format: doc.document?.format ?? 'unknown',
     purpose,
@@ -417,6 +579,7 @@ export function buildDocumentProfile(doc: CanonicalDoc): DocumentProfile {
     standards: { count: standards.length, examples: standards.slice(0, MAX_LISTED), applicableDocuments: applicable },
     glossary: findSection(blocks, GLOSSARY_HEADING),
     structure,
+    ...(spreadsheetSummary ? { spreadsheetSummary } : {}),
   };
 }
 
@@ -425,7 +588,7 @@ export function composeProfileLines(profile: DocumentProfile): string[] {
   const lines: string[] = [];
   if (!profile.purpose && profile.structure.sectionCount > 0) lines.push('No Scope, Purpose or Introduction section was found, so the file itself does not say what it is for.');
   if (profile.purpose) {
-    const where = profile.purpose.number ? `§${profile.purpose.number} ${profile.purpose.title}`.trim() : 'the opening text';
+    const where = profile.purpose.number ? `section ${profile.purpose.number} ${profile.purpose.title}`.trim() : 'the opening text';
     lines.push(`Purpose, quoted from ${where}: “${profile.purpose.text}”${profile.purpose.truncated ? ' …' : ''}`);
   }
   const s = profile.structure;
@@ -476,6 +639,7 @@ export function sanitizeHint(text: string, maxChars: number): string {
  * headings can be trusted, what the baseline parser builds from them, and the top-level sections. Context only, and bounded.
  */
 export function composeStructureHint(profile: DocumentProfile): string {
+  if (profile.spreadsheetSummary) return boundedHint(sheetHintParts(profile.spreadsheetSummary, profile.structure));
   const s = profile.structure;
   const parts = [
     `How this document is built (from its text and structure; context only, never a source of values): ${s.sectionCount} sections, ${s.depth} levels deep, ${s.tables} tables, ${s.figures} figures; heading detection looks ${s.headingDetection === 'reliable' ? 'reliable' : s.headingDetection === 'partial' ? 'partly reliable' : 'absent'}.`,
@@ -488,6 +652,35 @@ export function composeStructureHint(profile: DocumentProfile): string {
   if (profile.outline.length > 0) {
     parts.push(`Top-level sections: ${profile.outline.slice(0, MAX_LISTED).map((e) => sanitizeHint(`${e.number ?? ''} ${e.title}`, TITLE_CHARS)).join('; ')}${profile.outline.length > MAX_LISTED ? '; …' : ''}.`);
   }
+  return boundedHint(parts);
+}
+
+const ROLE_MEANING: Record<SpreadsheetColumnRole['role'], string> = {
+  ID: 'ID', Section: 'section number', Title: 'title', Details: 'text', Type: 'type', Group: 'group', Column: 'not classified',
+};
+
+/** A table-based file has no headings: it is described by its columns and the section numbers in its rows. No Epic or Feature counts, the file defines none. */
+function sheetHintParts(sheet: SpreadsheetOverviewSummary, structure: DocumentProfile['structure']): string[] {
+  const parts = [
+    `How this document is built (from its columns and rows; context only, never a source of values): ${sheet.sheetName ? `sheet “${sanitizeHint(sheet.sheetName, TITLE_CHARS)}”` : 'a table'}, ${counted(sheet.rowCount, 'data row')}${structure.tables > 1 ? ` in ${structure.tables} tables` : ''}.`,
+    `Columns: ${sheet.columnRoles.map((c) => `${sanitizeHint(c.header, 60)} = ${ROLE_MEANING[c.role]}`).join('; ')}.`,
+  ];
+  if (sheet.idPattern) parts.push(`IDs look like ${sanitizeHint(sheet.idPattern, 40)}.`);
+  if (sheet.sections.length > 0) {
+    const rows = new Map(sheet.sections.map((x) => [x.section, x.count]));
+    // A parent with no rows of its own is still a level of the hierarchy.
+    for (const { section } of sheet.sections) {
+      const levels = section.split('.');
+      for (let i = 1; i < levels.length; i += 1) if (!rows.has(levels.slice(0, i).join('.'))) rows.set(levels.slice(0, i).join('.'), 0);
+    }
+    const listed = [...rows.keys()].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    parts.push(`Sections, numbered only: ${listed.map((n) => (rows.get(n) ? `${n} (${counted(rows.get(n)!, 'row')})` : n)).join(', ')}.`);
+  }
+  if (sheet.standards.length > 0) parts.push(`Standards named: ${sheet.standards.slice(0, MAX_LISTED).join(', ')}.`);
+  return [...parts, ...structure.notes];
+}
+
+function boundedHint(parts: string[]): string {
   const hint = sanitizeHint(parts.join(' '), STRUCTURE_HINT_CHARS + 1);
   return Array.from(hint).length <= STRUCTURE_HINT_CHARS ? hint : `${sanitizeHint(hint, STRUCTURE_HINT_CHARS - 1)}…`;
 }

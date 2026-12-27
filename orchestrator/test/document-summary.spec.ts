@@ -18,7 +18,7 @@ describe('the summary input the profile prepares', () => {
     const profile = buildDocumentProfile(
       doc([h(1, '1', 'Scope'), p('This ICD defines the interfaces of the backplane. It also lists limits.'), h(1, '2', 'Power'), p('The unit is powered per MIL-STD-704F from the aircraft bus. More text follows here.')]),
     );
-    expect(profile.summaryInput).toContain('§1 Scope');
+    expect(profile.summaryInput).toContain('Section 1 Scope');
     expect(profile.summaryInput).toContain('This ICD defines the interfaces of the backplane.');
     expect(profile.summaryInput).toContain('2 Power');
     expect(profile.summaryInput).toContain('The unit is powered per MIL-STD-704F from the aircraft bus.');

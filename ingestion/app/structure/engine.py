@@ -1378,6 +1378,12 @@ def assemble(units: list[Unit], answer: dict) -> Structure:
     ] = []  # (unit, offset, order at one place: closing first, then opening, state)
     for sec in answer["sections"]:
         text = by_id[sec["title_unit"]].text
+        if sec.get("synthetic"):
+            # Synthetic container (e.g. "Section 4.1.3" from a dotted section column):
+            # keep a valid 0-length title_ref on the first member's unit, and emit NO
+            # title/context markers so the member row's text stays untouched for its Requirement.
+            s.sections.append(Section(sec["key"], sec["title_unit"], sec.get("parent"), (0, 0)))
+            continue
         if "title_start" in sec:  # read by code (explicit structure): exact offsets
             span = (sec["title_start"], sec["title_end"])
         else:

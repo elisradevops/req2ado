@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { Alert } from '../ui/Alert';
-import type { DocumentOverview } from '../api/jobs';
+import type { DocumentOverview, SpreadsheetOverviewSummary } from '../api/jobs';
 import { LABEL_MICRO } from '../utils/labelMicro';
 import { cn } from '../lib/cn';
 
@@ -27,6 +27,123 @@ function teaserOf(overview: DocumentOverview): string {
   return first.length <= TEASER_CHARS ? first : `${first.slice(0, TEASER_CHARS - 1).trimEnd()}…`;
 }
 
+function renderOverviewLine(line: string): React.ReactNode {
+  const match = /^(.*?columns:\s*)(.+?)(\.)?$/.exec(line);
+  if (!match) return line;
+  const [, prefix, colsRaw, trailing] = match;
+  const cols = colsRaw.split(/,\s*/).filter(Boolean);
+  return (
+    <>
+      {prefix}
+      {cols.map((col, idx) => (
+        <span key={`${idx}-${col}`}>
+          {idx > 0 && <span className="text-ink-3">, </span>}
+          <bdi>{col}</bdi>
+        </span>
+      ))}
+      {trailing ?? ''}
+    </>
+  );
+}
+
+const MAX_SECTION_PILLS = 12;
+
+function SpreadsheetOverviewDetails({ summary }: { summary: SpreadsheetOverviewSummary }): React.ReactElement {
+  const shownSections = summary.sections.slice(0, MAX_SECTION_PILLS);
+  const moreSections = Math.max(0, summary.sections.length - shownSections.length);
+  const hasSignals =
+    Boolean(summary.idPattern) ||
+    summary.obligationRowCount > 0 ||
+    summary.standards.length > 0 ||
+    summary.unresolvedCount > 0;
+
+  return (
+    <div className="flex flex-col gap-3" data-testid="spreadsheet-overview">
+      <p className="text-sm text-ink-1">
+        {summary.sheetName ? (
+          <>
+            Sheet <span className="font-medium">“{summary.sheetName}”</span>
+          </>
+        ) : (
+          'Table'
+        )}
+        <span className="text-ink-3">
+          {' · '}
+          {summary.rowCount} data {summary.rowCount === 1 ? 'row' : 'rows'}
+          {' · '}
+          {summary.columnCount} {summary.columnCount === 1 ? 'column' : 'columns'}
+        </span>
+      </p>
+
+      {summary.columnRoles.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs font-semibold text-ink-2">Detected columns</span>
+          <div className="flex flex-wrap gap-1.5">
+            {summary.columnRoles.map((col, idx) => (
+              <span
+                key={`${idx}-${col.header}`}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-hairline bg-canvas px-2 py-0.5 text-xs text-ink-1"
+              >
+                <span className="font-semibold text-ink-3">{col.role}</span>
+                <bdi className="font-medium">{col.header}</bdi>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {shownSections.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs font-semibold text-ink-2">Detected sections</span>
+          <div className="flex flex-wrap gap-1.5">
+            {shownSections.map((s) => (
+              <span
+                key={s.section}
+                className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-canvas px-2 py-0.5 font-mono text-xs text-ink-2"
+              >
+                <span>Section {s.section}</span>
+                <span className="tabular-nums text-ink-3">({s.count})</span>
+              </span>
+            ))}
+            {moreSections > 0 && (
+              <span className="inline-flex items-center px-1.5 py-0.5 text-xs text-ink-3">+{moreSections} more</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {hasSignals && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs font-semibold text-ink-2">Content signals</span>
+          <div className="flex flex-wrap gap-1.5 text-xs">
+            {summary.idPattern && (
+              <span className="rounded-sm border border-hairline bg-canvas px-2 py-0.5 text-ink-2">
+                ID pattern: <span className="font-mono font-medium text-ink-1">{summary.idPattern}</span>{' '}
+                <span className="tabular-nums text-ink-3">({summary.codedRowCount})</span>
+              </span>
+            )}
+            {summary.obligationRowCount > 0 && (
+              <span className="rounded-sm border border-hairline bg-canvas px-2 py-0.5 text-ink-2">
+                <span className="tabular-nums font-medium text-ink-1">{summary.obligationRowCount}</span> requirement statements
+              </span>
+            )}
+            {summary.standards.length > 0 && (
+              <span className="rounded-sm border border-hairline bg-canvas px-2 py-0.5 text-ink-2">
+                Standards: <span className="font-medium text-ink-1">{summary.standards.join(', ')}</span>
+              </span>
+            )}
+            {summary.unresolvedCount > 0 && (
+              <span className="rounded-sm border border-hairline bg-canvas px-2 py-0.5 text-ink-2">
+                <span className="tabular-nums font-medium text-ink-1">{summary.unresolvedCount}</span> TBD/TBC
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * The lines read off the file. The first few are shown, the rest on request, so a long list never pushes the page's next action away. Each line
  * takes its own text direction (Hebrew reads right to left) and wraps long unbroken strings.
@@ -40,7 +157,7 @@ export function OverviewLines({ lines }: { lines: string[] }): React.ReactElemen
         {shown.map((line, index) => (
           // the text can repeat, so the position is part of the key
           <li key={`${index}-${line}`} dir="auto" className="break-words">
-            {line}
+            {renderOverviewLine(line)}
           </li>
         ))}
       </ul>
@@ -90,7 +207,9 @@ export function DocumentOverviewCard({ overview }: { overview: DocumentOverview 
           )}
           <div className="flex flex-col gap-1">
             {overview.aiSummary && <span className="text-xs font-semibold text-ink-2">From the file’s text and structure</span>}
-            {overview.lines && overview.lines.length > 0 ? (
+            {overview.spreadsheetSummary ? (
+              <SpreadsheetOverviewDetails summary={overview.spreadsheetSummary} />
+            ) : overview.lines && overview.lines.length > 0 ? (
               <OverviewLines lines={overview.lines} />
             ) : (
               <p dir="auto" className="break-words text-sm text-ink-1">{overview.synopsis}</p>

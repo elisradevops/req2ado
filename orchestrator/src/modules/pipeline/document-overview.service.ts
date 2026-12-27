@@ -60,5 +60,8 @@ export function parseDocumentOverview(raw: string | undefined): DocumentOverview
     // A model's paragraph, shown to the reader as text only: one paragraph, no control characters, bounded.
     ...(typeof value.aiSummary === 'string' && value.aiSummary.trim() ? { aiSummary: sanitizeHint(value.aiSummary, MAX_AI_SUMMARY_CHARS) } : {}),
     ...(typeof value.structureHint === 'string' ? { structureHint: sanitizeHint(value.structureHint, MAX_STRUCTURE_HINT_CHARS) } : {}),
+    ...(value.spreadsheetSummary && typeof value.spreadsheetSummary === 'object'
+      ? { spreadsheetSummary: value.spreadsheetSummary as DocumentOverview['spreadsheetSummary'] }
+      : {}),
   };
 }

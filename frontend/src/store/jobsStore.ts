@@ -26,6 +26,8 @@ export interface JobSummary {
 }
 
 export interface JobDetail {
+  // Absent from an older server.
+  fileContext?: import('../api/jobs').FileContext | null;
   id: string;
   // Plan S1/S2 (absent on an older server): the attempt shown, the review versions, whether it is queued, and the phases done.
   attempt?: number;

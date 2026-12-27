@@ -301,6 +301,9 @@ class Settings(BaseSettings):
     # and exact stage units, and lets the orchestrator compute a counted
     # percentage. Read-only observation; never changes a job's result.
     live_progress: bool = False
+    # file_context_in_scoring: With AI review on a spreadsheet, quality scoring is also told what the system is and what its abbreviations
+    # mean (app.leveling.file_context). Off until measured to make the findings better.
+    file_context_in_scoring: bool = False
     # llm_stream_drafting: stream the large drafting calls so the screen can
     # show items as the model writes them. The streamed text only feeds a
     # display observer -- the returned value still comes from the existing

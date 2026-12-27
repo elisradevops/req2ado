@@ -533,7 +533,7 @@ describe('NewJobWizard Step 1', () => {
 });
 
 describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
-  async function uploadAndConfigureAsSurvey(): Promise<void> {
+  async function uploadAndConfigureAsSurvey(fileName = 'req.docx'): Promise<void> {
     render(
       <ToastProvider>
         <MemoryRouter>
@@ -541,13 +541,24 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
         </MemoryRouter>
       </ToastProvider>,
     );
-    const file = new File(['x'], 'req.docx');
+    const file = new File(['x'], fileName);
     const input = screen.getByLabelText(/upload/i) as HTMLInputElement;
     await userEvent.upload(input, file);
     await waitFor(() => expect(screen.getByRole('button', { name: /configure|check and start/i })).not.toBeDisabled());
     await userEvent.click(screen.getByRole('button', { name: /configure|check and start/i }));
     await userEvent.click(screen.getByRole('radio', { name: /With AI review/i }));
   }
+
+  it('offers notes about the file for a spreadsheet only', async () => {
+    await uploadAndConfigureAsSurvey('req.xlsx');
+    await userEvent.type(screen.getByLabelText(/notes about this file/i), 'Airborne unit');
+    expect(screen.getByLabelText(/notes about this file/i)).toHaveValue('Airborne unit');
+  });
+
+  it('offers no notes for a document that would not read them', async () => {
+    await uploadAndConfigureAsSurvey();
+    expect(screen.queryByLabelText(/notes about this file/i)).not.toBeInTheDocument();
+  });
 
   it('SURVEY configure step shows the knowledge-base readiness strip; BASELINE does not', async () => {
     vi.spyOn(kbApi, 'listIngestedDocuments').mockResolvedValue([
@@ -1015,6 +1026,27 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     expect(jobsApi.submitJob).toHaveBeenCalledWith(
       expect.objectContaining({ mode: 'survey', documentOverview: { synopsis: OVERVIEW.synopsis, caveat: null, lines: OVERVIEW.lines, structureHint: OVERVIEW.structureHint } }),
     );
+  });
+
+  it('submits the spreadsheet details of the overview, so the job page shows them', async () => {
+    vi.spyOn(jobsApi, 'submitJob').mockResolvedValue({ jobId: 'job-1' });
+    const spreadsheetSummary = {
+      sheetName: 'Requirements',
+      rowCount: 20,
+      columnCount: 5,
+      columnRoles: [{ role: 'ID' as const, header: 'דרישה' }],
+      sections: [{ section: '4.1', count: 2 }],
+      idPattern: 'RR-REQ-###',
+      codedRowCount: 20,
+      obligationRowCount: 20,
+      standards: ['IEEE 1588'],
+      unresolvedCount: 0,
+    };
+    await openStep3({ ...OVERVIEW, spreadsheetSummary });
+
+    await userEvent.click(screen.getByRole('button', { name: /^start analysis$/i }));
+
+    expect(jobsApi.submitJob).toHaveBeenCalledWith(expect.objectContaining({ documentOverview: expect.objectContaining({ spreadsheetSummary }) }));
   });
 
   it('fades the step in when it changes, and keeps the same container so focus is not dropped', async () => {

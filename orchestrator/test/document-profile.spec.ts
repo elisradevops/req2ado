@@ -141,7 +141,7 @@ describe('composeProfileLines', () => {
     const lines = composeProfileLines(buildDocumentProfile(doc([h(1, '1', 'Scope'), p(SCOPE), h(1, '2', 'Applicable Documents'), li('MIL-STD-704F'), p('Value TBD')])));
     expect(lines.length).toBeGreaterThanOrEqual(4);
     expect(lines[0]).toContain(SCOPE);
-    expect(lines[0]).toMatch(/§1/);
+    expect(lines[0]).toMatch(/section 1 /);
     expect(lines.join('\n')).toMatch(/TBD/);
     expect(lines.join('\n')).toMatch(/MIL-STD-704F/);
     expect(lines.join('\n')).not.toMatch(/\bAI\b/);
@@ -216,6 +216,17 @@ describe('composeStructureHint', () => {
     expect(hint).toMatch(/2 headings state a requirement/);
     expect(hint).toMatch(/1 Epic, 2 Features and 5 Requirements/);
     expect(hint.length).toBeLessThanOrEqual(1000);
+  });
+
+  it('describes a spreadsheet by its columns and section numbers, not by headings it does not have', () => {
+    const rows = [['Section', 'Req', 'Text'], ['4.1.1', 'RR-REQ-101', 'The unit shall start.'], ['4.1.3.1', 'RR-REQ-205', 'The unit shall run from 28 VDC.']];
+    const sheet = { id: 't1', caption: 'Requirements', cells: rows.map((r) => r.map((text) => ({ text }))) };
+    const profile = { ...buildDocumentProfile({ ...doc([]), tables: [sheet] } as never), baselineTree: { epics: 1, features: 1, requirements: 1, depth: 3, roots: 1 } };
+    const hint = composeStructureHint(profile);
+    expect(hint).toContain('sheet “Requirements”, 2 data rows.');
+    expect(hint).toContain('Columns: Section = section number; Req = ID; Text = text.');
+    expect(hint).toContain('Sections, numbered only: 4, 4.1 (1 row), 4.1.3 (1 row).');
+    expect(hint).not.toMatch(/0 sections|baseline parser|§/);
   });
 
   it('is bounded however large the profile is', () => {

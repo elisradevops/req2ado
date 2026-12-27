@@ -30,4 +30,31 @@ export interface DocumentOverview {
    * How the file is built, for the SURVEY job's AI stage (appended to its document context). One line, no control characters. Carried to the job, never shown.
    */
   structureHint?: string;
+  spreadsheetSummary?: {
+    sheetName: string | null;
+    rowCount: number;
+    columnCount: number;
+    /**
+     * @maxItems 30
+     */
+    columnRoles: {
+      role: 'ID' | 'Section' | 'Title' | 'Details' | 'Type' | 'Group' | 'Column';
+      header: string;
+    }[];
+    /**
+     * @maxItems 60
+     */
+    sections: {
+      section: string;
+      count: number;
+    }[];
+    idPattern: string | null;
+    codedRowCount: number;
+    obligationRowCount: number;
+    /**
+     * @maxItems 30
+     */
+    standards: string[];
+    unresolvedCount: number;
+  };
 }

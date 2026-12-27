@@ -106,6 +106,8 @@ export interface PreviewResult {
   fileType: string;
   estimate: EtaEstimate;
   tableCount: number;
+  rowCount?: number;
+  columnCount?: number;
   openTbdCount: number;
   documentMap: DocumentMapSection[];
   /** The step-3 overview, made from the parsed text and structure alone. Absent from a server that predates it. */
@@ -128,6 +130,56 @@ export interface LeftOut {
   titleBlockId: string | null;
 }
 
+export interface SpreadsheetColumnRole {
+  role: 'ID' | 'Section' | 'Title' | 'Details' | 'Type' | 'Group' | 'Column';
+  header: string;
+}
+
+export interface SpreadsheetSectionCount {
+  section: string;
+  count: number;
+}
+
+// What a With AI review run's AI was told about a spreadsheet (shared/schemas/file-context.schema.json; hand-kept copy, like DocumentOverview).
+export interface FileContext {
+  version: 1;
+  aiStatus: 'not_run' | 'complete' | 'unavailable';
+  format: string;
+  headerLanguage: 'en' | 'he' | 'mixed' | null;
+  contentLanguage: 'en' | 'he' | 'mixed' | null;
+  sheets: {
+    name: string | null;
+    rows: number;
+    columns: { header: string; role: 'id' | 'title' | 'text' | 'section' | 'group' | 'unused'; readBy: 'code' | 'ai'; example: string | null }[];
+    sections: { number: string | null; name: string | null; nameOrigin: 'file' | 'ai' | null; rows: number }[];
+    idPattern: string | null;
+  }[];
+  terms: { term: string; definition: string | null; origin: 'file' | 'ai' }[];
+  standards: string[];
+  purpose: string | null;
+  system: string | null;
+  themes: { title: string; detail: string; sections: string[] }[];
+  // The uploader's own words about the file.
+  notes?: string | null;
+  // Exactly what was sent to the model.
+  text: string;
+  scoringText: string;
+  hash: string;
+}
+
+export interface SpreadsheetOverviewSummary {
+  sheetName: string | null;
+  rowCount: number;
+  columnCount: number;
+  columnRoles: SpreadsheetColumnRole[];
+  sections: SpreadsheetSectionCount[];
+  idPattern: string | null;
+  codedRowCount: number;
+  obligationRowCount: number;
+  standards: string[];
+  unresolvedCount: number;
+}
+
 /** The wizard's overview of a document: `lines` is what step 3 shows, each read off the document's text and structure. */
 export interface DocumentOverview {
   synopsis: string;
@@ -137,6 +189,8 @@ export interface DocumentOverview {
   aiSummary?: string;
   /** How the file is built, for the SURVEY job's AI stage; carried to the job, never shown. */
   structureHint?: string;
+  /** Structured spreadsheet summary for table-only files (columns, roles, sections, content signals). */
+  spreadsheetSummary?: SpreadsheetOverviewSummary;
 }
 
 /**
@@ -467,6 +521,8 @@ export interface SubmitJobParams {
   iterationPath?: string;
   // How wide the duplicate check looks: the area path and everything under it (the default; not sent) or the whole project.
   dedupScope?: 'area_path' | 'project';
+  // With AI review on a spreadsheet: facts the file does not state, given to the AI as background.
+  fileNotes?: string;
   // SURVEY-only LLM model override (BASELINE never calls an LLM). Unset
   // means "use whatever the orchestrator is configured with".
   model?: string;
@@ -646,6 +702,7 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.state) form.append('state', params.state);
   if (params.iterationPath) form.append('iterationPath', params.iterationPath);
   if (params.dedupScope === 'project') form.append('dedupScope', params.dedupScope);
+  if (params.fileNotes) form.append('fileNotes', params.fileNotes);
   if (params.model) form.append('model', params.model);
   if (params.documentOverview) form.append('documentOverview', JSON.stringify(params.documentOverview));
   if (params.rulebookId) form.append('rulebookId', params.rulebookId);

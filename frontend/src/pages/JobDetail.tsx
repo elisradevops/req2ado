@@ -51,7 +51,8 @@ import {
   type AuditEntry,
   type TokenUsageRow,
   type DebugCaptureEntry,
-  type DocumentOverview,
+  type FileContext,
+  DocumentOverview,
   type JobEventRecord,
   type JobSummaryReport,
   type MoveDiffEntryInput,
@@ -105,6 +106,7 @@ import {
 import { structureFindingsFor } from '../utils/itemIssues';
 import { QUEUED_COPY } from '../utils/labels';
 import { describeFailureCause, describeStoredFailure, failureAuditMessage } from '../utils/failureCause';
+import { runStartedAt } from '../utils/runStartedAt';
 import { isExcludedWithAncestors, reviewProgress } from '../utils/reviewQueue';
 import { WriteSummary, type WriteSummaryState } from '../components/WriteSummary';
 import { approvalBreakdown, type ApprovalMethod } from '../utils/approvalBreakdown';
@@ -160,6 +162,8 @@ import { RunNotes, runNotesSummary } from '../components/RunNotes';
 import { buildWizardModel, type WizardPhaseId, type WizardStepId } from '../utils/reviewWizard';
 import { EmptyState } from '../ui/EmptyState';
 import { DocumentOverviewCard } from '../components/DocumentOverviewCard';
+import { FileContextPanel } from '../components/FileContextPanel';
+import { RunTimeline } from '../components/RunTimeline';
 import { TokenUsagePanel } from '../components/TokenUsagePanel';
 
 // WID 300578's own field/expected/actual can carry the item's full
@@ -234,6 +238,7 @@ export function JobDetail(): React.ReactElement {
   }, [fading]);
   const [mode, setMode] = useState<string | null>(null);
   const [documentOverview, setDocumentOverview] = useState<DocumentOverview | null>(null);
+  const [fileContext, setFileContext] = useState<FileContext | null>(null);
   const [kbCitations, setKbCitations] = useState<KbCitation[]>([]);
   const [kbCoverage, setKbCoverage] = useState<KbCoverage | null>(null);
   // Items an earlier failed write already created in Azure DevOps (the server refuses changes to them): locks them in the details dialog.
@@ -509,6 +514,7 @@ export function JobDetail(): React.ReactElement {
         setStatus(job.status);
         setMode(job.mode);
         setDocumentOverview(job.documentOverview ?? null);
+        setFileContext(job.fileContext ?? null);
         setKbCitations(job.kbCitations ?? []);
         setKbCoverage(job.kbCoverage ?? null);
         setWrittenLocalIds(job.writtenLocalIds ?? []);
@@ -741,6 +747,7 @@ export function JobDetail(): React.ReactElement {
       attemptRef.current = job.attempt;
       setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
       setTableDescriptions(job.tableDescriptions ?? []);
+      setFileContext(job.fileContext ?? null);
     };
     // BE-016: before the stream is opened again (after a drop, or when this tab is shown again) the job is read over plain HTTP. A finished
     // job is shown as finished and no stream is reopened; a 401 here goes to login through httpClient. While our own write runs, the server
@@ -886,6 +893,23 @@ export function JobDetail(): React.ReactElement {
   // message) -- a historical entry already represented in the live tail
   // (the common case: the history fetch and an in-flight SSE connection
   // both cover the same recent window) is dropped rather than shown twice.
+  const latestPhase = narrations.at(-1)?.phase;
+  // Only a spreadsheet gets one, so no other job is read again for it.
+  const awaitsFileContext = mode === 'survey' && status === 'running' && !fileContext && Boolean(documentOverview?.spreadsheetSummary);
+  useEffect(() => {
+    if (!id || !awaitsFileContext) return;
+    let cancelled = false;
+    getJob(id).then(
+      (job) => {
+        if (!cancelled && job.fileContext) setFileContext(job.fileContext);
+      },
+      () => undefined, // the run's own refresh reads it again
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [id, awaitsFileContext, stage, latestPhase]);
+
   const mergedNarrations = useMemo<NarrationEvent[]>(() => {
     const seen = new Set(narrations.map((n) => `${n.phase}|${n.message}`));
     // Recorded times per event content, in order, so two identical events each get their own time.
@@ -2610,6 +2634,24 @@ export function JobDetail(): React.ReactElement {
     return message === null ? null : describeFailureCause(message);
   }, [storedFailure, failureAudit, audit]);
 
+  // The elapsed clock restarts with each attempt and each write: it never counts an earlier run or the wait for review.
+  const isWriting = status === 'writing';
+  // Until this run records its first event: a first attempt started with the job; a later run starts where this page first saw it.
+  const runSeenAt = useMemo(() => new Date().toISOString(), [id, isWriting, jobRun.attempt]);
+  const recordedRunStart = useMemo(
+    () =>
+      runStartedAt(
+        [
+          ...eventHistory.map((e) => ({ phase: e.phase, at: e.createdAt, attempt: (e.detail as { attempt?: number } | null)?.attempt })),
+          ...mergedNarrations,
+        ],
+        isWriting,
+        jobRun.attempt,
+      ),
+    [eventHistory, mergedNarrations, isWriting, jobRun.attempt],
+  );
+  const activeRunStartedAt = recordedRunStart ?? (isLive && (isWriting || jobRun.attempt > 1) ? runSeenAt : startedAt);
+
   const navIndex = navList.findIndex((entry) => entry.localId === selectedId);
   const hasPrevEntry = navIndex > 0;
   const hasNextEntry = navIndex !== -1 && navIndex < navList.length - 1;
@@ -2731,7 +2773,12 @@ export function JobDetail(): React.ReactElement {
   // What belongs to one phase, shown with that phase instead of in a global stack.
   const phaseBody = (key: LifecycleKey): React.ReactNode => (
     <>
-      {key === 'parse' && mode === 'survey' && documentOverview && <DocumentOverviewCard overview={documentOverview} />}
+      {/* The run's own reading of the file replaces the wizard's overview once it is saved. */}
+      {key === 'parse' && mode === 'survey' && fileContext && <FileContextPanel context={fileContext} />}
+      {key === 'parse' && mode === 'survey' && !fileContext && documentOverview && <DocumentOverviewCard overview={documentOverview} />}
+      {key === 'parse' && awaitsFileContext && (
+        <p className="mb-4 text-sm text-ink-3">Still reading the content. What the AI understood appears here when it has.</p>
+      )}
       {key === 'parse' && (
         <FigureDescriptions jobId={id!} items={figureDescriptions} outcomes={figureOutcomesByIndex} reasons={figureReasonsByIndex} />
       )}
@@ -2944,10 +2991,10 @@ export function JobDetail(): React.ReactElement {
           </span>
         </Alert>
       )}
-      {isRunDetailStatus(status) && stage && mode && startedAt && !liveLayout && (
+      {isRunDetailStatus(status) && stage && mode && activeRunStartedAt && !liveLayout && (
         <ProgressBanner
           stage={stage}
-          startedAt={startedAt}
+          startedAt={activeRunStartedAt}
           mode={mode as 'baseline' | 'survey'}
           narrations={mergedNarrations}
           completedSectionIndices={completedSectionIndices}
@@ -3327,18 +3374,21 @@ export function JobDetail(): React.ReactElement {
               )
             }
             action={
-              <Button variant="outline" size="sm" onClick={handleShowAudit}>
-                {audit.length > 0 ? 'Refresh audit' : 'View audit'}
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {(jobFailedEvent || status === 'failed') && (
+                  <Button size="sm" onClick={() => navigate('/new')}>
+                    Try another model
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={handleShowAudit}>
+                  {audit.length > 0 ? 'Refresh audit' : 'View audit'}
+                </Button>
+              </div>
             }
           />
-          {/* Prefers the durable full event history (JobEventRecord's shape
-              is a structural superset of AuditEntry's -- id/message/
-              createdAt) over the coarse AuditEntry list once it's loaded;
-              falls back to `audit` for a job that predates this change or
-              while the event-history fetch is still in flight. */}
-          <AuditEntryList
-            entries={eventHistory.length > 0 ? eventHistory.filter((event) => event.phase !== 'notice') : audit}
+          <RunTimeline
+            events={eventHistory.filter((event) => event.phase !== 'notice')}
+            fallbackAudit={audit}
             className="border-t border-hairline p-4"
           />
         </Card>
@@ -3785,13 +3835,13 @@ export function JobDetail(): React.ReactElement {
                         ? { done: last.blocksDone, total: last.blocksTotal, sectionsFound: last.sectionsFound, requirementsFound: last.requirementsFound, secondsLeft: last.secondsLeft }
                         : null;
                     })()}
-                    startedAt={startedAt}
+                    startedAt={activeRunStartedAt ?? undefined}
                   />
-                ) : isRunDetailStatus(status) && stage && mode && startedAt && (
+                ) : isRunDetailStatus(status) && stage && mode && activeRunStartedAt && (
                   <ProgressBanner
                     stage={stage}
                     status={status}
-                    startedAt={startedAt}
+                    startedAt={activeRunStartedAt}
                     mode={mode as 'baseline' | 'survey'}
                     narrations={mergedNarrations}
                     completedSectionIndices={completedSectionIndices}

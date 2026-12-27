@@ -1,0 +1,1 @@
+The <background> block says what the system is and what its abbreviations mean. Use it only to understand the words of an item. It is never part of an item's text: never answer "yes" because the background says something the item itself does not, and never quote from it.

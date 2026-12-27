@@ -118,6 +118,7 @@ export async function buildPreviewOverview(
       caveat: computeDeterministicCaveat(headings.length, depth, buildDocumentMap(content.blocks)),
       lines,
       structureHint: composeStructureHint(profile),
+      ...(profile.spreadsheetSummary ? { spreadsheetSummary: profile.spreadsheetSummary } : {}),
       profile,
     },
     ...(leftOut ? { leftOut } : {}),

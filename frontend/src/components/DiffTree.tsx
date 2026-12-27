@@ -1398,7 +1398,7 @@ function DiffTreeRow({
   // A Feature the Azure DevOps hierarchy needed (Requirements directly under a section): marked on the row itself, so it is never taken for
   // a section of the document while reviewing. Written to Azure DevOps like any Feature.
   const generatedEl = entry.mappingArtifact ? (
-    <Tooltip content="Not a section of the document: added because Requirements need a Feature above them. It is written to Azure DevOps as a Feature; rename or exclude it like any item.">
+    <Tooltip content="Added automatically so these Requirements have a parent Feature in Azure DevOps. Rename or exclude it like any other item.">
       <Chip
         tabIndex={chipTab}
         bg={CHIP_TONE.info.bg}
@@ -1407,7 +1407,7 @@ function DiffTreeRow({
         data-tone="info"
         data-testid="row-generated"
       >
-        Not in the document
+        Auto-added Feature
       </Chip>
     </Tooltip>
   ) : null;

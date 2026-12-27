@@ -2786,6 +2786,16 @@ updated N s ago`), and one bar labelled in the unit it counts (§16.20). Its bod
 | Review | the review workspace; the rail folds to the horizontal stepper so the tree has the full width |
 | Write | `WriteSubStepper` |
 
+**Notes about the file (Check and start, With AI review, spreadsheets only).** One optional text area above "More options", up to
+1,000 characters, for facts the file does not state. It is given to the AI as background, is part of the saved context, and is
+shown back in the File read panel. No other job is offered it, because no other job reads it.
+
+**What the AI understood (File read, With AI review, spreadsheets).** Once the run has saved its file context, `FileContextPanel`
+takes the place of the overview card and is **open, not folded**: the AI's reading (purpose, system, themes; labelled as AI-written,
+or said to be unavailable), four counts, the section structure (AI-suggested names said as such), the columns with what each was
+used as and whether code or AI read it, and the exact text given to the AI, with Copy. Sections are written "Section 4.1", never
+with the section sign. Until it is saved, the running view says the content is still being read.
+
 **Looking back and ahead.** A finished phase's view is read-only: what it produced (counts and identifiers in
 mono), its own notices, and its duration **only when derivable from event timestamps** and never worded as an
 estimate. A pending phase's view states its purpose and what it will use (the model, N knowledge-base files). **No

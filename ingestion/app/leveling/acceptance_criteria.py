@@ -73,7 +73,7 @@ _MAX_CHILD_CHARS = 200
 _MAX_TABLES = 2
 _MAX_TABLE_CHARS = 1500
 _MAX_CONVENTION_ITEMS = 5
-_MAX_BACKGROUND_CHARS = 2000
+_MAX_BACKGROUND_CHARS = 3000  # a spreadsheet's whole file context (app.leveling.file_context.TEXT_MAX_CHARS)
 
 
 class AcceptanceCriteriaClient(Protocol):

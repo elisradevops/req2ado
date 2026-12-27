@@ -139,8 +139,13 @@ export function ItemDecisionStep({
     });
 
   const parentTitle = (entry: DryRunDiffEntry) => (entry.parentLocalId ? (entries.get(entry.parentLocalId)?.title ?? null) : null);
-  // Why an item is here: the first finding of the kind that names it.
+  // Why an item is here: concise per-item reason when a job-wide summary lists many codes,
+  // otherwise the first finding of the kind that names this item.
   const whyOf = (localId: string) => {
+    const entry = entries.get(localId);
+    if (kind === 'customer_requirement_not_found' && entry?.customerId) {
+      return `No item in Azure DevOps carries ${entry.customerId} — will be created without an Affects link.`;
+    }
     const record = kindGroup?.records.find((r) => r.nodeIds.includes(localId));
     return record ? warningRecordText(record) : '';
   };

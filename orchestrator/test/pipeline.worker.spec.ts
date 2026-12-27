@@ -3838,11 +3838,17 @@ describe('runPipelineJob', () => {
 
       expect(fakeOpenWebUiClient.uploadFile).not.toHaveBeenCalled(); // no primer
       expect(ingestion.ingest.mock.calls[0].at(-1)).toBe(true); // captions deferred
-      expect(ingestion.study).toHaveBeenCalledWith(parsed, { userId: 'user-1', model: 'gemma4:12b', jobId: 'job-s', signal: expect.any(AbortSignal) });
+      expect(ingestion.study).toHaveBeenCalledWith(parsed, { userId: 'user-1', model: 'gemma4:12b', jobId: 'job-s', signal: expect.any(AbortSignal), fileContext: true });
       expect(ingestion.captions).toHaveBeenCalledWith(parsed, 'job-s', expect.objectContaining({ study: theStudy, userId: 'user-1' }));
       expect(ingestion.level).toHaveBeenCalledWith(
         { ...captioned, study: theStudy }, 'survey', 'user-1', [], 'gemma4:12b', 'job-s', undefined, undefined, expect.any(AbortSignal),
       );
+    });
+
+    it('saves what the AI was told about the file with the job, when the Study describes one', async () => {
+      const fileContext = { version: 1, text: 'DOCUMENT' };
+      await run(client({ study: jest.fn().mockResolvedValue({ ...theStudy, file_context: fileContext }) }), true);
+      expect(fakePrisma.job.update).toHaveBeenCalledWith(expect.objectContaining({ data: { fileContext } }));
     });
 
     it('writes no captions when vision did not run for the document', async () => {

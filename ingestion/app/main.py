@@ -84,6 +84,7 @@ from app.leveling.checks.model import effective_checks
 from app.leveling.description_text import description_for_model
 from app.leveling.document_grammar import document_code_shape, requirement_coverage
 from app.leveling.document_map import publish_document_map
+from app.leveling.file_context import scoring_background
 from app.leveling.id_hierarchy import rows_from_table
 from app.leveling.id_tree_builder import (
     _TITLE_TAG_CHUNK_SIZE,
@@ -129,11 +130,20 @@ from app.request_identity import (
 )
 from app.source_excerpt import SourceExcerpt, excerpt_for_span, parse_cached
 from app.structure.reading_session import ReadingSessionError, ReadingSessionStore
+from app.study.customer_code import (
+    customer_code_details,
+    propose_customer_code,
+    with_proposed_customer_code,
+)
 from app.study.file_rules import study_tables, table_details
-from app.study.customer_code import customer_code_details, propose_customer_code, with_proposed_customer_code
 from app.study.model_rules import check_rulebook, document_details, prestudy, prestudy_version
 from app.study.reading import file_reading
-from app.study.rulebook import FileRulebook, customer_code_to_json, rulebook_from_json, rulebook_to_json
+from app.study.rulebook import (
+    FileRulebook,
+    customer_code_to_json,
+    rulebook_from_json,
+    rulebook_to_json,
+)
 from app.survey.llm_cache import LlmResponseCache
 from app.survey.orchestrator_llm_client import OrchestratorLlmClient
 from app.vision.emf_converter import convert_vector_image_to_png, sniff_vector_image_extension
@@ -2847,6 +2857,8 @@ def _study_progress(job_id: str | None) -> Callable[[int, int], None] | None:
 class StudyRequest(BaseModel):
     doc: CanonicalDoc  # its rulebook, when the file was pre-studied, decides which tables state their items' types
     model: str | None = None
+    file_context: bool = False  # a With AI review job: also describe a spreadsheet for the AI and the reviewer (Study.file_context)
+    notes: str | None = Field(default=None, max_length=1000)  # what the person said about the file, for that description
 
 
 @app.get("/study/version")
@@ -2891,6 +2903,8 @@ async def study_route(
             user_id,
             body.model,
             rulebook=rulebook,
+            file_context=body.file_context,
+            notes=body.notes,
             store=_study_store,
             limiter=_study_limiter,
             timings=_study_timings,
@@ -3096,6 +3110,9 @@ class ScoreItemRequest(BaseModel):
     category_checklist: list[str] | None = None
     user_id: str | None = None
     model: str | None = None
+    # The job's scoring background (its file context), so a rescore is told what the job's own scoring was. Used only when the
+    # file_context_in_scoring setting is on.
+    background: str | None = None
     # The item's place in the tree ({type, title, text} each; parents nearest first): the model grades it with them, as the job did
     # (owner rule, 2026-12-16). None: not known (an older orchestrator).
     parents: list[RelativeItem] | None = None
@@ -3220,7 +3237,8 @@ async def score_item(body: ScoreItemRequest, x_kb_org_scope: str | None = Header
             relatives=_relatives(body.parents, body.children),
         )
 
-    scored = await run_in_threadpool(_score)
+    with scoring_background(body.background if settings.file_context_in_scoring else None):
+        scored = await run_in_threadpool(_score)
     score, issues, category_scores, confidence, category_status = scored
     return ScoreItemResponse(
         quality_score=score,
@@ -3832,11 +3850,11 @@ def _read_structure_for_preview(body: StructureReadingRequest, on_progress: Call
     client = OrchestratorLlmClient(settings.orchestrator_url, settings.llm_proxy_bearer, model=body.model)
     units = structure_engine.units_of(body.doc)
     try:
-        # A table that states its own structure (a tracker export) is read by code, never by the model; the model reads the rest.
+        # A table that states its own structure (a tracker export or a studied spreadsheet) is read by code, never chunked for the model.
         structure = structure_engine.read_structure(
             units,
             structure_engine.client_ask(client, body.user_id),
-            preset=explicit_preset(body.doc, units),
+            preset=explicit_preset(body.doc, units, sheet_client=client, user_id=body.user_id),
             on_progress=on_progress,
             # Parts sized by the model's measured speed, so each fits well inside the time a model call may run (production's proxy cuts
             # one at about 300 s); what this reading measures is kept for the next.

@@ -21,6 +21,7 @@ const SCHEMAS = [
   { file: 'job-live.schema.json', bannerComment: sharedBanner('job-live.schema.json') },
   { file: 'document-overview.schema.json', bannerComment: sharedBanner('document-overview.schema.json') },
   { file: 'write-preview.schema.json', bannerComment: sharedBanner('write-preview.schema.json') },
+  { file: 'file-context.schema.json', bannerComment: sharedBanner('file-context.schema.json') },
 ];
 
 function sharedBanner(schemaFile) {

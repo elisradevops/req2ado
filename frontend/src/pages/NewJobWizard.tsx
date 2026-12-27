@@ -73,7 +73,7 @@ import { OverviewLines } from '../components/DocumentOverviewCard';
 import { type RulesStatus } from '../components/FileRulesCard';
 import { AiSummaryBlock, FileReadingCard } from '../components/FileReadingCard';
 import { type StudyStatus } from '../components/DocumentStudyCard';
-import { TextField } from '../ui/TextField';
+import { TextField, TextArea } from '../ui/TextField';
 import { Button } from '../ui/Button';
 import { Spinner } from '../ui/Spinner';
 import { Alert } from '../ui/Alert';
@@ -247,7 +247,9 @@ function WorthKnowingCard({ preview, parsing, previousRuns }: { preview: Preview
           <span className="font-semibold text-ink-1">
             {preview.tableCount} table{preview.tableCount === 1 ? '' : 's'} detected.
           </span>{' '}
-          Every row counts as its own block, which is part of why the block count can look higher than the page count suggests.
+          {preview.blockCount === 0
+            ? 'Each data row will be mapped as a work item using the sheet’s columns.'
+            : 'Every row counts as its own block, which is part of why the block count can look higher than the page count suggests.'}
         </>
       ),
     });
@@ -507,6 +509,8 @@ export function NewJobWizard(): React.ReactElement {
     </>
   );
   const [file, setFile] = useState<File | null>(initial.file);
+  const [fileNotes, setFileNotes] = useState(initial.fileNotes);
+  const takesNotes = mode === 'survey' && /\.(xlsx|xls|csv)$/i.test(file?.name ?? '');
   // Plan S1/S5: made when the file is chosen and replaced with it. Start sends it, so a repeated Start (a lost response, a double click)
   // returns the job the first one made instead of a second job.
   const [intakeKey, setIntakeKey] = useState<string>(() => newIntakeKey());
@@ -819,8 +823,8 @@ export function NewJobWizard(): React.ReactElement {
   }, [file, model, structureRun, dropStructureSession, readingsWanted.structure]);
   // Mirror the user's work into the draft store so it survives a visit to another page (cleared on submit, replace and logout).
   useEffect(() => {
-    useNewJobDraftStore.getState().patch({ step, file, preview, parseStatus, mode, model, project, areaPath, state, iterationPath, dedupScope });
-  }, [step, file, preview, parseStatus, mode, model, project, areaPath, state, iterationPath, dedupScope]);
+    useNewJobDraftStore.getState().patch({ step, file, preview, parseStatus, mode, model, project, areaPath, state, iterationPath, dedupScope, fileNotes });
+  }, [step, file, preview, parseStatus, mode, model, project, areaPath, state, iterationPath, dedupScope, fileNotes]);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelListing, setModelListing] = useState<ModelListing | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -833,6 +837,7 @@ export function NewJobWizard(): React.ReactElement {
         caveat: preview.overview.caveat,
         ...(preview.overview.lines ? { lines: preview.overview.lines } : {}),
         ...(preview.overview.structureHint ? { structureHint: preview.overview.structureHint } : {}),
+        ...(preview.overview.spreadsheetSummary ? { spreadsheetSummary: preview.overview.spreadsheetSummary } : {}),
       }
     : null;
   // The optional AI summary: fetched in the background while step 3 is open, never waited on (Start is always available), and hidden when
@@ -1411,6 +1416,7 @@ export function NewJobWizard(): React.ReactElement {
         state: state || undefined,
         iterationPath: iterationPath || undefined,
         dedupScope: dedupScope === 'project' ? 'project' : undefined,
+        ...(takesNotes && fileNotes.trim() ? { fileNotes: fileNotes.trim() } : {}),
         // Both modes: the reading and the job use the same model. "Default" sends none; the server then freezes the connection's model.
         model: model || undefined,
         // The rulebook shown in the card: the job is built from exactly it (only when the study learned something worth storing).
@@ -1514,7 +1520,10 @@ export function NewJobWizard(): React.ReactElement {
                       <p className="truncate text-sm font-medium">{file.name}</p>
                       <p className="font-mono text-meta text-ink-3">
                         {formatFileSize(file.size)}
-                        {preview && ` · ${preview.sectionCount} section${preview.sectionCount === 1 ? '' : 's'}`}
+                        {preview &&
+                          (preview.blockCount === 0 && preview.tableCount > 0
+                            ? ` · ${preview.tableCount} sheet${preview.tableCount === 1 ? '' : 's'}${preview.rowCount != null ? ` · ${preview.rowCount} row${preview.rowCount === 1 ? '' : 's'}` : ''}`
+                            : ` · ${preview.sectionCount} section${preview.sectionCount === 1 ? '' : 's'}`)}
                       </p>
                     </div>
                   </div>
@@ -1547,34 +1556,69 @@ export function NewJobWizard(): React.ReactElement {
                 read as a real, confirmed answer ("zero figures found")
                 rather than "not known yet". */}
             <div className="grid grid-cols-2 gap-2.5">
-              <StatTile
-                value={preview?.blockCount ?? '--'}
-                label="Text blocks"
-                icon={LayoutGrid}
-                hint="Paragraphs, list items and table rows."
-                interactive
-              />
-              <StatTile
-                value={preview?.sectionCount ?? '--'}
-                label="Sections"
-                icon={AlignLeft}
-                hint="Heading-level groups."
-                interactive
-              />
-              <StatTile
-                value={preview?.figureCount ?? '--'}
-                label="Figures"
-                icon={Image}
-                hint="Images the vision model will describe."
-                interactive
-              />
-              <StatTile
-                value={preview?.depth ?? '--'}
-                label="Heading levels"
-                icon={Layers}
-                hint="Deepest heading nesting found."
-                interactive
-              />
+              {preview && preview.blockCount === 0 && preview.tableCount > 0 ? (
+                <>
+                  <StatTile
+                    value={preview.tableCount}
+                    label="Sheets"
+                    icon={Table2}
+                    hint="Worksheets or tables detected in the file."
+                    interactive
+                  />
+                  <StatTile
+                    value={preview.rowCount ?? '--'}
+                    label="Data rows"
+                    icon={LayoutGrid}
+                    hint="Rows below the header row."
+                    interactive
+                  />
+                  <StatTile
+                    value={preview.columnCount ?? '--'}
+                    label="Columns"
+                    icon={AlignLeft}
+                    hint="Columns detected in the sheet."
+                    interactive
+                  />
+                  <StatTile
+                    value={preview.figureCount}
+                    label="Figures"
+                    icon={Image}
+                    hint="Embedded images the vision model will describe."
+                    interactive
+                  />
+                </>
+              ) : (
+                <>
+                  <StatTile
+                    value={preview?.blockCount ?? '--'}
+                    label="Text blocks"
+                    icon={LayoutGrid}
+                    hint="Paragraphs, list items and table rows."
+                    interactive
+                  />
+                  <StatTile
+                    value={preview?.sectionCount ?? '--'}
+                    label="Sections"
+                    icon={AlignLeft}
+                    hint="Heading-level groups."
+                    interactive
+                  />
+                  <StatTile
+                    value={preview?.figureCount ?? '--'}
+                    label="Figures"
+                    icon={Image}
+                    hint="Images the vision model will describe."
+                    interactive
+                  />
+                  <StatTile
+                    value={preview?.depth ?? '--'}
+                    label="Heading levels"
+                    icon={Layers}
+                    hint="Deepest heading nesting found."
+                    interactive
+                  />
+                </>
+              )}
             </div>
             {/* Never renders empty -- with no file it states what will
                 eventually fill this space, never a blank card. */}
@@ -1935,6 +1979,16 @@ export function NewJobWizard(): React.ReactElement {
               onChange={setBusinessImpactField}
             />
           </section>
+          {takesNotes && (
+            <TextArea
+              label="Notes about this file (optional)"
+              value={fileNotes}
+              onChange={(e) => setFileNotes(e.target.value)}
+              maxLength={1000}
+              fullWidth
+              helperText="Facts the file does not state, such as the customer, platform or project phase. The AI reads them as background and never copies values from them into a requirement."
+            />
+          )}
           {/* Folded, but never unknown: the summary line states what each folded choice currently is. */}
           <details className="rounded-md border border-hairline bg-surface">
             <summary className="flex cursor-pointer flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-3">

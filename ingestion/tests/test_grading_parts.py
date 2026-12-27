@@ -149,3 +149,30 @@ def test_the_client_passes_needed_through_and_defaults_it_to_true() -> None:
     client._transport = httpx.MockTransport(handler)
     out = client.judge_requirement_checks({"r1": {"text": "x", "questions": {"q1": QUESTION}}})
     assert [p["needed"] for p in out["r1"]["q1"]["parts"]] == [False, True, True]
+
+
+def test_every_requirement_is_answered_across_several_calls_while_live_progress_is_on(monkeypatch) -> None:  # noqa: ANN001
+    # A progress report once called a method the live emitter does not have, after each call answered: every score was lost.
+    from app.config import settings
+    from app.leveling.live_context import live_emitter_scope
+    from app.logging_context import job_id_scope
+
+    ids = [f"r{i}" for i in range(20)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent = request.content.decode()
+        items = [{"id": i, "answers": [{"id": "q1", "answer": "yes", "quote": "x"}]} for i in ids if f"text of {i}." in sent]
+        return httpx.Response(200, json={"content": json.dumps({"items": items})})
+
+    class Redis:
+        def incr(self, name): return 1  # noqa: ANN001, E704
+        def expire(self, name, time): return True  # noqa: ANN001, E704
+        def hset(self, name, key, value): return 1  # noqa: ANN001, E704
+        def publish(self, channel, message): return 1  # noqa: ANN001, E704
+
+    monkeypatch.setattr(settings, "live_progress", True)
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="t")
+    client._transport = httpx.MockTransport(handler)
+    with job_id_scope("job-1"), live_emitter_scope("job-1", Redis()):
+        out = client.judge_requirement_checks({i: {"text": f"text of {i}.", "questions": {"q1": QUESTION}} for i in ids})
+    assert sorted(out) == sorted(ids)

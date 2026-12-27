@@ -51,6 +51,7 @@ from app.leveling.document_layout import (
     without_front_matter,
 )
 from app.leveling.document_study import DocumentStudyClient
+from app.leveling.file_context import scoring_background, section_names
 from app.leveling.hierarchy_check import HierarchyFixClient, suggest_hierarchy_fixes
 
 # Extracted to grounding.py (Phase 6, NEW-04) so id_tree_builder.py can use
@@ -1578,8 +1579,10 @@ def build_survey_tree(
     # A Study the orchestrator gave on the document (STUDY_PHASE on) replaces both the background study and the primer: its orientation is the
     # criteria's background, and no study of this run's own is started.
     given = study_of(doc)
+    described = given.file_context if given is not None else None
     if given is not None:
-        arguments["primer_context"] = orientation_text(given.orientation)
+        arguments["primer_context"] = described.text if described is not None else orientation_text(given.orientation)
+    scoring = described.scoringText if described is not None and settings.file_context_in_scoring else None
     # The study is owned here, never by the last step, so no thread of it outlives the job on any exit path (see app.leveling.study_runner).
     study_enabled = settings.survey_study_enabled
     handle: StudyHandle | None = None
@@ -1620,13 +1623,14 @@ def build_survey_tree(
     front = find_front_matter(doc, learned_front_matter(rulebook))
     arguments["doc"] = without_front_matter(doc, front)
     try:
-        tree = _build_survey_tree(
-            **arguments,
-            study_handle=handle,
-            study_enabled=study_enabled,
-            given_study=given,
-            criteria_limiter=study_limiter,
-        )
+        with scoring_background(scoring):
+            tree = _build_survey_tree(
+                **arguments,
+                study_handle=handle,
+                study_enabled=study_enabled,
+                given_study=given,
+                criteria_limiter=study_limiter,
+            )
     except BaseException:
         if (
             handle is not None
@@ -1659,10 +1663,16 @@ def build_survey_tree(
                 doc, tree, {t: r for t, r in study_tables(doc, rulebook).items() if t in rulebook.tables}
             )
         )
-    from app.structure.integration import finalize_canonical, uses_canonical_reading
+    from app.structure.integration import (
+        finalize_canonical,
+        name_synthetic_sections,
+        uses_canonical_reading,
+    )
 
     if uses_canonical_reading(doc):
         tree = finalize_canonical(tree, doc)
+        studied = study_of(doc)
+        name_synthetic_sections(tree, grouping_client, user_id=user_id, known=section_names(studied.file_context if studied else None))
     return assign_identity_v2(tree, doc)
 
 
