@@ -62,6 +62,8 @@ export interface CurrentPass {
   pass: string | null;
   /** A few of the items in the batch, by their own titles. */
   titles: string[];
+  /** Scoring only: how many of the batch's texts have their quality checks answered. */
+  checkedLine?: string | null;
   /** How far the open model call has got, as one sentence. */
   waitingLine: string | null;
 }
@@ -121,6 +123,7 @@ export function WorkingOnCard({
               ))}
             </ul>
           )}
+          {current.checkedLine && <p className='text-xs tabular-nums text-ink-2'>{current.checkedLine}</p>}
           {current.waitingLine && <p className='text-xs text-ink-3'>{current.waitingLine}</p>}
         </div>
       ) : (

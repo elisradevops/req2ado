@@ -509,6 +509,12 @@ export function ProgressBanner({
           line: modelCallTarget.charAt(0).toUpperCase() + modelCallTarget.slice(1),
           pass: modelProgress.pass,
           titles: (latest.sampleTitles ?? []).slice(0, 3),
+          checkedLine: modelProgress.checked
+            ? `Checked in this batch: ${modelProgress.checked.written} of ${modelProgress.checked.writtenTotal} as written` +
+              (modelProgress.checked.rewrittenTotal > 0
+                ? ` · ${modelProgress.checked.rewritten} of ${modelProgress.checked.rewrittenTotal} rewritten`
+                : '')
+            : null,
           waitingLine: answering
             ? `The model has been answering for ${formatDuration(modelProgressMs)}${answeringNote}`
             : `Waiting on the model's answer for this batch, ${formatDuration(modelProgressMs)} so far.`,
@@ -764,7 +770,7 @@ export function ProgressBanner({
                   color='var(--color-ink-2)'
                   className='border border-hairline-strong text-meta font-normal tabular-nums'
                 >
-                  {latest.draftCount} drafted
+                  {latest.draftCount} {isScoringPhase ? 'in this batch' : 'drafted'}
                 </Chip>
               )}
               {latest?.issuesFound != null && (
@@ -790,7 +796,7 @@ export function ProgressBanner({
                           key={file.sourceFile}
                           bg='var(--color-surface)'
                           color='var(--color-ink-2)'
-                          className='border border-hairline-strong font-mono text-meta font-normal tabular-nums'
+                          className='h-auto min-w-0 max-w-full whitespace-normal rounded-md [overflow-wrap:anywhere] border border-hairline-strong font-mono text-meta font-normal tabular-nums'
                         >
                           {file.sourceFile} · {similaritiesText(file.citations)}
                         </Chip>

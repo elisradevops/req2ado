@@ -51,6 +51,8 @@ export function itemsCsv(entries: DryRunDiffEntry[]): string {
   return '﻿' + [header, ...lines].map((cells) => cells.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 
-function csvCell(value: string): string {
+// A cell a spreadsheet would run as a formula is prefixed with a quote mark: titles and texts come from the uploaded file.
+function csvCell(cell: string): string {
+  const value = /^[=+\-@\t\r]/.test(cell) && !/^-?\d+(\.\d+)?$/.test(cell) ? `'${cell}` : cell;
   return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }

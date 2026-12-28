@@ -1,17 +1,19 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import { Pencil, Split } from 'lucide-react';
 import { cn } from '../../../lib/cn';
 import { Button } from '../../../ui/Button';
 import { Checkbox } from '../../../ui/Checkbox';
 import { decisionTargets, type WizardStep } from '../../../utils/reviewWizard';
 import { warningRecordText, type WarningKindGroup } from '../../../utils/warningKinds';
 import type { DryRunDiffEntry } from '../../DiffTree';
+import { SplitDialog } from '../SplitDialog';
 import { DecidedList, type DecidedItem } from '../DecidedList';
 import { DoThisNowCard } from '../DoThisNowCard';
 import { useRowSelection } from '../useRowSelection';
 import type { WizardDecision } from '../useWizardDecisions';
 import {
   DECISION_MEANING,
-  DECISION_VARIANT,
+  decisionVariant,
   MEANING_TONE,
   decidedLabel,
   decidedOfItem,
@@ -32,6 +34,7 @@ export function ItemDecisionStep({
   step,
   entries,
   kindGroup,
+  holdsOthers,
   reviewedIds,
   leftOutIds,
   busy,
@@ -42,6 +45,8 @@ export function ItemDecisionStep({
   step: WizardStep;
   entries: ReadonlyMap<string, DryRunDiffEntry>;
   kindGroup: WarningKindGroup | undefined;
+  // The codes each item holds, for Split: the merged step has no kind of its own.
+  holdsOthers?: WarningKindGroup;
   reviewedIds: ReadonlySet<string>;
   leftOutIds: ReadonlySet<string>;
   busy: boolean;
@@ -52,6 +57,14 @@ export function ItemDecisionStep({
   const byFinding = step.rows.some((row) => row.target === 'record');
   const kind = kindGroup?.kind ?? step.kind ?? '';
   const records = useMemo(() => new Map((kindGroup?.records ?? []).map((record) => [record.raw, record] as const)), [kindGroup]);
+  // The item being split, on the steps about requirements read together.
+  const [splitting, setSplitting] = useState<string | null>(null);
+  const canSplit = step.id === 'readWrong' || step.id === 'fix:requirement_holds_others';
+  const splitEntry = splitting ? entries.get(splitting) : undefined;
+  const heldCodes = useMemo(() => {
+    const byItem = (holdsOthers?.records[0]?.detail?.byItem ?? {}) as Record<string, string[]>;
+    return (splitting && byItem[splitting]) || [];
+  }, [holdsOthers, splitting]);
   const openIds = useMemo(() => step.rows.filter((row) => row.status === 'open').map((row) => row.id), [step.rows]);
   // Enter on a finding row opens its first item, if it names one.
   const openRow = (id: string) => {
@@ -111,7 +124,7 @@ export function ItemDecisionStep({
       if (!entry) return [];
       const leftOut = leftOutIds.has(row.id);
       // Decided neither by its own review nor by leaving it out: the whole kind was accepted at once, so Undo takes the acceptance back.
-      if (!leftOut && !reviewedIds.has(row.id)) {
+      if (!leftOut && !reviewedIds.has(row.id) && !entry.splitUndo) {
         const approving = decisionsOf(step.id).find((k) => k !== 'exclude') ?? 'reviewed';
         return [
           {
@@ -142,6 +155,18 @@ export function ItemDecisionStep({
   // Why an item is here: concise per-item reason when a job-wide summary lists many codes,
   // otherwise the first finding of the kind that names this item.
   const whyOf = (localId: string) => {
+    const reasons = step.reasons?.[localId];
+    // A merged step's item has several reasons: one per line, never one run-on sentence.
+    if (reasons && reasons.length > 1) {
+      return (
+        <ul className="flex list-disc flex-col gap-1 pl-4">
+          {reasons.map((reason) => (
+            <li key={reason}>{reason}</li>
+          ))}
+        </ul>
+      );
+    }
+    if (reasons) return reasons[0];
     const entry = entries.get(localId);
     if (kind === 'customer_requirement_not_found' && entry?.customerId) {
       return `No item in Azure DevOps carries ${entry.customerId} — will be created without an Affects link.`;
@@ -154,11 +179,17 @@ export function ItemDecisionStep({
     <div className="flex flex-col gap-3">
       {openIds.length > 0 && (
         <DoThisNowCard title={now.title} hint={now.hint}>
+          {step.id === 'fix:missing_source_reference' && targets.length === 1 && (
+            <Button size="sm" variant="outline" onClick={() => onOpenDetails(targets[0])}>
+              <Pencil className="h-4 w-4" aria-hidden="true" />
+              Enter an ID
+            </Button>
+          )}
           {decisionsOf(step.id).map((decision) => {
             const Icon = DECISION_ICON[decision];
             const request = requestOf(decision);
             return (
-              <Button size="sm" key={decision} variant={DECISION_VARIANT[decision]} disabled={busy || !request} onClick={() => request && run(request)}>
+              <Button size="sm" key={decision} variant={decisionVariant(step.id, decision)} disabled={busy || !request} onClick={() => request && run(request)}>
                 <Icon className="h-4 w-4" aria-hidden="true" />
                 {decisionButtonLabel(decision, targets.length, selectedCount)}
               </Button>
@@ -218,7 +249,13 @@ export function ItemDecisionStep({
                 <span role="gridcell" className="min-w-0 flex-1 text-meta text-ink-2">
                   {entry ? whyOf(id) : named.length > 0 ? named.map((item) => item.title).join(' · ') : 'No item'}
                 </span>
-                <span role="gridcell" className="flex w-[96px] flex-none justify-end">
+                <span role="gridcell" className={cn('flex flex-none justify-end gap-1', canSplit ? 'w-[180px]' : 'w-[96px]')}>
+                  {canSplit && entry && entry.type === 'Requirement' && entry.action === 'create' && !entry.splitUndo && (
+                    <Button size="sm" variant="outline" aria-label={`Split ${entry.title}`} onClick={() => setSplitting(id)}>
+                      <Split className="h-3.5 w-3.5" aria-hidden="true" />
+                      Split
+                    </Button>
+                  )}
                   {firstItem && <DetailsButton title={firstItem.title} onOpen={() => onOpenDetails(firstItem.localId)} />}
                 </span>
               </div>
@@ -228,6 +265,21 @@ export function ItemDecisionStep({
       )}
 
       <DecidedList items={decided} busy={busy} />
+
+      {splitting && splitEntry && (
+        <SplitDialog
+          title={splitEntry.title}
+          text={splitEntry.description ?? ''}
+          codes={heldCodes}
+          busy={busy}
+          onClose={() => setSplitting(null)}
+          onSplit={(at, customerId) =>
+            void decide({ decision: 'split', localIds: [splitting], params: { at, customerId } }).then((ok) => {
+              if (ok) setSplitting(null);
+            })
+          }
+        />
+      )}
     </div>
   );
 }

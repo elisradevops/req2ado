@@ -114,6 +114,13 @@ def sleep(seconds: float, slice_seconds: float = 0.25) -> None:
         time.sleep(min(slice_seconds, left))
 
 
+def reraise_cancel(error: BaseException) -> None:
+    """For a fail-soft `except`: a cancelled run is not a failed step, so it must stop the run instead of being recorded and passed
+    over. A spent budget (LlmBudgetExceeded) is left to the handler: the run reports it when it ends."""
+    if type(error) is JobCancelled:
+        raise error
+
+
 def raise_if_cancelled() -> None:
     """Called before every model call. Outside a scope (chat, rescoring, scripts) it never raises."""
     token = _token_var.get()

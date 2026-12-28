@@ -58,6 +58,7 @@ import {
   type MoveDiffEntryInput,
   type ValidationResult,
   getJobFileReading,
+  downloadReviewRecord,
   type FileReading,
 } from '../api/jobs';
 import { appendNarration } from '../utils/narrationLog';
@@ -86,7 +87,7 @@ import { lifecyclePhases, type LifecycleKey } from '../components/JobLifecycleSt
 import { PhaseRail, type PhaseRailRow } from '../components/jobPhase/PhaseRail';
 import { StepsFold } from '../components/jobPhase/StepsFold';
 import { PhaseSummary } from '../components/jobPhase/PhaseSummary';
-import { stepSubLabelsFor } from '../utils/liveStage';
+import { stepSubLabelsFor, stageFromJobRow } from '../utils/liveStage';
 import { DiffTree, type DryRunDiffEntry } from '../components/DiffTree';
 import { NodeDetailDialog } from '../components/NodeDetailDialog';
 import { AddChildCard } from '../components/AddChildCard';
@@ -152,7 +153,7 @@ import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar
 import { SafetyLine } from '../components/SafetyLine';
 import { itemsCsv } from '../utils/itemsCsv';
 import { jobReport } from '../utils/jobReport';
-import { Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, X } from 'lucide-react';
+import { ClipboardList, Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, X } from 'lucide-react';
 import { IconButton } from '../ui/IconButton';
 import { WriteBar } from '../components/WriteBar';
 import { ReviewWizardDialog } from '../components/reviewWizard/ReviewWizardDialog';
@@ -2725,7 +2726,7 @@ export function JobDetail(): React.ReactElement {
   const liveLayout = isLive && !!mode && !!status;
   // The stage the event stream reported, or, until it replays it (a reopened page), the job row's running phase: the rail, its panel and
   // the reading view all read this one value, so they never name different phases (finding 2026-12-14).
-  const effectiveStage = stage ?? (jobRun.phaseRunning === 'structure' ? 'structure' : null);
+  const effectiveStage = stage ?? stageFromJobRow(status, jobRun.phasesDone, jobRun.phaseRunning);
   const readingStructureNow = status === 'running' && effectiveStage === 'structure';
   const latestPhaseForSteps =
     latestNarrationForSteps?.phase === 'job_failed' ? (latestNarrationForSteps.lastPhase ?? null) : (latestNarrationForSteps?.phase ?? null);
@@ -2996,9 +2997,9 @@ export function JobDetail(): React.ReactElement {
           </span>
         </Alert>
       )}
-      {isRunDetailStatus(status) && stage && mode && activeRunStartedAt && !liveLayout && (
+      {isRunDetailStatus(status) && effectiveStage && mode && activeRunStartedAt && !liveLayout && (
         <ProgressBanner
-          stage={stage}
+          stage={effectiveStage}
           startedAt={activeRunStartedAt}
           mode={mode as 'baseline' | 'survey'}
           narrations={mergedNarrations}
@@ -3544,6 +3545,14 @@ export function JobDetail(): React.ReactElement {
             <div role="group" aria-label="Job tools" className="flex flex-wrap items-center gap-0.5 max-md:w-full">
               <IconButton label="Download report" compactLabel="Report" icon={Download} onClick={handleDownloadReport} />
               {diff.length > 0 && <IconButton label="Download items (CSV)" compactLabel="Items CSV" icon={Sheet} onClick={handleDownloadItems} />}
+              {diff.length > 0 && (
+                <IconButton
+                  label="Download review record"
+                  compactLabel="Review record"
+                  icon={ClipboardList}
+                  onClick={() => id && void downloadReviewRecord(id).catch(() => setMutationError('The review record could not be downloaded. Please try again.'))}
+                />
+              )}
               {status !== 'pending' && status !== 'running' && status !== 'writing' && createdItemCount > 0 && (
                 <IconButton label={isValidating ? 'Validating…' : 'Validate'} compactLabel={isValidating ? 'Validating…' : 'Validate'} icon={ShieldCheck} onClick={handleValidate} loading={isValidating} />
               )}
@@ -3842,9 +3851,9 @@ export function JobDetail(): React.ReactElement {
                     })()}
                     startedAt={activeRunStartedAt ?? undefined}
                   />
-                ) : isRunDetailStatus(status) && stage && mode && activeRunStartedAt && (
+                ) : isRunDetailStatus(status) && effectiveStage && mode && activeRunStartedAt && (
                   <ProgressBanner
-                    stage={stage}
+                    stage={effectiveStage}
                     status={status}
                     startedAt={activeRunStartedAt}
                     mode={mode as 'baseline' | 'survey'}

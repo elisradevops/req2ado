@@ -11,6 +11,8 @@ import type { WarningKindGroup } from '../../utils/warningKinds';
 import type { WarningRecord } from '../../utils/warnings';
 import { WizardRail } from './WizardRail';
 import { useWizardDecisions } from './useWizardDecisions';
+import { STEP_TEXT } from './wizardLabels';
+import { InfoPane } from './InfoPane';
 import { DONE_TONE, DoneIcon, PHASE_TONE, ProgressRing, stepIcon, TONE_CHIP } from './wizardVisuals';
 import { SkipsStep } from './steps/SkipsStep';
 import { ItemDecisionStep } from './steps/ItemDecisionStep';
@@ -21,14 +23,11 @@ import { FinalReviewStep } from './steps/FinalReviewStep';
 // The review wizard (plan P3 U1, decisions 1, 2, 14): a large dialog over the Review page. The rail lists the three phases and their steps;
 // the pane shows one step. Every decision goes through useWizardDecisions (one request each, busy and errors per step).
 
-// What each fixed step is for (prototype `means`); a warning step reads its kind's own `meta.means`.
+// What a step without its own STEP_TEXT is for.
 const STEP_MEANS: Partial<Record<WizardStepId, string>> = {
-  skips: 'These items match an existing work item and are not created unless you decide. Compare, then approve the skip or create the item as new.',
-  imported: 'This file was imported before, and these items without a Customer ID matched nothing in Azure DevOps. One may exist under other wording.',
   notChecked: 'These items could not be looked up by their Customer ID, so they may already exist in Azure DevOps.',
   customerLinks:
     'Several existing work items carry each of these customer codes. Choose what each item links to: fill every row from one area path, fix the rows it could not fill, then link.',
-  figures: 'These are in no item, and one may hold requirement content. Attach them to their item, or mark them not needed.',
   final: 'Every item that will be written, with its quality grade. First the items that need a look, then the ones with no issues found. Approve or exclude them together.',
 };
 
@@ -87,10 +86,18 @@ export function ReviewWizardDialog({
   const entries = useMemo(() => new Map(diff.map((entry) => [entry.localId, entry] as const)), [diff]);
   const [currentId, setCurrentId] = useState<WizardStepId>(() => initialStep(model.steps, initialStepId, initialPhase));
   const step = model.steps.find((candidate) => candidate.id === currentId) ?? model.steps[0];
+  // The "For your information" section: nothing to decide, so it is not a step of the model and never counts.
+  const [showInfo, setShowInfo] = useState(false);
+  const info = kindGroups.filter((group) => group.group === 'info');
+  const selectStep = (id: WizardStepId) => {
+    setShowInfo(false);
+    setCurrentId(id);
+  };
   const { busyStep, error, decide, unacknowledge } = useWizardDecisions<DryRunDiffEntry>({ jobId, setDiff, setWarnings, recordApprovalMethod });
 
   const { decided, total, pct } = model.overall;
   const fixesDone = (model.phases.find((phase) => phase.id === 1)?.open ?? 0) === 0;
+
 
   return (
     <Dialog
@@ -140,8 +147,17 @@ export function ReviewWizardDialog({
       }
     >
       <div className="grid min-h-0 flex-1 grid-cols-[264px_minmax(0,1fr)] border-t border-hairline">
-        <WizardRail model={model} currentStepId={step.id} onSelectStep={setCurrentId} />
+        <WizardRail
+          model={model}
+          currentStepId={showInfo ? null : step.id}
+          onSelectStep={selectStep}
+          info={info.length > 0 ? { count: info.length, selected: showInfo, onSelect: () => setShowInfo(true) } : undefined}
+        />
         <main className="flex min-h-0 min-w-0 flex-col overflow-y-auto overscroll-contain">
+          {showInfo ? (
+            <InfoPane groups={info} />
+          ) : (
+            <>
           <StepHeader step={step} phaseSteps={model.steps.filter((candidate) => candidate.phase === step.phase)} means={stepMeans(step, kindGroups)} />
           <div className="flex flex-col gap-3 px-5 pb-4">
             {error && error.stepId === step.id && (
@@ -166,8 +182,10 @@ export function ReviewWizardDialog({
               unacknowledge={(raws) => unacknowledge(step.id, step.kind ?? '', raws)}
               onOpenDetails={onOpenDetails}
             />
-            {step.open === 0 && <StepDone step={step} model={model} onGo={setCurrentId} />}
+            {step.open === 0 && <StepDone step={step} model={model} onGo={selectStep} />}
           </div>
+            </>
+          )}
         </main>
       </div>
     </Dialog>
@@ -180,6 +198,7 @@ function stepMeans(step: WizardStep, kindGroups: ReadonlyArray<WarningKindGroup>
 
 function StepHeader({ step, phaseSteps, means }: { step: WizardStep; phaseSteps: WizardStep[]; means?: string }): React.ReactElement {
   const done = step.open === 0;
+  const text = STEP_TEXT[step.id];
   const tone = done ? DONE_TONE : PHASE_TONE[step.phase];
   const Icon = done ? DoneIcon : stepIcon(step.id);
   const place = phaseSteps.findIndex((candidate) => candidate.id === step.id) + 1;
@@ -194,7 +213,20 @@ function StepHeader({ step, phaseSteps, means }: { step: WizardStep; phaseSteps:
           {PHASE_NAMES[step.phase]} · Step {place} of {phaseSteps.length}
         </span>
         <h2 className="text-title text-ink-1">{step.title}</h2>
-        {means && <p className="max-w-[78ch] text-sm text-ink-2">{means}</p>}
+        {text ? (
+          <>
+            <p className="max-w-[78ch] text-sm text-ink-2">
+              <span className="font-semibold text-ink-1">Why you see this: </span>
+              {text.why}
+            </p>
+            <p className="max-w-[78ch] text-sm text-ink-2">
+              <span className="font-semibold text-ink-1">What it changes in Azure DevOps: </span>
+              {text.changes}
+            </p>
+          </>
+        ) : (
+          means && <p className="max-w-[78ch] text-sm text-ink-2">{means}</p>
+        )}
       </div>
       <span className="flex flex-none items-center gap-2">
         <Chip className={done ? TONE_CHIP.ok : TONE_CHIP.warning}>{done ? 'Done' : `${step.open} to decide`}</Chip>
@@ -275,6 +307,7 @@ function StepBody({
       step={step}
       entries={entries}
       kindGroup={kindGroups.find((group) => group.kind === step.kind)}
+      holdsOthers={kindGroups.find((group) => group.kind === 'requirement_holds_others')}
       reviewedIds={reviewedIds}
       leftOutIds={leftOutIds}
       busy={busy}

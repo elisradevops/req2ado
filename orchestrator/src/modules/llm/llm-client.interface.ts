@@ -88,6 +88,7 @@ export interface LlmChatOptions {
   // Omitted leaves the backend's own default sampling untouched, so a
   // user-facing chat turn is unaffected.
   seed?: number;
+  presencePenalty?: number;
   responseSchema?: LlmResponseSchema;
   // Caps output length (forwarded as OpenAI-compat `max_tokens`, which
   // Ollama maps to its own `num_predict`). Bounds worst-case latency for a

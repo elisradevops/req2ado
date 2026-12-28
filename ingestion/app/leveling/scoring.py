@@ -7,6 +7,7 @@ from typing import Protocol, TypeVar
 import httpx
 
 from app.config import settings
+from app.job_cancel import reraise_cancel
 from app.leveling.bounded_chunks import run_chunks_bounded
 from app.leveling.description_text import description_for_model
 from app.leveling.live_context import current_stage_counter
@@ -17,7 +18,7 @@ from app.leveling.narration_publisher import (
     _sample_titles,
 )
 from app.leveling.score_levels import CATEGORY_STATUSES, overall_from_scores
-from app.leveling.stage_units import CheckedCount, listening_for_checked
+from app.leveling.stage_units import CheckedCount, listening_for_check_calls, listening_for_checked
 from app.quality.criteria_retrieval import CriteriaRetriever
 from app.survey.content_filter import kb_blocked_warning, without_kb_when_blocked
 from app.workitem.model import (
@@ -347,6 +348,7 @@ def _score_all_requirements(
         nodes_done: int,
         chunk_index: int,
         issues_found: int | None = None,
+        check_call: tuple[int, int, float] | None = None,
     ) -> None:
         if progress_callback is None:
             return
@@ -378,6 +380,7 @@ def _score_all_requirements(
                 sample_titles=_sample_titles([n.title for n in chunk]),
                 chunk_index=chunk_index,
                 chunk_count=total_chunks,
+                check_call=check_call,
             )
         )
 
@@ -414,7 +417,7 @@ def _score_all_requirements(
     # sets.
     counter = current_stage_counter()
     checked = (
-        CheckedCount(lambda done: counter.checked(done, blocks_total)) if counter is not None else None
+        CheckedCount(lambda done: counter.checked(done, total_nodes)) if counter is not None else None
     )
 
     def _score_one_chunk(
@@ -423,7 +426,7 @@ def _score_all_requirements(
         chunk_warnings: list[IntegrityWarning] = []
         chunk_events: list[LevelingProgress] = []
 
-        def _score(nodes_to_score: list[WorkItemNode]) -> None:
+        def _score(nodes_to_score: list[WorkItemNode], canary: bool = chunk is chunks[0]) -> None:
             _apply_quality_scores(
                 nodes_to_score,
                 scoring_client,
@@ -436,6 +439,7 @@ def _score_all_requirements(
                 progress_callback=chunk_events.append,
                 user_id=user_id,
                 relatives=relatives,
+                canary=canary,
             )
 
         listener = (
@@ -449,8 +453,13 @@ def _score_all_requirements(
             if checked is not None
             else lambda _ids: None
         )
+        def _call_done(done: int, total: int, seconds: float) -> None:
+            # Published at once, not held for the merge loop: this is what shows a long batch is moving.
+            index = next(i for i, candidate in enumerate(chunks) if candidate is chunk)
+            _fire("score_requirements", chunk, chunk_start_offsets[index], index, check_call=(done, total, seconds))
+
         try:
-            with listening_for_checked(listener):
+            with listening_for_checked(listener), listening_for_check_calls(_call_done):
                 _score(chunk)
         except Exception as error:  # noqa: BLE001 -- narrowed just below; anything else is re-raised
             if not _is_splittable_upstream_failure(error) or len(chunk) < 2:
@@ -471,6 +480,7 @@ def _score_all_requirements(
                     with listening_for_checked(listener):
                         _score(half)
                 except Exception as half_error:  # noqa: BLE001 -- same fail-soft contract as a whole-chunk failure
+                    reraise_cancel(half_error)
                     message = (
                         f"Requirement quality scoring failed for {len(half)} node(s): {half_error}"
                     )
@@ -496,6 +506,7 @@ def _score_all_requirements(
         chunk = chunks[outcome.chunk_index]
         chunk_index = outcome.chunk_index
         if outcome.error is not None:
+            reraise_cancel(outcome.error)  # a cancelled run stops here: no more batches, warnings or calls
             # One chunk's transient failure (confirmed live: a real job lost
             # 45+ minutes of prior parse/tree-build/title-tag/synthesis work
             # to a single 500 from the LLM backend here) must never discard
@@ -549,9 +560,7 @@ def _score_all_requirements(
 
     # Across the whole job: each chunk can be consistent while the chunks differ from one another (names derived live per call).
     # Nothing compared them before. Skipped when a chunk's own warning already reports the difference.
-    job_key_sets = {
-        frozenset(node.quality_category_scores) for node in nodes if node.quality_category_scores
-    }
+    job_key_sets = {_categories_of(node) for node in nodes if node.quality_category_scores}
     if len(job_key_sets) > 1 and not any(
         w.kind == WarningKind.SCORING_INCONSISTENT_CATEGORIES for w in warnings[warnings_before:]
     ):
@@ -567,6 +576,12 @@ def _score_all_requirements(
                 detail={"scope": "job", "distinctKeySetCount": len(job_key_sets)},
             )
         )
+
+
+def _categories_of(node: WorkItemNode) -> frozenset[str]:
+    """Every category the node was judged on: the scored ones, and those with a status instead of a score (none of its questions
+    applies, or too little to decide). Comparing scored ones alone reads such a category as the model renaming it."""
+    return frozenset(node.quality_category_scores or {}) | frozenset(node.quality_category_status or {})
 
 
 class ScoredText(tuple):
@@ -1064,6 +1079,7 @@ def _repair_missing_categories(
                 user_id=user_id,
             )
         except Exception as exc:  # noqa: BLE001 -- a repair only completes a breakdown; the scores already stand
+            reraise_cancel(exc)
             logger.warning(
                 "Completing %d item(s) with a missing category failed: %s", len(node_ids), exc
             )
@@ -1119,6 +1135,8 @@ def _apply_quality_scores(
     progress_callback: ProgressCallback | None = None,
     user_id: str | None = None,
     relatives: dict[str, dict] | None = None,
+    # False for every batch of a job but the first: one drift probe says as much as one per batch, and it is checked like any item.
+    canary: bool = True,
 ) -> None:
     """Judges every node's FINAL formalized description in ONE batched call
     (mutates `nodes` in place -- WorkItemNode is a plain, mutable pydantic
@@ -1177,7 +1195,7 @@ def _apply_quality_scores(
     # in the vanishingly-unlikely event a real node already owns this id,
     # since overwriting a real node's text to run a probe would be strictly
     # worse than not running the probe.
-    canary_enabled = settings.survey_scoring_canary_enabled
+    canary_enabled = settings.survey_scoring_canary_enabled and canary
     inject_canary = canary_enabled and _CANARY_NODE_ID not in descriptions_by_node_id
     if inject_canary:
         descriptions_by_node_id[_CANARY_NODE_ID] = _CANARY_TEXT
@@ -1408,11 +1426,7 @@ def _apply_quality_scores(
     # signal worth surfacing to a reviewer (inconsistent categories would
     # render as different gauge dimensions per node in the UI) -- not a
     # crash, since each node's own breakdown is still independently valid.
-    scored_key_sets = {
-        frozenset(node.quality_category_scores.keys())
-        for node in nodes
-        if node.quality_category_scores
-    }
+    scored_key_sets = {_categories_of(node) for node in nodes if node.quality_category_scores}
     # With a fixed list a difference can only be a missing category, which is reported (with its names) above.
     if len(scored_key_sets) > 1 and not nodes_missing_categories:
         message = (

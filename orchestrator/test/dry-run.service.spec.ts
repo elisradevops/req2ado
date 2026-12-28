@@ -1711,6 +1711,11 @@ describe('Uncoded identity for a canonical reading over a document imported befo
     expect(identityBlockers(held.map((e) => (e.localId === 'new' ? { ...e, reviewed: true } : e)))).toEqual([]);
   });
 
+  it('holds requirements only: a heading has no Customer ID to match by', () => {
+    const diff = [_entry({ localId: 'old', action: 'reuse', existingAdoId: 1 }), _entry({ localId: 'epic', type: 'Epic', action: 'create' }), _entry({ localId: 'feature', type: 'Feature', action: 'create' })];
+    expect(holdUnreconciledIdentities(diff).filter((e) => e.matchedBy === 'unreconciled')).toEqual([]);
+  });
+
   it('creates every item of a first import: nothing matched, nothing held', () => {
     const diff = [_entry({ localId: 'a', action: 'create' }), _entry({ localId: 'b', action: 'create' })];
     expect(holdUnreconciledIdentities(diff)).toBe(diff);

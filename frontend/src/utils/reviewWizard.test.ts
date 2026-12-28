@@ -48,6 +48,32 @@ const step = (m: ReturnType<typeof model>, id: string) => m.steps.find((s) => s.
 const statuses = (m: ReturnType<typeof model>, id: string) => Object.fromEntries((step(m, id)?.rows ?? []).map((r) => [r.id, r.status]));
 
 describe('buildWizardModel', () => {
+  describe('headings to check', () => {
+    const tree = (skip: Partial<WizardEntry> = {}, sub: Partial<WizardEntry> = {}) => [
+      e('top', { type: 'Epic' }),
+      e('sub', { type: 'Feature', parentLocalId: 'top', ...sub }),
+      e('r1', { parentLocalId: 'sub', action: 'dedup_skip', ...skip }),
+      e('bare', { type: 'Feature' }),
+    ];
+    const headings = (m: ReturnType<typeof model>) => step(m, 'warn:headings_to_check')?.rows.map((r) => r.id) ?? [];
+
+    it('lists every level of heading whose requirements are all skipped or excluded, and no heading without requirements', () => {
+      expect(headings(model({ diff: tree() }))).toEqual(['top', 'sub']);
+      expect(headings(model({ diff: tree({ action: 'create', excluded: true }), leftOut: ['r1'] }))).toEqual(['top', 'sub']);
+    });
+
+    it('drops the heading once a requirement under it is created as new', () => {
+      expect(headings(model({ diff: tree({ action: 'create', duplicateOf: { existingAdoId: 1 }, duplicateOverride: { linkTree: true, relateToExisting: false } }) }))).toEqual([]);
+    });
+
+    it('keeps a heading decided here, and never lists one left out together with items that would be created', () => {
+      const decided = model({ diff: tree({}, { excluded: true }), leftOut: ['sub', 'r1'] });
+      expect(statuses(decided, 'warn:headings_to_check')).toEqual({ top: 'open', sub: 'here' });
+      const leftOut = model({ diff: tree({ action: 'create' }, { excluded: true }), leftOut: ['sub', 'r1'] });
+      expect(headings(leftOut)).toEqual(['top']);
+    });
+  });
+
   it('orders the steps: skips, imported, not checked, customer links, figures, other fixes, then one per warning kind, then final', () => {
     const m = model({
       diff: [e('s1', { action: 'dedup_skip' }), linkable('r1', 'needs_choice'), e('r2'), e('r3'), e('r4'), e('r5')],
@@ -84,11 +110,11 @@ describe('buildWizardModel', () => {
 
   it("names the steps with the prototype's titles, and a warning kind's step with the kind's own title", () => {
     const m = model({
-      diff: [e('s1', { action: 'dedup_skip' }), linkable('r1', 'needs_choice'), e('r2'), e('r3')],
-      warnings: [w('identity_unreconciled', ['r2']), w('identity_check_failed', ['r3']), assets(['f1']), w('near_duplicate_kept', ['r2'])],
+      diff: [e('s1', { action: 'dedup_skip' }), linkable('r1', 'needs_choice'), e('r2'), e('r3'), e('r4')],
+      warnings: [w('identity_unreconciled', ['r2']), w('identity_check_failed', ['r3']), assets(['f1']), w('near_duplicate_kept', ['r4'])],
     });
     expect(m.steps.map((s) => s.title)).toEqual([
-      'Skips to approve',
+      'Already in Azure DevOps',
       'Imported before, not matched',
       'Not checked by Customer ID',
       'Choose the customer requirement to link',
@@ -178,17 +204,58 @@ describe('buildWizardModel', () => {
     ]);
   });
 
-  it('an item reviewed in Fixes shows as decided earlier in Warnings', () => {
-    const m = model({
-      diff: [e('r1'), e('r2')],
-      warnings: [w('identity_unreconciled', ['r1']), w('low_grounding', ['r1', 'r2'])],
-      reviewed: ['r1'],
-    });
-    expect(statuses(m, 'imported')).toEqual({ r1: 'here' });
-    expect(statuses(m, 'warn:low_grounding')).toEqual({ r1: 'earlier', r2: 'open' });
+  it('an item is asked about once: a Warnings step does not list again what a Fixes step holds, and both reasons are shown there', () => {
+    const m = model({ diff: [e('r1'), e('r2')], warnings: [w('identity_unreconciled', ['r1']), w('low_grounding', ['r1', 'r2'])] });
+    expect(statuses(m, 'imported')).toEqual({ r1: 'open' });
+    expect(statuses(m, 'warn:low_grounding')).toEqual({ r2: 'open' });
+    expect(step(m, 'imported')?.reasons?.r1).toEqual([step(m, 'imported')!.title, step(m, 'warn:low_grounding')!.title]);
   });
 
-  it('an item left out leaves every later step: there it is decided earlier, never open', () => {
+  it('of two Fixes steps naming an item, the one with more to do keeps it', () => {
+    const m = model({ diff: [e('r1')], warnings: [w('identity_unreconciled', ['r1']), w('missing_source_reference', ['r1'])] });
+    expect(step(m, 'imported')).toBeUndefined();
+    expect(statuses(m, 'fix:missing_source_reference')).toEqual({ r1: 'open' });
+    const split = model({ diff: [e('r1')], warnings: [w('identity_unreconciled', ['r1']), w('requirement_holds_others', ['r1'])] });
+    expect(step(split, 'imported')).toBeUndefined();
+    expect(statuses(split, 'fix:requirement_holds_others')).toEqual({ r1: 'open' });
+  });
+
+  it('a skipped item is not asked about again in Warnings, but keeps its Fixes step (the write still waits for it)', () => {
+    const m = model({
+      diff: [e('s1', { action: 'dedup_skip' }), e('r1')],
+      warnings: [w('identity_unreconciled', ['s1']), w('low_grounding', ['s1', 'r1'])],
+    });
+    expect(statuses(m, 'skips')).toEqual({ s1: 'open' });
+    expect(statuses(m, 'imported')).toEqual({ s1: 'open' });
+    expect(statuses(m, 'warn:low_grounding')).toEqual({ r1: 'open' });
+  });
+
+  it('an item with one Fixes finding answered and another open stays open in the step that keeps it', () => {
+    const groups = [w('requirement_holds_others', ['r1']), w('identity_unreconciled', ['r1'])];
+    const kindGroups = buildKindGroups(groups).map((g) => (g.kind === 'requirement_holds_others' ? { ...g, records: g.records.map((r) => ({ ...r, acknowledged: true })) } : g));
+    const m = buildWizardModel({ diff: [e('r1')], kindGroups, reviewedIds: new Set(), leftOutIds: new Set(), warnings: groups });
+    expect(statuses(m, 'fix:requirement_holds_others')).toEqual({ r1: 'open' });
+  });
+
+  it('a split item that a finding still names is open, not shown as done', () => {
+    const m = model({
+      diff: [e('r1', { splitUndo: {} } as Partial<WizardEntry>)],
+      warnings: [w('item_crosses_heading', ['r1'])],
+    });
+    expect(statuses(m, 'fix:requirement_holds_others')).toEqual({ r1: 'open' });
+  });
+
+  it('a heading with nothing under it that a finding already lists stays in that step only', () => {
+    const m = model({
+      diff: [e('F1', { type: 'Feature' }), e('s1', { action: 'dedup_skip', parentLocalId: 'F1' })],
+      warnings: [w('low_grounding', ['F1'])],
+    });
+    expect(statuses(m, 'warn:low_grounding')).toEqual({ F1: 'open' });
+    expect(step(m, 'warn:headings_to_check')).toBeUndefined();
+    expect(step(m, 'warn:low_grounding')?.reasons?.F1).toContain('Nothing under it would be created.');
+  });
+
+  it('an item left out is decided wherever it is still listed, never open', () => {
     const m = model({
       diff: [e('s1', { action: 'dedup_skip' }), e('r1')],
       warnings: [w('identity_unreconciled', ['s1']), w('low_grounding', ['s1', 'r1'])],
@@ -196,7 +263,7 @@ describe('buildWizardModel', () => {
     });
     expect(statuses(m, 'skips')).toEqual({ s1: 'here' });
     expect(statuses(m, 'imported')).toEqual({ s1: 'earlier' });
-    expect(statuses(m, 'warn:low_grounding')).toEqual({ s1: 'earlier', r1: 'open' });
+    expect(statuses(m, 'warn:low_grounding')).toEqual({ r1: 'open' });
   });
 
   it('final: every item to create, open until reviewed or left out; a skip is not created, so it has no row', () => {
@@ -321,5 +388,39 @@ describe('finalGroups', () => {
 describe('grade colour (the shared bands)', () => {
   it('is red below 50, amber 50 to 79 and green from 80', () => {
     expect([49, 50, 79, 80].map(gradeTone)).toEqual(['failing', 'partial', 'partial', 'good']);
+  });
+});
+
+describe('the "read wrong" step (owner, 2026-12-28: one decision for one wrongly read item)', () => {
+  const unread = w('requirements_not_items', [], { raw: 'unread', detail: { codes: ['tst_2', 'bit_1'] } });
+  const findings = [w('requirement_holds_others', ['r1']), w('item_crosses_heading', ['r1']), w('duplicate_customer_id', ['r1'])];
+  const diff = [e('r1'), e('r2')];
+
+  it('merges the kinds that name the same item into one row, with each reason', () => {
+    const m = model({ diff, warnings: findings });
+    expect(m.steps.map((s) => s.id)).toEqual(['readWrong', 'final']);
+    expect(step(m, 'readWrong')!.reasons?.r1).toHaveLength(3);
+    expect(statuses(model({ diff, warnings: findings, reviewed: ['r1'] }), 'readWrong')).toEqual({ r1: 'here' });
+  });
+
+  it('leaves one kind alone as it was, and asks nothing about a finding that names no item', () => {
+    expect(model({ diff, warnings: [findings[0]!, unread, w('text_unaccounted', []), w('lines_beside_requirements', []), w('obligation_unaccounted', [])] }).steps.map((s) => s.id)).toEqual(['fix:requirement_holds_others', 'final']);
+  });
+});
+
+describe('a split item', () => {
+  const split = [e('r1', { splitUndo: {} }), e('r1-split', { splitFromLocalId: 'r1' })];
+
+  it('stays listed as decided after its finding is answered, so it can be undone, and both parts still go to the final review', () => {
+    const m = model({ diff: split });
+    expect(statuses(m, 'fix:requirement_holds_others')).toEqual({ r1: 'here' });
+    expect(statuses(m, 'final')).toEqual({ r1: 'open', 'r1-split': 'open' });
+  });
+
+  it('merges the added item after its original, and drops it on undo', () => {
+    const before = [{ localId: 'r1' }, { localId: 'r2' }];
+    const merged = mergeChangedEntries<{ localId: string; splitFromLocalId?: string }>(before, [{ localId: 'r1' }, { localId: 'r1-split', splitFromLocalId: 'r1' }]);
+    expect(merged.map((x) => x.localId)).toEqual(['r1', 'r1-split', 'r2']);
+    expect(mergeChangedEntries(merged, [], ['r1-split']).map((x) => x.localId)).toEqual(['r1', 'r2']);
   });
 });

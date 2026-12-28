@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from app.canonical.model import BlockKind
 from app.dispatch import dispatch_by_extension
 from app.leveling.document_grammar import document_code_shape
 from app.leveling.llm_leveling import build_survey_tree
@@ -258,6 +259,32 @@ def test_text_in_no_item_is_flagged(tmp_path: Path) -> None:
     assert "requirement_holds_others" not in kinds
 
 
+def test_lines_an_item_holds_are_not_counted_as_missing() -> None:
+    from types import SimpleNamespace as N
+
+    from app.leveling.tree_proof import _unaccounted
+
+    def block(i: str, text: str):  # noqa: ANN202
+        return N(id=i, text=text, kind=BlockKind.PARAGRAPH, source_ref=N(page=None))
+
+    blocks = [block("b0", "COMPANY CONFIDENTIAL"), block("b1", "The unit shall not be copied."), block("b2", "1 Scope"),
+              block("b3", "A real line in no item."), block("b4", "SYS_1")]  # fmt: skip
+    contract = {
+        "sections": [{"key": "s", "title_ref": {"source": "block:b2"}}],
+        "requirements": [{"statement_refs": [], "notes": [], "trace": [{"source": "block:b4"}]}],
+        "context": [{"section": None, "source": "block:b0"}, {"section": None, "source": "block:b1"}],
+        "left_out": [{"source": "block:b3"}],
+    }
+    doc = N(blocks=blocks, structure_reading={"contract": contract})
+
+    found = _unaccounted(doc, N(warnings=[]), {})
+
+    by_kind = {w.kind.value: w.detail["blockIds"] for w in found}
+    # b4 is the requirement's trace line, written in its description although it is printed outside the item's own blocks.
+    # b0 is cover text before the first heading (b2): not counted. b1 is there too but states an obligation.
+    assert by_kind == {"obligation_unaccounted": ["b1"], "text_unaccounted": ["b2", "b3"]}
+
+
 def test_text_reported_as_left_out_is_accounted_for(tmp_path: Path) -> None:
     """Back matter the grammar leaves out (an unnumbered appendix, a revision history) is reported, so it is not unaccounted text."""
     text = (
@@ -373,3 +400,16 @@ def test_every_other_fixture_has_no_proof_warning(name: str, mode: str) -> None:
     """Text before the first heading folded into one "Front Matter" item (mock_prd_flat.docx) is held by that item, all of it."""
     doc = dispatch_by_extension(name, str(FIXTURES / name), languages="eng")
     _clean(doc, _build(doc, mode), None, f"{name}/{mode}")
+
+
+def test_two_items_sharing_one_id_stop_the_run_instead_of_being_mixed_up():
+    # Owner run 2026-12-28: "tst_2" and "bit_1" came out under one ID, and restore_canonical copied one's statement and Customer ID
+    # onto the other.
+    from app.structure.adapter import nodes_from_contract
+    from app.workitem.model import WorkItemMode
+
+    def requirement(code: str) -> dict:
+        return {"key": "r", "statement": f"{code} statement", "statement_refs": [{"source": "block:b1", "start": 0, "end": 5}], "customer_id": code}
+
+    with pytest.raises(ValueError, match="two items share one internal ID"):
+        nodes_from_contract({"requirements": [requirement("tst_2"), requirement("bit_1")]}, document_path="d.doc", doc_title="d", mode=WorkItemMode.BASELINE)

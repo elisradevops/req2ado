@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     #                   passes; only passes that have been migrated honour it (see
     #                   app.survey.keyed_calls) -- the rest behave as "none".
     keyed_schema_mode: Literal["none", "legacy_map", "array"] = "none"
+    # Quality-check answers: a fixed shape (one entry per question), on one line, no repeat penalty (owner, 2026-12-28). About 2.4x faster
+    # on qwen3.6:35b, where 32 of 315 pass results differed from the long form. COMPACT_CHECKS=false restores the long form.
+    compact_checks: bool = True
     # Comma-separated pass names forced to "array" regardless of keyed_schema_mode, so a
     # deployment can enable ONE pass at a time and roll back with a config change only
     # (KEYED_SCHEMA_PASSES=title_tag). Unknown names are ignored. Pass names: title_tag, synthesis,

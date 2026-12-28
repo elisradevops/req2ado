@@ -587,7 +587,7 @@ def test_a_null_start_or_end_is_the_units_own_start_or_end() -> None:
 
 
 def test_words_the_model_did_copy_are_still_checked() -> None:
-    assert E.find_end("at the factory.", ", at the factory.") == -1
+    assert E.find_end("at the factory.", "at the warehouse.") == -1
     assert E.find_start("at the factory.", "") == -1
 
 
@@ -626,6 +626,24 @@ def test_a_new_section_reusing_an_earlier_bare_key_keeps_its_heading() -> None:
     assert kept == [5] and out["sections"][1]["parent"] == out["sections"][0]["key"] != "sec-1"
 
 
+def test_a_later_parts_requirement_under_an_earlier_key_is_a_requirement_of_its_own() -> None:
+    # Owner run 2026-12-28 (tv_twin_spec.doc): part 6 listed "bit_1" under the key part 5 gave "tst_2". Both items then carried one key:
+    # one was left with its code only, the other got both statements, and the item was listed twice in the diff.
+    units = [_u(0, "R_1 The remote shall pass a test. " + "a" * 300), _u(1, "R_2 The receiver shall run a self-test. " + "b" * 300)]
+
+    def ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        second = "R_2" in user.split("[1]")[-1] and "[1]" in user
+        key, unit, code = ("w0.r1", 1, "R_2") if second else ("r1", 0, "R_1")
+        requirement = {"key": key, "unit": unit, "start": None, "code": code, "end_unit": unit, "end": None, "parent": None}
+        return {"sections": [], "attachments": [], "left_out": [], "requirements": [requirement]}, {}
+
+    st = E.read_structure(units, ask, max_chars=400)
+
+    assert st.windows == 2
+    assert len({r.key for r in st.requirements}) == 2
+    assert [(r.code, r.statement.split()[0]) for r in st.requirements] == [("R_1", "R_1"), ("R_2", "R_2")]
+
+
 def test_a_loose_list_line_under_a_requirement_is_flagged_without_blocking() -> None:
     units = [_u(0, "R_1 The unit shall support:"), _u(1, "a.\tHDMI"), _u(2, "SYS_33"), _u(3, "Plain text.")]
     answer = {"sections": [], "attachments": [], "left_out": [],
@@ -640,3 +658,59 @@ def test_the_second_try_is_told_which_item_had_words_not_found() -> None:
     ids = {0: _u(0, "R_1 The unit shall start.")}
     note = E.missing_words_note({"requirements": [{"unit": 0, "end_unit": 0, "start": None, "end": "io1"}], "attachments": []}, ids)
     assert "requirement at unit 0: 'end'" in note and "io1" not in note
+
+
+def test_every_warning_kind_has_a_severity() -> None:
+    from app.workitem.model import WARNING_SEVERITY, WarningKind
+
+    assert set(WarningKind) - set(WARNING_SEVERITY) == set()
+
+
+def test_loose_lines_become_a_warning_on_the_items() -> None:
+    from app.structure.adapter import nodes_from_contract
+    from app.workitem.model import WorkItemMode
+
+    units = [_u(0, "R_1 The unit shall support:"), _u(1, "a.\tHDMI")]
+    answer = {"sections": [], "attachments": [], "left_out": [],
+              "requirements": [{"key": "r1", "unit": 0, "start": None, "code": "R_1", "end_unit": 0, "end": None, "parent": None}]}
+    contract = E.read_structure(units, lambda *_: (answer, {}), max_chars=12_000).contract()
+
+    _, warnings = nodes_from_contract(contract, document_path="a.docx", doc_title="a", mode=WorkItemMode.BASELINE)
+
+    assert [w.kind.value for w in warnings if w.kind.value == "lines_beside_requirements"] == ["lines_beside_requirements"]
+
+
+def test_a_row_that_is_only_an_identifier_never_becomes_a_requirement() -> None:
+    units = [_u(0, "gen_1\tThe set shall ship with a remote."), _u(1, " | vts_gen_1", "table_row"), _u(2, "Status: R2 ready", "table_row")]
+
+    def row(key: str, unit: int) -> dict:
+        return {"key": key, "unit": unit, "start": None, "code": None, "end_unit": unit, "end": None, "parent": None}
+
+    answer = {"sections": [], "left_out": [], "requirements": [row("a", 0), row("b", 1), row("c", 2)],
+              "attachments": [{"unit": 2, "start": None, "end": None, "kind": "note", "owner": "b"}]}
+
+    out, rows = E.drop_identifier_only_requirements(answer, {u.id: u for u in units})
+
+    assert rows == [1] and [r["key"] for r in out["requirements"]] == ["a", "c"] and out["attachments"] == []
+
+
+def test_a_comma_copied_before_the_last_words_does_not_reject_them() -> None:
+    text = "men_1\tThe menu shall open within 300 ms of the button being pressed."
+    assert E.find_end(text, ", the button being pressed.") == len(text)
+    assert E.find_end(text, ", the button being released.") == -1
+
+
+def test_an_identifier_on_its_own_line_keeps_the_sentence_attached_as_its_statement() -> None:
+    units = {0: _u(0, "SRS-12"), 1: _u(1, "The pump shall stop within 2 s.")}
+    answer = {"sections": [], "requirements": [{"key": "a", "unit": 0, "end_unit": 0, "start": None, "end": None}],
+              "attachments": [{"unit": 1, "start": None, "end": None, "kind": "statement", "owner": "a"}]}
+
+    out, dropped = E.drop_identifier_only_requirements(answer, units)
+
+    assert dropped == [] and out == answer
+
+
+def test_a_bare_label_is_not_a_requirement() -> None:
+    units = {0: _u(0, "Satisfies:")}
+    answer = {"sections": [], "attachments": [], "requirements": [{"key": "a", "unit": 0, "end_unit": 0, "start": None, "end": None}]}
+    assert E.drop_identifier_only_requirements(answer, units)[1] == [0]

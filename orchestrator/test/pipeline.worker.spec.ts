@@ -2728,8 +2728,8 @@ describe('runPipelineJob', () => {
     it('a canonical job over a file imported before holds its uncoded unmatched items as identity_unreconciled; a legacy job never does', async () => {
       const reading = { structureReading: { session_id: 's', model: 'claude-opus-4-8', contract: { requirements: [] } } };
       const diff = [
-        { localId: 'old', action: 'reuse', existingAdoId: 9, customerId: null, statement: 'Written before.' },
-        { localId: 'new', action: 'create', existingAdoId: null, customerId: null, statement: 'Not matched.' },
+        { localId: 'old', type: 'Requirement', action: 'reuse', existingAdoId: 9, customerId: null, statement: 'Written before.', title: 'Written before.', description: 'Written before.' },
+        { localId: 'new', type: 'Requirement', action: 'create', existingAdoId: null, customerId: null, statement: 'Not matched.', title: 'Not matched.', description: 'The unit shall start.' },
       ];
       fakeDryRunService.diff.mockResolvedValue(diff);
       // A canonical tree: its requirements carry their statement.
@@ -4510,6 +4510,7 @@ describe('runPipelineJob progress service wiring (job transparency B4)', () => {
 
 describe('runPipelineJob: what the duplicate check compares against', () => {
   function build(overrides: { job?: Record<string, unknown> } = {}) {
+    const mcpClient = { discoverLinkTypes: jest.fn().mockResolvedValue([]), discoverFields: jest.fn().mockResolvedValue([]), queryIds: jest.fn().mockResolvedValue([]), getWorkItemsBatch: jest.fn().mockResolvedValue([]) };
     const prisma = {
       job: { update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn().mockResolvedValue({ status: 'running' }) },
       auditEntry: { create: jest.fn() },
@@ -4533,13 +4534,13 @@ describe('runPipelineJob: what the duplicate check compares against', () => {
           idempotencyService: { deleteByAdoWorkItemId: jest.fn() } as any,
           prisma: prisma as any,
           jobEventsPublisher: { publish: jest.fn(), publishNarration: jest.fn() } as any,
-          mcpClient: { discoverLinkTypes: jest.fn().mockResolvedValue([]), discoverFields: jest.fn().mockResolvedValue([]), queryIds: jest.fn().mockResolvedValue([]), getWorkItemsBatch: jest.fn().mockResolvedValue([]) } as any,
+          mcpClient: mcpClient as any,
           backfillService: { backfillAreaPath: jest.fn() } as any,
           adoCredentialResolver: { resolve: jest.fn().mockResolvedValue(undefined) } as any,
           defaultLlmModel: 'gemma4:12b',
         },
       );
-    return { prisma, ingestion, dryRun, run };
+    return { prisma, ingestion, dryRun, mcpClient, run };
   }
 
   it('asks for items of the same kind, searched in the area path and the ones under it unless the job says otherwise', async () => {
@@ -4609,5 +4610,25 @@ describe('runPipelineJob: what the duplicate check compares against', () => {
     expect(kept?.nodeIds).toEqual(['r1']);
     expect(kept?.detail.items).toEqual([{ localId: 'r1', existingAdoId: 9, reason: 'different_section_paths' }]);
   });
-});
 
+  it('does not say nothing was skipped about an item that a later check did skip', async () => {
+    const { ingestion, dryRun, mcpClient, prisma, run } = build();
+    mcpClient.getWorkItemsBatch.mockResolvedValue([{ id: 12, fields: {} }]); // the matched item still exists
+    ingestion.checkDuplicate.mockResolvedValue({
+      isDuplicate: false, matchedItemId: '9', similarity: 0.95, judgeVerdict: 'equivalent', skipWithheldReason: 'different_section_paths',
+    });
+    dryRun.diff.mockImplementation(async (_i: unknown, _d: unknown, check: (...args: string[]) => Promise<unknown>) => {
+      await check('t', 'a', 'Project\\Area1', 'Requirement', 'r1');
+      await check('t', 'a', 'Project\\Area1', 'Requirement', 'r2');
+      return [
+        { localId: 'r1', type: 'Requirement', title: 't', action: 'reuse', existingAdoId: 12 },
+        { localId: 'r2', type: 'Requirement', title: 't', action: 'create', existingAdoId: null },
+      ];
+    });
+
+    await run();
+
+    const warnings = (prisma.job.update.mock.calls.at(-1)?.[0]?.data?.warnings ?? []) as { kind: string; nodeIds: string[] }[];
+    expect(warnings.find((w) => w.kind === 'near_duplicate_kept')?.nodeIds).toEqual(['r2']);
+  });
+});

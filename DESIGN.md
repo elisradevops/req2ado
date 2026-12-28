@@ -601,7 +601,8 @@ focus indicator — it must be `--color-field-border` instead.
 - **At `md` and up the title keeps its room (R7, built 2026-11-13).** The desktop
   row is one 40px line; what follows the title used to squeeze it ("Operat…")
   while the Status cell of a New item sat empty. Now: (1) a new item's criteria
-  chip ("criteria to review" / "criteria accepted") sits in the **Status** track,
+  chip ("criteria to review" / "criteria accepted"; neutral until accepted,
+  since drafted text is not a warning) sits in the **Status** track,
   which is otherwise empty for a New item; the track is measured from this job's
   rows (action labels and criteria labels), never a global reserve, and holds one
   mark per row (a matched new item keeps its chip on the title line, since Status
@@ -4705,3 +4706,21 @@ code, then moving its row up into §18.
 | Knowledge-base removal of legacy and unsupported files; real Azure DevOps icons in the new-job tree (owner findings, 2026-11-26) | §11.2, §11.7 | `components/KbIngestedList.tsx` (Remove per row, Legacy / Not supported labels and chips, Remove all, `onRemoved`), `pages/KnowledgeBase.tsx` (toasts, folder re-read); server `kb/kb-file-types.ts` (`KB_SUPPORTED_EXTENSIONS`, `kbFileStatus`), `kb.service.ts` (`status` on every document). `pipeline/ado.controller.ts` (`GET /ado/work-item-types`), `api/ado.ts` (`getWorkItemTypes`), `NewJobWizard.tsx` + `BuildPreview.tsx` (catalog and real type names). Tests: `KbIngestedList.test.tsx`, `kb-file-status.spec.ts`, `allowed-extensions.drift-guard.spec.ts`, `ado.controller.spec.ts`, `FileStudyPanel.test.tsx`. |
 | Toasts above a docked bar; no comment text on screen (2026-11-26) | `components/ToastProvider.tsx` (the toast region moves to `bottom-28`, `bottom-44` on a phone, while the page has a `data-dock` bar: the review's Write bar and the new job's Start bar), `WriteBar.tsx` and `NewJobWizard.tsx` (`data-dock`), `ProposalReview.tsx` (the "// Sticky…" text is now a JSX comment) | Measured live: the acceptance toast ends above the Write bar at 1440 (bar top 802) and the toast region ends at 668 at 390 (bar top 702). Tests: `ToastProvider.test.tsx`, `WriteBar.test.tsx`, `ProposalReview.test.tsx`. |
 | Icon-only type in wide review rows; "Stop waiting" code removed (2026-11-26) | `components/DiffTree.tsx` (the wide row's `WorkItemTypeBadge` is `iconOnly`, as the narrow row was: glyph and colour, the type read by assistive tech and in the row's description); `NewJobWizard.tsx`, `FileReadingCard.tsx`, `FileRulesCard.tsx` (the unreachable Stop waiting / Read now handlers, the study's stopped state and `cancelRules`) | Closes the last two items from the walk. Tests: `DiffTree.test.tsx` (wide row), `FileRulesCard.test.tsx` and `FileReadingCard.test.tsx` (the Stop waiting cases now assert there is none; the "after stopping" case is removed with the feature). |
+
+## Review wizard steps (owner, 2026-12-28)
+
+- A step explains itself: a plain title, **Why you see this** and **What it changes in Azure DevOps** (`wizardLabels.ts` `STEP_TEXT`).
+- Findings that say the same item was read wrong (holds other requirements, runs past a heading, duplicate Customer ID) are one step,
+  one row per item with each reason, when they name the same item.
+- An item is asked about in **one step only**, with every reason on its row (`reviewWizard.ts` `askOnce`). The step with more to do keeps
+  it (Split, then Enter an ID, then any Fixes step over Warnings). A skipped item is not listed again under Warnings, but stays in another
+  Fixes step, because approving the skip does not settle that finding. Customer-link and figure steps ask different questions and are apart.
+- What needs no decision is under **For your information**, below the phases, and is never counted.
+- Each step has its own icon (`wizardVisuals.tsx` `stepIcon`); the phase gives its colour.
+- **Headings to check** is a warning worked out from the current decisions (`reviewWizard.ts` `emptyHeadingIds`): a heading is listed
+  only while everything under it is skipped or excluded. It never holds back Write.
+- A finding that names no item (a possible missed requirement, text in no item) is information, not a step.
+- **Split** (`SplitDialog.tsx`) is offered where requirements were read together. Both parts are shown before anything changes, and
+  Undo restores the original until the job is written.
+- Every review decision is kept in the review record (CSV, from the job page or the Jobs page), also after the job is deleted.
+- The Write dialog's link for unreviewed items is **Go to Final review**.

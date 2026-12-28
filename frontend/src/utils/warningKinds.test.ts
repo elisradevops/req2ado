@@ -357,8 +357,15 @@ describe('warningRecordText', () => {
 });
 
 describe('proof checks: a tree that contradicts its document', () => {
-  it('blocks the write while an item holds other requirements, runs over a heading, or text is in no item', () => {
-    for (const kind of ['requirement_holds_others', 'item_crosses_heading', 'text_unaccounted']) {
+  it('asks nothing about a finding that names no item (owner, 2026-12-28): it is information', () => {
+    for (const kind of ['text_unaccounted', 'requirements_not_items', 'lines_beside_requirements', 'obligation_unaccounted']) {
+      expect(KIND_META[kind].group, kind).toBe('info');
+      expect(warningGroup(warning(kind, 'needs_review', [])), kind).toBe('info');
+    }
+  });
+
+  it('blocks the write while an item holds other requirements or runs over a heading', () => {
+    for (const kind of ['requirement_holds_others', 'item_crosses_heading']) {
       expect(KIND_META[kind].group, kind).toBe('fix');
       expect(KIND_META[kind].ackPolicy ?? 'per_item', kind).toBe('per_item');
       expect(warningGroup(warning(kind, 'needs_review', ['a'])), kind).toBe('fix');

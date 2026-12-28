@@ -38,6 +38,31 @@ def note_checked(entry_ids: Iterable[str]) -> None:
         listener(list(entry_ids))
 
 
+_call_listener: ContextVar[Callable[[int, int, float], None] | None] = ContextVar("check_call_listener", default=None)
+
+
+def note_check_call(done: int, total: int, seconds: float) -> None:
+    """One quality-check call of the current batch finished: `done` of `total` calls, this one after `seconds`."""
+    listener = _call_listener.get()
+    if listener is not None:
+        listener(done, total, seconds)
+
+
+@contextmanager
+def listening_for_check_calls(listener: Callable[[int, int, float], None]) -> Iterator[None]:
+    token = _call_listener.set(listener)
+    try:
+        yield
+    finally:
+        _call_listener.reset(token)
+
+
+def checked_tally() -> dict[str, int] | None:
+    """The current batch's checked texts, as written and rewritten; None before any check answered or outside a batch."""
+    tally = getattr(_checked_listener.get(), "tally", None)
+    return tally() if tally is not None else None
+
+
 @contextmanager
 def listening_for_checked(listener: Callable[[list[str]], None]) -> Iterator[None]:
     token = _checked_listener.set(listener)
@@ -48,29 +73,46 @@ def listening_for_checked(listener: Callable[[list[str]], None]) -> Iterator[Non
 
 
 class CheckedCount:
-    """How many requirements the quality checks have finished, across all scoring batches. A requirement counts once, when
-    every entry for it (its original text and, when there is one, its rewrite) has been checked. Thread-safe."""
+    """How many requirements' worth of quality checks have finished, across all scoring batches. A requirement with an original
+    text and a rewrite counts half for each, so the count moves while only originals are being checked. Thread-safe."""
 
     def __init__(self, publish: Callable[[int], None]) -> None:
         self._publish = publish
         self._lock = threading.Lock()
-        self._done: set[str] = set()
+        self._share: dict[str, float] = {}
+        self._published = 0
 
     def watch(self, entries: dict[str, set[str]]) -> Callable[[list[str]], None]:
-        pending = {key: set(ids) for key, ids in entries.items()}
+        """A listener for one batch: requirement id -> the ids of its texts (its own id, plus one more when it was rewritten)."""
+        checked: set[str] = set()
+        owner = {entry: key for key, ids in entries.items() for entry in ids}
 
         def listener(entry_ids: list[str]) -> None:
             with self._lock:
-                before = len(self._done)
-                for key, waiting in pending.items():
-                    waiting.difference_update(entry_ids)
-                    if not waiting:
-                        self._done.add(key)
-                if len(self._done) > before:
+                new = [e for e in entry_ids if e in owner and e not in checked]
+                checked.update(new)
+                for key in {owner[e] for e in new}:
+                    self._share[key] = len(entries[key] & checked) / len(entries[key])
+                done = int(sum(self._share.values()) + 1e-9)
+                if done > self._published:
                     # Published under the lock, so a later, higher count can never be overtaken by an earlier one.
-                    self._publish(len(self._done))
+                    self._published = done
+                    self._publish(done)
 
+        def tally() -> dict[str, int] | None:
+            with self._lock:
+                if not checked:
+                    return None
+                return {
+                    "written": sum(1 for e in checked if owner[e] == e),
+                    "writtenTotal": len(entries),
+                    "rewritten": sum(1 for e in checked if owner[e] != e),
+                    "rewrittenTotal": sum(len(ids) - 1 for ids in entries.values()),
+                }
+
+        listener.tally = tally  # type: ignore[attr-defined]
         return listener
+
 
 # Passes of the deterministic hierarchy builder: "draft" rewrites requirement
 # text (the synthesis pass), "improve" refines titles and tags, "summarize"
@@ -157,6 +199,8 @@ def units_from_progress(progress: LevelingProgress) -> StageUnits | None:
         return StageUnits("map", "passes", 0, 1)
 
     if phase in ("score_requirements", "score_requirements_done"):
+        if progress.check_call is not None:
+            return None  # a run-log line only: its blocks_done is the batch's start, behind the checked count already published
         total = progress.blocks_total
         if total <= 0:
             return None

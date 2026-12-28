@@ -337,12 +337,12 @@ describe('WriteSummary', () => {
       expect(screen.queryByRole('button')).toBeNull();
     });
 
-    it('offers "Review unreviewed items" beside the unreviewed count, and calls back', async () => {
+    it('offers "Go to Final review" beside the unreviewed count, and calls back', async () => {
       const onReviewUnreviewed = vi.fn();
       render(<WriteSummary {...props} onReviewUnreviewed={onReviewUnreviewed} state={{ ...ready, review: { ...review, notReviewed: 4 } }} />);
       const row = screen.getByTestId('write-check-review');
       expect(row).toHaveTextContent('4 not reviewed');
-      await userEvent.click(within(row).getByRole('button', { name: 'Review unreviewed items' }));
+      await userEvent.click(within(row).getByRole('button', { name: 'Go to Final review' }));
       expect(onReviewUnreviewed).toHaveBeenCalledTimes(1);
       expect(screen.queryByText(/Review: .*not reviewed/)).toBeNull(); // said once, in the list
     });

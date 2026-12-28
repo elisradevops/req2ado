@@ -1613,16 +1613,6 @@ export async function runPipelineJob(
     // so a stale match is already downgraded to 'create' in what that step
     // (and the Prisma write after it) both operate on.
     const verificationWarnings: WarningRecord[] = [];
-    if (skipsWithheld.length > 0) {
-      const count = skipsWithheld.length;
-      verificationWarnings.push({
-        kind: 'near_duplicate_kept',
-        severity: 'needs_review',
-        nodeIds: skipsWithheld.map((item) => item.localId),
-        detail: { count, items: skipsWithheld },
-        raw: `${count === 1 ? '1 item reads' : `${count} items read`} the same as an existing work item, but their Customer IDs or sections differ, so nothing was skipped. Check each one.`,
-      });
-    }
     if (dedupChecksFailed > 0) {
       verificationWarnings.push({
         kind: 'dedup_check_failed',
@@ -1653,6 +1643,20 @@ export async function runPipelineJob(
           }),
         )
       : identityVerifiedDiff;
+    // A skip withheld on one match can still happen on another (an exact hash, or the Customer ID), so only items still to be created
+    // are reported as not skipped. Asked after those checks, which decide the final action.
+    const actionById = new Map(verifiedDiff.map((entry) => [entry.localId, entry.action]));
+    const keptAsNew = skipsWithheld.filter((item) => (actionById.get(item.localId) ?? 'create') === 'create');
+    if (keptAsNew.length > 0) {
+      const count = keptAsNew.length;
+      verificationWarnings.push({
+        kind: 'near_duplicate_kept',
+        severity: 'needs_review',
+        nodeIds: keptAsNew.map((item) => item.localId),
+        detail: { count, items: keptAsNew },
+        raw: `${count === 1 ? '1 item reads' : `${count} items read`} the same as an existing work item, but their Customer IDs or sections differ, so nothing was skipped. Check each one.`,
+      });
+    }
     const identityUnchecked = verifiedDiff.filter((entry) => entry.matchedBy === 'lookup_failed').map((entry) => entry.localId);
     if (identityUnchecked.length > 0) {
       verificationWarnings.push({

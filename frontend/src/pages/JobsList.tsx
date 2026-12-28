@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Briefcase, Clock, Plus, RefreshCw, Trash2, RotateCw, Layers, TriangleAlert } from 'lucide-react';
+import { ClipboardList, Briefcase, Clock, Plus, RefreshCw, Trash2, RotateCw, Layers, TriangleAlert } from 'lucide-react';
 import { getServerMessage } from '../lib/errorDetails';
-import { listJobs, deleteJob, resubmitJob } from '../api/jobs';
+import { listJobs, deleteJob, resubmitJob, downloadReviewRecord } from '../api/jobs';
 import { useJobsStore, useJobs, type JobSummary } from '../store/jobsStore';
 import { StatusChip } from '../components/StatusChip';
 import { describeStoredFailure } from '../utils/failureCause';
@@ -100,6 +100,7 @@ export function JobsList(): React.ReactElement {
   const setJobs = useJobsStore((state) => state.setJobs);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [recordError, setRecordError] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusBucket>('all');
   const userId = useUserId();
@@ -225,6 +226,16 @@ export function JobsList(): React.ReactElement {
             <Button variant="outline" onClick={load} disabled={!loaded}>
               <RefreshCw className="h-4 w-4" /> Refresh
             </Button>
+            {/* Here too because a job is deleted a couple of days after it is written, and its record is not. */}
+            <Button
+              variant="outline"
+              onClick={() => {
+                setRecordError(false);
+                void downloadReviewRecord().catch(() => setRecordError(true));
+              }}
+            >
+              <ClipboardList className="h-4 w-4" /> Review record
+            </Button>
             <Button variant="outline" onClick={() => navigate('/jobs/batch/new')}>
               <Layers className="h-4 w-4" /> New batch
             </Button>
@@ -251,6 +262,7 @@ export function JobsList(): React.ReactElement {
           <StatTile value={tileCounts.rejected} label="Rejected" tone="dim" />
         </div>
       )}
+      {recordError && <Alert severity="error">The review record could not be downloaded. Please try again.</Alert>}
       {loadError && (
         <Alert severity="error">
           <div className="flex items-center justify-between gap-3">

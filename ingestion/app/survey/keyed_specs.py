@@ -3,6 +3,8 @@ that has been migrated to the keyed-result module."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from app.leveling.score_levels import FINDINGS
 from app.survey._response_schemas import (
     _TAGS,
@@ -254,3 +256,18 @@ CHECK_ANSWERS_SPEC = KeyedSpec(
     },
     id_noun="item id",
 )
+
+
+def compact_checks_schema(payload: Mapping[str, dict]) -> dict:
+    """The reply's shape for compact quality checks: each asked item, one answer per question. Not strict: `quote` and `parts` are optional."""
+
+    def closed(properties: dict, required: list[str] | None = None) -> dict:
+        return {"type": "object", "properties": properties, "required": required or list(properties), "additionalProperties": False}
+
+    entry = CHECK_ANSWERS_SPEC.fields["answers"]["items"]["properties"]
+
+    def item_schema(questions: list[str]) -> dict:
+        answer = closed({**entry, "id": {"type": "string", "enum": questions}}, ["id", "answer"])
+        return closed({"answers": {"type": "array", "items": answer, "minItems": len(questions), "maxItems": len(questions)}})
+
+    return {"name": "compact_check_answers", "schema": closed({item_id: item_schema(list(item["questions"])) for item_id, item in payload.items()})}

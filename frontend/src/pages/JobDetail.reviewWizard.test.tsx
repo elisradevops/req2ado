@@ -133,11 +133,11 @@ describe('the Review page opens the review wizard (U3, decision 10)', () => {
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue(job({ dryRunDiff: [req, skip] }));
     renderAt('job-wz');
     const bar = await screen.findByRole('region', { name: 'Review decision' });
-    expect(within(bar).getByText(/^Next:/)).toHaveTextContent('Next: Skips to approve');
+    expect(within(bar).getByText(/^Next:/)).toHaveTextContent('Next: Already in Azure DevOps');
     expect(within(bar).queryByRole('button', { name: /^Write\b/ })).toBeNull();
     await userEvent.click(within(bar).getByRole('button', { name: 'Start review · 1 to fix' }));
     const dialog = await screen.findByRole('dialog', { name: /^Review/ });
-    expect(within(dialog).getByRole('heading', { level: 2, name: 'Skips to approve' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('heading', { level: 2, name: 'Already in Azure DevOps' })).toBeInTheDocument();
   });
 
   it('puts Write beside the review button once nothing blocks the write', async () => {

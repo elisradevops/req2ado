@@ -51,6 +51,17 @@ export async function listJobs(options: { timeoutMs?: number } = {}): Promise<Jo
   return response.data;
 }
 
+// The lasting review record (who decided what) as a CSV file: one job's, or every job of yours. It outlives a deleted job.
+export async function downloadReviewRecord(jobId?: string): Promise<void> {
+  const response = await httpClient.get<Blob>('/review-log', { params: jobId ? { jobId } : {}, responseType: 'blob' });
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = jobId ? `job-${jobId}-review-record.csv` : 'review-record.csv';
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 // DESIGN.md §11.2.3.d -- computed server-side (orchestrator's EtaService),
 // from this deployment's own real completed-job durations. basis is
 // deliberately without a "fitted" state: the shrinkage weight w=n/(n+8) capped at
@@ -1122,7 +1133,8 @@ export async function resolveAsset(
 type ByLocalIds = 'exclude' | 'include' | 'reviewed' | 'unreviewed' | 'approve_skip' | 'unapprove_skip' | 'undo_create_as_new';
 
 export type ReviewDecisionRequest = { expectedCount: number } & (
-  | { decision: ByLocalIds; localIds: string[] }
+  | { decision: ByLocalIds | 'unsplit'; localIds: string[] }
+  | { decision: 'split'; localIds: string[]; params: { at: number; customerId: string | null } }
   | { decision: 'create_as_new'; localIds: string[]; params: { linkTree: boolean; relateToExisting: boolean } }
   | { decision: 'customer_link'; items: { localId: string; code: string; adoIds: number[] }[] }
   | { decision: 'attach_asset'; items: { assetId: string; targetLocalId: string }[] }
@@ -1136,8 +1148,10 @@ export interface ReviewDecisionResult {
   applied: number;
   // Only the entries the decision changed, decorated as a job read decorates them; merge them into the diff by localId.
   entries: Array<{ localId: string } & Record<string, unknown>>;
-  // The whole warnings list, only when the decision changed warnings (assets, acknowledgements).
+  // The whole warnings list, only when the decision changed warnings (assets, acknowledgements, splits).
   warnings?: Array<WarningRecord | string>;
+  // Items the decision removed (undoing a split).
+  removedLocalIds?: string[];
 }
 
 export async function applyReviewDecision(jobId: string, request: ReviewDecisionRequest): Promise<ReviewDecisionResult> {

@@ -1477,6 +1477,20 @@ describe('ProgressBanner live run view', () => {
     expect(line).toHaveTextContent(/answering for 35s?.*about 420 tokens written so far\. 1 more group is waiting\./i);
   });
 
+  it('says how many of the batch texts are checked, and does not call them drafted', () => {
+    const score = { phase: 'score_requirements', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 121, draftCount: 30, kbGrounded: false, kbCitations: [], message: 'Scoring requirement quality' } as unknown as NarrationEvent;
+    render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[score]} jobId="job-1" />);
+    act(() => {
+      useLiveRunStore.getState().ingestLive({ type: 'live', seq: 1, lane: -1, kind: 'model_progress', prompt: 'p', stage: 's', elapsedS: 70, tokens: 3400, pass: 'quality checks, call 3 of 11', checked: { written: 14, writtenTotal: 30, rewritten: 0, rewrittenTotal: 30 }, emittedAt: 'x' });
+      vi.advanceTimersByTime(FLUSH_INTERVAL_MS);
+    });
+    const line = screen.getByTestId('working-on-current');
+    expect(line).toHaveTextContent('quality checks, call 3 of 11');
+    expect(line).toHaveTextContent('Checked in this batch: 14 of 30 as written · 0 of 30 rewritten');
+    expect(screen.getByText('30 in this batch')).toBeInTheDocument();
+    expect(screen.queryByText('30 drafted')).not.toBeInTheDocument();
+  });
+
   it('names the pass of the step when the open call is a second vote', () => {
     const score = { phase: 'score_requirements', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0, kbGrounded: false, kbCitations: [], chunkIndex: 0, chunkCount: 1, sampleTitles: ['Input voltage'], message: 'Scoring requirement quality (batch 1 of 1)' } as unknown as NarrationEvent;
     render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[score]} jobId="job-1" />);

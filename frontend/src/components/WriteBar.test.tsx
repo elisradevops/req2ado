@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const renderBar = (overrides: Partial<React.ComponentProps<typeof WriteBar>> = {}) =>
   render(<WriteBar blockedCount={0} onWrite={vi.fn()} onReject={vi.fn()} busy={false} canWriteToAdo review={REVIEW} {...overrides} />);
-const REVIEW = { label: 'Continue review · 2 to fix', nextStepTitle: 'Skips to approve', onOpen: vi.fn() };
+const REVIEW = { label: 'Continue review · 2 to fix', nextStepTitle: 'Already in Azure DevOps', onOpen: vi.fn() };
 
 describe('WriteBar', () => {
   it('is its own panel at the end of the review, sticky to the bottom of the screen (owner decision, 2026-11-25), inset from the edges of the card above it, with a full border, rounded corners and its own shadow (DESIGN.md section 5)', () => {
@@ -136,7 +136,7 @@ describe('WriteBar: conflicts are counted apart from items (R2)', () => {
   it('names the next open step of the review while blocked, and ties it to the review button', () => {
     renderBar({ blockedCount: 2 });
     const next = screen.getByText(/^Next:/);
-    expect(next).toHaveTextContent('Next: Skips to approve');
+    expect(next).toHaveTextContent('Next: Already in Azure DevOps');
     const described = (screen.getByRole('button', { name: 'Continue review · 2 to fix' }).getAttribute('aria-describedby') ?? '').split(' ');
     expect(described).toContain(next.id);
   });

@@ -151,6 +151,19 @@
         "elapsedS": { "type": "number", "minimum": 0, "description": "model_progress only: seconds since the call was sent." },
         "tokens": { "type": ["integer", "null"], "minimum": 0, "description": "model_progress only: about how many tokens the model has written so far; null when the call does not stream." },
         "pass": { "type": ["string", "null"], "maxLength": 80, "description": "model_progress only: which pass of its step the open call is, code-made (\"vote 2 of 2\"); null or absent when the step has one pass." },
+        "waiting": { "type": "integer", "minimum": 0, "description": "model_progress only: other calls sent and not yet answering." },
+        "checked": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "model_progress only: the current scoring batch's texts whose quality checks are answered.",
+          "properties": {
+            "written": { "type": "integer", "minimum": 0 },
+            "writtenTotal": { "type": "integer", "minimum": 0 },
+            "rewritten": { "type": "integer", "minimum": 0 },
+            "rewrittenTotal": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["written", "writtenTotal", "rewritten", "rewrittenTotal"]
+        },
         "emittedAt": { "type": "string" }
       }
     },

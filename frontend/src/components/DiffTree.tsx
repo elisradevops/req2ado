@@ -150,6 +150,8 @@ export interface DryRunDiffEntry {
   duplicateOverride?: { linkTree: boolean; relateToExisting: boolean };
   // A reuse whose text differs from the item it matched in Azure DevOps (content-aware identity). Nothing there is updated automatically.
   changedSinceWritten?: boolean;
+  splitUndo?: unknown;
+  splitFromLocalId?: string;
   customerId: string | null;
   // Manually-entered forward reference to a Systems Engineering
   // requirements-layer artifact, never auto-populated -- see ingestion's
@@ -1151,7 +1153,8 @@ function DiffTreeListRow({ index, style, data }: ListChildComponentProps<DiffTre
 // Row chips by meaning (owner, 2026-12-16: informative colour): a decision still to make is amber (review), a decision made is green (done),
 // a structural note about where the item sits is blue (info). The words carry the meaning too; colour is never the only cue.
 const CHIP_TONE: Record<'review' | 'done' | 'info', { bg: string; color: string; border: string }> = {
-  review: { bg: 'var(--color-warning-soft)', color: 'var(--color-warning-ink)', border: 'border-warning-border' },
+  // Drafted text waiting for a decision: not a problem, so it is neutral. Warning colours stay for findings.
+  review: { bg: 'var(--color-surface-sunken)', color: 'var(--color-ink-2)', border: 'border-hairline-strong' },
   done: { bg: 'var(--color-ok-soft)', color: 'var(--color-ok-ink)', border: 'border-ok-border' },
   info: { bg: 'var(--color-info-soft)', color: 'var(--color-info-ink)', border: 'border-info-border' },
 };

@@ -31,6 +31,7 @@ import { pairOrphans, type OrphanCandidate } from './write-orphans';
 import { buildExclusionChecker, filterExcludedDiffEntries, itemRelatives, summarizeDiffEntries } from './diff-summary';
 import { reviewProgressOf, type ReviewProgress } from './review-progress';
 import { acknowledgeRecords, chooseCustomerLinks, excludeEntries, overrideDuplicates, resolveAssets, setReviewed, setSkipApproval, undoOverrides } from './review-mutators';
+import { closingEvents, noteEvents, reviewActor, reviewChanges, reviewRows, type ReviewEvent } from './review-log';
 import { attachableFigureIds, buildWritePreview, checkExternalParentRoots, findOrphanedSelections, findUnknownSelections, planHasWork, selectEntriesToCreate, selectEntriesToLink, selectTraceLinks, type WritePlanEntry, type WritePreview } from './write-plan';
 import {
   ACKNOWLEDGE_ONLY_KINDS,
@@ -1288,8 +1289,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException(`Job ${id} is not in a diff-editable state`);
       }
       const diff = (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [];
+      // Copied first: a mutator may change the entries it was given.
+      const before = structuredClone(diff);
       const next = mutate(diff, job);
-      const written = await this.prisma.job.updateMany({
+      const written = await this.saveReviewed(job, {
         // `status: 'diff_ready'` belongs on the WRITE, not just on the read
         // above: the read is check-then-act, so without it a mutation whose
         // read happened before confirm() atomically claimed status:'writing'
@@ -1300,12 +1303,29 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         // status, and throws the not-diff-editable ConflictException.
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
         data: { dryRunDiff: next as any, diffVersion: { increment: 1 } },
-      });
+      }, () => reviewChanges({ diff: before }, { diff: next }));
       if (written.count === 1) return next;
     }
     throw new ConflictException(
       `Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`,
     );
+  }
+
+  // A versioned save of the review, with what it changed written to the review record in the same transaction: no unrecorded decisions.
+  // Without a signed-in person (the workers) or a change to record, it is the plain guarded update.
+  private async saveReviewed(
+    job: Job,
+    args: Prisma.JobUpdateManyArgs,
+    events: () => ReviewEvent[],
+  ): Promise<{ count: number }> {
+    const actor = reviewActor.getStore();
+    const rows = actor ? reviewRows(job, actor, events()) : [];
+    if (rows.length === 0) return this.prisma.job.updateMany(args);
+    return this.prisma.$transaction(async (tx) => {
+      const written = await tx.job.updateMany(args);
+      if (written.count === 1) await tx.reviewLog.createMany({ data: rows });
+      return written;
+    });
   }
 
   // mutateDiffVersioned over the review tree AND the warnings, for a decision that changes both (a figure attached to an item changes its
@@ -1321,15 +1341,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       if (job.status !== 'diff_ready') {
         throw new ConflictException(`Job ${id} is not in a diff-editable state`);
       }
-      const next = mutate(
-        { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] },
-        job,
-      );
-      const written = await this.prisma.job.updateMany({
+      const state = { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] };
+      const before = structuredClone(state);
+      const next = mutate(state, job);
+      const written = await this.saveReviewed(job, {
         // status on the write, not only the read: see mutateDiffVersioned.
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
         data: { dryRunDiff: next.diff as any, warnings: next.warnings as any, diffVersion: { increment: 1 } },
-      });
+      }, () => reviewChanges(before, next));
       if (written.count === 1) return next;
     }
     throw new ConflictException(
@@ -1365,6 +1384,39 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     const written = new Set(mappings.map((mapping) => mapping.localId));
     const first = unique.find((localId) => written.has(localId)) as string;
     throw new BadRequestException(alreadyWrittenMessage(first));
+  }
+
+  // Undoing a split removes the second part and restores the whole text, so neither part may be in Azure DevOps already: after a write
+  // that failed halfway, the retry would create the second requirement again.
+  async assertSplitUnwritten(id: string, localId: string): Promise<void> {
+    const job = await this.prisma.job.findUnique({ where: { id }, select: { dryRunDiff: true } });
+    const entries = (job?.dryRunDiff as unknown as { localId: string; splitUndo?: { addedLocalId: string } }[] | null) ?? [];
+    const added = entries.find((entry) => entry.localId === localId)?.splitUndo?.addedLocalId;
+    await this.assertNoneWritten(id, added ? [localId, added] : [localId]);
+  }
+
+  // Before a split gives a new item a Customer ID: nothing in Azure DevOps may carry it already, or the write would make a second copy. A
+  // check that cannot run refuses too. A project without a Customer ID field has nothing to match.
+  async assertCustomerIdFree(id: string, localId: string, customerId: string | null, credential?: { orgUrl: string; pat: string }): Promise<void> {
+    const value = customerId?.trim();
+    if (!value) return;
+    const job = await this.prisma.job.findUnique({ where: { id } });
+    if (!job) throw new NotFoundException(`Job ${id} not found`);
+    const entries = (job.dryRunDiff as unknown as DryRunDiffEntry[] | null) ?? [];
+    const type = entries.find((entry) => entry.localId === localId)?.type ?? 'Requirement';
+    const project = job.adoProject ?? job.areaPath.split('\\')[0];
+    let ids: number[];
+    try {
+      const categories = (await this.mcpClient.discoverWorkItemTypeCategories(project, credential)) as unknown as Record<string, string | undefined>;
+      const field = await this.resolveCustomerIdField(new Map(), categories[type] ?? type, project, credential);
+      if (field === null) return;
+      ids = await this.mcpClient.queryIds({ [field]: value }, project, credential);
+    } catch (error) {
+      // eslint-disable-next-line no-console -- operational visibility; the caller gets a plain refusal
+      console.error(`Customer ID check for a split of job ${id} failed:`, error);
+      throw new ServiceUnavailableException(`Could not check Azure DevOps for ${value}, so nothing was split. Try again.`);
+    }
+    if (ids.length > 0) throw new ConflictException(`${value} is already in Azure DevOps (#${ids[0]}), so it cannot be given to a new item`);
   }
 
   // The fields of existing items a review compares with (Review wizard decision 12): one batch read for the items and, when any parent was not
@@ -1542,15 +1594,17 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       const job = await this.prisma.job.findUnique({ where: { id } });
       if (!job) throw new NotFoundException(`Job ${id} not found`);
       if (job.status !== 'diff_ready') throw new ConflictException(`Job ${id} is not in a diff-editable state`);
+      const state = { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] };
+      const before = structuredClone(state);
       const { warnings: nextWarnings, diff } = resolveAssets(
-        { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] },
+        state,
         [{ assetId, decision, targetLocalId }],
         { jobId: id },
       );
-      const written = await this.prisma.job.updateMany({
+      const written = await this.saveReviewed(job, {
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
         data: { warnings: nextWarnings as any, dryRunDiff: diff as any, diffVersion: { increment: 1 } },
-      });
+      }, () => reviewChanges(before, { diff, warnings: nextWarnings }));
       if (written.count === 1) return { warnings: nextWarnings, dryRunDiff: diff };
     }
     throw new ConflictException(`Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`);
@@ -2059,11 +2113,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException(`Job ${id} is not in a diff-editable state`);
       }
       const warnings = (job.warnings as (WarningRecord | string)[] | null) ?? [];
+      const before = structuredClone(warnings);
       const { warnings: next, changedRecords, changedNodeIds } = acknowledgeRecords(warnings, input, { jobId: id });
-      const written = await this.prisma.job.updateMany({
+      const diff = (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [];
+      const written = await this.saveReviewed(job, {
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
         data: { warnings: next as any, diffVersion: { increment: 1 } },
-      });
+      }, () => reviewChanges({ diff, warnings: before }, { diff, warnings: next }));
       if (written.count === 1) {
         if (changedRecords > 0) {
           if (ACKNOWLEDGE_ONLY_KINDS.has(input.kind)) await this.auditAcknowledgement(id, input.kind, input.acknowledged, changedRecords);
@@ -3434,7 +3490,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     }
     // Guarded on the status, not just the id: a confirm in another tab may have claimed the job for writing since the read above,
     // and an unguarded update would mark a job "rejected" while its items are being written.
-    const { count } = await this.prisma.job.updateMany({ where: { id, status: 'diff_ready' }, data: { status: 'rejected' } });
+    const { count } = await this.saveReviewed(job, { where: { id, status: 'diff_ready' }, data: { status: 'rejected' } }, () =>
+      closingEvents((job.dryRunDiff as unknown as DryRunDiffEntry[] | null) ?? [], 'rejected', () => false),
+    );
     if (count === 0) {
       throw new ConflictException(`Job ${id} changed state while it was being rejected (it may be writing now).`);
     }
@@ -3823,9 +3881,19 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // toCreate sets and both wrote the same items to ADO. updateMany's
     // where-clause is evaluated by Postgres as part of the single UPDATE,
     // so only the first caller's claim can ever match count: 1.
-    const claim = await this.prisma.job.updateMany({
+    const claim = await this.saveReviewed(toConfirm, {
       where: { id, status: 'diff_ready', diffVersion: toConfirm.diffVersion, destinationVersion: toConfirm.destinationVersion ?? 0 },
       data: { status: 'writing' },
+    }, () => {
+      const entries = plannedDiff as unknown as DryRunDiffEntry[];
+      const excluded = buildExclusionChecker(plannedDiff);
+      const selected = selectedLocalIds ? new Set(selectedLocalIds) : null;
+      const leftOut = (entry: DryRunDiffEntry) =>
+        excluded(entry as unknown as WritePlanEntry) || (selected !== null && entry.action === 'create' && !selected.has(entry.localId));
+      return [
+        ...closingEvents(entries, 'write_approved', leftOut),
+        ...noteEvents((toConfirm.warnings as unknown as (WarningRecord | string)[] | null) ?? []),
+      ];
     });
     if (claim.count === 0) {
       throw new ConflictException(`Job ${id} changed or is no longer confirmable; review the diff and confirm again`);
@@ -3907,6 +3975,38 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
    * write worker (write.processor.ts), which passes no `prepared` and has everything read again here. A job no longer in 'writing' (its
    * Write already finished, or was put back) is left alone.
    */
+  // What a write actually did, one row per item, under the name of whoever approved it. Best effort: the items are already in Azure
+  // DevOps (or the write already failed), so a failure to record it is logged and changes nothing.
+  private async recordWritten(
+    job: Job,
+    event: 'written' | 'write_failed',
+    diff: readonly { localId: string; action: string; existingAdoId?: number | null }[],
+  ): Promise<void> {
+    try {
+      const approved = await this.prisma.reviewLog.findFirst({ where: { jobId: job.id, event: 'write_approved' }, orderBy: { at: 'desc' } });
+      if (!approved) return;
+      const approvedRows = await this.prisma.reviewLog.findMany({ where: { jobId: job.id, event: 'write_approved', at: approved.at } });
+      const mappings = await this.prisma.createdItemMapping.findMany({ where: { jobId: job.id } });
+      const adoIds = new Map(mappings.map((mapping) => [mapping.localId, mapping.adoWorkItemId]));
+      // A planned create that the Write linked to an item another job had written has no mapping of its own, and is not a failure.
+      const linked = new Map(diff.flatMap((entry) => (entry.action === 'reuse' && entry.existingAdoId ? [[entry.localId, entry.existingAdoId] as const] : [])));
+      const events: ReviewEvent[] = approvedRows.flatMap((row): ReviewEvent[] => {
+        const linkedTo = row.decision === 'Will be created' && !adoIds.has(row.localId ?? '') ? linked.get(row.localId ?? '') : undefined;
+        const adoId = linkedTo ?? ((row.localId && adoIds.get(row.localId)) || row.adoId);
+        const create = row.decision === 'Will be created' && linkedTo === undefined;
+        const failed = create && !adoIds.has(row.localId ?? '');
+        if (event === 'write_failed' && !failed) return [];
+        const decision = failed ? 'Not created: the write failed' : create ? 'Created' : linkedTo ? 'Linked to an existing item' : row.decision;
+        const { localId, itemTitle, customerId, reviewed } = row;
+        return [{ event: failed ? 'write_failed' : 'written', localId, itemTitle, customerId, reviewed, decision, adoId: failed ? null : adoId }];
+      });
+      if (events.length > 0) await this.prisma.reviewLog.createMany({ data: reviewRows(job, approved, events) });
+    } catch (error) {
+      // eslint-disable-next-line no-console -- operational visibility for a best-effort path, not app logging
+      console.error(`Recording the write of job ${job.id} in the review record failed:`, error);
+    }
+  }
+
   async performWrite(
     id: string,
     credential: { orgUrl: string; pat: string } | undefined,
@@ -4811,6 +4911,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       await this.prisma.auditEntry.create({
         data: { jobId: id, message: confirmFailedMessage((error as Error).message) },
       });
+      await this.recordWritten(job, 'write_failed', plannedDiff);
       // Tell every open page the write is over (the early rollback above does the same): a page that did not start it would otherwise stay
       // on 'writing' until reloaded. Best-effort: it must never replace the error the caller is about to see.
       await this.publishStageQuietly(id, 'diff_ready');
@@ -4955,6 +5056,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     await this.prisma.auditEntry.create({
       data: { jobId: id, message: confirmedMessage(createdCount) },
     });
+    await this.recordWritten(job, 'written', updatedDiff as unknown as { localId: string; action: string; existingAdoId?: number | null }[]);
     if (linkedInsteadCount > 0) {
       await this.prisma.auditEntry.create({
         data: {

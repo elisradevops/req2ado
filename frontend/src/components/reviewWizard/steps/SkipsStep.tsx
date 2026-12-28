@@ -25,6 +25,13 @@ function matchOf(entry: DryRunDiffEntry): { id: number | null; similarity: numbe
   return { id: entry.existingAdoId ?? null, similarity: entry.similarity ?? null };
 }
 
+// An item this file wrote before is not a near-duplicate: it is the same item, with other text now.
+function matchLabel(entry: DryRunDiffEntry, id: number | null): string {
+  const what = entry.action === 'reuse' ? 'Already written, text changed' : 'Near-duplicate';
+  if (id === null) return what;
+  return entry.action === 'reuse' ? `${what}: WI-${id}` : `${what} of WI-${id}`;
+}
+
 export function SkipsStep({
   jobId,
   step,
@@ -189,7 +196,7 @@ export function SkipsStep({
                   </span>
                   <span role="gridcell" className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-ink-1">{match.id !== null ? `Near-duplicate of WI-${match.id}` : 'Near-duplicate'}</span>
+                      <span className="font-semibold text-ink-1">{matchLabel(entry, match.id)}</span>
                       {match.similarity !== null && <Chip className="bg-surface-alt text-ink-2">{Math.round(match.similarity * 100)}% similar</Chip>}
                     </span>
                     {read?.title && <span className="text-meta text-ink-3">{read.title}</span>}

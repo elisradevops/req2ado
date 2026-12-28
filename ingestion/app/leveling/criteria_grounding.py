@@ -127,7 +127,7 @@ _UNIT_WORDS = (
     "miles?|pounds?|(?:milli)?liters?|(?:milli)?litres?"
 )
 _UNIT = re.compile(
-    rf"(?<=\d)(?:\s?(?:%|(?i:{_UNIT_WORDS})(?![A-Za-z])|[AVWNsmghΩ](?![A-Za-z])|(?:{_HEBREW_UNIT})(?![\u0590-\u05FF]))"
+    rf"(?<=\d)(?:\s?(?:%|(?i:{_UNIT_WORDS})(?![A-Za-z])|[AVWNsmghΩ](?![A-Za-z])|(?<=\d)\sC(?!\w|\.\w)|\s?(?i:vdc|vac)(?![A-Za-z])|(?:{_HEBREW_UNIT})(?![\u0590-\u05FF]))"
     rf"|-(?i:{_UNIT_WORDS})(?![A-Za-z]))"
 )
 # "one" is read as a number only when a unit follows ("one-meter drop", "one second"): elsewhere it is mostly a pronoun.
@@ -154,6 +154,9 @@ _UNIT_CANON = {
     "watts": "w",
     "volt": "v",
     "volts": "v",
+    "vdc": "v",
+    "vac": "v",
+    "c": "°c",
     "amp": "a",
     "amps": "a",
     "ampere": "a",

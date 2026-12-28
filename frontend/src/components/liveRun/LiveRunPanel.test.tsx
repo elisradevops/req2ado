@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, within } from '@testing-library/react';
-import { CONNECTION_LOST_AFTER_MS, LONG_WAIT_AFTER_SECONDS, LiveRunPanel } from './LiveRunPanel';
+import { CONNECTION_LOST_AFTER_MS, LONG_WAIT_AFTER_SECONDS, NO_ANSWER_AFTER_SECONDS, LiveRunPanel } from './LiveRunPanel';
 import { FLUSH_INTERVAL_MS, useLiveRunStore } from '../../store/liveRunStore';
 import { clearDocumentMapCache } from '../../hooks/useDocumentMap';
 import { getRunDone, getRunMap } from '../../api/runMap';
@@ -41,6 +41,27 @@ describe('LiveRunPanel', () => {
     mockedDone.mockResolvedValue(null);
   });
   afterEach(() => vi.useRealTimers());
+
+  it('warns when the model call stops writing, and not while it still writes', async () => {
+    render(<LiveRunPanel jobId='job-1' running />);
+    const report = async (seq: number, tokens: number): Promise<void> => {
+      act(() => useLiveRunStore.getState().ingestLive(frame(seq, 0, 'model_progress', { tokens, elapsedS: seq })));
+      await flush();
+    };
+    const wait = async (seconds: number): Promise<void> => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(seconds * 1000);
+      });
+    };
+    await report(1, 100);
+    await wait(NO_ANSWER_AFTER_SECONDS - 30);
+    await report(2, 200);
+    await wait(60);
+    expect(screen.queryByText(/No new answer from the model/)).not.toBeInTheDocument();
+    await wait(NO_ANSWER_AFTER_SECONDS);
+    await report(3, 200); // still open, nothing more written
+    expect(screen.getByRole('alert')).toHaveTextContent(/No new answer from the model for [89] minutes/);
+  });
 
   it('renders nothing when the server has no live feature, so the banner is exactly as before', async () => {
     const { container } = render(<LiveRunPanel jobId='job-1' running />);

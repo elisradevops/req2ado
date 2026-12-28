@@ -2181,6 +2181,22 @@ describe('JobDetail', () => {
     expect(within(screen.getByTestId('leave-while-running')).getByRole('link', { name: 'Back to Jobs' })).toHaveAttribute('href', '/jobs');
   });
 
+  // The server keeps the last stage for an hour; scoring runs for longer, and a refresh then replays no stage.
+  it('a page reloaded long into a run shows its phases from the job record when no stage is replayed', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.mocked(jobsApi.getEventHistory).mockReset().mockResolvedValue([]);
+    vi.mocked(jobsApi.getJob).mockReset();
+    const events = await import('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockReset().mockImplementation(() => () => {});
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-long', status: 'running', mode: 'survey', dryRunDiff: null, areaPath: 'Project\\Area1', teamProject: 'Project', attempt: 1,
+      queued: false, phasesDone: ['parse', 'structure'], createdAt: new Date(Date.now() - 7_200_000).toISOString(),
+      startedAt: new Date(Date.now() - 7_200_000).toISOString(),
+    } as any);
+    renderAt('job-long');
+    expect((await screen.findAllByRole('tab', {}, { timeout: 5000 })).length).toBeGreaterThan(1);
+  });
+
   // Finding 2026-12-14 (live): the rail drew the legacy steps ("Parse") while the file's layout was read, then switched to "File read" and
   // "Sections" once the reading began. The job's stored decision draws the right steps from the first frame.
   it.each([
@@ -2666,7 +2682,7 @@ describe('JobDetail', () => {
       vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf());
       const user = await openWriteDialog('job-ws21');
       const headerButton = headerWriteButton();
-      await user.click(await screen.findByRole('button', { name: 'Review unreviewed items' }));
+      await user.click(await screen.findByRole('button', { name: 'Go to Final review' }));
       await waitFor(() => expect(writeDialog()).toBeNull());
       expect(await screen.findByRole('dialog')).toBeInTheDocument();
       expect(document.activeElement).not.toBe(headerButton);

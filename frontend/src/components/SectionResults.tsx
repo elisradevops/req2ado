@@ -104,7 +104,7 @@ function SectionResultRow({ item }: { item: SectionResultEntry }): React.ReactEl
                     key={file.sourceFile}
                     bg="var(--color-surface-alt)"
                     color="var(--color-ink-2)"
-                    className="border border-hairline-strong font-mono text-meta font-normal"
+                    className="h-auto min-w-0 max-w-full whitespace-normal rounded-md [overflow-wrap:anywhere] border border-hairline-strong font-mono text-meta font-normal"
                     title={`similarity ${similaritiesText(file.citations)}`}
                   >
                     {file.sourceFile}

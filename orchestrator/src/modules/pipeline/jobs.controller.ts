@@ -198,7 +198,7 @@ const MAX_EXISTING_ITEMS_READ = 200;
 
 // The decisions POST :id/review-decisions takes (review-decisions.service.ts). The first seven name their items by localIds alone.
 const DECISIONS_BY_LOCAL_IDS = ['exclude', 'include', 'reviewed', 'unreviewed', 'approve_skip', 'unapprove_skip', 'undo_create_as_new'] as const;
-const REVIEW_DECISIONS: readonly string[] = [...DECISIONS_BY_LOCAL_IDS, 'create_as_new', 'customer_link', 'attach_asset', 'asset_not_needed', 'asset_undo', 'acknowledge'];
+const REVIEW_DECISIONS: readonly string[] = [...DECISIONS_BY_LOCAL_IDS, 'create_as_new', 'customer_link', 'attach_asset', 'asset_not_needed', 'asset_undo', 'acknowledge', 'split', 'unsplit'];
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isIdList = (value: unknown): value is string[] =>
@@ -232,6 +232,17 @@ function parseReviewDecision(body: unknown): ReviewDecisionRequest {
       }
       return { decision, expectedCount, localIds: ids, params: { linkTree: params.linkTree, relateToExisting: params.relateToExisting } };
     }
+    case 'split': {
+      const params = body.params;
+      if (!isRecord(params) || !Number.isInteger(params.at) || (params.customerId !== null && typeof params.customerId !== 'string')) {
+        throw new BadRequestException('params.at must be a position in the text and params.customerId a Customer ID or null');
+      }
+      const customerId = (params.customerId as string | null)?.trim() || null;
+      if (customerId && customerId.length > 255) throw new BadRequestException('the Customer ID is at most 255 characters');
+      return { decision, expectedCount, localIds: localIds(), params: { at: params.at as number, customerId } };
+    }
+    case 'unsplit':
+      return { decision, expectedCount, localIds: localIds() };
     case 'customer_link':
       return {
         decision,
@@ -1333,7 +1344,9 @@ export class JobsController {
     const request = parseReviewDecision(body);
     if (!this.reviewDecisions) throw new ServiceUnavailableException('review decisions are not available');
     await this.ownedJob(id, user);
-    return this.reviewDecisions.applyReviewDecision(id, request);
+    // Only a split reads Azure DevOps.
+    if (request.decision !== 'split') return this.reviewDecisions.applyReviewDecision(id, request);
+    return this.reviewDecisions.applyReviewDecision(id, request, await this.adoCredentialResolver.resolve(user.userId));
   }
 
   // The fields of existing ADO items for the review's Compare (Review wizard decision 12), read with the caller's credential like every ADO

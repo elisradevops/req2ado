@@ -128,6 +128,9 @@ export function formatIdle(seconds: number): string {
 export const CONNECTION_LOST_COPY = 'Connection lost — reconnecting. The run keeps going on the server.';
 export const WAITING_ON_MODEL_COPY = (idleSeconds: number): string =>
   `Still working — the model has been answering one long request for ${formatIdle(idleSeconds)}.`;
+/** No new output for long enough that a hung call is possible. */
+export const NO_ANSWER_COPY = (idleSeconds: number): string =>
+  `No new answer from the model for ${Math.floor(idleSeconds / 60)} minutes. No error has been reported; you can keep waiting or cancel the job.`;
 /** A stage with no new event for a while, named exactly as the phase rail names it (QA P2). No number, so it never ticks. */
 export const STILL_WORKING_COPY = (stage: string): string => `Still working on ${stage}`;
 export const NO_ACTIVE_WORK_COPY = "Waiting for the model's next answer.";

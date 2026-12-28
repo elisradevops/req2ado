@@ -801,3 +801,29 @@ model JobBatchFileBlob {
   bytes       Bytes
   createdAt   DateTime     @default(now())
 }
+
+// The lasting review record: every review decision, who made it and what was written. Append-only, never swept and never deleted with a
+// job (jobId is a plain string, deliberately not a relation). No requirement text: titles, Customer IDs and decisions only.
+model ReviewLog {
+  id         String   @id @default(uuid())
+  at         DateTime @default(now())
+  jobId      String
+  // The job's owner, so the record is still access-checked after the job is gone.
+  ownerId    String?
+  fileName   String
+  fileHash   String
+  areaPath   String
+  userId     String
+  userName   String
+  // 'decision' | 'write_approved' | 'note' | 'written' | 'write_failed' | 'rejected'
+  event      String
+  localId    String?
+  itemTitle  String?
+  customerId String?
+  decision   String
+  reviewed   Boolean?
+  adoId      Int?
+
+  @@index([jobId])
+  @@index([ownerId, at])
+}

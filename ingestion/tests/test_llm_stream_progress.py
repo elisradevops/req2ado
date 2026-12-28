@@ -166,3 +166,69 @@ def test_the_streamed_call_takes_the_call_gate(live, monkeypatch) -> None:  # no
     monkeypatch.setattr(client_module, "gated", spy)
     _call(_client(Server()), live)
     assert entered
+
+
+def test_the_published_frame_keeps_pass_waiting_and_checked() -> None:
+    from app.leveling.live_emitter import LiveEmitter
+
+    redis = FakeRedis()
+    checked = {"written": 3, "writtenTotal": 30, "rewritten": 0, "rewrittenTotal": 30}
+    LiveEmitter(redis, JOB).model_progress(
+        prompt="p", stage="score", elapsed_s=1, tokens=2, pass_="quality checks, call 1 of 11", waiting=1, checked=checked
+    )
+    [frame] = redis.progress()
+    assert (frame["pass"], frame["waiting"], frame["checked"]) == ("quality checks, call 1 of 11", 1, checked)
+
+
+@pytest.mark.parametrize("shape", ["array", "keyed"])
+def test_each_answer_is_reported_as_it_closes(shape) -> None:  # noqa: ANN001
+    entries = [{"id": "r1", "answers": []}, {"id": "r2", "answers": []}]
+    text = json.dumps({"items": entries} if shape == "array" else {e["id"]: {"answers": []} for e in entries})
+    seen: list[str] = []
+    display = client_module._AnswerDisplay(seen.append)
+    cut = text.index("r2")
+    display.feed(text[:cut])
+    assert seen == ["r1"]  # before the call ends
+    display.feed(text[cut:])
+    assert seen == ["r1", "r2"]
+
+
+def test_the_count_moves_while_only_originals_are_checked() -> None:
+    from app.leveling.stage_units import (
+        CheckedCount,
+        checked_tally,
+        listening_for_checked,
+        note_checked,
+    )
+
+    counts: list[int] = []
+    listener = CheckedCount(counts.append).watch({"r1": {"r1", "r1~new"}, "r2": {"r2", "r2~new"}})
+    with listening_for_checked(listener):
+        assert checked_tally() is None
+        note_checked(["r1", "r2", "canary"])
+        assert checked_tally() == {"written": 2, "writtenTotal": 2, "rewritten": 0, "rewrittenTotal": 2}
+        note_checked(["r1", "r1~new", "r2~new"])
+    assert counts == [1, 2]
+
+
+def test_counting_answers_changes_neither_the_request_nor_the_answers(live, monkeypatch) -> None:  # noqa: ANN001
+    from app.leveling.stage_units import listening_for_checked
+
+    body = {"items": [{"id": i, "answers": [{"id": "q1", "answer": "yes", "quote": "x"}]} for i in ("r1", "r2")]}
+    items = {i: {"text": "x", "questions": {"q1": "Is it x?"}} for i in ("r1", "r2")}
+
+    def run(counting: bool):  # noqa: ANN202
+        server = Server(stream_body=_ndjson(json.dumps(body), pieces=12))
+        heard: list[list[str]] = []
+        if not counting:
+            monkeypatch.setattr(client_module, "_AnswerDisplay", lambda _cb: client_module._QuietDisplay())
+        with job_id_scope(JOB), live_emitter_scope(JOB, live), listening_for_checked(heard.append):
+            out = _client(server).judge_requirement_checks(items, user_id=None)
+        monkeypatch.undo()
+        monkeypatch.setattr(client_module.settings, "live_progress", True)
+        monkeypatch.setattr(client_module.settings, "llm_stream_progress", True)
+        return out, [r.content for r in server.requests], heard
+
+    on, off = run(True), run(False)
+    assert on[0] == off[0] and on[1] == off[1]
+    assert on[2][:3] == [[], ["r1"], ["r2"]] and off[2] == [[], ["r1", "r2"]]

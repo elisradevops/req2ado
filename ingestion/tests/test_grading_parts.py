@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from app.leveling.checks.grading import CategoryCheckSet, grade_item, plan_item
 from app.leveling.checks.model import CheckSpec
@@ -176,3 +177,37 @@ def test_every_requirement_is_answered_across_several_calls_while_live_progress_
     with job_id_scope("job-1"), live_emitter_scope("job-1", Redis()):
         out = client.judge_requirement_checks({i: {"text": f"text of {i}.", "questions": {"q1": QUESTION}} for i in ids})
     assert sorted(out) == sorted(ids)
+
+
+# --- compact answers (owner, 2026-12-28): the reply's shape is fixed, on one line, with no repeat penalty ---------------------------------
+
+
+def _sent_checks_request(monkeypatch: pytest.MonkeyPatch, compact: bool) -> dict:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "compact_checks", compact)
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"content": json.dumps({"r1": {"answers": [{"id": "q1", "answer": "no"}]}})})
+
+    client = OrchestratorLlmClient(base_url="http://orchestrator.internal", bearer_token="t")
+    client._transport = httpx.MockTransport(handler)
+    out = client.judge_requirement_checks({"r1": {"text": "x", "questions": {"q1": QUESTION}}})
+    assert out["r1"]["q1"]["answer"] == "no"
+    return sent[0]
+
+
+def test_compact_checks_ask_for_one_entry_per_question_with_no_repeat_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = _sent_checks_request(monkeypatch, True)
+    answers = body["responseSchema"]["schema"]["properties"]["r1"]["properties"]["answers"]
+    assert (answers["minItems"], answers["maxItems"], answers["items"]["properties"]["id"]["enum"]) == (1, 1, ["q1"])
+    assert body["presencePenalty"] == 0
+    assert "minified on one line" in body["messages"][0]["content"]
+
+
+def test_compact_checks_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = _sent_checks_request(monkeypatch, False)
+    assert "responseSchema" not in body and "presencePenalty" not in body
+    assert "minified on one line" not in body["messages"][0]["content"]

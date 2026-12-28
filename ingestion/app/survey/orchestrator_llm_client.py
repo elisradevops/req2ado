@@ -1,6 +1,7 @@
 # ingestion/app/survey/orchestrator_llm_client.py
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -49,7 +50,8 @@ from app.leveling.score_levels import (
     needs_second_vote,
     overall_of_graded_categories,
 )
-from app.leveling.stage_units import note_checked
+from app.leveling.stage_units import checked_tally, note_check_call, note_checked
+from app.leveling.stream_observer import ObservedItem, StreamObserver
 from app.logging_context import current_job_id
 from app.otel import get_tracer
 from app.prompts import load_prompt, resolve_version
@@ -110,6 +112,7 @@ from app.survey.keyed_specs import (
     SCORING_SPEC,
     SYNTHESIS_SPEC,
     TITLE_TAGS_SPEC,
+    compact_checks_schema,
 )
 from app.survey.llm_cache import LlmResponseCache, payload_key
 from app.workitem.model import MODEL_KEY, PROMPT_KEY, SINGLE_VOTE_KEY, RequirementTag
@@ -606,6 +609,25 @@ class _QuietDisplay:
     def reset(self) -> None: ...
 
     def end(self) -> None: ...
+
+
+class _AnswerDisplay(_QuietDisplay):
+    """A quiet display that also says which entry's answer has just been written in full, so progress can be counted while the
+    call is still open. Display only: the result is parsed from the whole text as before."""
+
+    def __init__(self, on_answered: Callable[[str], None]) -> None:
+        self._on_answered = on_answered
+        self.reset()
+
+    def _on_item(self, item: ObservedItem) -> None:
+        entry_id = item.value.get("id") if isinstance(item.value, dict) else None
+        self._on_answered(entry_id if isinstance(entry_id, str) else item.key)
+
+    def feed(self, text: str) -> None:
+        self._observer.feed(text)
+
+    def reset(self) -> None:
+        self._observer = StreamObserver(self._on_item)
 
 
 # Which pass of its step the calls opened on this thread are ("vote 2 of 2"), read by _beating into every progress frame.
@@ -1116,6 +1138,7 @@ class OrchestratorLlmClient:
                                         tokens=_approx_tokens(chars),
                                         pass_=_current_pass.get(),
                                         waiting=_unanswered.count(job_id),
+                                        checked=checked_tally(),
                                     )
                         raise_if_cancelled()
                 finally:
@@ -1147,6 +1170,7 @@ class OrchestratorLlmClient:
         user_id: str | None = None,
         stream_inputs: dict[str, str | None] | None = None,
         stream_stage: str | None = None,
+        on_answered: Callable[[str], None] | None = None,
     ) -> Any:
         """Sends a built call and parses its JSON answer: the shared request + response-parsing shape for this class's simple,
         single-shot structured-extraction calls (schema in, JSON object/array out, no caching, no tracing span, no truncation
@@ -1171,7 +1195,7 @@ class OrchestratorLlmClient:
         elif emitter is not None and settings.llm_stream_progress and params.get("budgetKind") != "study":
             # Streamed only so the screen can show how far the call has got; a study call stays plain, because only the plain path
             # turns a cut-off study answer into StudyLengthCutoff (the window is then split).
-            display = _QuietDisplay()
+            display = _QuietDisplay() if on_answered is None else _AnswerDisplay(on_answered)
         if display is not None:
             try:
                 display.start()
@@ -1593,6 +1617,10 @@ class OrchestratorLlmClient:
         background = current_scoring_background()
         # Added only when there is a background, so an answer given without one keeps its cache key.
         given = {"background": background, "background_rule": load_prompt("fragment_scoring_background")} if background else {}
+        # Only where no other schema mode is in charge of this pass.
+        compact = settings.compact_checks and mode_for(spec, self._model) == "none"
+        if compact:
+            given["answer_format"] = "compact"
 
         def key(item: dict) -> str:
             return payload_key(
@@ -1618,9 +1646,16 @@ class OrchestratorLlmClient:
                     *([DataBlock("background", background)] if background else []),
                     DataBlock("source", json.dumps(payload, ensure_ascii=False)),
                 ],
-                after=[Fragment("fragment_scoring_background")] if background else [],
+                after=[
+                    *([Fragment("fragment_scoring_background")] if background else []),
+                    *([Fragment("fragment_checks_one_line")] if compact else []),
+                ],
             )
-            return self._chat_json(call, self._params(schema=schema_for(spec, mode)), user_id=user_id)
+            params = self._params(schema=compact_checks_schema(payload) if compact else schema_for(spec, mode))
+            return self._chat_json(
+                call, {**params, **({"presencePenalty": 0} if compact else {})}, user_id=user_id,
+                on_answered=lambda entry_id: note_checked([entry_id]) if entry_id in payload else None,
+            )
 
         chunks: list[dict[str, dict]] = [{}]
         count = 0
@@ -1656,8 +1691,11 @@ class OrchestratorLlmClient:
         asked_now = {item_id for chunk in non_empty_chunks for item_id in chunk}
         note_checked(item_id for item_id in out if item_id not in asked_now)
 
-        def run_one_chunk(chunk: dict[str, dict]) -> dict[str, dict[str, dict]]:
-            with model_call_pass("quality checks"):
+        calls_done = itertools.count(1)  # two calls run at once and may finish out of order
+
+        def run_one_chunk(number: int, chunk: dict[str, dict]) -> dict[str, dict[str, dict]]:
+            started = time.monotonic()
+            with model_call_pass(f"quality checks, call {number} of {len(non_empty_chunks)}"):
                 entries = run_keyed(send, chunk, spec, model=self._model)
             chunk_out: dict[str, dict[str, dict]] = {}
             for item_id, entry in dict(entries).items():
@@ -1666,7 +1704,8 @@ class OrchestratorLlmClient:
                 asked = chunk[item_id]["questions"]
                 answers = answers_of(entry, asked, item_id)
                 doubted = suspect(answers)
-                if doubted and len(chunk) > 1:
+                # The drift probe (scoring._CANARY_NODE_ID) is written to fail everything: an all-"no" answer is its right one.
+                if doubted and len(chunk) > 1 and not item_id.startswith("__req2ado_"):
                     # Asked again on its own, once: a run that answered "no" to everything in a batch is not trusted, and not remembered.
                     try:
                         with model_call_pass("quality checks (again)"):
@@ -1685,18 +1724,19 @@ class OrchestratorLlmClient:
                 if self._cache is not None and user_id and len(answers) == len(asked) and not doubted:
                     self._cache.set(key(chunk[item_id]), answers)
             note_checked(chunk)
+            note_check_call(next(calls_done), len(non_empty_chunks), time.monotonic() - started)
             return chunk_out
 
         if len(non_empty_chunks) <= 1:
             for chunk in non_empty_chunks:
-                out.update(run_one_chunk(chunk))
+                out.update(run_one_chunk(1, chunk))
         else:
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
             from app.job_cancel import submit_in_context
 
             with ThreadPoolExecutor(max_workers=2) as pool:
-                for future in as_completed([submit_in_context(pool, run_one_chunk, chunk) for chunk in non_empty_chunks]):
+                for future in as_completed([submit_in_context(pool, run_one_chunk, number, chunk) for number, chunk in enumerate(non_empty_chunks, 1)]):
                     out.update(future.result())
         return out
 

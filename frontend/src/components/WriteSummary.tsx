@@ -103,7 +103,7 @@ export function WriteSummary({
       ? {
           id: 'review',
           text: `${unreviewed.toLocaleString()} not reviewed`,
-          action: onReviewUnreviewed ? { label: 'Review unreviewed items', run: onReviewUnreviewed } : undefined,
+          action: onReviewUnreviewed ? { label: 'Go to Final review', run: onReviewUnreviewed } : undefined,
         }
       : null,
     warnings.open.fix + warnings.open.review > 0 && warningText

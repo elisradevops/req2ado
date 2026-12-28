@@ -20,7 +20,7 @@ from app.canonical.model import (
 )
 from app.config import settings
 from app.distillation.description import assemble_description
-from app.job_cancel import JobCancelled
+from app.job_cancel import JobCancelled, reraise_cancel
 from app.kb.kb_vector_store import KbVectorStore
 from app.kb.profile import KbProfile, scoring_inputs
 from app.kb.retrieval import fetch_always_include_context, retrieve_context
@@ -188,6 +188,7 @@ def _count_kb_files(user_id: str, vector_store: Any) -> int | None:
     try:
         return len(vector_store.list_documents(user_id))
     except Exception as exc:  # noqa: BLE001 - coverage reporting is best-effort, never fails a job
+        reraise_cancel(exc)
         logger.warning("KB file listing for coverage failed: %s", exc)
         return None
 
@@ -239,6 +240,7 @@ def _resolve_kb_citations(
         try:
             verdicts = kb_relevance_client.judge_kb_relevance(outline, snippets, user_id=user_id)
         except Exception as exc:  # noqa: BLE001 - KB relevance verification must never fail a SURVEY job
+            reraise_cancel(exc)
             logger.warning("KB relevance verification failed: %s", exc)
             if debug_capture is not None:
                 debug_capture.capture(

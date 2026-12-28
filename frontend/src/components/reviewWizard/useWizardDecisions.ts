@@ -69,7 +69,7 @@ export function useWizardDecisions<T extends { localId: string }>({
     (stepId: WizardStepId, request: WizardDecision) =>
       run(stepId, async () => {
         const result = await applyReviewDecision(jobId, { ...request, expectedCount: distinctTargets(request) } as ReviewDecisionRequest);
-        setDiff((prev) => mergeChangedEntries(prev, result.entries as unknown as T[]));
+        setDiff((prev) => mergeChangedEntries(prev, result.entries as unknown as T[], result.removedLocalIds));
         if (result.warnings) setWarnings(result.warnings);
         if (request.decision === 'reviewed') recordApprovalMethod(request.localIds, 'group');
         if (request.decision === 'unreviewed') recordApprovalMethod(request.localIds, null);

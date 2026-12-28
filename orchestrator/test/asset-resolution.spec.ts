@@ -191,12 +191,8 @@ describe('JobsService.moveTable', () => {
 describe('an obligation in no item (a canonical reading)', () => {
   const obligation = (raw: string, acknowledged = false) => ({ kind: 'obligation_unaccounted', severity: 'needs_review', nodeIds: [], raw, acknowledged, detail: { blockIds: ['b1'] } });
 
-  it('blocks Write one paragraph at a time: marking items reviewed never clears it, acknowledging that paragraph does', () => {
+  it('is a warning, not a blocker (owner, 2026-12-28): Write does not wait for it', () => {
     const one = obligation('A paragraph that states an obligation is in no item: "All units shall withstand 40 g shock."');
-    const two = obligation('A paragraph that states an obligation is in no item: "The unit must log faults."');
-    const blocked = openFixItems([one, two] as any, [e('a', { reviewed: true })] as any);
-    expect(blocked.blockers).toEqual([expect.objectContaining({ kind: 'obligation_unaccounted', remaining: 2 })]);
-    const oneLeft = openFixItems([{ ...one, acknowledged: true }, two] as any, [e('a')] as any);
-    expect(oneLeft.blockers).toEqual([expect.objectContaining({ kind: 'obligation_unaccounted', remaining: 1 })]);
+    expect(openFixItems([one] as any, [e('a')] as any).blockers).toEqual([]);
   });
 });

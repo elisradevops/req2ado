@@ -100,6 +100,20 @@ const COUNTED_KEY: Record<StageName, LifecycleKey> = {
 const collapse = (mode: 'baseline' | 'survey', key: LifecycleKey): LifecycleKey =>
   mode === 'baseline' && (key === 'analyze' || key === 'score') ? 'parse' : key;
 
+/**
+ * The stage of an unfinished run as its job row records it. The server replays the last stage to a page that connects, but keeps it for an
+ * hour only, and one step can run for longer: without this a refreshed page draws no phase view at all.
+ */
+export function stageFromJobRow(status: string | null | undefined, phasesDone: string[], phaseRunning?: string | null): JobStage | null {
+  if (status === 'writing') return 'writing';
+  if (status !== 'running') return null;
+  if (!phaseRunning && phasesDone.length === 0) return null; // nothing recorded yet: the replay is what there is
+  if (phaseRunning === 'structure') return 'structure';
+  if (phasesDone.includes('dedup')) return 'dedup_check';
+  if (phasesDone.includes('level')) return 'generate_requirements_done';
+  return phasesDone.includes('parse') ? 'infer_hierarchy_start' : 'parse';
+}
+
 /** Which phase a narration belongs to, so a finer line is shown only under the phase it describes. */
 export function phaseKeyOfNarration(mode: 'baseline' | 'survey', phase: NarrationEvent['phase']): LifecycleKey | null {
   const key = NARRATION_KEY[phase];

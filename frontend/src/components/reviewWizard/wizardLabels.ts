@@ -15,7 +15,8 @@ export type DecisionKind =
   | 'notneeded'
   | 'exclude'
   | 'approveFinal'
-  | 'excludeFinal';
+  | 'excludeFinal'
+  | 'split';
 
 // What a decision means for the write: goes to Azure DevOps, an existing item is used, left out, or deliberately nothing.
 export type Meaning = 'write' | 'reuse' | 'out' | 'none';
@@ -33,6 +34,7 @@ export const DECISION_MEANING: Record<DecisionKind, Meaning> = {
   excludeFinal: 'out',
   nolink: 'none',
   notneeded: 'none',
+  split: 'write',
 };
 
 export const MEANING_TONE: Record<Meaning, MeaningTone> = { write: 'ok', reuse: 'info', out: 'danger', none: 'neutral' };
@@ -47,10 +49,17 @@ export const DECISION_VARIANT: Record<DecisionKind, ButtonVariant> = {
   approveFinal: 'primary',
   create: 'outline',
   nolink: 'outline',
+  split: 'outline',
   notneeded: 'outline',
   exclude: 'danger',
   excludeFinal: 'danger',
 };
+
+// Steps where creating the item as read merges requirements: neither choice is the suggested one.
+const NO_SUGGESTION_STEPS: ReadonlySet<WizardStepId> = new Set<WizardStepId>(['readWrong', 'fix:requirement_holds_others']);
+export function decisionVariant(stepId: WizardStepId, kind: DecisionKind): ButtonVariant {
+  return NO_SUGGESTION_STEPS.has(stepId) ? 'outline' : DECISION_VARIANT[kind];
+}
 
 const LABEL: Record<DecisionKind, string> = {
   approve: 'Approve skip',
@@ -64,6 +73,7 @@ const LABEL: Record<DecisionKind, string> = {
   exclude: 'Exclude',
   approveFinal: 'Approve',
   excludeFinal: 'Exclude',
+  split: 'Split',
 };
 
 // The label a decided row's chip carries, when it is not built from the row (create, link, attach).
@@ -72,6 +82,49 @@ const DECIDED_LABEL: Partial<Record<DecisionKind, string>> = { approveFinal: 'Ap
 export function decidedLabel(kind: DecisionKind): string {
   return DECIDED_LABEL[kind] ?? LABEL[kind];
 }
+
+// Why a step is there and what deciding it does to Azure DevOps (owner, 2026-12-28: every step explains itself). A step without an entry
+// shows its kind's `meta.means`.
+export interface StepText {
+  why: string;
+  changes: string;
+}
+const MERGED_TEXT =
+  'Split makes two work items. Mark reviewed creates one, so requirements read together stay merged and cannot be tested or traced separately.';
+export const STEP_TEXT: Partial<Record<WizardStepId, StepText>> = {
+  skips: {
+    why: 'These items match work items that already exist, or were written before and their text changed since.',
+    changes: 'Approve skip keeps the existing item. Its text is not updated. Create as new makes a second work item.',
+  },
+  imported: {
+    why: 'This file was imported before, and these requirements have no Customer ID and matched nothing. One may exist under other wording.',
+    changes: 'Mark reviewed creates them as new. Exclude creates nothing.',
+  },
+  readWrong: {
+    why: 'These items were not read the way the document lays them out: one may hold the text of another requirement.',
+    changes: `${MERGED_TEXT} Exclude creates nothing for it.`,
+  },
+  'fix:requirement_holds_others': {
+    why: 'Each of these items also holds the text of another requirement that the document numbers on its own.',
+    changes: `${MERGED_TEXT} Exclude creates nothing for it.`,
+  },
+  'fix:missing_source_reference': {
+    why: 'The document gives no number for these requirements. None was invented.',
+    changes: 'They are created without a Customer ID, so a later import cannot find them by it.',
+  },
+  figures: {
+    why: 'These figures and tables are in no item, and one may hold requirement content.',
+    changes: 'Attach adds it to the item. Not needed leaves it out.',
+  },
+  'warn:near_duplicate_kept': {
+    why: 'These items are worded like an existing one but have another Customer ID or section.',
+    changes: 'Keep creates them as separate work items. Exclude creates nothing.',
+  },
+  'warn:headings_to_check': {
+    why: 'With your decisions so far, nothing under these headings would be created.',
+    changes: 'Keep creates an empty section. Exclude leaves it out, with everything under it.',
+  },
+};
 
 // The buttons a step offers, in the prototype's order.
 export function decisionsOf(stepId: WizardStepId): DecisionKind[] {
@@ -150,7 +203,7 @@ export function nowCardText(stepId: WizardStepId, openCount: number, selectedCou
 }
 
 // The server decision that takes a decided item back to open (review-decisions, by localIds).
-export type ItemUndo = 'include' | 'unreviewed' | 'unapprove_skip' | 'undo_create_as_new';
+export type ItemUndo = 'include' | 'unreviewed' | 'unapprove_skip' | 'undo_create_as_new' | 'unsplit';
 
 export interface DecidedItem {
   kind: DecisionKind;
@@ -160,6 +213,7 @@ export interface DecidedItem {
 }
 
 interface DecidableEntry {
+  splitUndo?: unknown;
   excluded?: boolean;
   reviewed?: boolean;
   skipApproved?: boolean;
@@ -174,6 +228,7 @@ export function decidedOfItem(stepId: WizardStepId, entry: DecidableEntry, leftO
     const kind = final ? 'excludeFinal' : 'exclude';
     return { kind, label: decidedLabel(kind), undo: entry.excluded === true ? 'include' : null };
   }
+  if (entry.splitUndo && (stepId === 'readWrong' || stepId === 'fix:requirement_holds_others')) return { kind: 'split', label: 'Split into two', undo: 'unsplit' };
   if (stepId === 'skips') {
     if (entry.duplicateOverride && entry.duplicateOf) {
       const { linkTree, relateToExisting } = entry.duplicateOverride;

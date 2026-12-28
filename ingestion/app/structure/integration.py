@@ -835,8 +835,8 @@ def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkIt
     )
 
     # Their own text: kept as the document's context, but a reviewer decides before writing (obligation words cannot catch every
-    # requirement: a value or limit stated without "shall"). One Write-blocking record names every left-out section that still holds text
-    # of its own; a section whose whole text is "None" / "N/A" / "Not applicable" holds nothing to decide.
+    # requirement: a value or limit stated without "shall"). A second notice counts the left-out sections that still hold text of
+    # their own (the notice above has already named them); a section whose whole text is "None" / "N/A" / "Not applicable" holds nothing to decide.
     def own_text(node: WorkItemNode) -> str:
         text = node.description or ""
         for html in node.table_html.values():  # a table is decided as an asset (below), not here
@@ -848,13 +848,11 @@ def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkIt
     ]
     if with_text:
         own_blocks = sorted({b for n in with_text for b in context_blocks.get(n.local_id, [])})
-        named = "; ".join(f'"{n.title}"' for n in with_text[:8]) + (f", and {len(with_text) - 8} more" if len(with_text) > 8 else "")
         tree.warnings.append(
             IntegrityWarning.make(
                 WarningKind.TEXT_UNACCOUNTED,
-                f"{len(with_text)} section(s) not written as items still hold text of their own: {named}. It is kept with the document "
-                "but not written to Azure DevOps. Check it holds no requirement (a value or limit can be one without \"shall\"), then "
-                "mark this handled.",
+                f"{len(with_text)} of the left-out sections still hold text of their own. It is kept with the document "
+                "but not written to Azure DevOps.",
                 node_ids=[],
                 detail={
                     "count": len(with_text),

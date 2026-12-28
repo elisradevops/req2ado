@@ -375,7 +375,7 @@ def find_end(text: str, end: str | None, after: int = 0) -> int:
     None: the words run to the end of the unit."""
     if end is None:
         return len(text)
-    match = _search(text, end, after)
+    match = _search(text, end, after) or _search(text, end.lstrip(" ,;:"), after)
     return match.end() if match else -1
 
 
@@ -787,6 +787,86 @@ def drop_redeclared_requirements(answer: dict, open_requirements: set[str], ids:
             if isinstance(out.get(name), list):
                 out[name] = [{**x, field_name: renamed[str(x[field_name])]} if isinstance(x, dict) and str(x.get(field_name)) in renamed else x for x in out[name]]
     return out, dropped
+
+
+def keep_requirements_given_open_keys(answer: dict, open_requirements: set[str], ids: dict[int, Unit]) -> tuple[dict, list[int]]:
+    """A requirement on a unit of this part, listed under a key an earlier part opened, is a requirement of its own the model gave an old
+    key (owner run 2026-12-28: "bit_1" came back under the key of "tst_2"). Two requirements under one key leave one with its identifier
+    only and give the other both texts. It gets a key of its own, and what this part places on it from its unit on follows it. Answers
+    the answer (a new dict when anything changed) and the units concerned."""
+    requirements = answer.get("requirements") if isinstance(answer, dict) else None
+    if not isinstance(requirements, list) or not open_requirements:
+        return answer, []
+    bare = _bare_keys(open_requirements)
+    renamed: list[tuple[str, str, int]] = []  # old key, new key, unit
+    kept: list[object] = []
+    for r in requirements:
+        key = str(r.get("key")) if isinstance(r, dict) else None
+        if key is not None and (key in open_requirements or key in bare) and r.get("unit") in ids:
+            new_key = f"{key}@u{r['unit']}"
+            renamed.append((key, new_key, r["unit"]))
+            kept.append({**r, "key": new_key})
+        else:
+            kept.append(r)
+    if not renamed:
+        return answer, []
+
+    def moved(x: object, field_name: str) -> object:
+        if not isinstance(x, dict) or not isinstance(x.get("unit"), int):
+            return x
+        under = [(unit, new) for old, new, unit in renamed if str(x.get(field_name)) == old and unit <= x["unit"]]
+        return {**x, field_name: max(under)[1]} if under else x
+
+    out = {**answer, "requirements": [moved(r, "parent") for r in kept]}
+    if isinstance(out.get("attachments"), list):
+        out["attachments"] = [moved(a, "owner") for a in out["attachments"]]
+    return out, [unit for _, _, unit in renamed]
+
+
+def drop_identifier_only_requirements(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[int]]:
+    """Drops the requirements whose whole text is one word: an id from a table that only maps ids ("| vts_gen_1"), a label
+    ("Satisfies:"), a list entry ("Home;"). One word says nothing to satisfy. Its text stays section text; what it held moves to its parent. Answers the answer (a new dict when anything
+    was dropped) and the units concerned."""
+    requirements = answer.get("requirements") if isinstance(answer, dict) else None
+    if not isinstance(requirements, list):
+        return answer, []
+
+    # An ID on its own line whose sentence the model attached as the statement is a whole requirement: dropping it would lose the sentence.
+    states = {
+        str(a.get("owner"))
+        for a in (answer.get("attachments") if isinstance(answer.get("attachments"), list) else [])
+        if isinstance(a, dict) and a.get("kind") == "statement"
+    }
+
+    def identifier_only(r: object) -> bool:
+        if isinstance(r, dict) and str(r.get("key")) in states:
+            return False
+        if not isinstance(r, dict) or r.get("unit") != r.get("end_unit") or r.get("unit") not in ids:
+            return False
+        text = ids[r["unit"]].text
+        begin = find_start(text, r.get("start"))
+        end = find_end(text, r.get("end"), begin) if begin >= 0 else -1
+        if end < 0:
+            return False  # words not found: the validator's to report
+        words = text[begin:end].replace("|", " ").split()
+        return len(words) == 1
+
+    dropped = [r for r in requirements if identifier_only(r)]
+    if not dropped:
+        return answer, []
+    moved = {str(r.get("key")): r.get("parent") for r in dropped}
+
+    def above(key: object) -> object:
+        seen: set[str] = set()
+        while key is not None and str(key) in moved and str(key) not in seen:
+            seen.add(str(key))
+            key = moved[str(key)]
+        return key
+
+    out = {**answer, "requirements": [{**r, "parent": above(r.get("parent"))} for r in requirements if not identifier_only(r)]}
+    if isinstance(out.get("attachments"), list):
+        out["attachments"] = [a for a in out["attachments"] if not (isinstance(a, dict) and str(a.get("owner")) in moved)]
+    return out, [r["unit"] for r in dropped]
 
 
 def _overlapping(answer: dict, ids: dict[int, Unit]) -> bool:
@@ -1411,6 +1491,12 @@ def read_structure(
             answer, relisted = drop_redeclared_requirements(answer, known_requirements, {u.id: u for u in part})
             if relisted:
                 logger.info("structure part %d (units %d-%d): dropped requirements listed again from earlier parts: %s", w, part[0].id, part[-1].id, ", ".join(relisted))
+            answer, kept_requirements = keep_requirements_given_open_keys(answer, known_requirements, {u.id: u for u in part})
+            if kept_requirements:
+                logger.info("structure part %d (units %d-%d): requirements given an earlier part's key kept as new items: units %s", w, part[0].id, part[-1].id, ", ".join(map(str, kept_requirements)))
+            answer, id_rows = drop_identifier_only_requirements(answer, {u.id: u for u in part})
+            if id_rows:
+                logger.info("structure part %d (units %d-%d): dropped %d requirement(s) of a single word", w, part[0].id, part[-1].id, len(id_rows))
             problems = (["cut_off"] if cut_off else []) + validate(
                 answer, part, known_sections, known_requirements
             )

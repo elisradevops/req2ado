@@ -1,21 +1,24 @@
 import {
+  Ban,
   Check,
   CircleMinus,
-  Copy,
+  CopyCheck,
   GitCompare,
+  Heading,
   History,
-  Image,
   Link,
   ListChecks,
   Paperclip,
   Plus,
   SearchX,
   SkipForward,
+  Split,
   SquareArrowOutUpRight,
+  Table2,
+  Tag,
   TriangleAlert,
   Unlink,
   Wrench,
-  X,
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '../../lib/cn';
@@ -35,12 +38,25 @@ export const PHASE_TONE: Record<WizardPhaseId, { icon: string; tile: string }> =
 };
 export const DONE_TONE = { icon: 'text-ok', tile: 'bg-ok-soft border-ok-border' };
 
+// A warning kind's own icon, whichever phase it is in; other kinds take the phase's.
+const KIND_ICON: Record<string, LucideIcon> = {
+  missing_source_reference: Tag,
+  duplicate_customer_id: Tag,
+  near_duplicate_kept: GitCompare,
+  item_crosses_heading: Heading,
+  headings_to_check: Heading,
+  requirement_holds_others: Split,
+};
+
 export function stepIcon(id: WizardStepId): LucideIcon {
-  if (id === 'skips') return Copy;
+  if (id === 'skips') return CopyCheck;
+  if (id === 'readWrong') return Split;
+  const own = KIND_ICON[id.slice(id.indexOf(':') + 1)];
+  if (own) return own;
   if (id === 'imported') return History;
   if (id === 'notChecked') return SearchX;
   if (id === 'customerLinks') return Link;
-  if (id === 'figures') return Image;
+  if (id === 'figures') return Table2;
   if (id === 'final') return ListChecks;
   if (id.startsWith('warn:')) return GitCompare;
   return Wrench;
@@ -53,6 +69,8 @@ const SHORT: Partial<Record<WizardStepId, string>> = {
   notChecked: 'Not checked by ID',
   customerLinks: 'Customer links',
   figures: 'Figures and tables',
+  skips: 'Already in Azure DevOps',
+  readWrong: 'Read wrong',
   final: 'All items, riskiest first',
 };
 export function shortStepName(id: WizardStepId, title: string): string {
@@ -114,8 +132,9 @@ export const DECISION_ICON: Record<DecisionKind, LucideIcon> = {
   nolink: Unlink,
   attach: Paperclip,
   notneeded: CircleMinus,
-  exclude: X,
-  excludeFinal: X,
+  exclude: Ban,
+  excludeFinal: Ban,
+  split: Split,
 };
 
 // "Details" opens the real item dialog (decisions 11, 13, 14): the tree's own icon and its aria-label.

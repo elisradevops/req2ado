@@ -706,6 +706,7 @@ WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.TRACE_LINKS_PARTIAL: WarningSeverity.NEEDS_REVIEW,
     WarningKind.ITEMS_LOST: WarningSeverity.NEEDS_REVIEW,
     WarningKind.REQUIREMENTS_NOT_ITEMS: WarningSeverity.NEEDS_REVIEW,
+    WarningKind.LINES_BESIDE_REQUIREMENTS: WarningSeverity.NEEDS_REVIEW,
     WarningKind.REQUIREMENT_HOLDS_OTHERS: WarningSeverity.NEEDS_REVIEW,
     WarningKind.ITEM_CROSSES_HEADING: WarningSeverity.NEEDS_REVIEW,
     WarningKind.TEXT_UNACCOUNTED: WarningSeverity.NEEDS_REVIEW,

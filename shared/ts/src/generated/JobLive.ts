@@ -177,6 +177,19 @@ export interface LiveFrame {
    * model_progress only: which pass of its step the open call is, code-made ("vote 2 of 2"); null or absent when the step has one pass.
    */
   pass?: string | null;
+  /**
+   * model_progress only: other calls sent and not yet answering.
+   */
+  waiting?: number;
+  /**
+   * model_progress only: the current scoring batch's texts whose quality checks are answered.
+   */
+  checked?: {
+    written: number;
+    writtenTotal: number;
+    rewritten: number;
+    rewrittenTotal: number;
+  };
   emittedAt: string;
 }
 export interface ComparePayload {

@@ -8,6 +8,9 @@ import { StudyPreviewService } from './study-preview.service';
 import { JobsController, RESULT_CACHE_PROBE } from './jobs.controller';
 import { JobResultCache, ResultCacheProbe, kbVersionFor, releaseVersion, type ResultCacheStore } from './result-cache';
 import { DedupDecisionsController } from './dedup-decisions.controller';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { ReviewActorInterceptor } from './review-actor.interceptor';
+import { ReviewLogController } from './review-log.controller';
 import { AdoController } from './ado.controller';
 import {
   JobEventsController,
@@ -50,8 +53,10 @@ const JOB_CACHED_RESULTS = 'JOB_CACHED_RESULTS';
 
 @Module({
   imports: [ConfigModule, LlmModule, AuthModule, AdminsModule],
-  controllers: [JobsController, AdoController, JobEventsController, BackfillController, BatchController, DedupDecisionsController],
+  controllers: [JobsController, AdoController, JobEventsController, BackfillController, BatchController, DedupDecisionsController, ReviewLogController],
   providers: [
+    // Every request that can change a review carries who made it (review-log.ts).
+    { provide: APP_INTERCEPTOR, useClass: ReviewActorInterceptor },
     { provide: PrismaClient, useValue: new PrismaClient() },
     {
       // The same PRESTUDY_ATTACH_FILE_FOR_TABLES and OCR_LANGUAGES the pipeline worker builds its own copy with (pipeline.processor.ts).

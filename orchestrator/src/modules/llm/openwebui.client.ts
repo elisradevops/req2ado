@@ -401,6 +401,7 @@ export class OpenWebUiClient implements LlmClient {
       // seed: gated on LLM_SEND_SEED (false by default -- Azure-backed models via
       // LiteLLM reject it with a 400); also left out once an upstream has rejected it.
       ...(this.config.LLM_SEND_SEED && !a.dropped.has('seed') && opts?.seed !== undefined ? { seed: opts.seed } : {}),
+      ...(!a.dropped.has('presence_penalty') && opts?.presencePenalty !== undefined ? { presence_penalty: opts.presencePenalty } : {}),
       ...(buildResponseFormat(opts, !a.dropSchema) ? { response_format: buildResponseFormat(opts, !a.dropSchema) } : {}),
       // Ollama maps OpenAI-compat max_tokens -> its own num_predict. Bounds
       // worst-case latency for a reasoning model's otherwise-unbounded
@@ -669,6 +670,7 @@ export class OpenWebUiClient implements LlmClient {
       ...(chatTemperature(opts?.temperature, a) !== undefined ? { temperature: chatTemperature(opts?.temperature, a) } : {}),
       // seed: gated on LLM_SEND_SEED -- see chat()'s own seed comment; left out once an upstream rejected it.
       ...(this.config.LLM_SEND_SEED && !a.dropped.has('seed') && opts?.seed !== undefined ? { seed: opts.seed } : {}),
+      ...(!a.dropped.has('presence_penalty') && opts?.presencePenalty !== undefined ? { presence_penalty: opts.presencePenalty } : {}),
       ...(buildResponseFormat(opts, !a.dropSchema) ? { response_format: buildResponseFormat(opts, !a.dropSchema) } : {}),
       ...(effectiveMaxTokens(opts?.maxTokens, a) !== undefined ? { [a.tokenParam]: effectiveMaxTokens(opts?.maxTokens, a) } : {}),
       ...(this.config.LLM_TRUSTED_LOCAL && Object.keys(ollamaOptions).length > 0 ? { options: ollamaOptions } : {}),
