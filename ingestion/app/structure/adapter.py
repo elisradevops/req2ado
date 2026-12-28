@@ -250,6 +250,15 @@ def nodes_from_contract(
                 detail={"units": [f.get("unit") for f in blocking], "source": "structure_engine"},
             )
         )
+    beside = [f.get("unit") for f in contract.get("findings", []) if f.get("code") == "line_beside_requirement"]
+    if beside:
+        warnings.append(
+            IntegrityWarning.make(
+                WarningKind.LINES_BESIDE_REQUIREMENTS,
+                f"{len(beside)} list or reference line(s) directly under a requirement were not attached to it.",
+                detail={"units": beside, "source": "structure_engine"},
+            )
+        )
     # The canonical nodes reflect the document exactly: no node is inserted here. What the Azure DevOps hierarchy needs beyond it (a
     # bridge Feature) is added only by the projection (app.structure.integration.project_for_ado), marked as a mapping artifact.
     return nodes, warnings

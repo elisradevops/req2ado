@@ -506,11 +506,10 @@ def _format_message(progress: LevelingProgress) -> str:
         if progress.sample_titles:
             base += f" ({', '.join(progress.sample_titles)})"
     elif progress.phase == "score_requirements" and progress.draft_count is not None:
-        if progress.chunk_index is not None and progress.chunk_count is not None:
+        # No titles here: the screen lists them under the headline, where they are not cut off.
+        if progress.chunk_count is not None and progress.chunk_count > 1 and progress.chunk_index is not None:
             base += f" (batch {progress.chunk_index + 1} of {progress.chunk_count})"
-        base += f" -- scoring {progress.draft_count} drafted requirement(s)"
-        if progress.sample_titles:
-            base += f": {', '.join(progress.sample_titles)}"
+        base += f" -- checking {progress.draft_count} requirement(s) against your quality rules"
     elif progress.phase == "section_complete":
         if progress.section_nodes is not None:
             base += f" -- {len(progress.section_nodes)} item(s) drafted"

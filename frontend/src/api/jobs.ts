@@ -159,6 +159,10 @@ export interface FileContext {
   purpose: string | null;
   system: string | null;
   themes: { title: string; detail: string; sections: string[] }[];
+  // A text document (Word, PDF): its headings as the file marks them, its table count and how it states requirements. Absent on older jobs.
+  outline?: { number: string | null; name: string; level: number }[];
+  tableCount?: number;
+  conventions?: string | null;
   // The uploader's own words about the file.
   notes?: string | null;
   // Exactly what was sent to the model.

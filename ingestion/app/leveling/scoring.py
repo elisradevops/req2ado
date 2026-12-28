@@ -9,6 +9,7 @@ import httpx
 from app.config import settings
 from app.leveling.bounded_chunks import run_chunks_bounded
 from app.leveling.description_text import description_for_model
+from app.leveling.live_context import current_stage_counter
 from app.leveling.narration_publisher import (
     LevelingProgress,
     Phase,
@@ -16,6 +17,7 @@ from app.leveling.narration_publisher import (
     _sample_titles,
 )
 from app.leveling.score_levels import CATEGORY_STATUSES, overall_from_scores
+from app.leveling.stage_units import CheckedCount, listening_for_checked
 from app.quality.criteria_retrieval import CriteriaRetriever
 from app.survey.content_filter import kb_blocked_warning, without_kb_when_blocked
 from app.workitem.model import (
@@ -410,6 +412,11 @@ def _score_all_requirements(
     # description) and must therefore stay in the merge loop -- moving it
     # into the worker would make concurrent chunks write overlapping node
     # sets.
+    counter = current_stage_counter()
+    checked = (
+        CheckedCount(lambda done: counter.checked(done, blocks_total)) if counter is not None else None
+    )
+
     def _score_one_chunk(
         chunk: list[WorkItemNode],
     ) -> tuple[list[IntegrityWarning], list[LevelingProgress]]:
@@ -431,8 +438,20 @@ def _score_all_requirements(
                 relatives=relatives,
             )
 
+        listener = (
+            checked.watch(
+                {
+                    node.local_id: {node.local_id}
+                    | ({proposal_id(node.local_id)} if node.statement and _is_rewrite(node.statement, node.description) else set())
+                    for node in chunk
+                }
+            )
+            if checked is not None
+            else lambda _ids: None
+        )
         try:
-            _score(chunk)
+            with listening_for_checked(listener):
+                _score(chunk)
         except Exception as error:  # noqa: BLE001 -- narrowed just below; anything else is re-raised
             if not _is_splittable_upstream_failure(error) or len(chunk) < 2:
                 raise
@@ -449,7 +468,8 @@ def _score_all_requirements(
             )
             for half in _split_in_half(chunk):
                 try:
-                    _score(half)
+                    with listening_for_checked(listener):
+                        _score(half)
                 except Exception as half_error:  # noqa: BLE001 -- same fail-soft contract as a whole-chunk failure
                     message = (
                         f"Requirement quality scoring failed for {len(half)} node(s): {half_error}"

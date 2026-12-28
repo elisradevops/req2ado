@@ -21,7 +21,8 @@ const SCHEMAS = [
   { file: 'job-live.schema.json', bannerComment: sharedBanner('job-live.schema.json') },
   { file: 'document-overview.schema.json', bannerComment: sharedBanner('document-overview.schema.json') },
   { file: 'write-preview.schema.json', bannerComment: sharedBanner('write-preview.schema.json') },
-  { file: 'file-context.schema.json', bannerComment: sharedBanner('file-context.schema.json') },
+  // maxItems would otherwise be spelled out as thousands of lines of tuple types
+  { file: 'file-context.schema.json', bannerComment: sharedBanner('file-context.schema.json'), options: { ignoreMinAndMaxItems: true } },
 ];
 
 function sharedBanner(schemaFile) {
@@ -44,12 +45,13 @@ function canonicalDocBanner() {
 
 async function main() {
   await mkdir(outDir, { recursive: true });
-  for (const { file, bannerComment } of SCHEMAS) {
+  for (const { file, bannerComment, options } of SCHEMAS) {
     const schema = JSON.parse(await readFile(path.join(schemasDir, file), 'utf8'));
     const ts = await compile(schema, schema.title, {
       bannerComment,
       style: { singleQuote: true },
       additionalProperties: false,
+      ...options,
     });
     const outFile = path.join(outDir, `${schema.title}.ts`);
     await writeFile(outFile, ts);

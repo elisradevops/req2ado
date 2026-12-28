@@ -348,6 +348,13 @@ class FakeRedis {
   async hgetall(key: string): Promise<Record<string, string>> {
     return this.hashes.get(key) ?? {};
   }
+  async del(...keys: string[]): Promise<number> {
+    for (const key of keys) {
+      this.store.delete(key);
+      this.hashes.delete(key);
+    }
+    return keys.length;
+  }
 }
 
 class FakeSubscriber {
@@ -511,5 +518,44 @@ describe('trace linking and acceptance criteria count their own items (no platea
     tracker.ingest(units('score', 10, 10, { complete: true }));
     expect(tracker.finish()?.pct).toBe(100);
     expect(tracker.ingest(units('criteria', 3, 10))).toBeNull();
+  });
+});
+
+describe('ProgressService.startAttempt', () => {
+  const setup = () => {
+    const redis = new FakeRedis();
+    const subscriber = new FakeSubscriber();
+    const service = new ProgressService(redis, () => subscriber, () => new Date('2026-10-05T10:00:00.000Z'));
+    const old = () => {
+      redis.hashes.set(unitsLatestKey('job-1'), { score: JSON.stringify(unitsMessage(units('score', 11, 11))) });
+      redis.store.set(progressLatestKey('job-1'), JSON.stringify({ type: 'progress', seq: 7, pct: 85, stage: 'score' }));
+    };
+    return { redis, subscriber, service, old };
+  };
+
+  it('starts a new attempt from nothing, numbering on from the last event', async () => {
+    const { redis, subscriber, service, old } = setup();
+    old();
+    await service.startAttempt('job-1', 2);
+    await service.track('job-1');
+    subscriber.emit(unitsChannel('job-1'), unitsMessage(units('draft', 10, 100)));
+    await flush();
+    const event = JSON.parse(redis.published.at(-1)![1]);
+    expect(event.seq).toBe(8);
+    expect(event.pct).toBeLessThan(20);
+  });
+
+  it('keeps what it counted when the same attempt is picked up again', async () => {
+    const { redis, service, old } = setup();
+    await service.startAttempt('job-1', 2);
+    old();
+    await service.startAttempt('job-1', 2);
+    expect(redis.store.has(progressLatestKey('job-1'))).toBe(true);
+  });
+
+  it('never lowers the scoring count within a run', () => {
+    const tracker = new ProgressTracker();
+    tracker.ingest(units('score', 8, 11));
+    expect(tracker.ingest(units('score', 5, 11))?.done ?? 8).toBe(8);
   });
 });

@@ -532,6 +532,7 @@ class WarningKind(StrEnum):
     # Requirements the document numbers with its own code (leveling/code_shape.py) that are in no Requirement item: computed by comparing
     # the tree with the document, never assumed (leveling/document_grammar.requirement_coverage).
     REQUIREMENTS_NOT_ITEMS = "requirements_not_items"
+    LINES_BESIDE_REQUIREMENTS = "lines_beside_requirements"
     # Proof checks (leveling/tree_proof.py): the tree contradicts the document it was built from, computed by comparing each item's source
     # blocks with the document, never assumed. A Requirement holds another of the document's coded requirements; an item runs over a
     # heading that is not its own; body text is in no item and was not reported as left out; a Requirement is far longer than the

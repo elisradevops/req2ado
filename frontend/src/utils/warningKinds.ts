@@ -640,6 +640,15 @@ export const KIND_META: Record<string, KindMeta> = {
     chip: 'Restored',
     unit: ['item', 'items'],
   },
+  lines_beside_requirements: {
+    title: 'Lines not attached to a requirement',
+    group: 'review',
+    short: 'List or reference lines stand directly under a requirement, but are not part of it.',
+    means: 'They were kept as section text or left out, so the requirement may be missing part of its text or its references.',
+    todo: 'Compare the requirements concerned with the document, and add the missing lines before you write.',
+    chip: 'Loose lines',
+    unit: ['line', 'lines'],
+  },
   requirements_not_items: {
     title: 'Numbered requirements with no item',
     group: 'fix',

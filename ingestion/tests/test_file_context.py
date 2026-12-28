@@ -8,11 +8,21 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from app.canonical.model import CanonicalDoc, SourceRef, Table, TableCell
+from app.canonical.model import (
+    Block,
+    BlockKind,
+    CanonicalDoc,
+    Document,
+    DocumentFormat,
+    SourceRef,
+    Table,
+    TableCell,
+)
 from app.leveling.file_context import (
     SCORING_TEXT_MAX_CHARS,
     TEXT_MAX_CHARS,
     add_ai,
+    build_document_context,
     build_file_context,
     finish,
     orientation_request,
@@ -227,3 +237,32 @@ def test_the_uploaders_notes_are_given_to_the_model_and_to_scoring():
     assert "NOTES FROM THE UPLOADER (not written in the file)\n  Airborne unit, design phase." in context.text
     assert "Uploader's notes: Airborne unit, design phase." in context.scoringText
     assert build_file_context([table], document_format="xlsx").notes is None
+
+
+def test_a_word_document_is_described_from_its_own_headings() -> None:
+    at = SourceRef(document_path="d.docx", start_offset=0, end_offset=1)
+    blocks = [
+        Block(id="h1", kind=BlockKind.HEADING, heading_level=1, text="3 Power", source_ref=at),
+        Block(id="p1", kind=BlockKind.PARAGRAPH, text="The unit shall meet MIL-STD-704F and run Built-In Test (BIT).", source_ref=at),
+    ]
+    doc = CanonicalDoc(document=Document(filename="d.docx", path="d.docx", format=DocumentFormat.DOCX, sha256="0" * 64), blocks=blocks, tables=[])
+    context = build_document_context(doc, notes="Design phase")
+
+    assert context is not None
+    jsonschema.validate(context.model_dump(), SCHEMA)
+    assert "Word document." in context.text and "SECTIONS (the file's own headings)\n  3 Power" in context.text
+    assert "BIT: Built-In Test" in context.text and "MIL-STD-704F" in context.text and "Design phase" in context.text
+
+    described = add_ai(context, {"purpose": "States power needs.", "system": "Draws 999 W.", "themes": [{"title": "Power", "detail": "Supply", "sections": ["3", "9"]}]}, [], blocks[1].text)
+    assert described.purpose == "States power needs." and described.system is None  # 999 is nowhere in the file
+    assert described.themes[0].sections == ["3"] and described.aiStatus == "complete"
+
+
+def test_pieces_of_ids_are_not_terms_and_an_empty_system_line_is_dropped() -> None:
+    at = SourceRef(document_path="d.docx", start_offset=0, end_offset=1)
+    blocks = [Block(id="p1", kind=BlockKind.PARAGRAPH, text="P-SENSOR-000 and TGT-001: the radio shall report over UDP.", source_ref=at)]
+    doc = CanonicalDoc(document=Document(filename="d.docx", path="d.docx", format=DocumentFormat.DOCX, sha256="0" * 64), blocks=blocks, tables=[])
+    context = build_document_context(doc)
+
+    assert context is not None and [t.term for t in context.terms] == ["UDP"]
+    assert add_ai(context, {"purpose": "Radio needs.", "system": "The system"}, []).system is None

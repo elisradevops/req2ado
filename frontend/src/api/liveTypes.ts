@@ -94,6 +94,8 @@ export interface LiveFrame {
   tokens?: number | null;
   /** model_progress only: which pass of its step the open call is ("vote 2 of 2"); absent when the step has one pass. */
   pass?: string | null;
+  /** model_progress only: other calls sent and not yet answering. */
+  waiting?: number;
   emittedAt: string;
 }
 

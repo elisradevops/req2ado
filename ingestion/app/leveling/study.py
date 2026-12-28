@@ -47,6 +47,7 @@ from app.leveling.file_context import (
     SPREADSHEET_FORMATS,
     FileContext,
     add_ai,
+    build_document_context,
     build_file_context,
     orientation_request,
 )
@@ -56,7 +57,11 @@ from app.leveling.tree_builder import _order_key
 from app.prompts import load_prompt
 from app.request_identity import redact_identity, user_scope
 from app.study.file_rules import TableRule, _grid, study_tables
-from app.survey._response_schemas import document_orientation_schema, spreadsheet_orientation_schema
+from app.survey._response_schemas import (
+    document_context_schema,
+    document_orientation_schema,
+    spreadsheet_orientation_schema,
+)
 from app.survey.orchestrator_llm_client import last_queue_wait_seconds
 
 if TYPE_CHECKING:
@@ -327,6 +332,8 @@ def study_result_version() -> str:
         json.dumps(document_orientation_schema(), sort_keys=True),
         load_prompt("orient_spreadsheet"),
         json.dumps(spreadsheet_orientation_schema(), sort_keys=True),
+        load_prompt("orient_file"),
+        json.dumps(document_context_schema(), sort_keys=True),
         _source_of(file_context_module),
         _STUDY_CODE_VERSION,
         _ORIENTATION_FIELD_CHARS,
@@ -352,6 +359,21 @@ def _orient_spreadsheet(
             orientation_request(context, doc.tables), first_window[:REQUEST_MAX_CHARS], user_id=user_id
         )
         return checked_orientation(answer), add_ai(context, answer, doc.tables)
+    except JobCancelled:
+        raise
+    except Exception as error:  # noqa: BLE001 -- background only: the facts code read stand without it
+        logger.warning("Study: the file could not be described (%s); carrying on without it.", type(error).__name__)
+        return None, context.model_copy(update={"aiStatus": "unavailable"})
+
+
+def _orient_file(
+    client: OrientationClient, context: FileContext, doc: CanonicalDoc, outline: str, first_window: str, text: str, user_id: str | None
+) -> tuple[Orientation | None, FileContext]:
+    """The one orientation call of a text document that shows its context. A failure leaves the code-read context."""
+    try:
+        request = f"{outline}\n\n{context.text}"[:REQUEST_MAX_CHARS]
+        answer = client.orient_file(request, first_window, user_id=user_id)  # type: ignore[attr-defined]
+        return checked_orientation(answer), add_ai(context, answer, doc.tables, text)
     except JobCancelled:
         raise
     except Exception as error:  # noqa: BLE001 -- background only: the facts code read stand without it
@@ -522,7 +544,8 @@ def build_study(
         return Study(version=version, vocabulary=vocabulary, stats=StudyStats(stopped_by="empty"))
 
     scope = user_scope(user_id) if user_id else None
-    describe = file_context and str(doc.document.format) in SPREADSHEET_FORMATS and callable(getattr(client, "orient_spreadsheet", None))
+    spreadsheet = str(doc.document.format) in SPREADSHEET_FORMATS
+    describe = file_context and callable(getattr(client, "orient_spreadsheet" if spreadsheet else "orient_file", None))
     key = StudyResultCache.key(scope, model, f"{text}\x00file-context\x00{notes or ''}" if describe else text) if cache is not None and scope else None
     if key is not None:
         cached = cache.get(key)  # type: ignore[union-attr]
@@ -591,9 +614,15 @@ def build_study(
     context = None
     if describe:
         glossary = {g["term"]: g["definition"] for g in (found.glossary if found else []) if g.get("term") and g.get("definition")}
-        context = build_file_context(doc.tables, document_format=str(doc.document.format), glossary=glossary, notes=notes)
-    if context is not None:
+        context = (
+            build_file_context(doc.tables, document_format=str(doc.document.format), glossary=glossary, notes=notes)
+            if spreadsheet
+            else build_document_context(doc, glossary=glossary, notes=notes)
+        )
+    if context is not None and spreadsheet:
         orientation, context = _orient_spreadsheet(client, context, doc, windows[0], user_id)
+    elif context is not None:
+        orientation, context = _orient_file(client, context, doc, outline_of(doc, rules), windows[0], text, user_id)
     else:
         orientation = _orient(client, outline_of(doc, rules), windows[0], user_id)
     read = found.read_stats if found is not None else None

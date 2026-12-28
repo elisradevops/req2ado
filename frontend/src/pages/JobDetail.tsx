@@ -894,8 +894,8 @@ export function JobDetail(): React.ReactElement {
   // (the common case: the history fetch and an in-flight SSE connection
   // both cover the same recent window) is dropped rather than shown twice.
   const latestPhase = narrations.at(-1)?.phase;
-  // Only a spreadsheet gets one, so no other job is read again for it.
-  const awaitsFileContext = mode === 'survey' && status === 'running' && !fileContext && Boolean(documentOverview?.spreadsheetSummary);
+  // Only a job that showed an overview at Start is read again for it: every With AI review job from the New job page.
+  const awaitsFileContext = mode === 'survey' && status === 'running' && !fileContext && Boolean(documentOverview);
   useEffect(() => {
     if (!id || !awaitsFileContext) return;
     let cancelled = false;
@@ -911,32 +911,37 @@ export function JobDetail(): React.ReactElement {
   }, [id, awaitsFileContext, stage, latestPhase]);
 
   const mergedNarrations = useMemo<NarrationEvent[]>(() => {
-    const seen = new Set(narrations.map((n) => `${n.phase}|${n.message}`));
-    // Recorded times per event content, in order, so two identical events each get their own time.
+    // A run that is retried says the same sentences again, so the attempt is part of what makes two events the same one.
+    const keyOf = (e: NarrationEvent) => `${(e as { attempt?: number }).attempt ?? ''}|${e.phase}|${e.message}`;
+    const seen = new Set(narrations.map(keyOf));
+    // Recorded times per event, in order, so two identical events each get their own time.
     const recordedAt = new Map<string, string[]>();
     for (const event of eventHistory) {
       if (!isValidNarrationEvent(event.detail)) continue;
-      const key = `${event.detail.phase}|${event.detail.message}`;
+      const key = keyOf(event.detail);
       const times = recordedAt.get(key);
       if (times) times.push(event.createdAt);
       else recordedAt.set(key, [event.createdAt]);
     }
     const historical: NarrationEvent[] = [];
     for (const event of eventHistory) {
-      if (isValidNarrationEvent(event.detail) && !seen.has(`${event.detail.phase}|${event.detail.message}`)) {
+      if (isValidNarrationEvent(event.detail) && !seen.has(keyOf(event.detail))) {
         historical.push({ ...event.detail, at: event.createdAt });
       }
     }
     // A live event also in the history keeps its place, with the time the server recorded it (the more accurate of the two).
+    // Matched from the newest record back: an event that carries no attempt belongs to the current run, not to an earlier one.
+    const liveCount = new Map<string, number>();
+    for (const n of narrations) liveCount.set(keyOf(n), (liveCount.get(keyOf(n)) ?? 0) + 1);
     const used = new Map<string, number>();
     const live = narrations.map((n) => {
-      const key = `${n.phase}|${n.message}`;
+      const key = keyOf(n);
       const times = recordedAt.get(key);
       if (!times) return n;
       const nth = used.get(key) ?? 0;
       used.set(key, nth + 1);
-      const recorded = times[Math.min(nth, times.length - 1)];
-      return { ...n, at: recorded };
+      const first = Math.max(0, times.length - (liveCount.get(key) ?? 0));
+      return { ...n, at: times[Math.min(first + nth, times.length - 1)] };
     });
     return [...historical, ...live];
   }, [eventHistory, narrations]);
@@ -3832,7 +3837,7 @@ export function JobDetail(): React.ReactElement {
                     structure={(() => {
                       const last = [...narrations].reverse().find((n) => n.phase === 'structure');
                       return last
-                        ? { done: last.blocksDone, total: last.blocksTotal, sectionsFound: last.sectionsFound, requirementsFound: last.requirementsFound, secondsLeft: last.secondsLeft }
+                        ? { ...last, done: last.blocksDone, total: last.blocksTotal }
                         : null;
                     })()}
                     startedAt={activeRunStartedAt ?? undefined}

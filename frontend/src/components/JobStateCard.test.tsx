@@ -23,7 +23,7 @@ describe('JobStateCard', () => {
     render(<StructureReadingPanel phaseLabel="Sections" structure={{ done: 2, total: 6, sectionsFound: 18, requirementsFound: 138, secondsLeft: 150 }} />);
     expect(screen.getByRole('heading', { name: 'Sections' })).toBeInTheDocument();
     expect(screen.getByTestId('structure-reading-line')).toHaveTextContent('Finding sections and requirements: part 3 of 6');
-    expect(screen.getByRole('status')).toHaveTextContent('18 sections · 138 requirements so far');
+    expect(screen.getByRole('status')).toHaveTextContent('18 sections · 138 requirements in the parts read so far');
     expect(screen.getByTestId('structure-reading-time')).toHaveTextContent('Sections: about 4 min left');
     expect(screen.getAllByRole('progressbar')).toHaveLength(1);
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuetext', 'Sections: 2 of 6 parts read');
@@ -104,5 +104,22 @@ describe('JobStateCard', () => {
     render(<JobStateCard {...base} status="failed" failure={{ failureClass: 'destination_changed', failureMessage: 'x' }} />);
     expect(screen.getByTestId('job-state-heading')).toHaveTextContent('Analysis stopped: the area path changed during the duplicate check');
     expect(screen.getByText(/Retry runs the analysis for the new area path/)).toBeInTheDocument();
+  });
+});
+
+describe('StructureReadingPanel — what the open call is doing', () => {
+  it('says what is being read, why it is asked again, and how much of the text is read', () => {
+    render(
+      <StructureReadingPanel
+        phaseLabel="Sections"
+        structure={{ done: 1, total: 4, sectionsFound: 6, requirementsFound: 0, fromHeading: '3.2 Video input', toHeading: '3.6 Audio', sectionTitles: ['1 Scope', '2 Documents'], readingTry: 2, retryReason: 'end_not_found', charsRead: 1600, charsTotal: 10000, callSeconds: 272, overrun: true }}
+      />,
+    );
+    const panel = screen.getByTestId('structure-reading');
+    expect(panel).toHaveTextContent('Reading “3.2 Video input” to “3.6 Audio”');
+    expect(panel).toHaveTextContent('Second try: the first answer did not match the file’s text.');
+    expect(panel).toHaveTextContent('6 sections · 0 requirements in the parts read so far');
+    expect(panel).toHaveTextContent('Latest sections: 1 Scope · 2 Documents');
+    expect(panel).toHaveTextContent('16% of the text read · 4m 32s on this part · Sections: taking longer than estimated');
   });
 });

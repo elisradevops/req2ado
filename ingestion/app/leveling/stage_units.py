@@ -4,6 +4,9 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,6 +26,51 @@ logger = logging.getLogger(__name__)
 # SSE stream is untouched until the orchestrator routes the new events (B6).
 
 UNITS_TTL_SECONDS = 24 * 3600
+
+# Who wants to hear which entries the quality checks have just finished: set around one scoring batch, so the client that
+# makes several model calls inside it can say so after each, without knowing what the entries stand for.
+_checked_listener: ContextVar[Callable[[list[str]], None] | None] = ContextVar("checked_listener", default=None)
+
+
+def note_checked(entry_ids: Iterable[str]) -> None:
+    listener = _checked_listener.get()
+    if listener is not None:
+        listener(list(entry_ids))
+
+
+@contextmanager
+def listening_for_checked(listener: Callable[[list[str]], None]) -> Iterator[None]:
+    token = _checked_listener.set(listener)
+    try:
+        yield
+    finally:
+        _checked_listener.reset(token)
+
+
+class CheckedCount:
+    """How many requirements the quality checks have finished, across all scoring batches. A requirement counts once, when
+    every entry for it (its original text and, when there is one, its rewrite) has been checked. Thread-safe."""
+
+    def __init__(self, publish: Callable[[int], None]) -> None:
+        self._publish = publish
+        self._lock = threading.Lock()
+        self._done: set[str] = set()
+
+    def watch(self, entries: dict[str, set[str]]) -> Callable[[list[str]], None]:
+        pending = {key: set(ids) for key, ids in entries.items()}
+
+        def listener(entry_ids: list[str]) -> None:
+            with self._lock:
+                before = len(self._done)
+                for key, waiting in pending.items():
+                    waiting.difference_update(entry_ids)
+                    if not waiting:
+                        self._done.add(key)
+                if len(self._done) > before:
+                    # Published under the lock, so a later, higher count can never be overtaken by an earlier one.
+                    self._publish(len(self._done))
+
+        return listener
 
 # Passes of the deterministic hierarchy builder: "draft" rewrites requirement
 # text (the synthesis pass), "improve" refines titles and tags, "summarize"
@@ -231,6 +279,10 @@ class StageCounter:
         with self._lock:
             self._flying.setdefault(stage, {})[key] = max(0, int(count))
         self._publish(stage, force=False)
+
+    def checked(self, done: int, total: int) -> None:
+        """Requirements the quality checks have finished so far, between two scoring batch events."""
+        publish_units(self._redis, self._job_id, StageUnits("score", "requirements", min(done, total), total))
 
     def clear_in_flight(self, stage: str, key: Any) -> None:
         with self._lock:

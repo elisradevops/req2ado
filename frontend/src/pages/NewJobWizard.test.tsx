@@ -549,14 +549,15 @@ describe('NewJobWizard Step 3 (Confirm understanding, SURVEY-only)', () => {
     await userEvent.click(screen.getByRole('radio', { name: /With AI review/i }));
   }
 
-  it('offers notes about the file for a spreadsheet only', async () => {
-    await uploadAndConfigureAsSurvey('req.xlsx');
+  it('offers notes about the file for a With AI review job, whatever the file', async () => {
+    await uploadAndConfigureAsSurvey();
     await userEvent.type(screen.getByLabelText(/notes about this file/i), 'Airborne unit');
     expect(screen.getByLabelText(/notes about this file/i)).toHaveValue('Airborne unit');
   });
 
-  it('offers no notes for a document that would not read them', async () => {
+  it('offers no notes for a Standard job, which would not read them', async () => {
     await uploadAndConfigureAsSurvey();
+    await userEvent.click(screen.getByRole('radio', { name: /^Standard/i }));
     expect(screen.queryByLabelText(/notes about this file/i)).not.toBeInTheDocument();
   });
 

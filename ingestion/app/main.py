@@ -2891,13 +2891,17 @@ async def study_route(
     progress = {"windowsDone": 0, "windowsTotal": 0}
     report_job = _study_progress(job_id)
 
+    # The summary of the file is one more call after the parts are read: counted as a step, so the job page never shows the
+    # reading as complete while that call is still open.
+    summary_steps = 1 if body.file_context else 0
+
     def on_progress(done: int, total: int) -> None:
         progress.update(windowsDone=done, windowsTotal=total)
         if report_job is not None:
-            report_job(done, total)
+            report_job(done, total + summary_steps)
 
     def run() -> Study:
-        return build_study(
+        study = build_study(
             doc,
             client,
             user_id,
@@ -2913,6 +2917,10 @@ async def study_route(
             # Shown while the study's first call waits in the model server's queue (another reading goes first): not reading yet.
             on_waiting=lambda waiting: progress.update(waitingForModel=waiting),
         )
+        total = progress["windowsTotal"]
+        if summary_steps and total and report_job is not None:
+            report_job(total + summary_steps, total + summary_steps)
+        return study
 
     if NDJSON in request.headers.get("accept", ""):
         token = job_cancel.CancelToken()
@@ -3809,12 +3817,34 @@ async def structure_reading(request: Request, body: StructureReadingRequest) -> 
             requirementsFound=found[1],
         )
 
+    call: dict = {}
+
+    def on_call(info: dict) -> None:
+        call.clear()
+        call.update(info, started=time.monotonic())
+
+    def live_status() -> dict:
+        # The open call's own clock: an estimate made before it was sent counts down while it runs, and is withdrawn once the call
+        # has clearly outrun it.
+        shown = dict(progress)
+        if not call:
+            return shown
+        seconds = int(time.monotonic() - call["started"])
+        expected = call.get("expectedSeconds")
+        shown.update({k: v for k, v in call.items() if k not in ("started", "expectedSeconds") and v is not None})
+        shown["callSeconds"] = seconds
+        if expected is not None and seconds > expected * 1.25 + 10:
+            shown.update(secondsLeft=None, overrun=True)
+        elif shown.get("secondsLeft") is not None:
+            shown["secondsLeft"] = max(shown["secondsLeft"] - seconds, 0)
+        return shown
+
     if NDJSON in request.headers.get("accept", ""):
         token = job_cancel.CancelToken()
 
         async def work() -> dict:
             with job_cancel.cancellation_scope(token):
-                return await run_in_threadpool(_read_structure_for_preview, body, on_progress)
+                return await run_in_threadpool(_read_structure_for_preview, body, on_progress, on_call)
 
         def describe(exc: Exception) -> tuple[int, object]:
             if isinstance(exc, HTTPException):
@@ -3826,14 +3856,14 @@ async def structure_reading(request: Request, body: StructureReadingRequest) -> 
 
         return StreamingResponse(
             ndjson_stream(
-                work, token, heartbeat_seconds=STUDY_HEARTBEAT_SECONDS, describe_failure=describe, status=lambda: dict(progress)
+                work, token, heartbeat_seconds=STUDY_HEARTBEAT_SECONDS, describe_failure=describe, status=live_status
             ),
             media_type=NDJSON,
         )
     with job_cancel.cancellation_scope() as cancel_token:
         async with job_cancel.watch_for_disconnect(request, cancel_token):
             try:
-                return await run_in_threadpool(_read_structure_for_preview, body, on_progress)
+                return await run_in_threadpool(_read_structure_for_preview, body, on_progress, on_call)
             except job_cancel.JobCancelled:
                 raise HTTPException(status_code=499, detail="the caller disconnected; the reading was cancelled") from None
 
@@ -3841,7 +3871,9 @@ async def structure_reading(request: Request, body: StructureReadingRequest) -> 
 _PROBLEM_CODE = re.compile(r"[a-z][a-z0-9_]{0,40}")
 
 
-def _read_structure_for_preview(body: StructureReadingRequest, on_progress: Callable[..., None]) -> dict:
+def _read_structure_for_preview(
+    body: StructureReadingRequest, on_progress: Callable[..., None], on_call: Callable[[dict], None] | None = None
+) -> dict:
     """The structure reading itself (blocking: model calls), with what the preview shows of it. Raises HTTPException(422) when no
     valid reading came back, and job_cancel.JobCancelled when the caller left."""
     from app.structure import engine as structure_engine
@@ -3856,6 +3888,7 @@ def _read_structure_for_preview(body: StructureReadingRequest, on_progress: Call
             structure_engine.client_ask(client, body.user_id),
             preset=explicit_preset(body.doc, units, sheet_client=client, user_id=body.user_id),
             on_progress=on_progress,
+            on_call=on_call,
             # Parts sized by the model's measured speed, so each fits well inside the time a model call may run (production's proxy cuts
             # one at about 300 s); what this reading measures is kept for the next.
             pace=structure_engine.Pace(

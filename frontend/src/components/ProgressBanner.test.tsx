@@ -1465,6 +1465,18 @@ describe('ProgressBanner live run view', () => {
     expect(screen.queryByTestId('model-progress')).not.toBeInTheDocument();
   });
 
+  it('times the call that is answering and says how many groups wait their turn', () => {
+    const score = { phase: 'score_requirements', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0, kbGrounded: false, kbCitations: [], message: 'Scoring requirement quality' } as unknown as NarrationEvent;
+    render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[score]} jobId="job-1" />);
+    act(() => {
+      useLiveRunStore.getState().ingestLive({ type: 'live', seq: 1, lane: -1, kind: 'model_progress', prompt: 'p', stage: 's', elapsedS: 35, tokens: 420, waiting: 1, pass: 'quality checks', emittedAt: 'x' });
+      vi.advanceTimersByTime(FLUSH_INTERVAL_MS);
+    });
+    const line = screen.getByTestId('working-on-current');
+    expect(line).toHaveTextContent('quality checks');
+    expect(line).toHaveTextContent(/answering for 35s?.*about 420 tokens written so far\. 1 more group is waiting\./i);
+  });
+
   it('names the pass of the step when the open call is a second vote', () => {
     const score = { phase: 'score_requirements', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0, kbGrounded: false, kbCitations: [], chunkIndex: 0, chunkCount: 1, sampleTitles: ['Input voltage'], message: 'Scoring requirement quality (batch 1 of 1)' } as unknown as NarrationEvent;
     render(<ProgressBanner stage="infer_hierarchy_start" startedAt="2026-07-09T10:00:00Z" mode="survey" narrations={[score]} jobId="job-1" />);
@@ -1473,7 +1485,7 @@ describe('ProgressBanner live run view', () => {
       vi.advanceTimersByTime(FLUSH_INTERVAL_MS);
     });
     const line = screen.getByTestId('working-on-current');
-    expect(line).toHaveTextContent('Scoring requirement batch 1 of 1 · vote 2 of 2');
+    expect(line).toHaveTextContent('Scoring requirement quality · vote 2 of 2') // one batch is not numbered;
     expect(line).toHaveTextContent('Input voltage');
   });
 

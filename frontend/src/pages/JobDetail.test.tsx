@@ -1650,6 +1650,26 @@ describe('JobDetail', () => {
     expect(screen.getAllByText(sharedMessage).length).toBeLessThanOrEqual(2);
   });
 
+  it('times a retried run from its own start, although it repeats the sentences of the earlier one', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    const yesterday = new Date(Date.now() - 15 * 3_600_000).toISOString();
+    const justNow = new Date(Date.now() - 90_000).toISOString();
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-32', status: 'running', mode: 'survey', dryRunDiff: null, createdAt: yesterday, attempt: 2 } as any);
+    const said = { phase: 'preparing_analysis', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0, kbGrounded: false, kbCitations: [], message: 'Preparing analysis' };
+    const recorded = (id: string, createdAt: string, attempt: number) => ({ id, jobId: 'job-32', phase: said.phase, severity: 'info', createdAt, message: said.message, detail: { ...said, attempt } });
+    vi.spyOn(jobsApi, 'getEventHistory').mockResolvedValue([recorded('evt-1', yesterday, 1), recorded('evt-2', justNow, 2)] as any);
+    const events = await import('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockImplementation((_id, _base, onStage, onNarration) => {
+      onStage('infer_hierarchy_start');
+      onNarration?.({ ...said, attempt: 2 } as any);
+      return () => {};
+    });
+
+    renderAt('job-32');
+
+    await waitFor(() => expect(screen.getByText(/^\d{2}:\d{2}$/).textContent).toMatch(/^01:3/));
+  });
+
   it('shows "How this run went" from the stored notices of a finished job and keeps them out of the audit list', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({

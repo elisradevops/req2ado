@@ -60,4 +60,15 @@ describe('FileContextPanel', () => {
     expect(screen.getByText(/The AI summary is unavailable/)).toBeInTheDocument();
     expect(screen.queryByText(/Written by AI/)).not.toBeInTheDocument();
   });
+
+  it('shows a document by its headings, with no column table', () => {
+    render(
+      <FileContextPanel
+        context={{ ...context, format: 'docx', sheets: [], outline: [{ number: '3', name: 'Power', level: 1 }], tableCount: 2 }}
+      />,
+    );
+    expect(screen.getByText('Section 3')).toBeInTheDocument();
+    expect(screen.getByText('Headings', { selector: 'dt' })).toBeInTheDocument();
+    expect(screen.queryByText('How your columns were read')).not.toBeInTheDocument();
+  });
 });

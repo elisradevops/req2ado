@@ -41,6 +41,16 @@ export interface OrchestratorNarration {
   sectionsFound?: number;
   requirementsFound?: number;
   secondsLeft?: number;
+  // 'structure' only: the call open now. `readingTry` 2 is the same part asked again, `retryReason` why.
+  fromHeading?: string;
+  toHeading?: string;
+  sectionTitles?: string[];
+  readingTry?: number;
+  retryReason?: string;
+  charsRead?: number;
+  charsTotal?: number;
+  callSeconds?: number;
+  overrun?: boolean;
   blocksDone: number;
   blocksTotal: number;
   // 'writing' only -- confirm() is not one flat write burst but several
@@ -167,7 +177,10 @@ export class JobEventsPublisher implements OnModuleDestroy {
     // The overview step sends a progress line every few seconds while one part of it runs. Every line goes out live (so the timer
     // ticks), but the replay list keeps only the newest line of the same part: otherwise a slow step would push the rest of the
     // history out of the capped list and a reconnecting page would replay mostly heartbeats.
-    if (narration.phase === 'primer' && (await this.replacesLastPrimerLine(logKey, narration.primerStep))) {
+    if (
+      (narration.phase === 'primer' && (await this.replacesLastPrimerLine(logKey, narration.primerStep))) ||
+      (narration.phase === 'structure' && (await this.replacesLastReadingLine(logKey, narration)))
+    ) {
       await this.redis.lset(logKey, -1, payload);
     } else {
       await this.redis.rpush(logKey, payload);
@@ -175,6 +188,18 @@ export class JobEventsPublisher implements OnModuleDestroy {
     }
     await this.redis.expire(logKey, CURRENT_STAGE_TTL_SECONDS);
     await this.redis.publish(`job-events:${jobId}`, payload);
+  }
+
+  // The same for the structure reading, which reports every few seconds while one call runs: one line per part and try.
+  private async replacesLastReadingLine(logKey: string, narration: OrchestratorNarration): Promise<boolean> {
+    try {
+      const last = await this.redis.lindex(logKey, -1);
+      if (!last) return false;
+      const parsed = JSON.parse(last) as { phase?: string; blocksDone?: number; readingTry?: number };
+      return parsed.phase === 'structure' && parsed.blocksDone === narration.blocksDone && parsed.readingTry === narration.readingTry;
+    } catch {
+      return false;
+    }
   }
 
   // True when the newest replay-list entry is an overview line for the same part, so a new line replaces it.

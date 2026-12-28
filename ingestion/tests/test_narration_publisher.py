@@ -189,7 +189,7 @@ def test_publish_score_requirements_message_uses_draft_count_not_raw_block_count
 
     payload = json.loads(redis_client.publish_calls[0][1])
     assert payload["draftCount"] == 12
-    assert "scoring 12 drafted requirement(s)" in payload["message"]
+    assert "checking 12 requirement(s) against your quality rules" in payload["message"]
     assert "of 50 blocks" not in payload["message"]
 
 
@@ -701,7 +701,7 @@ def test_publish_score_requirements_message_includes_sample_titles() -> None:
 
     payload = json.loads(redis_client.publish_calls[0][1])
     assert payload["sampleTitles"] == ["12V Compliance Standards", "3.3V Aux Compliance Standards"]
-    assert "12V Compliance Standards" in payload["message"]
+    assert "12V Compliance Standards" not in payload["message"]  # listed under the headline instead
 
 
 def test_publish_job_failed_reports_error_type_message_elapsed_and_last_phase() -> None:
@@ -808,3 +808,17 @@ def test_whole_document_passes_do_not_show_the_document_block_count_as_their_pro
         message = _format_message(_progress(phase=phase, branch_index=None, blocks_done=17, blocks_total=17))
         assert "17 of 17" not in message, message
     assert "acceptance criteria" in _format_message(_progress(phase="await_study", branch_index=None)).lower()
+
+
+def test_a_requirement_counts_as_checked_only_when_all_its_entries_are() -> None:
+    from app.leveling.stage_units import CheckedCount, listening_for_checked, note_checked
+
+    counts: list[int] = []
+    count = CheckedCount(counts.append)
+    with listening_for_checked(count.watch({"r1": {"r1", "r1~new"}, "r2": {"r2"}})):
+        note_checked(["r1", "r2"])
+        note_checked(["canary"])
+        note_checked(["r1~new"])
+    note_checked(["r9"])  # no batch is being scored: nobody hears
+
+    assert counts == [1, 2]

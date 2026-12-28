@@ -681,6 +681,7 @@ export async function runPipelineJob(
   if (job.attempt !== undefined) runAttempts.set(job.id, job.attempt);
   deps.jobEventsPublisher.setAttempt?.(job.id, job.attempt);
   try {
+    if (job.attempt !== undefined) await deps.progressService?.startAttempt?.(job.id, job.attempt);
     // Narrow but real race: cancel() couldn't remove the BullMQ job because
     // the worker had already picked it up (state 'active') the instant
     // before this line runs, so it flipped Job.status straight to
@@ -998,40 +999,6 @@ export async function runPipelineJob(
     // The Study phase: one reading of the parsed document, then the figure captions with its orientation as their context. Both fail open:
     // without a Study /level studies the document itself, as today; a caption pass that fails leaves every figure marked as not described.
     let doc = ingested;
-    await markPhase(deps.prisma, job.id, 'parse');
-    // Plan S3: the structure reading, inside the job. It is all or nothing (a part that cannot be read stops the job: never a partial
-    // tree, never another engine). Progress is published as it reads; a cancel stops it within the poll interval.
-    if (sseJob && !structureReading) {
-      await markPhase(deps.prisma, job.id, 'structure', 'running');
-      await deps.jobEventsPublisher.publish(job.id, 'structure');
-      reachedStage = 'structure';
-      const startedReading = Date.now();
-      const read = await withCancelWatch(deps.prisma, job.id, deps.cancelPollMs ?? CANCEL_POLL_MS, (readSignal) =>
-        deps.ingestionClient.readStructure(doc as CanonicalDoc, fileHashOf(job.fileBuffer), model, job.userId ?? '', {
-          jobId: job.id,
-          signal: readSignal,
-          onProgress: (progress) => {
-            void deps.jobEventsPublisher
-              .publishNarration(job.id, {
-                phase: 'structure',
-                // Plain words for the live log; the page builds its own line from the counts.
-                message: `Finding sections and requirements: part ${Math.min(progress.done + 1, progress.total)} of ${progress.total}`,
-                blocksDone: progress.done,
-                blocksTotal: progress.total,
-                ...(progress.sectionsFound !== undefined ? { sectionsFound: progress.sectionsFound } : {}),
-                ...(progress.requirementsFound !== undefined ? { requirementsFound: progress.requirementsFound } : {}),
-                ...(progress.secondsLeft !== undefined ? { secondsLeft: progress.secondsLeft } : {}),
-              })
-              .catch(() => undefined);
-          },
-        }),
-      );
-      structureReading = read.reading ?? { contract: read.contract };
-      await assertNotCancelled(deps.prisma, job.id);
-      await markPhase(deps.prisma, job.id, 'structure');
-      // eslint-disable-next-line no-console -- worker process logging (counts only, never text)
-      console.info(`Job ${job.id}: structure read in ${Date.now() - startedReading} ms`);
-    }
     let study: Record<string, unknown> | null = null;
     // The Study's windows move the progress bar, so with the Study phase on the tracking starts here and carries on through /level.
     let studyProgress: (() => Promise<void>) | undefined;
@@ -1082,6 +1049,47 @@ export async function runPipelineJob(
         await studyProgress?.(); // a cancelled job: nothing follows that would stop it
         throw error;
       }
+    }
+
+    // The file is read once the Study has read it too, so the Sections step never starts before "File read" has finished.
+    await markPhase(deps.prisma, job.id, 'parse');
+    // Plan S3: the structure reading, inside the job. It is all or nothing (a part that cannot be read stops the job: never a partial
+    // tree, never another engine). Progress is published as it reads; a cancel stops it within the poll interval.
+    try {
+      if (sseJob && !structureReading) {
+        await markPhase(deps.prisma, job.id, 'structure', 'running');
+        await deps.jobEventsPublisher.publish(job.id, 'structure');
+        reachedStage = 'structure';
+        const startedReading = Date.now();
+        const read = await withCancelWatch(deps.prisma, job.id, deps.cancelPollMs ?? CANCEL_POLL_MS, (readSignal) =>
+          deps.ingestionClient.readStructure(ingested as CanonicalDoc, fileHashOf(job.fileBuffer), model, job.userId ?? '', {
+            jobId: job.id,
+            signal: readSignal,
+            onProgress: (progress) => {
+              const { done, total, attempt: tryNumber, ...openCall } = progress;
+              void deps.jobEventsPublisher
+                .publishNarration(job.id, {
+                  ...openCall,
+                  ...(tryNumber !== undefined ? { readingTry: tryNumber } : {}),
+                  phase: 'structure',
+                  // Plain words for the live log; the page builds its own line from the counts.
+                  message: `Finding sections and requirements: part ${Math.min(done + 1, total)} of ${total}`,
+                  blocksDone: done,
+                  blocksTotal: total,
+                })
+                .catch(() => undefined);
+            },
+          }),
+        );
+        structureReading = read.reading ?? { contract: read.contract };
+        await assertNotCancelled(deps.prisma, job.id);
+        await markPhase(deps.prisma, job.id, 'structure');
+        // eslint-disable-next-line no-console -- worker process logging (counts only, never text)
+        console.info(`Job ${job.id}: structure read in ${Date.now() - startedReading} ms`);
+      }
+    } catch (error) {
+      await studyProgress?.(); // the job ends here: stop following the Study's progress
+      throw error;
     }
 
     // What the Study read, said once for the job (any mode): a Study that could not be read at all, or did not read every part.

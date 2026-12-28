@@ -49,6 +49,7 @@ from app.leveling.score_levels import (
     needs_second_vote,
     overall_of_graded_categories,
 )
+from app.leveling.stage_units import note_checked
 from app.logging_context import current_job_id
 from app.otel import get_tracer
 from app.prompts import load_prompt, resolve_version
@@ -62,6 +63,7 @@ from app.survey._response_schemas import (
     category_conditions_schema,
     checklist_definitions_schema,
     checklist_extraction_schema,
+    document_context_schema,
     document_orientation_schema,
     document_study_schema,
     duplicate_pair_verdict_schema,
@@ -260,6 +262,30 @@ _CHAT_RETRY_BACKOFF_SECONDS = (2.0, 8.0)
 _SLOW_FAILURE_SECONDS = 120.0
 # How often an open model call reports how far it has got on the live screen (LiveEmitter.model_progress).
 _PROGRESS_EVERY_SECONDS = 15.0
+
+
+class _UnansweredCalls:
+    """Streamed calls of each job that are sent and have produced nothing yet: a model server that answers one at a time
+    leaves them waiting their turn, and the live screen says how many."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count: dict[str, int] = {}
+
+    def add(self, job_id: str, step: int) -> None:
+        with self._lock:
+            count = self._count.get(job_id, 0) + step
+            if count > 0:
+                self._count[job_id] = count
+            else:
+                self._count.pop(job_id, None)
+
+    def count(self, job_id: str) -> int:
+        with self._lock:
+            return self._count.get(job_id, 0)
+
+
+_unanswered = _UnansweredCalls()
 # A scoring vote that failed on a transient upstream error is repeated once, after this wait (on top of _post_chat's own retries).
 _VOTE_RETRY_SECONDS = 5.0
 # Longest stretch of the orchestrator's error text kept in a log line or a warning (its text names the upstream failure, never the request).
@@ -1024,6 +1050,9 @@ class OrchestratorLlmClient:
         finished = False
         got_output = False
         finish_reason: str | None = None
+        job_id = current_job_id() or ""
+        answering_since: float | None = None
+        waiting_for_first = False
         try:
             timeout = self.request_timeout_seconds or _LLM_REQUEST_TIMEOUT_SECONDS
             # As the plain call: the call gate's lease covers the request, and a cancelled run closes this connection, so the
@@ -1033,6 +1062,8 @@ class OrchestratorLlmClient:
                 unregister = token.on_cancel(lambda: _abort_in_flight(client)) if token is not None else (lambda: None)
                 started = time.monotonic()
                 last_beat = started
+                _unanswered.add(job_id, 1)
+                waiting_for_first = True
                 try:
                     with client.stream(
                         "POST",
@@ -1072,13 +1103,24 @@ class OrchestratorLlmClient:
                                 display.feed(delta)
                                 chars += len(delta)
                                 now = time.monotonic()
+                                if answering_since is None:
+                                    answering_since = now
+                                    waiting_for_first = False
+                                    _unanswered.add(job_id, -1)
                                 if emitter is not None and now - last_beat >= _PROGRESS_EVERY_SECONDS:
                                     last_beat = now
                                     emitter.model_progress(
-                                        prompt=str(call.identity), stage=stage, elapsed_s=now - started, tokens=_approx_tokens(chars)
+                                        prompt=str(call.identity),
+                                        stage=stage,
+                                        elapsed_s=now - answering_since,  # time spent answering, not time queued behind another call
+                                        tokens=_approx_tokens(chars),
+                                        pass_=_current_pass.get(),
+                                        waiting=_unanswered.count(job_id),
                                     )
                         raise_if_cancelled()
                 finally:
+                    if waiting_for_first:
+                        _unanswered.add(job_id, -1)
                     unregister()
         except httpx.HTTPStatusError:
             raise  # a refusal a retry cannot change, already raised as the plain call would (see _refused_stream)
@@ -1610,6 +1652,9 @@ class OrchestratorLlmClient:
             return len(answers) >= self._SUSPECT_ALL_NO_MIN_QUESTIONS and not any(a["answer"] == "yes" for a in answers.values())
 
         non_empty_chunks = [c for c in chunks if c]
+        # Answers kept from an earlier run are already checked.
+        asked_now = {item_id for chunk in non_empty_chunks for item_id in chunk}
+        note_checked(item_id for item_id in out if item_id not in asked_now)
 
         def run_one_chunk(chunk: dict[str, dict]) -> dict[str, dict[str, dict]]:
             with model_call_pass("quality checks"):
@@ -1639,6 +1684,7 @@ class OrchestratorLlmClient:
                 # at all is never reused: the same file would then be graded 0% again by a run that may have simply not read it.
                 if self._cache is not None and user_id and len(answers) == len(asked) and not doubted:
                     self._cache.set(key(chunk[item_id]), answers)
+            note_checked(chunk)
             return chunk_out
 
         if len(non_empty_chunks) <= 1:
@@ -2117,6 +2163,20 @@ class OrchestratorLlmClient:
         parsed = self._chat_json(
             call,
             self._params(schema=document_orientation_schema(), max_tokens=800, budget_kind="study"),
+            user_id=user_id,
+        )
+        if not isinstance(parsed, dict):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return parsed
+
+    def orient_file(self, outline: str, first_window: str, user_id: str | None = None) -> dict:
+        """orient_document for a job that shows the file's context, in the same single call: also the topics it covers."""
+        source = json.dumps({"outline": outline, "text": first_window}, ensure_ascii=False)
+        after, _ = self._language(script=dominant_script(first_window))
+        call = build_call("orient_file", blocks=[DataBlock("source", source)], after=after)
+        parsed = self._chat_json(
+            call,
+            self._params(schema=document_context_schema(), max_tokens=1500, budget_kind="study"),
             user_id=user_id,
         )
         if not isinstance(parsed, dict):

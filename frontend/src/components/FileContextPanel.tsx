@@ -35,7 +35,7 @@ function Understood({ context }: { context: FileContext }): React.ReactElement {
       {context.purpose && <p dir="auto" className="break-words text-base text-ink-1">{context.purpose}</p>}
       {context.system && <p dir="auto" className="break-words text-sm text-ink-2">{context.system}</p>}
       {context.themes.length > 0 && (
-        <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <ul className="grid gap-2 [grid-template-columns:repeat(auto-fill,minmax(min(13rem,100%),1fr))]">
           {context.themes.map((theme, i) => (
             <li key={`${i}-${theme.title}`} className="min-w-0 rounded-sm bg-canvas px-3 py-2">
               <p dir="auto" className="break-words text-sm font-semibold text-ink-1">{theme.title}</p>
@@ -49,6 +49,9 @@ function Understood({ context }: { context: FileContext }): React.ReactElement {
           ))}
         </ul>
       )}
+      {context.conventions && context.sheets.length === 0 && (
+        <p dir="auto" className="break-words text-sm text-ink-2">{context.conventions}</p>
+      )}
       {context.notes && (
         <p dir="auto" className="break-words text-sm text-ink-2">
           <span className="font-semibold">Your notes:</span> {context.notes}
@@ -56,7 +59,9 @@ function Understood({ context }: { context: FileContext }): React.ReactElement {
       )}
       {written && (
         <p className="text-xs text-ink-3">
-          Written by AI from the column names, the first rows{context.notes ? ', your notes' : ''} and a sample of row titles. Check it against the file.
+          Written by AI from {context.sheets.length > 0 ? 'the column names, the first rows' : 'the headings and the opening part of the file'}
+          {context.notes ? ', your notes' : ''}
+          {context.sheets.length > 0 ? ' and a sample of row titles' : ''}. Check it against the file.
         </p>
       )}
     </section>
@@ -68,12 +73,20 @@ function Counts({ context }: { context: FileContext }): React.ReactElement {
   const hasIds = context.sheets.some((s) => s.idPattern);
   const sections = context.sheets.reduce((sum, s) => sum + s.sections.length, 0);
   const columns = context.sheets.reduce((sum, s) => sum + s.columns.length, 0);
-  const items: [number, string][] = [
-    [rows, hasIds ? 'Requirement rows' : 'Rows'],
-    [sections, 'Sections'],
-    [columns, 'Columns'],
-    [context.standards.length, 'Standards named'],
-  ];
+  const items: [number, string][] =
+    context.sheets.length > 0
+      ? [
+          [rows, hasIds ? 'Requirement rows' : 'Rows'],
+          [sections, 'Sections'],
+          [columns, 'Columns'],
+          [context.standards.length, 'Standards named'],
+        ]
+      : [
+          [context.outline?.length ?? 0, 'Headings'],
+          [context.tableCount ?? 0, 'Tables'],
+          [context.terms.length, 'Abbreviations'],
+          [context.standards.length, 'Standards named'],
+        ];
   return (
     <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       {items.map(([value, label]) => (
@@ -119,6 +132,32 @@ function Structure({ context }: { context: FileContext }): React.ReactElement | 
         </div>
       ))}
       {suggested && <p className="text-xs text-ink-3">The file numbers its sections but does not name them. These names are AI suggestions.</p>}
+    </section>
+  );
+}
+
+/** A text document's headings, as the file marks them. */
+function Outline({ context }: { context: FileContext }): React.ReactElement | null {
+  const outline = context.outline ?? [];
+  if (outline.length === 0) return null;
+  return (
+    <section className={CARD}>
+      <h3 className="text-title">Structure it found</h3>
+      <ul className="max-h-96 overflow-auto" tabIndex={0} aria-label="Headings">
+        {outline.map((entry, i) => (
+          <li
+            key={`${i}-${entry.name}`}
+            className="flex items-baseline gap-x-3 border-t border-hairline py-1.5 text-sm first:border-t-0"
+            style={{ paddingInlineStart: `${(entry.level - 1) * 0.875}rem` }}
+          >
+            {entry.number && <span className="flex-none font-mono text-xs text-ink-3">Section {entry.number}</span>}
+            <span dir="auto" className="min-w-0 break-words text-ink-1">
+              {entry.name}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-ink-3">The headings as the file marks them. The work items can be grouped differently.</p>
     </section>
   );
 }
@@ -199,7 +238,7 @@ function GivenText({ text }: { text: string }): React.ReactElement {
 }
 
 /**
- * What a With AI review run learned about a spreadsheet, shown with the File read phase: the AI's reading of it, its structure and columns,
+ * What a With AI review run learned about the file, shown with the File read phase: the AI's reading of it, its structure and columns,
  * and the exact text the AI was given. Open, not folded: it is what the reader checks the run against.
  */
 export function FileContextPanel({ context }: { context: FileContext }): React.ReactElement {
@@ -208,7 +247,8 @@ export function FileContextPanel({ context }: { context: FileContext }): React.R
       <Understood context={context} />
       <Counts context={context} />
       <Structure context={context} />
-      <Columns context={context} />
+      <Outline context={context} />
+      {context.sheets.length > 0 && <Columns context={context} />}
       <GivenText text={context.text} />
     </div>
   );

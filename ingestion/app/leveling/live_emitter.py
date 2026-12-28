@@ -158,7 +158,7 @@ class LiveEmitter:
             }
         )
 
-    def model_progress(self, *, prompt: str, stage: str, elapsed_s: float, tokens: int | None, pass_: str | None = None) -> None:
+    def model_progress(self, *, prompt: str, stage: str, elapsed_s: float, tokens: int | None, pass_: str | None = None, waiting: int = 0) -> None:
         """How far one open model call has got: so a long call (a scoring batch can take minutes) never looks stuck. `tokens` is
         about how many the model has written so far (None when the call does not stream). `pass_` names which pass of its step
         the call is ("vote 2 of 2"), so a second pass over the same items is announced instead of looking like a loop."""
@@ -172,6 +172,8 @@ class LiveEmitter:
         }
         if pass_:
             frame["pass"] = pass_[:80]
+        if waiting:
+            frame["waiting"] = waiting  # other calls sent and not yet answering
         self._submit(frame)
 
     def writing(

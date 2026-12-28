@@ -230,6 +230,23 @@
       }
     },
     "notes": { "type": ["string", "null"], "maxLength": 1000, "description": "The uploader's own words about the file." },
+    "outline": {
+      "type": "array",
+      "maxItems": 200,
+      "description": "The headings of a text document (Word, PDF), as the file marks them. Empty or absent for a spreadsheet.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["number", "name", "level"],
+        "properties": {
+          "number": { "type": ["string", "null"] },
+          "name": { "type": "string" },
+          "level": { "type": "integer" }
+        }
+      }
+    },
+    "tableCount": { "type": "integer" },
+    "conventions": { "type": ["string", "null"], "description": "How the file states its requirements, in the model's words." },
     "purpose": {
       "type": [
         "string",

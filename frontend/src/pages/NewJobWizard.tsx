@@ -510,7 +510,7 @@ export function NewJobWizard(): React.ReactElement {
   );
   const [file, setFile] = useState<File | null>(initial.file);
   const [fileNotes, setFileNotes] = useState(initial.fileNotes);
-  const takesNotes = mode === 'survey' && /\.(xlsx|xls|csv)$/i.test(file?.name ?? '');
+  const takesNotes = mode === 'survey' && file !== null;
   // Plan S1/S5: made when the file is chosen and replaced with it. Start sends it, so a repeated Start (a lost response, a double click)
   // returns the job the first one made instead of a second job.
   const [intakeKey, setIntakeKey] = useState<string>(() => newIntakeKey());

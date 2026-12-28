@@ -17,7 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.canonical.model import Table
+from app.canonical.model import BlockKind, CanonicalDoc, Table
 from app.leveling.sheet_study import SheetPlan, infer_sheet_plan
 
 VERSION = 1
@@ -34,7 +34,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u20
 _HEBREW = re.compile(r"[\u0590-\u05ff]")
 _LATIN = re.compile(r"[A-Za-z]")
 _STANDARD = re.compile(r"\b(?:MIL-STD|MIL-HDBK|MIL-DTL|IEEE|ISO/IEC|ISO|IEC|STANAG|ASTM|SAE|RTCA DO|DO)[- ]?\d[\w-]*(?:\.\d+)*")
-_ACRONYM = re.compile(r"\b[A-Z]{2,6}\b")
+_ACRONYM = re.compile(r"(?<![\w-])[A-Z]{2,6}(?![\w-])")  # not a piece of an ID such as TGT-001
 _DEFINED = re.compile(r"((?:[A-Z][A-Za-z]*[ -]){1,6}[A-Z][A-Za-z]*)\s*\(([A-Z]{2,6})\)")
 # Capitalised words that are not terms of this system: units, document words, and the names standards are published under.
 _NOT_TERMS = frozenset(
@@ -80,13 +80,22 @@ class Theme(BaseModel):
     sections: list[str] = Field(default_factory=list)
 
 
+class OutlineEntry(BaseModel):
+    number: str | None
+    name: str
+    level: int
+
+
 class FileContext(BaseModel):
     version: int = VERSION
     aiStatus: Literal["not_run", "complete", "unavailable"] = "not_run"
     format: str
     headerLanguage: Language | None = None
     contentLanguage: Language | None = None
-    sheets: list[Sheet]
+    sheets: list[Sheet] = Field(default_factory=list)
+    outline: list[OutlineEntry] = Field(default_factory=list)  # a text document's headings
+    tableCount: int = 0
+    conventions: str | None = None
     terms: list[Term] = Field(default_factory=list)
     standards: list[str] = Field(default_factory=list)
     purpose: str | None = None
@@ -204,6 +213,8 @@ def _count(n: int, word: str) -> str:
 
 def _render(context: FileContext, *, terms: int, depth: int) -> str:
     """The text the model is given, keeping at most `terms` terms and sections at most `depth` levels deep."""
+    if context.format not in SPREADSHEET_FORMATS:
+        return _render_document(context, terms=terms, depth=depth)
     rows = sum(s.rows for s in context.sheets)
     has_ids = any(s.idPattern for s in context.sheets)
     document = [context.purpose] if context.purpose else []
@@ -259,6 +270,41 @@ def _render(context: FileContext, *, terms: int, depth: int) -> str:
     return "\n\n".join(blocks)
 
 
+_DOCUMENT_KIND = {"docx": "Word document", "doc": "Word document", "pdf": "PDF document", "pptx": "Presentation"}
+
+
+def _render_document(context: FileContext, *, terms: int, depth: int) -> str:
+    """_render for a text document: its headings stand where a spreadsheet's columns and section numbers do."""
+    document = [context.purpose] if context.purpose else []
+    tables = f" with {_count(context.tableCount, 'table')}" if context.tableCount else ""
+    document.append(f"{_DOCUMENT_KIND.get(context.format, 'Document')}{tables}.")
+    if context.contentLanguage in ("en", "he"):
+        document.append(f"Write all output in {_LANGUAGE_NAME[context.contentLanguage]}.")
+    blocks = ["DOCUMENT\n" + "\n".join(f"  {line}" for line in document)]
+    if context.system:
+        blocks.append(f"SYSTEM\n  {context.system}")
+    if context.notes:
+        blocks.append(f"NOTES FROM THE UPLOADER (not written in the file)\n  {context.notes}")
+    listed = [
+        "  " * entry.level + " ".join(part for part in (entry.number, entry.name) if part)
+        for entry in context.outline
+        if entry.level <= depth
+    ]
+    if listed:
+        blocks.append("SECTIONS (the file's own headings)\n" + "\n".join(listed))
+    if context.terms[:terms]:
+        blocks.append(
+            "TERMS USED IN THE FILE\n"
+            + "\n".join(f"  {t.term}: {t.definition or 'not defined in the file'}" for t in context.terms[:terms])
+        )
+    if context.standards:
+        blocks.append("STANDARDS NAMED\n  " + ", ".join(context.standards))
+    if context.conventions:
+        blocks.append(f"HOW TO READ\n  {context.conventions}")
+    blocks.append("LIMITS\n  Context only. Never take a value from here into a requirement.")
+    return "\n\n".join(blocks)
+
+
 def _bounded_text(context: FileContext) -> str:
     """The text within its bound: terms are dropped first, then the deepest section levels; the reading rules are never cut."""
     terms, depth = len(context.terms), 12
@@ -268,8 +314,9 @@ def _bounded_text(context: FileContext) -> str:
         text = _render(context, terms=terms, depth=depth)
     if len(text) <= TEXT_MAX_CHARS:
         return text
-    head, _, tail = text.rpartition("\n\nHOW TO READ")
-    tail = "\n\nHOW TO READ" + tail
+    marker = "\n\nHOW TO READ" if "\n\nHOW TO READ" in text else "\n\nLIMITS"
+    head, _, tail = text.rpartition(marker)
+    tail = marker + tail
     return head[: TEXT_MAX_CHARS - len(tail) - 1].rstrip() + "…" + tail
 
 
@@ -332,10 +379,10 @@ def orientation_request(context: FileContext, tables: list[Table]) -> str:
     return (context.text + "\n\nROW TITLES BY SECTION\n" + "\n".join(lines))[:REQUEST_MAX_CHARS]
 
 
-def add_ai(context: FileContext, answer: object, tables: list[Table]) -> FileContext:
+def add_ai(context: FileContext, answer: object, tables: list[Table], text: str = "") -> FileContext:
     """The model-written parts, kept only where the file bears them out: a sentence naming a number or an abbreviation that is nowhere in
     the file is dropped. An answer with nothing usable leaves the code-read context, marked as without its AI part."""
-    source = " ".join([context.text, *(cell.text for t in tables for row in t.cells for cell in row if cell is not None)])
+    source = " ".join([context.text, text, *(cell.text for t in tables for row in t.cells for cell in row if cell is not None)])
     known = set(_FACTS.findall(source))
 
     def grounded(value: object, limit: int) -> str | None:
@@ -346,6 +393,7 @@ def add_ai(context: FileContext, answer: object, tables: list[Table]) -> FileCon
 
     given = answer if isinstance(answer, dict) else {}
     numbers = {s.number for sheet in context.sheets for s in sheet.sections if s.number}
+    numbers |= {entry.number for entry in context.outline if entry.number}
     themes = []
     for theme in given.get("themes") or []:
         if not isinstance(theme, dict):
@@ -377,12 +425,16 @@ def add_ai(context: FileContext, answer: object, tables: list[Table]) -> FileCon
             for sheet in sheets
         ]
     purpose, system = grounded(given.get("purpose"), 600), grounded(given.get("system"), 600)
+    if system and len(system.split()) < 4:
+        system = None  # "The system" names nothing
+    conventions = grounded(given.get("conventions"), 300)
     usable = bool(purpose or system or themes or names)
     return finish(
         context.model_copy(
             update={
                 "purpose": purpose,
                 "system": system,
+                "conventions": conventions,
                 "themes": themes[:8],
                 "sheets": sheets,
                 "aiStatus": "complete" if usable else "unavailable",
@@ -405,6 +457,44 @@ def section_names(context: FileContext | None) -> dict[str, str]:
         for s in sheet.sections
         if s.number and s.name and s.nameOrigin == "ai"
     }
+
+
+_NUMBERED_HEADING = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s+(\S.*)$")
+_OUTLINE_LEVELS = 3
+MAX_OUTLINE = 200
+
+
+def build_document_context(
+    doc: CanonicalDoc, *, glossary: Mapping[str, str] | None = None, notes: str | None = None
+) -> FileContext | None:
+    """The code-only context of a text document (Word, PDF and the like), or None when there is nothing in it to describe."""
+    outline: list[OutlineEntry] = []
+    body: list[str] = []
+    for block in doc.blocks:
+        if block.kind != BlockKind.HEADING:
+            body.append(block.text)
+            continue
+        level, heading = block.heading_level or 1, _clean(block.text, 200)
+        if level <= _OUTLINE_LEVELS and heading and len(outline) < MAX_OUTLINE:
+            numbered = _NUMBERED_HEADING.match(heading)
+            number, name = numbered.groups() if numbered else (None, heading)
+            outline.append(OutlineEntry(number=number, name=name, level=level))
+    body += [cell.text for table in doc.tables for row in table.cells for cell in row if cell is not None]
+    body = [b for b in body if b.strip()]
+    if not body and not outline:
+        return None
+    standards = sorted({_clean(m.group(0), 60) for text in body for m in _STANDARD.finditer(text)})
+    return finish(
+        FileContext(
+            format=str(doc.document.format)[:20],
+            contentLanguage=_language(body),
+            outline=outline,
+            tableCount=len(doc.tables),
+            terms=_terms([_clean(t, 2000) for t in body], glossary or {}),
+            standards=standards[:MAX_STANDARDS],
+            notes=_clean(notes, 1000) or None if notes else None,
+        )
+    )
 
 
 def build_file_context(

@@ -3845,6 +3845,20 @@ describe('runPipelineJob', () => {
       );
     });
 
+    it('finishes reading the file, the AI\'s reading included, before it marks the file read', async () => {
+      const order: string[] = [];
+      const before = (fakePrisma as any).jobPhase;
+      (fakePrisma as any).jobPhase = { upsert: jest.fn(async ({ create }: any) => void order.push(`${create.phase}:${create.status}`)) };
+      (job as any).attempt = 1;
+      try {
+        await run(client({ study: jest.fn().mockImplementation(async () => (order.push('study'), theStudy)) }), true);
+      } finally {
+        (fakePrisma as any).jobPhase = before;
+        delete (job as any).attempt;
+      }
+      expect(order.slice(0, 2)).toEqual(['study', 'parse:done']);
+    });
+
     it('saves what the AI was told about the file with the job, when the Study describes one', async () => {
       const fileContext = { version: 1, text: 'DOCUMENT' };
       await run(client({ study: jest.fn().mockResolvedValue({ ...theStudy, file_context: fileContext }) }), true);
