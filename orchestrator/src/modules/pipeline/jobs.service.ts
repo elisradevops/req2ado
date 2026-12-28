@@ -19,6 +19,7 @@ import type { FileContext } from '@req2ado/shared-ts';
 import { closeWhenReady, logQueueErrors } from '../../common/queue-errors';
 import { createHash, randomUUID } from 'crypto';
 import type { McpClient } from './mcp.client';
+import { AdoFieldResolver, formatSourceRef, resolveClassificationValue, resolveStatedValue, systemTagsValue } from './ado-fields';
 import { IngestionHttpError, type EnhancementPass, type IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
@@ -41,8 +42,6 @@ import {
 import { DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES } from '../../config/customer-id-fields';
 import {
   DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
-  REQUIREMENT_TAG_PRIORITY,
-  REQUIREMENT_TAG_TO_ADO_VALUE,
 } from '../../config/requirement-type-fields';
 import { DEFAULT_DISCIPLINE_FIELD_CANDIDATES } from '../../config/discipline-fields';
 import { resolveExternalParentById } from './external-parent';
@@ -167,6 +166,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // How a suggestion compares with its item, remembered so reopening it costs no second model call (process-local: an optimisation, not state).
   private readonly rewriteChecks = new RewriteCheckCache<RewriteComparison>();
 
+  private readonly adoFields: AdoFieldResolver;
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly mcpClient: McpClient,
@@ -174,7 +175,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly ingestionClient: IngestionHttpClient,
     redisUrl: string,
     private readonly writeConcurrency: number = 8,
-    private readonly customerIdFieldCandidates: string[] = DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES,
+    customerIdFieldCandidates: string[] = DEFAULT_CUSTOMER_ID_FIELD_CANDIDATES,
     // Same cap as upload validation (JobsController's MAX_UPLOAD_SIZE_BYTES)
     // -- reused rather than inventing a second config knob. Gates retention
     // for resubmit, not acceptance: an upload larger than this still
@@ -191,20 +192,21 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     // above) so every existing test call site constructing JobsService with a
     // shorter positional arg list keeps working unchanged -- same reasoning as
     // jobEventsPublisher's own placement.
-    private readonly requirementTypeFieldCandidates: string[] = DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
+    requirementTypeFieldCandidates: string[] = DEFAULT_REQUIREMENT_TYPE_FIELD_CANDIDATES,
     // Trailing, same placement reasoning as requirementTypeFieldCandidates
     // above. Empty by default (see se-coverage-ref-fields.ts's own doc
     // comment) -- so resolveSeCoverageRefField finds no candidate on any
     // org until this is explicitly configured, and seCoverageRef simply
     // never reaches ADO until then.
-    private readonly seCoverageRefFieldCandidates: string[] = DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES,
+    seCoverageRefFieldCandidates: string[] = DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES,
     // Trailing, same placement reasoning as above. Absent: delete() leaves the cached results to expire on their own.
     private readonly cachedResults?: { forget(jobId: string): Promise<void> },
     // Trailing, same placement reasoning as requirementTypeFieldCandidates above.
-    private readonly disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
+    disciplineFieldCandidates: string[] = DEFAULT_DISCIPLINE_FIELD_CANDIDATES,
     // Trailing, same placement reasoning as above. Absent: confirm() runs the Write in this process (unit tests).
     private readonly writeRunner?: WriteRunner,
   ) {
+    this.adoFields = new AdoFieldResolver(mcpClient, customerIdFieldCandidates, seCoverageRefFieldCandidates, requirementTypeFieldCandidates, disciplineFieldCandidates);
     this.queue = logQueueErrors(new Queue('req2ado-pipeline', { connection: { url: redisUrl } as any }), 'req2ado-pipeline');
   }
 
@@ -677,193 +679,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return this.prisma.dedupSkipAudit.findMany({ where: { jobId: id }, orderBy: { createdAt: 'asc' } });
   }
 
-  // Per-confirm()-call memo of ado_discover_fields_detailed, keyed by the
-  // REAL work-item type name -- introduced so resolveCustomerIdField,
-  // resolveSourceRefField, and (Phase 4) the classification field resolver
-  // all share ONE ADO round-trip per work-item type instead of one each.
-  // Field, not local variable: confirm()'s create phase resolves multiple
-  // types concurrently (mapWithConcurrency below), so this must survive
-  // across those calls within a single confirm() invocation, not be
-  // recreated per call. Cleared implicitly per confirm() invocation since
-  // JobsService itself is request-scoped-by-convention here (a fresh
-  // Map per call would also work, but every resolver already threads
-  // `credential` through per-call, so a per-call Map is simpler to reason
-  // about than a field that must remember to reset) -- see confirm()'s own
-  // instantiation of this Map at the top of its create phase.
-  private async fieldsFor(
-    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
-    workItemType: string,
-    project: string,
-    credential?: { orgUrl: string; pat: string },
-  ): Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]> {
-    let pending = fieldsByType.get(workItemType);
-    if (!pending) {
-      pending = this.mcpClient.discoverFieldsDetailed(workItemType, project, credential);
-      fieldsByType.set(workItemType, pending);
-    }
-    return pending;
-  }
-
-  // docs/architecture.md's "Customer ID Field Resolution": verified at
-  // runtime against ado_discover_fields_detailed, never hardcoded to
-  // System.CustomerId (System.* is ADO's reserved built-in namespace, not
-  // custom fields). Candidate priority list is configurable
-  // (CUSTOMER_ID_FIELD_CANDIDATES), defaulting to DocGen's real-world
-  // discovered naming conventions; each candidate is verified present
-  // before use rather than trusted blind. If none match on this work-item
-  // type, resolveCustomerIdField itself leaves it off (traceability
-  // metadata, not a required field) -- and, since the drop-don't-tag fix,
-  // that's the end of it: no System.Tags fallback stamps it anywhere else.
-  private async resolveCustomerIdField(
-    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
-    workItemType: string,
-    project: string,
-    credential?: { orgUrl: string; pat: string },
-  ): Promise<string | null> {
-    const availableFields = (await this.fieldsFor(fieldsByType, workItemType, project, credential)).map((f) => f.referenceName);
-    return this.customerIdFieldCandidates.find((candidate) => availableFields.includes(candidate)) ?? null;
-  }
-
-  // Same runtime-verified resolution pattern as resolveCustomerIdField, for the
-  // same reason: there is no persistent, addressable URL for an uploaded source
-  // document in this system (no object storage / MinIO exists here), so an ADO
-  // Hyperlink relation would point at a URL that doesn't resolve to anything.
-  // Appending the reference into System.Description was also rejected -- that
-  // would violate BASELINE's verbatim-fidelity contract (the description must
-  // be exactly the source text, nothing appended). A dedicated field, set only
-  // when the real org actually exposes one, is the only mechanism that is both
-  // real and non-destructive. Left off (not a hard failure, and -- since the
-  // drop-don't-tag fix -- not a System.Tags fallback either) when no candidate
-  // field exists on that work-item type, exactly like Customer ID.
-  private async resolveSourceRefField(
-    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
-    workItemType: string,
-    project: string,
-    credential?: { orgUrl: string; pat: string },
-  ): Promise<string | null> {
-    const candidates = ['Custom.SourceReference', 'Custom.SourceDocument', 'Custom.TraceabilityRef'];
-    const availableFields = (await this.fieldsFor(fieldsByType, workItemType, project, credential)).map((f) => f.referenceName);
-    return candidates.find((candidate) => availableFields.includes(candidate)) ?? null;
-  }
-
-  // Same runtime-verified resolution pattern as resolveCustomerIdField/
-  // resolveSourceRefField. Candidate list is empty by default (see
-  // se-coverage-ref-fields.ts's own doc comment), so this resolves to null
-  // on every org until SE_COVERAGE_REF_FIELD_CANDIDATES is explicitly
-  // configured -- seCoverageRef stays reviewer-editable in the diff, just
-  // never reaches ADO until then. No System.Tags fallback, ever, for this
-  // field -- same "drop, don't tag" rule as Customer ID/source ref.
-  private async resolveSeCoverageRefField(
-    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
-    workItemType: string,
-    project: string,
-    credential?: { orgUrl: string; pat: string },
-  ): Promise<string | null> {
-    const availableFields = (await this.fieldsFor(fieldsByType, workItemType, project, credential)).map((f) => f.referenceName);
-    return this.seCoverageRefFieldCandidates.find((candidate) => availableFields.includes(candidate)) ?? null;
-  }
-
-  // Same runtime-verified resolution pattern as resolveCustomerIdField, but
-  // ALSO needs the field's real allowedValues (not just its name) -- this is
-  // exactly what ado_discover_fields_detailed (Phase 1) exists for. Unlike
-  // Customer ID / source ref, resolving no candidate field here is not the
-  // end of the story on its own: resolveClassificationValue below still has
-  // to decide, per-Requirement, whether any of its tags actually map to one
-  // of the field's real values.
-  private async resolveRequirementTypeField(
-    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
-    workItemType: string,
-    project: string,
-    credential?: { orgUrl: string; pat: string },
-  ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
-    const fields = await this.fieldsFor(fieldsByType, workItemType, project, credential);
-    for (const candidate of this.requirementTypeFieldCandidates) {
-      const match = fields.find((f) => f.referenceName === candidate);
-      if (match) {
-        return { referenceName: match.referenceName, allowedValues: match.allowedValues };
-      }
-    }
-    return null;
-  }
-
-  private async resolveDisciplineField(
-    fieldsByType: Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>,
-    workItemType: string,
-    project: string,
-    credential?: { orgUrl: string; pat: string },
-  ): Promise<{ referenceName: string; allowedValues: string[] } | null> {
-    const fields = await this.fieldsFor(fieldsByType, workItemType, project, credential);
-    for (const candidate of this.disciplineFieldCandidates) {
-      const match = fields.find((f) => f.referenceName === candidate);
-      if (match) {
-        return { referenceName: match.referenceName, allowedValues: match.allowedValues };
-      }
-    }
-    return null;
-  }
-
-  // Collapses a Requirement's classification tags (WorkItemNode.tags, up to
-  // 11 possible values) into the single value ADO's picklist-constrained
-  // field can actually hold. Matched case/whitespace-insensitively against
-  // the field's REAL allowedValues (never assumed present verbatim, even
-  // for a value this codebase's own REQUIREMENT_TAG_TO_ADO_VALUE table
-  // expects to exist) -- an org on a legacy api-version that doesn't honor
-  // $expand=allowedValues (Phase 1) simply resolves an empty allowedValues
-  // list, which correctly makes every tag "unmappable" there rather than
-  // risking an unvalidated write.
-  //
-  // REQUIREMENT_TAG_PRIORITY decides the winner when more than one of the
-  // Requirement's tags maps to a real value (product-owner-confirmed,
-  // safety-first order). Returns null when NONE of the Requirement's tags
-  // map to anything the org's field actually allows -- the caller (below)
-  // is responsible for warning in that case, not this pure function.
-  private static resolveClassificationValue(tags: string[], allowedValues: string[]): string | null {
-    const normalizedAllowed = new Map(allowedValues.map((value) => [value.toLowerCase().trim(), value]));
-    for (const tag of REQUIREMENT_TAG_PRIORITY) {
-      if (!tags.includes(tag)) continue;
-      const mapped = REQUIREMENT_TAG_TO_ADO_VALUE[tag];
-      const real = mapped ? normalizedAllowed.get(mapped.toLowerCase()) : undefined;
-      if (real !== undefined) {
-        return real;
-      }
-    }
-    return null;
-  }
-
-  // A Requirement Type the file itself states, as one of the field's real allowed values (compared case/whitespace-insensitively, written
-  // in the picklist's own spelling); null when the picklist has no such value.
-  private static resolveStatedValue(stated: string, allowedValues: string[]): string | null {
-    const wanted = stated.toLowerCase().trim().replace(/\s+/g, ' ');
-    return allowedValues.find((value) => value.toLowerCase().trim().replace(/\s+/g, ' ') === wanted) ?? null;
-  }
-
-  // The tags the file states for an item, as ADO's System.Tags value: trimmed, without the separators ADO would split a tag on, without
-  // duplicates (ADO compares tags case-insensitively), joined with "; ". Empty when nothing is left.
-  static systemTagsValue(fileTags: string[]): string {
-    const seen = new Set<string>();
-    const tags: string[] = [];
-    for (const raw of fileTags) {
-      const tag = raw.replace(/[;,]/g, ' ').replace(/\s+/g, ' ').trim();
-      if (tag && !seen.has(tag.toLowerCase())) {
-        seen.add(tag.toLowerCase());
-        tags.push(tag);
-      }
-    }
-    return tags.join('; ');
-  }
-
-  private static formatSourceRef(sourceRef: {
-    documentPath: string;
-    startOffset: number;
-    endOffset: number;
-    page: number | null;
-  }): string {
-    const range = `${sourceRef.startOffset}-${sourceRef.endOffset}`;
-    return sourceRef.page !== null
-      ? `${sourceRef.documentPath}#page=${sourceRef.page}&offset=${range}`
-      : `${sourceRef.documentPath}#offset=${range}`;
-  }
-
   /** The model a job runs on (null = the user's default), for guards that must not widen JobDetail's public shape. */
   async modelOf(id: string): Promise<string | null> {
     const job = await this.prisma.job.findUnique({ where: { id }, select: { model: true } });
@@ -1166,7 +981,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     let ids: number[];
     try {
       const categories = (await this.mcpClient.discoverWorkItemTypeCategories(project, credential)) as unknown as Record<string, string | undefined>;
-      const field = await this.resolveCustomerIdField(new Map(), categories[type] ?? type, project, credential);
+      const field = await this.adoFields.customerIdField(new Map(), categories[type] ?? type, project, credential);
       if (field === null) return;
       ids = await this.mcpClient.queryIds({ [field]: value }, project, credential);
     } catch (error) {
@@ -2834,10 +2649,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         const reqTypeName = categories.Requirement ?? 'Requirement';
         const fieldsByType = new Map<string, Promise<{ referenceName: string; allowedValues: string[]; alwaysRequired: boolean }[]>>();
         if (mappings.some((m) => Boolean(diffByLocalId.get(m.localId)?.requirementType))) {
-          resolvedReqTypeField = await this.resolveRequirementTypeField(fieldsByType, reqTypeName, job.adoProject, credential);
+          resolvedReqTypeField = await this.adoFields.requirementTypeField(fieldsByType, reqTypeName, job.adoProject, credential);
         }
         if (mappings.some((m) => Boolean(diffByLocalId.get(m.localId)?.discipline))) {
-          resolvedDisciplineField = await this.resolveDisciplineField(fieldsByType, reqTypeName, job.adoProject, credential);
+          resolvedDisciplineField = await this.adoFields.disciplineField(fieldsByType, reqTypeName, job.adoProject, credential);
         }
       } catch {
         // Best-effort metadata read during tree validation: never masks title/description/parent checks.
@@ -2904,7 +2719,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         });
       }
       if (entry.type === 'Requirement' && entry.requirementType && resolvedReqTypeField) {
-        const expectedReqType = JobsService.resolveStatedValue(entry.requirementType, resolvedReqTypeField.allowedValues);
+        const expectedReqType = resolveStatedValue(entry.requirementType, resolvedReqTypeField.allowedValues);
         if (expectedReqType !== null && item.fields[resolvedReqTypeField.referenceName] !== expectedReqType) {
           mismatches.push({
             localId: mapping.localId,
@@ -2916,7 +2731,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         }
       }
       if (entry.type === 'Requirement' && entry.discipline && resolvedDisciplineField) {
-        const expectedDiscipline = JobsService.resolveStatedValue(entry.discipline, resolvedDisciplineField.allowedValues);
+        const expectedDiscipline = resolveStatedValue(entry.discipline, resolvedDisciplineField.allowedValues);
         if (expectedDiscipline !== null && item.fields[resolvedDisciplineField.referenceName] !== expectedDiscipline) {
           mismatches.push({
             localId: mapping.localId,
@@ -4024,14 +3839,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       // below.
       for (const entry of toCreate) {
         if (entry.type === 'Requirement' && entry.customerId != null && !customerIdFieldByType.has(entry.type)) {
-          customerIdFieldByType.set(entry.type, await this.resolveCustomerIdField(fieldsByType, realType(entry.type), project, credential));
+          customerIdFieldByType.set(entry.type, await this.adoFields.customerIdField(fieldsByType, realType(entry.type), project, credential));
         }
         if (entry.sourceRef != null && !sourceRefFieldByType.has(entry.type)) {
-          sourceRefFieldByType.set(entry.type, await this.resolveSourceRefField(fieldsByType, realType(entry.type), project, credential));
+          sourceRefFieldByType.set(entry.type, await this.adoFields.sourceRefField(fieldsByType, realType(entry.type), project, credential));
         }
         // Requirement-only, same reasoning as Customer ID above.
         if (entry.type === 'Requirement' && entry.seCoverageRef != null && !seCoverageRefFieldByType.has(entry.type)) {
-          seCoverageRefFieldByType.set(entry.type, await this.resolveSeCoverageRefField(fieldsByType, realType(entry.type), project, credential));
+          seCoverageRefFieldByType.set(entry.type, await this.adoFields.seCoverageRefField(fieldsByType, realType(entry.type), project, credential));
         }
         // Requirement-only, same reasoning as Customer ID above: classification
         // (entry.tags) is a per-Requirement attribute (see Phase 3's ingestion-side
@@ -4040,13 +3855,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         // never assigns them), so this is a no-op there without needing a
         // separate mode check.
         if (entry.type === 'Requirement' && ((entry.tags?.length ?? 0) > 0 || entry.requirementType) && !requirementTypeFieldByType.has(entry.type)) {
-          requirementTypeFieldByType.set(entry.type, await this.resolveRequirementTypeField(fieldsByType, realType(entry.type), project, credential));
+          requirementTypeFieldByType.set(entry.type, await this.adoFields.requirementTypeField(fieldsByType, realType(entry.type), project, credential));
         }
         if (entry.type === 'Requirement' && entry.discipline && !disciplineFieldByType.has(entry.type)) {
-          disciplineFieldByType.set(entry.type, await this.resolveDisciplineField(fieldsByType, realType(entry.type), project, credential));
+          disciplineFieldByType.set(entry.type, await this.adoFields.disciplineField(fieldsByType, realType(entry.type), project, credential));
         }
         if (entry.type === 'Requirement' && entry.impactAccepted && entry.impact && impactChoice && impactField === undefined) {
-          const available = await this.fieldsFor(fieldsByType, realType(entry.type), project, credential);
+          const available = await this.adoFields.fieldsFor(fieldsByType, realType(entry.type), project, credential);
           impactField = available.some((f) => f.referenceName === impactChoice.referenceName) ? impactChoice.referenceName : null;
         }
       }
@@ -4144,7 +3959,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         if (entry.sourceRef != null) {
           const sourceRefField = sourceRefFieldByType.get(entry.type);
           if (sourceRefField !== null && sourceRefField !== undefined) {
-            fields[sourceRefField] = JobsService.formatSourceRef(entry.sourceRef);
+            fields[sourceRefField] = formatSourceRef(entry.sourceRef);
           }
         }
         // SE coverage reference -- same "resolve a real field or drop it,
@@ -4180,8 +3995,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           const requirementTypeField = requirementTypeFieldByType.get(entry.type);
           if (requirementTypeField != null) {
             const value = entry.requirementType
-              ? JobsService.resolveStatedValue(entry.requirementType, requirementTypeField.allowedValues)
-              : JobsService.resolveClassificationValue(entry.tags ?? [], requirementTypeField.allowedValues);
+              ? resolveStatedValue(entry.requirementType, requirementTypeField.allowedValues)
+              : resolveClassificationValue(entry.tags ?? [], requirementTypeField.allowedValues);
             if (value !== null) {
               fields[requirementTypeField.referenceName] = value;
             } else {
@@ -4195,7 +4010,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           const disciplineField = disciplineFieldByType.get(entry.type);
           const value =
             disciplineField != null
-              ? JobsService.resolveStatedValue(entry.discipline, disciplineField.allowedValues)
+              ? resolveStatedValue(entry.discipline, disciplineField.allowedValues)
               : null;
           if (value !== null) {
             fields[disciplineField!.referenceName] = value;
@@ -4205,7 +4020,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         }
         // The tags the file itself states (an ADO-export Tags column) go to System.Tags, which every work-item type has. Nothing derived is
         // ever written there: the review marks (TBD, Should, ...) stay in the app, and the classification goes to its own field above.
-        const systemTags = JobsService.systemTagsValue(entry.fileTags ?? []);
+        const systemTags = systemTagsValue(entry.fileTags ?? []);
         if (systemTags) fields['System.Tags'] = systemTags;
         let created: { id: number };
         try {

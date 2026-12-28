@@ -24,10 +24,11 @@ function setup(row: Record<string, unknown>, { count = 1, mapped = [] as string[
   const mcp = {
     discoverWorkItemTypeCategories: jest.fn().mockResolvedValue({}),
     discoverFields: jest.fn().mockResolvedValue([]),
+    discoverFieldsDetailed: jest.fn().mockResolvedValue([{ referenceName: 'Custom.CustomerId', allowedValues: [], alwaysRequired: false }]),
     queryIds: jest.fn().mockResolvedValue([]),
   };
   const ingestion = { enhanceItems: jest.fn().mockResolvedValue({ results: { a: { title: 'New A' } }, omitted: [] }) };
-  const service = new JobsService(prisma as never, mcp as never, {} as never, ingestion as never, 'redis://unused');
+  const service = new JobsService(prisma as never, mcp as never, {} as never, ingestion as never, 'redis://unused', 8, ['Custom.CustomerId']);
   return { service, prisma, tx, mcp };
 }
 
@@ -87,7 +88,6 @@ describe('the Customer ID check before a split', () => {
   const run = (mcpOver: (m: ReturnType<typeof setup>['mcp']) => void) => {
     const ctx = setup(job());
     mcpOver(ctx.mcp);
-    jest.spyOn(ctx.service as never, 'resolveCustomerIdField').mockResolvedValue('Custom.CustomerId' as never);
     return ctx;
   };
 
