@@ -51,7 +51,6 @@ import { resolveExternalParentById } from './external-parent';
 import { DEFAULT_SE_COVERAGE_REF_FIELD_CANDIDATES } from '../../config/se-coverage-ref-fields';
 import { canonicalizeForCompare, composeAdoDescriptionHtml, composeAdoDiscussionHtml, composeImpactHtml, normalizeAdoStoredHtml, type DiffImpact } from './description-html';
 import type { JobEventsPublisher, JobStage } from './job-events.publisher';
-import { canNest } from './canNest';
 import { attachFigures, buildFigureAttachmentFilename, sanitizeFigureError } from './figure-attach';
 import { setReviewerOutcomes } from './dedup-decision-log';
 import { storedBusinessImpactField, type TargetProfile } from './target-profile';
