@@ -1,4 +1,5 @@
 import { JobsService } from '../src/modules/pipeline/jobs.service';
+import { ReviewStore } from '../src/modules/pipeline/review-store';
 
 const service = JobsService.prototype as any;
 
@@ -8,8 +9,7 @@ describe('undoing a split after a write that failed halfway', () => {
       job: { findUnique: jest.fn().mockResolvedValue({ dryRunDiff: [{ localId: 'r1', splitUndo: { addedLocalId: 'r1-split' } }] }) },
       createdItemMapping: { findMany: jest.fn().mockResolvedValue([{ localId: 'r1-split' }]) },
     };
-    const self = { prisma, assertNoneWritten: service.assertNoneWritten };
-    await expect(service.assertSplitUnwritten.call(self, 'j', 'r1')).rejects.toThrow();
+    await expect(new ReviewStore(prisma as never).assertSplitUnwritten('j', 'r1')).rejects.toThrow();
     expect(prisma.createdItemMapping.findMany.mock.calls[0][0].where.localId.in).toEqual(['r1', 'r1-split']);
   });
 });
