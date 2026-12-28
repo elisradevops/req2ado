@@ -101,9 +101,44 @@ describe('the Customer ID check before a split', () => {
     await expect(service.assertCustomerIdFree('job-1', 'a', 'c_1')).rejects.toThrow('already in Azure DevOps (#9)');
   });
 
+  it('passes, without a query, when the project has no Customer ID field', async () => {
+    const { service, mcp } = run((m) => m.discoverFieldsDetailed.mockResolvedValue([]));
+    await expect(service.assertCustomerIdFree('job-1', 'a', 'c_1')).resolves.toBeUndefined();
+    expect(mcp.queryIds).not.toHaveBeenCalled();
+  });
+
   it('refuses when it cannot check', async () => {
     const { service } = run((m) => m.queryIds.mockRejectedValue(new Error('down')));
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(service.assertCustomerIdFree('job-1', 'a', 'c_1')).rejects.toThrow('nothing was split');
+  });
+});
+
+describe('what a Write leaves in the review record', () => {
+  it('approval writes one row per item, under the approver, with the claim of the job', async () => {
+    const diff = [entry(), entry({ localId: 'x', excluded: true }), entry({ localId: 'r', action: 'reuse', existingAdoId: 5 })];
+    const { prisma, tx } = setup(job({ dryRunDiff: diff, destinationVersion: 0 }));
+    const enqueue = jest.fn();
+    const service = new JobsService(prisma as never, {} as never, {} as never, {} as never, 'redis://unused', 8, ['Custom.CustomerId'], 1, undefined, [], [], undefined, [], { enqueue } as never);
+    await reviewActor.run(ACTOR, () => service.confirm('job-1', undefined, undefined, undefined, 'u1'));
+    expect(tx.job.updateMany.mock.calls[0][0].data).toEqual({ status: 'writing' });
+    const rows = tx.reviewLog.createMany.mock.calls[0][0].data;
+    expect(rows.map((r: { event: string; localId: string; decision: string }) => [r.event, r.localId, r.decision])).toEqual([
+      ['write_approved', 'a', 'Will be created'],
+      ['write_approved', 'x', 'Left out'],
+      ['write_approved', 'r', 'Existing item kept'],
+    ]);
+    expect(enqueue).toHaveBeenCalledWith({ jobId: 'job-1', userId: 'u1' });
+  });
+
+  it('a failed Write records only the items that were to be created and were not', async () => {
+    const approved = (localId: string, decision: string) => ({ at: new Date(), localId, itemTitle: localId, customerId: null, reviewed: false, decision, adoId: null, userId: 'u', userName: 'n' });
+    const rows = [approved('a', 'Will be created'), approved('b', 'Will be created'), approved('x', 'Left out')];
+    const prisma = {
+      reviewLog: { findFirst: jest.fn().mockResolvedValue(rows[0]), findMany: jest.fn().mockResolvedValue(rows), createMany: jest.fn() },
+      createdItemMapping: { findMany: jest.fn().mockResolvedValue([{ localId: 'a', adoWorkItemId: 10 }]) },
+    };
+    await (JobsService.prototype as never as { recordWritten: (...args: unknown[]) => Promise<void> }).recordWritten.call({ prisma }, job(), 'write_failed', []);
+    expect(prisma.reviewLog.createMany.mock.calls[0][0].data).toEqual([expect.objectContaining({ event: 'write_failed', localId: 'b', decision: 'Not created: the write failed', adoId: null })]);
   });
 });
