@@ -17,16 +17,17 @@ import { CONFIRM_FAILED_PREFIX, confirmedMessage, confirmFailedMessage, lastWrit
 import type { DocumentOverview } from './document-overview.service';
 import type { FileContext } from '@req2ado/shared-ts';
 import { closeWhenReady, logQueueErrors } from '../../common/queue-errors';
-import { createHash, randomUUID } from 'crypto';
+import { createHash } from 'crypto';
 import type { McpClient } from './mcp.client';
 import { ReviewStore } from './review-store';
 import * as edits from './review-edits';
+import { wasGraded } from './review-edits';
 import { AdoFieldResolver, formatSourceRef, resolveClassificationValue, resolveStatedValue, systemTagsValue } from './ado-fields';
 import { IngestionHttpError, type EnhancementPass, type IngestionHttpClient, type RewriteComparison, type ScoreExplanation } from './ingestion-http.client';
 import { buildChatContext } from '../chat/chat-context';
 import { idempotencyMapKey } from '../writeback/idempotency.service';
 import type { IdempotencyService } from '../writeback/idempotency.service';
-import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, QualityCheckResult, SuggestionDecision, WarningRecord } from '../writeback/dry-run.service';
+import type { DiscussionEntry, DryRunDiffEntry, QualityCategoryStatus, QualityCheckResult, SuggestionDecision, WarningRecord } from '../writeback/dry-run.service';
 import { parentPathsOf } from '../writeback/dry-run.service';
 import { RewriteCheckCache } from './rewrite-check-cache';
 import { mapWithConcurrency, type SettledResult } from './map-with-concurrency';
@@ -61,10 +62,6 @@ export { decorateDiffForRead, decorateStoredDiff } from './diff-read';
 
 export { buildFigureAttachmentFilename };
 
-// "To be discussed" entries one diff entry may carry (each becomes part of the work item's ADO Discussion comment).
-const MAX_DISCUSSION_ENTRIES_PER_NODE = 20;
-// A business impact is a sentence or two; the cap only stops a pasted document from landing in the field.
-const MAX_IMPACT_CHARS = 4000;
 
 // What the worker needs to run a job: rebuilt from the Job row and its stored file, so a job saved but never queued (or retried) can be
 // queued again with exactly what Start gave it. The structure reading is the one exception: it is never stored (D1), so a re-queued SSE
@@ -141,10 +138,6 @@ const ACKNOWLEDGEMENT_LABELS: Record<string, { singular: string; plural: string;
   },
 };
 
-// Identifies the text of an item (title and description), so an Undo can tell whether the item was edited since a suggestion was applied.
-function textHash(title: string, description: string): string {
-  return createHash('sha256').update(`${title}\u0000${description}`).digest('hex');
-}
 
 /** The job's scoring background as the argument to pass, or none: spread into the call, so a job without one calls as before. */
 function scoringBackgroundOf(fileContext: unknown): string[] {
@@ -1048,16 +1041,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // written. Only a criteria proposal on an entry confirm() would create can be accepted -- a needs-input note is informational.
   async setProposalAccepted(id: string, localId: string, accepted: boolean): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const entry = diff[index];
-      if (!entry.proposal) throw new BadRequestException('this entry has no proposal');
-      if (entry.proposal.kind !== 'criteria') throw new BadRequestException('only a criteria proposal can be accepted');
-      if (entry.action !== 'create') throw new BadRequestException('only a create entry is written, so only it can accept a proposal');
-      diff[index] = { ...entry, proposalAccepted: accepted };
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.setProposalAccepted(diff, localId, accepted));
   }
 
   /**
@@ -1067,25 +1051,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
    */
   async setImpact(id: string, localId: string, change: { text?: string; accepted?: boolean }): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const entry = diff[index];
-      if (!entry.impact) throw new BadRequestException('this entry has no business impact');
-      if (entry.action !== 'create') throw new BadRequestException('only a create entry is written, so only it can carry a business impact');
-      let next: DryRunDiffEntry = { ...entry };
-      if (change.text !== undefined) {
-        const text = change.text.trim();
-        if (text.length > MAX_IMPACT_CHARS) throw new BadRequestException(`the business impact can be at most ${MAX_IMPACT_CHARS} characters`);
-        next =
-          text === ''
-            ? { ...next, impact: null, impactAccepted: false }
-            : { ...next, impact: { text, ...(text !== entry.impact.text || entry.impact.edited ? { edited: true } : {}) } };
-      }
-      if (change.accepted !== undefined && next.impact) next = { ...next, impactAccepted: change.accepted };
-      diff[index] = next;
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.setImpact(diff, localId, change));
   }
 
   // "To be discussed": parks a proposed rewrite for the work item's ADO Discussion (written by confirm() as System.History). The entry's
@@ -1096,32 +1062,12 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     entry: { proposedTitle?: string; proposedDescription?: string },
   ): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((e) => e.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      if (diff[index].action !== 'create') throw new BadRequestException('only create entries can carry a discussion');
-      const existing = diff[index].discussion ?? [];
-      if (existing.length >= MAX_DISCUSSION_ENTRIES_PER_NODE) {
-        throw new BadRequestException(`an entry can carry at most ${MAX_DISCUSSION_ENTRIES_PER_NODE} discussion items`);
-      }
-      const added: DiscussionEntry = { id: randomUUID(), createdAt: new Date().toISOString() };
-      if (entry.proposedTitle !== undefined) added.proposedTitle = entry.proposedTitle;
-      if (entry.proposedDescription !== undefined) added.proposedDescription = entry.proposedDescription;
-      diff[index] = { ...diff[index], discussion: [...existing, added] };
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.addDiscussionEntry(diff, localId, entry));
   }
 
   async removeDiscussionEntry(id: string, localId: string, entryId: string): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((e) => e.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const existing = diff[index].discussion ?? [];
-      if (!existing.some((d) => d.id === entryId)) throw new NotFoundException(`Discussion entry ${entryId} not found`);
-      diff[index] = { ...diff[index], discussion: existing.filter((d) => d.id !== entryId) };
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.removeDiscussionEntry(diff, localId, entryId));
   }
 
   // Advisory "I've checked these" flag, set in bulk so marking 80 items is
@@ -1362,14 +1308,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           if (entry.proposalAccepted) entry.proposalAccepted = false; // the criteria were proposed for the old text
           if (result.groundingScore != null) entry.groundingScore = result.groundingScore;
           // The score (if any) judged the OLD text -- same stale marking as a manual edit.
-          if (JobsService.wasGraded(entry)) entry.qualityStale = true;
+          if (wasGraded(entry)) entry.qualityStale = true;
         }
         if (input.pass === 'synthesis' && result.description) {
           entry.description = result.description;
           if (entry.proposalAccepted) entry.proposalAccepted = false; // the criteria were proposed for the old text
           if (result.groundingScore != null) entry.groundingScore = result.groundingScore;
           // The score (if any) judged the OLD text -- same stale marking as a manual edit.
-          if (JobsService.wasGraded(entry)) entry.qualityStale = true;
+          if (wasGraded(entry)) entry.qualityStale = true;
         }
         enhanced.push(entry.localId);
       }
@@ -1493,116 +1439,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   async editDiffEntry(
     id: string,
     localId: string,
-    patch: {
-      title?: string;
-      description?: string;
-      customerId?: string | null;
-      tags?: string[];
-      seCoverageRef?: string | null;
-      requirementType?: string | null;
-      discipline?: string | null;
-      // Applying an assistant's suggestion: keep what it replaces (scores included) so Undo can put it back, and mark the suggestion accepted.
-      snapshot?: boolean;
-      suggestionId?: string;
-    },
+    patch: edits.EntryPatch,
   ): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      if (diff[index].action !== 'create') {
-        throw new BadRequestException('only create entries can be edited');
-      }
-      // A patch key present with an explicit `undefined` value (as sent by the
-      // controller for a caller who never mentioned that field) must not
-      // overwrite the existing value — only apply keys the caller actually set.
-      const definedPatch: {
-        title?: string;
-        description?: string;
-        customerId?: string | null;
-        tags?: string[];
-        seCoverageRef?: string | null;
-        requirementType?: string | null;
-        discipline?: string | null;
-      } = {};
-      if (patch.title !== undefined) definedPatch.title = patch.title;
-      if (patch.description !== undefined) definedPatch.description = patch.description;
-      if (patch.customerId !== undefined) {
-        // Customer ID is a per-Requirement, document-derived attribute --
-        // Epic/Feature must never carry one, matching the same type gate
-        // confirm() itself enforces at ADO-write time (jobs.service.ts's
-        // create-loop). Rejecting here, not silently ignoring, since a
-        // caller attempting this is almost certainly a UI bug, not a
-        // legitimate no-op.
-        if (diff[index].type !== 'Requirement') {
-          throw new BadRequestException('customerId can only be set on a Requirement entry');
-        }
-        definedPatch.customerId = patch.customerId;
-      }
-      if (patch.tags !== undefined) {
-        // Same reasoning and same rejection (not silent ignore) as customerId
-        // immediately above -- classification is a per-Requirement attribute,
-        // matching confirm()'s own Requirement-only write gate.
-        if (diff[index].type !== 'Requirement') {
-          throw new BadRequestException('tags can only be set on a Requirement entry');
-        }
-        definedPatch.tags = patch.tags;
-      }
-      if (patch.seCoverageRef !== undefined) {
-        // Same reasoning and same rejection as customerId/tags above.
-        if (diff[index].type !== 'Requirement') {
-          throw new BadRequestException('seCoverageRef can only be set on a Requirement entry');
-        }
-        definedPatch.seCoverageRef = patch.seCoverageRef;
-      }
-      if (patch.requirementType !== undefined) {
-        if (diff[index].type !== 'Requirement') {
-          throw new BadRequestException('requirementType can only be set on a Requirement entry');
-        }
-        definedPatch.requirementType = patch.requirementType;
-      }
-      if (patch.discipline !== undefined) {
-        if (diff[index].type !== 'Requirement') {
-          throw new BadRequestException('discipline can only be set on a Requirement entry');
-        }
-        definedPatch.discipline = patch.discipline;
-      }
-      // CR-7d rescore: quality scoring judges `description` text only (see
-      // ingestion's _apply_quality_scores) -- a title-only edit changes
-      // nothing the score was judged against, so only a real description
-      // change marks the gauge stale. Only meaningful for an entry that was
-      // actually graded before (JobsService.wasGraded) -- an Epic/Feature or
-      // never-scored Requirement has nothing to go stale.
-      const descriptionChanged =
-        definedPatch.description !== undefined && definedPatch.description !== diff[index].description;
-      const staleness = descriptionChanged && JobsService.wasGraded(diff[index]) ? { qualityStale: true } : {};
-      // The criteria were proposed for the previous text: a changed description withdraws their acceptance (the reviewer can accept again).
-      const withdrawn = descriptionChanged && diff[index].proposalAccepted ? { proposalAccepted: false } : {};
-      const previous = diff[index];
-      const next = { ...previous, ...definedPatch, ...staleness, ...withdrawn };
-      if (patch.snapshot && (definedPatch.title !== undefined || definedPatch.description !== undefined)) {
-        next.previousRevision = {
-          title: previous.title,
-          description: previous.description,
-          qualityScore: previous.qualityScore,
-          qualityIssues: previous.qualityIssues,
-          qualityCategoryScores: previous.qualityCategoryScores,
-          qualityCategoryChecklist: previous.qualityCategoryChecklist,
-          qualityCategoryStatus: previous.qualityCategoryStatus,
-          qualityChecks: previous.qualityChecks ?? null,
-          qualityFailedCategories: previous.qualityFailedCategories ?? null,
-          qualityConfidence: previous.qualityConfidence,
-          qualityStale: previous.qualityStale,
-          afterHash: textHash(next.title, next.description),
-          createdAt: new Date().toISOString(),
-        } satisfies DiffRevision;
-      }
-      if (patch.suggestionId && previous.suggestion?.id === patch.suggestionId) {
-        next.suggestion = { ...previous.suggestion, decision: 'accepted' };
-      }
-      diff[index] = next;
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.editEntry(diff, localId, patch));
   }
 
   // CR-7d rescore: re-judges ONE Requirement entry's CURRENT description
@@ -1838,16 +1678,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     const title = input.proposedTitle?.trim() ? input.proposedTitle : null;
     const description = input.proposedDescription?.trim() ? input.proposedDescription : null;
     if (title === null && description === null) throw new BadRequestException('proposedTitle or proposedDescription is required');
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      if (diff[index].action !== 'create') throw new BadRequestException('only create entries can have a suggestion');
-      diff[index] = {
-        ...diff[index],
-        suggestion: { id: randomUUID(), proposedTitle: title, proposedDescription: description, decision: 'pending', createdAt: new Date().toISOString() },
-      };
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.setSuggestion(diff, localId, title, description));
   }
 
   /**
@@ -1856,14 +1687,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
    */
   async decideSuggestion(id: string, localId: string, decision: Exclude<SuggestionDecision, 'pending' | 'accepted'>, suggestionId?: string): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const suggestion = diff[index].suggestion;
-      if (!suggestion || (suggestionId !== undefined && suggestion.id !== suggestionId)) return diff;
-      diff[index] = { ...diff[index], suggestion: { ...suggestion, decision } };
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.decideSuggestion(diff, localId, decision, suggestionId));
   }
 
   /**
@@ -1872,25 +1696,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
    */
   async revertDiffEntry(id: string, localId: string): Promise<DryRunDiffEntry[]> {
     await this.review.assertNotWritten(id, localId);
-    return this.review.mutateDiff(id, (diff) => {
-      const index = diff.findIndex((entry) => entry.localId === localId);
-      if (index === -1) throw new NotFoundException(`Diff entry ${localId} not found`);
-      const entry = diff[index];
-      if (entry.action !== 'create') throw new BadRequestException('only create entries can be reverted');
-      const revision = entry.previousRevision;
-      if (!revision) throw new ConflictException('There is nothing to undo for this item.');
-      if (textHash(entry.title, entry.description) !== revision.afterHash) {
-        throw new ConflictException('This item was edited after the suggestion was applied, so it cannot be undone.');
-      }
-      const { afterHash: _afterHash, createdAt: _createdAt, ...restore } = revision;
-      diff[index] = {
-        ...entry,
-        ...restore,
-        previousRevision: null,
-        suggestion: entry.suggestion ? { ...entry.suggestion, decision: 'pending' } : entry.suggestion,
-      };
-      return diff;
-    });
+    return this.review.mutateDiff(id, (diff) => edits.revertEntry(diff, localId));
   }
 
   /**
@@ -1955,10 +1761,6 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
    * Whether an entry carries a judgment its text can make stale: an overall score, or check results (a check-graded item with no graded
    * category has no overall number, but its grades still judged this text).
    */
-  private static wasGraded(entry: { qualityScore?: number | null; qualityChecks?: unknown[] | null }): boolean {
-    return entry.qualityScore != null || entry.qualityChecks != null;
-  }
-
   private static noQualityCategoriesError(): UnprocessableEntityException {
     return new UnprocessableEntityException({
       statusCode: 422,
