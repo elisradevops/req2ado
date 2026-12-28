@@ -1278,37 +1278,44 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // score depending on retry luck). A validation throw from `mutate` is
   // final and stops retrying, which is correct: it was evaluated against a
   // freshly-read array.
-  private async mutateDiffVersioned(
+  private mutateDiffVersioned(
     id: string,
     mutate: (diff: DryRunDiffEntry[], job: Job) => DryRunDiffEntry[],
   ): Promise<DryRunDiffEntry[]> {
-    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
+    return this.versionedSave(id, (job) => {
+      const diff = (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [];
+      // Copied first: a mutator may change the entries it was given.
+      const before = structuredClone(diff);
+      const next = mutate(diff, job);
+      return { data: { dryRunDiff: next as any }, events: () => reviewChanges({ diff: before }, { diff: next }), result: next };
+    }, `Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`);
+  }
+
+  // The one read-check-save-retry loop of the review. `attempt` is pure and may run up to three times on fresh reads; a throw from it is
+  // final. `data` is what to store (the version bump is added here), `events` what the review record says about it.
+  private async versionedSave<T>(
+    id: string,
+    attempt: (job: Job) => { data: Prisma.JobUpdateManyMutationInput; events: () => ReviewEvent[]; result: T },
+    lostRaceMessage: string,
+  ): Promise<T> {
+    for (let count = 1; count <= DIFF_WRITE_MAX_ATTEMPTS; count += 1) {
       const job = await this.prisma.job.findUnique({ where: { id } });
       if (!job) throw new NotFoundException(`Job ${id} not found`);
       if (job.status !== 'diff_ready') {
         throw new ConflictException(`Job ${id} is not in a diff-editable state`);
       }
-      const diff = (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [];
-      // Copied first: a mutator may change the entries it was given.
-      const before = structuredClone(diff);
-      const next = mutate(diff, job);
+      const { data, events, result } = attempt(job);
       const written = await this.saveReviewed(job, {
-        // `status: 'diff_ready'` belongs on the WRITE, not just on the read
-        // above: the read is check-then-act, so without it a mutation whose
-        // read happened before confirm() atomically claimed status:'writing'
-        // could still match on diffVersion alone and clobber confirm()'s
-        // post-ADO dryRunDiff refresh (which deliberately does NOT bump
-        // diffVersion -- see schema.prisma's diffVersion comment) with a
-        // stale array. On count === 0 the retry loop re-reads, sees the new
-        // status, and throws the not-diff-editable ConflictException.
+        // `status: 'diff_ready'` belongs on the WRITE, not just on the read above: the read is check-then-act, so without it a mutation
+        // whose read happened before confirm() atomically claimed status:'writing' could still match on diffVersion alone and clobber
+        // confirm()'s post-ADO dryRunDiff refresh (which deliberately does NOT bump diffVersion -- see schema.prisma's diffVersion
+        // comment) with a stale array. On count === 0 the retry loop re-reads, sees the new status, and throws not-diff-editable.
         where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
-        data: { dryRunDiff: next as any, diffVersion: { increment: 1 } },
-      }, () => reviewChanges({ diff: before }, { diff: next }));
-      if (written.count === 1) return next;
+        data: { ...data, diffVersion: { increment: 1 } },
+      }, events);
+      if (written.count === 1) return result;
     }
-    throw new ConflictException(
-      `Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`,
-    );
+    throw new ConflictException(lostRaceMessage);
   }
 
   // A versioned save of the review, with what it changed written to the review record in the same transaction: no unrecorded decisions.
@@ -1331,29 +1338,16 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   // mutateDiffVersioned over the review tree AND the warnings, for a decision that changes both (a figure attached to an item changes its
   // record and the item): both columns in one write under the same version/status guard, the version bumped once, so neither can be left
   // half-done. The same rules hold: `mutate` is pure and may run up to three times on fresh reads; a throw from it is final. Public for the review-decisions service.
-  async mutateJobStateVersioned(
+  mutateJobStateVersioned(
     id: string,
     mutate: (state: { diff: DryRunDiffEntry[]; warnings: (WarningRecord | string)[] }, job: Job) => { diff: DryRunDiffEntry[]; warnings: (WarningRecord | string)[] },
   ): Promise<{ diff: DryRunDiffEntry[]; warnings: (WarningRecord | string)[] }> {
-    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
-      const job = await this.prisma.job.findUnique({ where: { id } });
-      if (!job) throw new NotFoundException(`Job ${id} not found`);
-      if (job.status !== 'diff_ready') {
-        throw new ConflictException(`Job ${id} is not in a diff-editable state`);
-      }
+    return this.versionedSave(id, (job) => {
       const state = { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] };
       const before = structuredClone(state);
       const next = mutate(state, job);
-      const written = await this.saveReviewed(job, {
-        // status on the write, not only the read: see mutateDiffVersioned.
-        where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
-        data: { dryRunDiff: next.diff as any, warnings: next.warnings as any, diffVersion: { increment: 1 } },
-      }, () => reviewChanges(before, next));
-      if (written.count === 1) return next;
-    }
-    throw new ConflictException(
-      `Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`,
-    );
+      return { data: { dryRunDiff: next.diff as any, warnings: next.warnings as any }, events: () => reviewChanges(before, next), result: next };
+    }, `Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`);
   }
 
   // An entry with a CreatedItemMapping row is already in Azure DevOps (a
@@ -1590,24 +1584,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       if (!targetLocalId) throw new BadRequestException('targetLocalId is required to attach an asset');
       await this.assertNotWritten(id, targetLocalId);
     }
-    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
-      const job = await this.prisma.job.findUnique({ where: { id } });
-      if (!job) throw new NotFoundException(`Job ${id} not found`);
-      if (job.status !== 'diff_ready') throw new ConflictException(`Job ${id} is not in a diff-editable state`);
-      const state = { diff: (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [], warnings: (job.warnings as (WarningRecord | string)[] | null) ?? [] };
-      const before = structuredClone(state);
-      const { warnings: nextWarnings, diff } = resolveAssets(
-        state,
-        [{ assetId, decision, targetLocalId }],
-        { jobId: id },
-      );
-      const written = await this.saveReviewed(job, {
-        where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
-        data: { warnings: nextWarnings as any, dryRunDiff: diff as any, diffVersion: { increment: 1 } },
-      }, () => reviewChanges(before, { diff, warnings: nextWarnings }));
-      if (written.count === 1) return { warnings: nextWarnings, dryRunDiff: diff };
-    }
-    throw new ConflictException(`Job ${id}'s review tree was changed by another request while this edit was being applied -- please retry.`);
+    const next = await this.mutateJobStateVersioned(id, (state) => resolveAssets(state, [{ assetId, decision, targetLocalId }], { jobId: id }));
+    return { warnings: next.warnings, dryRunDiff: next.diff };
   }
 
   async moveFigure(id: string, sourceLocalId: string, figureId: string, targetLocalId: string | null): Promise<DryRunDiffEntry[]> {
@@ -1996,12 +1974,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       summary_suggestions: 'summary suggestion',
       wording_suggestions: 'wording suggestion',
     }[input.pass];
-    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
-      const fresh = await this.prisma.job.findUnique({ where: { id } });
-      if (!fresh) throw new NotFoundException(`Job ${id} not found`);
-      if (fresh.status !== 'diff_ready') {
-        throw new ConflictException(`Job ${id} is not in a diff-editable state`);
-      }
+    // No review-record events: an AI retry is not a reviewer's decision, so it is saved without a record row.
+    return this.versionedSave(id, (fresh) => {
       const freshDiff = ((fresh.dryRunDiff as unknown as DryRunDiffEntry[]) ?? []).map((entry) => ({ ...entry }));
       const enhanced: string[] = [];
       const changedSince: string[] = [];
@@ -2075,24 +2049,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
               : `The ${passLabel} enhancement response omitted ${remaining.length} item(s) -- those kept their existing text.`,
         });
       }
-      const written = await this.prisma.job.updateMany({
-        where: { id, status: 'diff_ready', diffVersion: fresh.diffVersion },
-        data: { dryRunDiff: freshDiff as any, warnings: nextWarnings as any, diffVersion: { increment: 1 } },
-      });
-      if (written.count === 1) {
-        const attemptedFailed = items.map((item) => item.id).filter((localId) => !done.has(localId) && !changedSince.includes(localId));
-        return {
-          dryRunDiff: freshDiff,
-          warnings: nextWarnings,
-          enhanced,
-          failed: attemptedFailed,
-          skipped: [...skipped, ...changedSince],
-        };
-      }
-    }
-    throw new ConflictException(
-      `Job ${id}'s review tree was changed by another request while this retry was being applied -- please retry.`,
-    );
+      const attemptedFailed = items.map((item) => item.id).filter((localId) => !done.has(localId) && !changedSince.includes(localId));
+      return {
+        data: { dryRunDiff: freshDiff as any, warnings: nextWarnings as any },
+        events: () => [],
+        result: { dryRunDiff: freshDiff, warnings: nextWarnings, enhanced, failed: attemptedFailed, skipped: [...skipped, ...changedSince] },
+      };
+    }, `Job ${id}'s review tree was changed by another request while this retry was being applied -- please retry.`);
   }
 
   // Marks integrity warnings as handled. Addressed by `kind` (plus, to ack a
@@ -2106,31 +2069,23 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     id: string,
     input: { kind: string; raws?: string[]; acknowledged: boolean },
   ): Promise<(WarningRecord | string)[]> {
-    for (let attempt = 1; attempt <= DIFF_WRITE_MAX_ATTEMPTS; attempt += 1) {
-      const job = await this.prisma.job.findUnique({ where: { id } });
-      if (!job) throw new NotFoundException(`Job ${id} not found`);
-      if (job.status !== 'diff_ready') {
-        throw new ConflictException(`Job ${id} is not in a diff-editable state`);
-      }
+    const saved = await this.versionedSave(id, (job) => {
       const warnings = (job.warnings as (WarningRecord | string)[] | null) ?? [];
       const before = structuredClone(warnings);
-      const { warnings: next, changedRecords, changedNodeIds } = acknowledgeRecords(warnings, input, { jobId: id });
+      const acknowledged = acknowledgeRecords(warnings, input, { jobId: id });
       const diff = (job.dryRunDiff as unknown as DryRunDiffEntry[]) ?? [];
-      const written = await this.saveReviewed(job, {
-        where: { id, status: 'diff_ready', diffVersion: job.diffVersion },
-        data: { warnings: next as any, diffVersion: { increment: 1 } },
-      }, () => reviewChanges({ diff, warnings: before }, { diff, warnings: next }));
-      if (written.count === 1) {
-        if (changedRecords > 0) {
-          if (ACKNOWLEDGE_ONLY_KINDS.has(input.kind)) await this.auditAcknowledgement(id, input.kind, input.acknowledged, changedRecords);
-          else await this.auditCountedAcceptance(id, input.kind, input.acknowledged, changedNodeIds.length || changedRecords);
-        }
-        return next;
-      }
+      return {
+        data: { warnings: acknowledged.warnings as any },
+        events: () => reviewChanges({ diff, warnings: before }, { diff, warnings: acknowledged.warnings }),
+        result: acknowledged,
+      };
+    }, `Job ${id}'s warnings were changed by another request while this edit was being applied -- please retry.`);
+    const { warnings: next, changedRecords, changedNodeIds } = saved;
+    if (changedRecords > 0) {
+      if (ACKNOWLEDGE_ONLY_KINDS.has(input.kind)) await this.auditAcknowledgement(id, input.kind, input.acknowledged, changedRecords);
+      else await this.auditCountedAcceptance(id, input.kind, input.acknowledged, changedNodeIds.length || changedRecords);
     }
-    throw new ConflictException(
-      `Job ${id}'s warnings were changed by another request while this edit was being applied -- please retry.`,
-    );
+    return next;
   }
 
   // A counted acceptance ("write these without a Customer ID") is a decision about many items at once, so it is on the audit trail: how many, and
