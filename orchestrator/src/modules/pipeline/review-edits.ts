@@ -2,8 +2,9 @@
 // tree it is given (the store copies it first) and returns the tree to store; a throw means nothing is saved.
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'crypto';
-import type { DiffRevision, DiscussionEntry, DryRunDiffEntry, SuggestionDecision } from '../writeback/dry-run.service';
+import type { DiscussionEntry, DryRunDiffEntry, SuggestionDecision, DiffRevision } from '../writeback/dry-run.service';
 import { buildExclusionChecker } from './diff-summary';
+import { canNest, canBeRoot } from './canNest';
 
 export function moveFigure(diff: DryRunDiffEntry[], sourceLocalId: string, figureId: string, targetLocalId: string | null): DryRunDiffEntry[] {
   const sourceIndex = diff.findIndex((entry) => entry.localId === sourceLocalId);
@@ -320,5 +321,193 @@ export function revertEntry(diff: DryRunDiffEntry[], localId: string): DryRunDif
     previousRevision: null,
     suggestion: entry.suggestion ? { ...entry.suggestion, decision: 'pending' } : entry.suggestion,
   };
+  return diff;
+}
+
+export function setMetadata(diff: DryRunDiffEntry[], written: ReadonlySet<string>, patch: { requirementType?: string | null; discipline?: string | null; localIds?: string[] }): DryRunDiffEntry[] {
+  const targetIds = patch.localIds ? new Set(patch.localIds) : null;
+  const isExcluded = buildExclusionChecker(diff);
+  return diff.map((entry) => {
+    if (entry.type !== 'Requirement' || entry.action !== 'create') return entry;
+    if (written.has(entry.localId)) return entry;
+    if (targetIds !== null) {
+      if (!targetIds.has(entry.localId)) return entry;
+    } else if (isExcluded(entry)) {
+      return entry;
+    }
+    return {
+      ...entry,
+      ...(patch.requirementType !== undefined ? { requirementType: patch.requirementType } : {}),
+      ...(patch.discipline !== undefined ? { discipline: patch.discipline } : {}),
+    };
+  });
+}
+
+export function addEntry(diff: DryRunDiffEntry[], mode: string, input: { parentLocalId: string | null; type: string; title: string; description: string }): DryRunDiffEntry[] {
+  let parentEntry: DryRunDiffEntry | undefined;
+  if (input.parentLocalId !== null) {
+    parentEntry = diff.find((entry) => entry.localId === input.parentLocalId);
+    if (!parentEntry) throw new NotFoundException(`Diff entry ${input.parentLocalId} not found`);
+  }
+
+  if (mode === 'baseline') {
+    // BASELINE has no root-creation concept -- every BASELINE item's type
+    // is inherited from a real parent's own childType; there is no
+    // top-level type to infer without one, so a null parentLocalId is
+    // simply not a valid request here (the frontend's AddChildForm never
+    // offers root placement in BASELINE mode -- see its own doc comment).
+    if (!parentEntry) {
+      throw new BadRequestException('a BASELINE job requires an existing parent to add a child under');
+    }
+    // A manually-added entry's childType is ALWAYS null (never recomputed
+    // by ingestion -- see the newEntry literal below), so in BASELINE mode
+    // the childType-equality check just below can never be satisfied by
+    // any real type string. Without this explicit case the caller would
+    // only ever see "does not match the required child type 'null'",
+    // which reads as a caller bug rather than what it actually is: a
+    // manually-added parent's allowed child type is fundamentally
+    // undetermined in a BASELINE job (there's no per-node inference to
+    // read a childType from). SURVEY mode has no such gap -- its branch
+    // below validates by category via canNest, which manual parents
+    // participate in exactly like any other node.
+    if (parentEntry.isManual) {
+      throw new BadRequestException('cannot add a child under a manually-added entry in a BASELINE job');
+    }
+    if (input.type !== parentEntry.childType) {
+      throw new BadRequestException(`type '${input.type}' does not match the required child type '${parentEntry.childType}'`);
+    }
+  } else if (parentEntry) {
+    // CR: reparent -- was a flat `['Epic','Feature','Requirement'].includes()`
+    // membership check with no relationship to the parent's type at all,
+    // e.g. a SURVEY job could add an Epic as a child of a Requirement. Now
+    // routes through the same canNest tier rule the move endpoint uses, so
+    // this path and moveDiffEntry share one definition of "valid parent."
+    if (!canNest(input.type, parentEntry.type)) {
+      throw new BadRequestException(`a ${input.type} cannot be added under a ${parentEntry.type}`);
+    }
+  } else {
+    // CR: reparent -- root creation in SURVEY mode, mirroring
+    // moveDiffEntry's own canBeRoot check (root_regrouping.py's rule: the
+    // top category, or a Feature when the document has no Epic at all).
+    const anyEpicExists = diff.some((entry) => entry.type === 'Epic');
+    if (!canBeRoot(input.type, anyEpicExists)) {
+      throw new BadRequestException(`a ${input.type} cannot be a top-level item here`);
+    }
+  }
+  const sourceHash = createHash('sha256').update(input.description).digest('hex');
+  const newEntry: DryRunDiffEntry = {
+    localId: `manual-${diff.length}-${Date.now()}`,
+    parentLocalId: input.parentLocalId,
+    type: input.type,
+    title: input.title,
+    description: input.description,
+    action: 'create',
+    existingAdoId: null,
+    similarity: null,
+    sourceHash,
+    customerId: null,
+    seCoverageRef: null,
+    tags: [],
+    qualityScore: null,
+    qualityIssues: [],
+    childType: null,
+    isManual: true,
+  };
+  const updated = [...diff, newEntry];
+  return updated;
+}
+
+export function moveEntry(diff: DryRunDiffEntry[], localId: string, input: { parentLocalId: string | null; anchorLocalId?: string | null; placement?: 'before' | 'after' }): DryRunDiffEntry[] {
+  const entry = diff.find((e) => e.localId === localId);
+  if (!entry) throw new NotFoundException(`Diff entry ${localId} not found`);
+  const newParent = input.parentLocalId !== null ? diff.find((e) => e.localId === input.parentLocalId) : null;
+  if (input.parentLocalId !== null && !newParent) {
+    throw new NotFoundException(`Diff entry ${input.parentLocalId} not found`);
+  }
+
+  // Cycle guard -- confirm()'s own isExcluded() walks parentLocalId
+  // ancestry with no cycle check and would infinite-loop in production on
+  // a cyclic tree; this is the one place a cycle could be introduced.
+  if (input.parentLocalId !== null) {
+    let cursor: DryRunDiffEntry | undefined = newParent ?? undefined;
+    while (cursor) {
+      if (cursor.localId === localId) {
+        throw new BadRequestException('cannot move an item inside its own descendant');
+      }
+      cursor = cursor.parentLocalId ? diff.find((e) => e.localId === cursor!.parentLocalId) : undefined;
+    }
+  }
+
+  // Tier rule -- same-tier (e.g. Epic under Epic) is intentionally
+  // ALLOWED here (see DESIGN.md §11.5's `same tier` badge) even though
+  // it's flagged client-side; only an actual tier violation is rejected.
+  if (newParent) {
+    if (!canNest(entry.type, newParent.type)) {
+      throw new BadRequestException(`a ${entry.type} cannot be nested under a ${newParent.type}`);
+    }
+  } else {
+    const anyEpicExists = diff.some((e) => e.type === 'Epic');
+    if (!canBeRoot(entry.type, anyEpicExists)) {
+      throw new BadRequestException(`a ${entry.type} cannot be a top-level item here`);
+    }
+  }
+
+  const fromIndex = diff.indexOf(entry);
+  diff.splice(fromIndex, 1);
+  entry.parentLocalId = input.parentLocalId;
+
+  let insertAt: number;
+  if (input.anchorLocalId) {
+    const anchorIndex = diff.findIndex((e) => e.localId === input.anchorLocalId);
+    if (anchorIndex === -1) throw new NotFoundException(`Diff entry ${input.anchorLocalId} not found`);
+    // CR: reparent review fix -- the anchor must actually be a sibling
+    // under the requested parentLocalId. DiffTree.tsx always supplies a
+    // real sibling as the anchor, so this wasn't reachable from the
+    // shipped UI, but nothing previously stopped a malformed/stale
+    // request from splicing an entry into an arbitrary array position
+    // relative to unrelated nodes (harmless to tree structure -- render
+    // groups strictly by parentLocalId -- but a confusing sibling order
+    // for the true siblings).
+    if (diff[anchorIndex].parentLocalId !== input.parentLocalId) {
+      throw new BadRequestException(`Diff entry ${input.anchorLocalId} is not a sibling under the requested parent`);
+    }
+    insertAt = input.placement === 'before' ? anchorIndex : anchorIndex + 1;
+  } else {
+    // No explicit sibling anchor -- land after the new parent's last
+    // existing child (or at the end, for a root move) rather than ahead
+    // of siblings that were already there.
+    let lastSiblingIndex = -1;
+    diff.forEach((e, i) => {
+      if (e.parentLocalId === input.parentLocalId) lastSiblingIndex = i;
+    });
+    insertAt = lastSiblingIndex === -1 ? diff.length : lastSiblingIndex + 1;
+  }
+  diff.splice(insertAt, 0, entry);
+
+  return diff;
+}
+
+export function changeType(diff: DryRunDiffEntry[], localId: string, type: string): DryRunDiffEntry[] {
+  const entry = diff.find((e) => e.localId === localId);
+  if (!entry) throw new NotFoundException(`Diff entry ${localId} not found`);
+  if (entry.type === type) return diff;
+  if (entry.action !== 'create') {
+    throw new BadRequestException(`Diff entry ${localId} is an existing work item; only an item this job creates can change type`);
+  }
+  const parent = entry.parentLocalId ? diff.find((e) => e.localId === entry.parentLocalId) : undefined;
+  if (parent) {
+    if (!canNest(type, parent.type)) throw new BadRequestException(`a ${type} cannot be nested under a ${parent.type}`);
+  } else if (type !== 'Epic') {
+    // The owner's ladder: only Epics are roots (a move may still use canBeRoot's no-Epic fallback; a type change does not).
+    throw new BadRequestException(`a ${type} cannot be a top-level item here`);
+  }
+  const blocking = diff.filter((e) => e.parentLocalId === localId && !canNest(e.type, type));
+  if (blocking.length > 0) {
+    throw new BadRequestException(`a ${type} cannot hold the ${blocking[0].type} under it`);
+  }
+  const original = entry.retypedFrom ?? entry.type;
+  entry.type = type;
+  if (type === original) delete entry.retypedFrom;
+  else entry.retypedFrom = original;
   return diff;
 }
