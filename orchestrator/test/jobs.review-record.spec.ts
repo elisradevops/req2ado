@@ -1,7 +1,7 @@
-import { JobsService } from '../src/modules/pipeline/jobs.service';
+import { JobWriteService } from '../src/modules/pipeline/job-write.service';
 import { ReviewStore } from '../src/modules/pipeline/review-store';
 
-const service = JobsService.prototype as any;
+const service = JobWriteService.prototype as any;
 
 describe('undoing a split after a write that failed halfway', () => {
   it('refuses when the second part is already in Azure DevOps', async () => {

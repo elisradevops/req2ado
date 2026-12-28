@@ -1,4 +1,5 @@
 import { JobsService } from '../src/modules/pipeline/jobs.service';
+import { JobWriteService } from '../src/modules/pipeline/job-write.service';
 import { reviewActor } from '../src/modules/pipeline/review-log';
 
 // Pins what the versioned saves do today, before they are merged and moved (restructuring of jobs.service.ts).
@@ -138,7 +139,7 @@ describe('what a Write leaves in the review record', () => {
       reviewLog: { findFirst: jest.fn().mockResolvedValue(rows[0]), findMany: jest.fn().mockResolvedValue(rows), createMany: jest.fn() },
       createdItemMapping: { findMany: jest.fn().mockResolvedValue([{ localId: 'a', adoWorkItemId: 10 }]) },
     };
-    await (JobsService.prototype as never as { recordWritten: (...args: unknown[]) => Promise<void> }).recordWritten.call({ prisma }, job(), 'write_failed', []);
+    await (JobWriteService.prototype as never as { recordWritten: (...args: unknown[]) => Promise<void> }).recordWritten.call({ prisma }, job(), 'write_failed', []);
     expect(prisma.reviewLog.createMany.mock.calls[0][0].data).toEqual([expect.objectContaining({ event: 'write_failed', localId: 'b', decision: 'Not created: the write failed', adoId: null })]);
   });
 });

@@ -1328,7 +1328,7 @@ describe('JobsService.confirm', () => {
       'redis://unused',
     );
 
-    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+    (service as any).jobWrite.dedupUpsertRetryDelaysMs = [0, 0];
 
     const result = await service.confirm('job-1');
 
@@ -1364,7 +1364,7 @@ describe('JobsService.confirm', () => {
       { upsertDedupEntriesBatch } as any,
       'redis://unused',
     );
-    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+    (service as any).jobWrite.dedupUpsertRetryDelaysMs = [0, 0];
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
     const result = await service.confirm('job-1');
