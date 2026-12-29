@@ -371,15 +371,17 @@ def sheet_study_schema() -> dict:
         "schema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["requirements_list", "other"]},
                 "summary": {"type": "string"},
+                "kind": {"type": "string", "enum": ["requirements_list", "other"]},
                 "header_rows": {"type": "integer"},
                 "id_column": column,
                 "title_column": column,
+                "section_column": column,
+                "section_rows": {"type": "string", "enum": ["none", "only_one_cell_filled", "id_without_text"]},
                 "text_columns": columns,
                 "group_columns": columns,
             },
-            "required": ["kind", "summary", "header_rows", "id_column", "title_column", "text_columns", "group_columns"],
+            "required": ["kind", "summary", "header_rows", "id_column", "title_column", "section_column", "text_columns", "group_columns", "section_rows"],
             "additionalProperties": False,
         },
     }

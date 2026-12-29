@@ -1298,7 +1298,7 @@ def build_hierarchy_subtree(
             continue
         local_id = f"{node_id_prefix}{row.id_text.replace('.', '_')}"
         description = row.label
-        title = extract_baseline_title(description)
+        title = extract_baseline_title(row.stated_title or description)
         if row.label_is_title:
             # A sheet's section: the label is its name only, and it has no text of its own (owner decision 3: never the title repeated).
             description = ""

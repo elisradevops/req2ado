@@ -13,6 +13,7 @@ import {
   UploadedFiles,
   UseInterceptors,
 } from '@nestjs/common';
+import { readUploadNameAsUtf8 } from '../../common/upload-name';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SessionUser } from '../auth/session.service';
@@ -64,7 +65,7 @@ export class BatchController {
   }
 
   @Post()
-  @UseInterceptors(FilesInterceptor('files', 100, { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FilesInterceptor('files', 100, { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async submit(
     @UploadedFiles() files: Express.Multer.File[] | undefined,
     @CurrentUser() user: SessionUser,

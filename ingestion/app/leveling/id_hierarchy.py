@@ -293,6 +293,8 @@ class HierarchyRow(NamedTuple):
     # The label is only the item's name (a sheet's section): its title, with no text of its own, so its description stays empty (owner
     # decision 3: never a copy of the title).
     label_is_title: bool = False
+    # A sheet's own name for the requirement, when its label is the text alone (sheet_study.py).
+    stated_title: str | None = None
 
 
 def is_letter_segment(segment: int) -> bool:

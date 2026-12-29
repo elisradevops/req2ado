@@ -424,6 +424,9 @@ interface LeveledSourceRef {
   // ingestion's WorkItemNode.source_ref.section_path docstring. Optional
   // for the same backward-compat reason as page_end above.
   section_path?: string[];
+  // A spreadsheet item's sheet and row (as Excel numbers it).
+  sheet?: string | null;
+  row?: number | null;
   // The item's own first and last block (ingestion's SourceRef.block_id / last_block_id): the review's source panel shows exactly them.
   // Optional: an older ingestion response has neither.
   block_id?: string | null;
@@ -1384,6 +1387,7 @@ export async function runPipelineJob(
               sectionPath: node.source_ref.section_path ?? [],
               blockId: node.source_ref.block_id ?? null,
               lastBlockId: node.source_ref.last_block_id ?? null,
+              ...(node.source_ref.row != null ? { sheet: node.source_ref.sheet ?? null, row: node.source_ref.row } : {}),
             }
           : null,
         tags: node.tags ?? [],

@@ -43,6 +43,7 @@ from app.leveling.document_study import (
     _canonical,
 )
 from app.leveling.file_context import (
+    MAX_SHEETS,
     REQUEST_MAX_CHARS,
     SPREADSHEET_FORMATS,
     FileContext,
@@ -51,6 +52,7 @@ from app.leveling.file_context import (
     build_file_context,
     orientation_request,
 )
+from app.leveling.sheet_study import study_sheet
 from app.leveling.study_runner import StudyHandle
 from app.leveling.study_store import study_version
 from app.leveling.tree_builder import _order_key
@@ -355,8 +357,15 @@ def _orient_spreadsheet(
 ) -> tuple[Orientation | None, FileContext]:
     """The one orientation call of a spreadsheet: it also names the sections and topics. A failure leaves the code-read context."""
     try:
+        # The same call the later row-by-row reading makes, so the client's cache answers it the second time.
+        plans = {}
+        if hasattr(client, "study_spreadsheet"):
+            for table in doc.tables[:MAX_SHEETS]:
+                plan = study_sheet(table, client, user_id).plan  # type: ignore[arg-type]
+                if plan is not None:
+                    plans[table.id] = plan
         answer = client.orient_spreadsheet(  # type: ignore[attr-defined]
-            orientation_request(context, doc.tables), first_window[:REQUEST_MAX_CHARS], user_id=user_id
+            orientation_request(context, doc.tables, plans), first_window[:REQUEST_MAX_CHARS], user_id=user_id
         )
         return checked_orientation(answer), add_ai(context, answer, doc.tables)
     except JobCancelled:

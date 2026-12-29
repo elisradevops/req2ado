@@ -3003,6 +3003,7 @@ def _study_answer() -> dict:
         "header_rows": 1,
         "id_column": 0,
         "title_column": 2,
+        "section_column": None, "section_rows": "none",
         "text_columns": [3],
         "group_columns": [1],
     }

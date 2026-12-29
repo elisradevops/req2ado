@@ -16,6 +16,9 @@ export interface SourceRefLike {
   // never the raw provenance string, so a reviewer gets an honest heads-up
   // without jargon they'd need to look up.
   pageProvenance?: string | null;
+  // A spreadsheet item's sheet and row, numbered as Excel numbers it. Absent for every other file.
+  sheet?: string | null;
+  row?: number | null;
 }
 
 export interface SourceRefRow {
@@ -73,6 +76,10 @@ export function sourceRefRows(ref: SourceRefLike): SourceRefRow[] {
     let value = isRange ? `${ref.page}-${ref.pageEnd}` : `${ref.page}`;
     if (ref.pageProvenance != null) value += ' (approx.)';
     rows.push({ label, value });
+  }
+  if (ref.row != null) {
+    if (ref.sheet) rows.push({ label: 'Sheet', value: ref.sheet });
+    rows.push({ label: 'Row', value: `${ref.row}` });
   }
   return rows;
 }

@@ -91,6 +91,10 @@ class SourceRef(BaseModel):
     section_path: list[str] = Field(default_factory=list)
     block_id: str | None = None
     last_block_id: str | None = None
+    # A spreadsheet row's own place, as Excel numbers it (sheet_study.py, structure/explicit.py): every row of a sheet shares the sheet's
+    # offsets, so only these say which one. Not part of the identity hash.
+    sheet: str | None = None
+    row: int | None = None
 
 
 class Document(BaseModel):

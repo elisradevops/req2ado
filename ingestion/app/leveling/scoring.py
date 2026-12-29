@@ -18,6 +18,7 @@ from app.leveling.narration_publisher import (
     _sample_titles,
 )
 from app.leveling.score_levels import CATEGORY_STATUSES, overall_from_scores
+from app.leveling.sheet_study import holds_words
 from app.leveling.stage_units import CheckedCount, listening_for_check_calls, listening_for_checked
 from app.quality.criteria_retrieval import CriteriaRetriever
 from app.survey.content_filter import kb_blocked_warning, without_kb_when_blocked
@@ -241,6 +242,17 @@ def _is_splittable_upstream_failure(error: BaseException) -> bool:
     )
 
 
+def _gradable(nodes: list[WorkItemNode]) -> list[WorkItemNode]:
+    """The items whose text can be judged. One whose text is only a number or a code is left ungraded: graded, every check fails for want
+    of words, and the item shows a zero that says nothing about it."""
+    graded = []
+    for node in nodes:
+        text = description_for_model(node.statement or node.description)
+        if holds_words(text) or not any(c.isdigit() for c in text):
+            graded.append(node)
+    return graded
+
+
 def _score_all_requirements(
     nodes: list[WorkItemNode],
     scoring_client: BatchedScoringClient,
@@ -322,7 +334,7 @@ def _score_all_requirements(
         {"source_file": c.source_file, "similarity": c.similarity} for c in kb_citations
     ]
     nodes_by_description: dict[str, list[WorkItemNode]] = {}
-    for node in nodes:
+    for node in _gradable(nodes):
         nodes_by_description.setdefault(node.description, []).append(node)
     representative_nodes = [group[0] for group in nodes_by_description.values()]
     # Known upfront -- unlike figure/table totals (not known until parsing

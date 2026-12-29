@@ -361,13 +361,14 @@ _TITLES_PER_SECTION = 8
 _FACTS = re.compile(r"\d+(?:\.\d+)?|\b[A-Z]{2,}\b")
 
 
-def orientation_request(context: FileContext, tables: list[Table]) -> str:
+def orientation_request(context: FileContext, tables: list[Table], plans: Mapping[str, SheetPlan] | None = None) -> str:
     """What the model is shown besides the first rows: the facts code read, and for each numbered section the titles of its own rows and
     the numbers of the sections directly under it. A parent is named for both together, so neither may hide the other."""
     own: dict[str, list[str]] = {}
     under: dict[str, set[str]] = {}
     for table in tables[:MAX_SHEETS]:
-        plan = infer_sheet_plan(table)
+        # The model's reading of the sheet, where there is one; code's own reading only when the model gave none.
+        plan = (plans or {}).get(table.id) or infer_sheet_plan(table)
         if plan is None or plan.section_column is None:
             continue
         column = plan.title_column if plan.title_column is not None else next(iter(plan.text_columns), None)

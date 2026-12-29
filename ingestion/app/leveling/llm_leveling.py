@@ -100,7 +100,13 @@ from app.leveling.scoring import (
     _score_all_requirements,
     item_relatives,
 )
-from app.leveling.sheet_study import SheetMapping, SheetStudyClient, describe_plan, study_sheet
+from app.leveling.sheet_study import (
+    SheetMapping,
+    SheetStudyClient,
+    describe_plan,
+    study_sheet,
+    unclear_warning,
+)
 from app.leveling.study import Study, as_document_study, orientation_text, study_of
 from app.leveling.study_runner import StudyHandle
 from app.leveling.study_store import StudyStore
@@ -695,6 +701,8 @@ def _detect_deterministic_subtrees(
                     )
                 )
                 continue
+            if (unclear := unclear_warning(table, mapping)) is not None:
+                det_warnings.append(unclear)
             sheet_mappings[table.id] = mapping
             qualifying_table_rows[position] = (table, mapping.rows)
     qualifying_table_rows = [(table, rows) for table, rows in qualifying_table_rows if rows]

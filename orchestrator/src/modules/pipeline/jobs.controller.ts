@@ -25,6 +25,7 @@ import {
   UseInterceptors,
   Optional,
 } from '@nestjs/common';
+import { readUploadNameAsUtf8 } from '../../common/upload-name';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { FileRulebookService, RulebookRejected, type RulebookView } from './file-rulebook.service';
 import { StudyPreviewService } from './study-preview.service';
@@ -440,6 +441,7 @@ export class JobsController {
   @UseInterceptors(
     FileInterceptor('file', {
       limits: { fileSize: MULTER_SAFETY_CEILING_BYTES },
+      fileFilter: readUploadNameAsUtf8,
     }),
   )
   async submit(
@@ -694,7 +696,7 @@ export class JobsController {
   // SSE: the structure preview. The model is resolved and authorised first (the same rule as submit), the file is parsed, and
   // ingestion reads its structure once and keeps the reading for this user for a short time.
   @Post('preview/structure')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async previewStructure(
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,
@@ -709,7 +711,7 @@ export class JobsController {
   // A long file takes several model calls of minutes each; the page says how far it is instead of a spinner. The browser leaving
   // stops the reading (and its model call) on ingestion's side. Problems found before reading (no file, no model) are plain HTTP errors.
   @Post('preview/structure/stream')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async previewStructureStream(
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,
@@ -816,6 +818,7 @@ export class JobsController {
   @UseInterceptors(
     FileInterceptor('file', {
       limits: { fileSize: MULTER_SAFETY_CEILING_BYTES },
+      fileFilter: readUploadNameAsUtf8,
     }),
   )
   async preview(
@@ -939,7 +942,7 @@ export class JobsController {
   // stored earlier for this user and file is returned without asking again (`relearn=true` asks again). Nothing is stored for a study that learned nothing.
   @Throttle({ default: { limit: 6, ttl: 60_000 } })
   @Post('preview/rules')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async previewRules(
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,
@@ -968,7 +971,7 @@ export class JobsController {
   // either engine. Read by code, so it is quick and needs no model connection.
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post('preview/customer-code')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async previewCustomerCode(
     @UploadedFile() file: Express.Multer.File | undefined,
     @Res({ passthrough: true }) res?: Response,
@@ -988,7 +991,7 @@ export class JobsController {
   // stops the reading.
   @Throttle({ default: { limit: 6, ttl: 60_000 } })
   @Post('preview/study')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async previewStudy(
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,
@@ -1036,7 +1039,7 @@ export class JobsController {
   // reason; one that fits is stored as the user's and wins over a learned one for this file.
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post('preview/rules/edit')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MULTER_SAFETY_CEILING_BYTES }, fileFilter: readUploadNameAsUtf8 }))
   async editRules(
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: SessionUser,

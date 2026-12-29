@@ -90,6 +90,8 @@
             "page_end": { "type": ["integer", "null"], "description": "Last page this node's folded content covers. Null means same as page, or unknown -- never set without page also being set." },
             "page_provenance": { "type": ["string", "null"], "description": "Null when page/page_end came from the file's own real pagination (PDF, OCR, pptx slide index). 'rendered' when derived by re-rendering the source through a different layout engine (e.g. docx converted to PDF for pagination purposes). 'interpolated' when bracketed between confidently-matched anchors rather than directly matched." },
             "section_path": { "type": "array", "items": { "type": "string" }, "description": "Root-first heading/section labels for the section this ref was parsed from, e.g. [\"3 Power\", \"3.2 Backplane\"]. Empty when no heading ancestry applies." },
+            "sheet": { "type": ["string", "null"], "description": "The sheet a spreadsheet item was read from. Null for every other file. Never part of any hash." },
+            "row": { "type": ["integer", "null"], "description": "The item's row in that sheet, numbered as Excel numbers it. Never part of any hash." },
             "block_id": { "type": ["string", "null"], "description": "The id of the block this ref belongs to, set on every block of a CanonicalDoc. Null on a table's or figure's ref, and on a node made from no block. Never part of any hash." },
             "last_block_id": { "type": ["string", "null"], "description": "The id of the last block folded into this node's text: the node holds the document's blocks from its own block to this one. Null when nothing was folded into it. Never part of any hash." }
           }
@@ -357,7 +359,7 @@
             "ocr_recovered_table_text", "missing_source_reference", "survey_title_distilled",
             "missing_requirement_row_coverage", "duplicate_customer_id", "parent_title_collision",
             "criteria_value_ungrounded", "requirement_heading_is_section", "changed_since_written",
-            "spreadsheet_mapped", "spreadsheet_not_mapped", "source_type_skipped", "source_structure_violation", "rulebook_mismatch", "prestudy_applied", "prestudy_rejected",
+            "spreadsheet_mapped", "spreadsheet_not_mapped", "spreadsheet_text_unclear", "spreadsheet_read_by_code", "source_type_skipped", "source_structure_violation", "rulebook_mismatch", "prestudy_applied", "prestudy_rejected",
             "kb_context_blocked", "columns_not_imported", "kb_conflicts_with_organisation"
           ]
         },

@@ -31,7 +31,11 @@ from app.leveling.sheet_study import (
     _prefix_chain,
     describe_plan,
     infer_sheet_plan,
+    mapped_message,
+    nest_heading,
+    section_row_label,
     study_sheet,
+    unclear_warning,
 )
 from app.structure.engine import Unit, row_text
 from app.study.file_rules import TableRule, study_table
@@ -105,6 +109,7 @@ def _apply_sheet_plan(
     last_group_values: list[str] = [""] * len(plan.group_columns)
     seen_codes: set[str] = set()
     item_count = 0
+    headings: list[tuple[str | None, str]] = []
 
     def ensure_container(ckey: tuple[str, ...], label: str, parent_ckey: tuple[str, ...] | None, anchor_unit_id: int) -> dict:
         if ckey not in containers:
@@ -129,6 +134,17 @@ def _apply_sheet_plan(
             continue
 
         parent_ckey: tuple[str, ...] | None = None
+        heading = section_row_label(plan, row)
+        if heading is not None:
+            nest_heading(headings, heading)
+            preset.answer["left_out"].append({"from_unit": unit.id, "to_unit": unit.id})
+            if not plan.group_columns:
+                for depth in range(1, len(headings) + 1):
+                    ckey = tuple(text for _, text in headings[:depth])
+                    ensure_container(ckey, ckey[-1], parent_ckey, unit.id)
+                    parent_ckey = ckey
+            continue
+
         if plan.group_columns:
             path: list[str] = []
             for level, col in enumerate(plan.group_columns):
@@ -142,6 +158,8 @@ def _apply_sheet_plan(
                 ckey = tuple(path)
                 ensure_container(ckey, value, parent_ckey, unit.id)
                 parent_ckey = ckey
+        elif headings:
+            parent_ckey = tuple(text for _, text in headings)
         elif plan.section_column is not None and plan.section_column < len(row):
             sec_match = _DOTTED_SECTION.match(row[plan.section_column].strip())
             if sec_match:
@@ -252,7 +270,7 @@ def _apply_sheet_plan(
     preset.notices.append(
         IntegrityWarning.make(
             WarningKind.SPREADSHEET_MAPPED,
-            raw=f'Sheet "{table.caption or table.id}" was read row by row: {item_count} item(s).',
+            raw=mapped_message(table, plan, item_count),
             detail=describe_plan(table, plan),
         ).model_dump(mode="json")
     )
@@ -278,11 +296,21 @@ def explicit_preset(
                 mapping = study_sheet(table, sheet_client, user_id)
                 if mapping.rows is not None and mapping.plan is not None:
                     _apply_sheet_plan(preset, table_index, table, mapping.plan, by_source)
+                    if (unclear := unclear_warning(table, mapping)) is not None:
+                        preset.notices.append(unclear.model_dump(mode="json"))
                 else:
                     rescued = infer_sheet_plan(table)
                     if rescued is not None:
                         logger.info("explicit_preset: rescued %s deterministically after study_sheet declined (%s)", table.id, mapping.reason)
                         _apply_sheet_plan(preset, table_index, table, rescued, by_source)
+                        name = table.caption or table.id
+                        preset.notices.append(
+                            IntegrityWarning.make(
+                                WarningKind.SPREADSHEET_READ_BY_CODE,
+                                raw=f'Sheet "{name}": the model did not say how to read it ({mapping.reason}), so the columns were chosen by fixed rules. Check the items before writing.',
+                                detail={"sheet": name, "reason": mapping.reason},
+                            ).model_dump(mode="json")
+                        )
                     else:
                         logger.info("explicit_preset: study_sheet declined %s: %s", table.id, mapping.reason)
             continue
