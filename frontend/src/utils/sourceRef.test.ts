@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { basenameOf, sourceRefRows } from './sourceRef';
+import { basenameOf, sourceDetailRows, sourceRefRows } from './sourceRef';
 
 describe('basenameOf', () => {
   it('strips a posix-style path down to just the filename', () => {
@@ -123,5 +123,12 @@ describe('sourceDetailRows', () => {
     expect(sourceDetailRows({ documentPath: 'notes.xyz', startOffset: 0, endOffset: 1, page: null })).toEqual([
       { label: 'Where', value: 'Not recorded for this file type' },
     ]);
+  });
+});
+
+describe('a spreadsheet row', () => {
+  it('names its sheet and row instead of saying nothing is recorded', () => {
+    const rows = sourceDetailRows({ documentPath: 'a.xlsx', startOffset: 0, endOffset: 1, page: null, sheet: 'Requirements', row: 5 });
+    expect(rows.map((r) => `${r.label}: ${r.value}`)).toEqual(['Format: Spreadsheet', 'Sheet: Requirements', 'Row: 5']);
   });
 });

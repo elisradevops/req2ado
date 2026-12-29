@@ -1599,7 +1599,7 @@ class OrchestratorLlmClient:
     # Questions per checks call: each answer is ~15 tokens, so a call stays well inside every output budget.
     _CHECK_QUESTIONS_PER_CALL = 120
     # 2: answers cached before 2026-12-17 may hold a run that said "no" to everything (replayed on every later run of the same file).
-    CHECKS_PASS_VERSION = 3
+    CHECKS_PASS_VERSION = 4
     # An item with at least this many answers and not one "yes" is asked once more on its own: a model that says "no" to all of a long
     # batch is often not reading each item (seen live 2026-12-17: the same file graded 16-39% by one run and 0% by two others).
     _SUSPECT_ALL_NO_MIN_QUESTIONS = 8
@@ -2238,12 +2238,15 @@ class OrchestratorLlmClient:
             raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
         return parsed
 
-    def study_spreadsheet(self, sample: dict, user_id: str | None = None) -> dict:
+    def study_spreadsheet(self, sample: dict, user_id: str | None = None, problem: str | None = None) -> dict:
         """Backs app.leveling.sheet_study: how one sheet is laid out (which rows are headings, which column holds the id, the title, the
         text, the sections), from a bounded sample of it. Returns the model's answer as a dict; the caller checks every number in it
         against the sheet, so an answer is never trusted for its columns, only used once they fit."""
         call = build_call(
-            "study_spreadsheet", blocks=[DataBlock("source", json.dumps(sample, ensure_ascii=False))]
+            "study_spreadsheet",
+            blocks=[DataBlock("source", json.dumps(sample, ensure_ascii=False))],
+            # Outside the data block: text inside it is content to read, never an instruction.
+            user_text=None if problem is None else f"Your previous answer about this sheet could not be used: {problem}. Answer again.",
         )
         params = self._params(schema=sheet_study_schema(), max_tokens=1500)
         key = None

@@ -1055,7 +1055,7 @@ def _tree_from_sheet_studies(
     client, the file is not a spreadsheet, a sheet states its types (the stated path builds it), or any sheet could not be read: a
     half-studied workbook is never mixed with another reading of it."""
     from app.leveling.id_tree_builder import build_hierarchy_subtree
-    from app.leveling.sheet_study import describe_plan, study_sheet
+    from app.leveling.sheet_study import describe_plan, mapped_message, study_sheet, unclear_warning
     from app.study.file_rules import study_tables
 
     if client is None or doc.blocks or not doc.tables:
@@ -1075,10 +1075,12 @@ def _tree_from_sheet_studies(
         )
         nodes.extend(built)
         warnings.extend(built_warnings)
+        if (unclear := unclear_warning(table, mapping)) is not None:
+            warnings.append(unclear)
         warnings.append(
             IntegrityWarning.make(
                 WarningKind.SPREADSHEET_MAPPED,
-                raw=f'Sheet "{table.caption or table.id}" was read row by row: {mapping.item_rows} item(s).',
+                raw=mapped_message(table, mapping.plan, mapping.item_rows),
                 detail=describe_plan(table, mapping.plan),
             )
         )

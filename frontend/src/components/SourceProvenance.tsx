@@ -27,7 +27,7 @@ export function SourceProvenance({
       {sourceRef && (
         <div className="flex items-center gap-2">
           <FileText className="h-4 w-4 flex-none text-ink-3" />
-          <span className="min-w-0 break-words text-sm font-semibold text-ink-1"><bdi>{basenameOf(sourceRef.documentPath)}</bdi></span>
+          <span className="min-w-0 break-words text-sm font-semibold text-ink-1"><bdi dir="ltr">{basenameOf(sourceRef.documentPath)}</bdi></span>
         </div>
       )}
       {rows.length > 0 && (

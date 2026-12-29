@@ -43,6 +43,13 @@ def uses_canonical_reading(doc: CanonicalDoc) -> bool:
     return doc.structure_reading is not None
 
 
+def _sheet_names(doc: CanonicalDoc) -> dict[str, str]:
+    """Each table's sheet name, for a spreadsheet: its items say which row they came from. Empty for every other file."""
+    if doc.document.format not in (DocumentFormat.XLSX, DocumentFormat.CSV):
+        return {}
+    return {table.id: table.caption or table.id for table in doc.tables}
+
+
 def _doc_title(doc: CanonicalDoc) -> str:
     from app.leveling.tree_builder import _derive_doc_title
 
@@ -496,7 +503,7 @@ def asset_summary(doc: CanonicalDoc, contract: dict) -> dict:
     """What the wizard's preview says about the reading's figures and tables, from the same attachment the job will make (no model): how
     many there are, how many an item carries, how many no item carries and need a decision before writing, how many references found no
     single caption, and how many tables were read by code as the document's own structure."""
-    nodes, _ = nodes_from_contract(contract, document_path=doc.document.path, doc_title=_doc_title(doc), mode=WorkItemMode.BASELINE)
+    nodes, _ = nodes_from_contract(contract, document_path=doc.document.path, doc_title=_doc_title(doc), mode=WorkItemMode.BASELINE, sheets=_sheet_names(doc))
     result = attach_assets(nodes, contract, doc)
     # The same projection the job makes: a section that is not written as an item hands its figures and tables to the reviewer.
     projected = leave_out_ineligible(WorkItemTree(nodes=nodes, warnings=list(result.warnings)), doc)
@@ -564,7 +571,7 @@ def reading_outline(doc: CanonicalDoc, contract: dict) -> dict:
 def canonical_tree(doc: CanonicalDoc, mode: WorkItemMode) -> WorkItemTree:
     reading = doc.structure_reading or {}
     nodes, warnings = nodes_from_contract(
-        reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode
+        reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode, sheets=_sheet_names(doc)
     )
     _table_row_items(nodes, reading["contract"], doc)
     warnings += attach_assets(nodes, reading["contract"], doc).warnings
@@ -1025,7 +1032,7 @@ def name_synthetic_sections(tree: WorkItemTree, client: object | None, user_id: 
 def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:
     reading = doc.structure_reading or {}
     mode = tree.nodes[0].mode if tree.nodes else WorkItemMode.BASELINE
-    original, _ = nodes_from_contract(reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode)
+    original, _ = nodes_from_contract(reading["contract"], document_path=doc.document.path, doc_title=_doc_title(doc), mode=mode, sheets=_sheet_names(doc))
     # The document's own nodes exactly as canonical_tree builds them: a table-row requirement's description is its row's cells.
     _table_row_items(original, reading["contract"], doc)
     assets = attach_assets(original, reading["contract"], doc)

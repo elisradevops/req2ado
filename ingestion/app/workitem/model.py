@@ -479,6 +479,8 @@ class WarningKind(StrEnum):
     SPREADSHEET_MAPPED = "spreadsheet_mapped"
     # ...in which case it stays on the model-driven path, which can miss rows in a large sheet.
     SPREADSHEET_NOT_MAPPED = "spreadsheet_not_mapped"
+    SPREADSHEET_TEXT_UNCLEAR = "spreadsheet_text_unclear"
+    SPREADSHEET_READ_BY_CODE = "spreadsheet_read_by_code"
     # The file states each item's type (a type column) and nesting: rows whose type is outside Epic/Feature/Requirement (a Test Case, a Task) are
     # not imported, and a stated structure the ladder does not allow is kept as stated, so a reviewer sees both.
     SOURCE_TYPE_SKIPPED = "source_type_skipped"
@@ -674,6 +676,8 @@ WARNING_SEVERITY: dict[WarningKind, WarningSeverity] = {
     WarningKind.OUTPUT_TRUNCATED: WarningSeverity.PIPELINE_ISSUE,
     WarningKind.SPREADSHEET_MAPPED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.SPREADSHEET_NOT_MAPPED: WarningSeverity.PIPELINE_ISSUE,
+    WarningKind.SPREADSHEET_TEXT_UNCLEAR: WarningSeverity.PIPELINE_ISSUE,
+    WarningKind.SPREADSHEET_READ_BY_CODE: WarningSeverity.PIPELINE_ISSUE,
     WarningKind.SOURCE_TYPE_SKIPPED: WarningSeverity.NEEDS_REVIEW,
     WarningKind.SOURCE_STRUCTURE_VIOLATION: WarningSeverity.NEEDS_REVIEW,
     WarningKind.RULEBOOK_MISMATCH: WarningSeverity.NEEDS_REVIEW,

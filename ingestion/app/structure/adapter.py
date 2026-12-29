@@ -159,12 +159,21 @@ def _disambiguate_positions(nodes: list[WorkItemNode], first_unit: dict[str, str
             node.identity_hash = _hash_identity_for_synthesized_node(f"unit:{first_unit.get(node.local_id, '')}", node.source_ref)
 
 
+def _at_row(ref: SourceRef, source: str, sheets: dict[str, str]) -> SourceRef:
+    """`ref` with the sheet and row of a node read from a spreadsheet row ("table:<id>:row:<n>"), numbered as Excel does."""
+    table_id, marker, row = source.removeprefix("table:").rpartition(":row:")
+    if not marker or table_id not in sheets:
+        return ref
+    return ref.model_copy(update={"sheet": sheets[table_id], "row": int(row) + 1})
+
+
 def nodes_from_contract(
     contract: dict,
     *,
     document_path: str,
     doc_title: str,
     mode: WorkItemMode,
+    sheets: dict[str, str] | None = None,
 ) -> tuple[list[WorkItemNode], list[IntegrityWarning]]:
     """Work items for one canonical reading. Sections keep their verbatim titles; a requirement's description is its verbatim
     statement, its notes and trace references stay in their own fields, and its Customer ID is the one printed in the document (or
@@ -215,6 +224,7 @@ def nodes_from_contract(
         held = [*(requirement.get("statement_refs") or []), *(requirement.get("notes") or []), *(requirement.get("trace") or [])]
         ref = _source_ref(refs, document_path, list(requirement.get("section_path") or []), held or None)
         first_unit[_local_id(requirement["key"])] = str(refs[0].get("source", ""))
+        ref = _at_row(ref, first_unit[_local_id(requirement["key"])], sheets or {})
         statement = requirement.get("statement") or ""
         nodes.append(
             WorkItemNode(

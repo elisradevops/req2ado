@@ -77,6 +77,14 @@ export interface WorkItemNode {
      */
     section_path?: string[];
     /**
+     * The sheet a spreadsheet item was read from. Null for every other file. Never part of any hash.
+     */
+    sheet?: string | null;
+    /**
+     * The item's row in that sheet, numbered as Excel numbers it. Never part of any hash.
+     */
+    row?: number | null;
+    /**
      * The id of the block this ref belongs to, set on every block of a CanonicalDoc. Null on a table's or figure's ref, and on a node made from no block. Never part of any hash.
      */
     block_id?: string | null;
@@ -342,6 +350,8 @@ export interface IntegrityWarning {
     | 'changed_since_written'
     | 'spreadsheet_mapped'
     | 'spreadsheet_not_mapped'
+    | 'spreadsheet_text_unclear'
+    | 'spreadsheet_read_by_code'
     | 'source_type_skipped'
     | 'source_structure_violation'
     | 'rulebook_mismatch'

@@ -200,10 +200,10 @@ PARAMETER_PAIR_SPEC = KeyedSpec(
 CHOOSE_PARENT_SPEC = KeyedSpec(
     name="choose_parent",
     schema_name="parents_by_item",
-    fields={"option": {"type": "string"}, "reason": {"type": "string"}},
+    fields={"reason": {"type": "string"}, "option": {"type": "string"}},
     field_prompts={
-        "option": "'option' (exactly one of the option ids listed for that item)",
         "reason": "'reason' (one short sentence)",
+        "option": "'option' (exactly one of the option ids listed for that item)",
     },
     id_noun="item id",
 )
@@ -211,10 +211,10 @@ CHOOSE_PARENT_SPEC = KeyedSpec(
 HIERARCHY_FIX_SPEC = KeyedSpec(
     name="hierarchy_fix",
     schema_name="hierarchy_fixes_by_item",
-    fields={"option": {"type": "string"}, "reason": {"type": "string"}},
+    fields={"reason": {"type": "string"}, "option": {"type": "string"}},
     field_prompts={
-        "option": "'option' (exactly one of the option ids listed for that item)",
         "reason": "'reason' (one short sentence)",
+        "option": "'option' (exactly one of the option ids listed for that item)",
     },
     id_noun="item id",
 )
@@ -232,8 +232,6 @@ CHECK_ANSWERS_SPEC = KeyedSpec(
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
-                    "answer": {"type": "string", "enum": list(CHECK_ANSWERS)},
-                    "quote": {"type": "string"},
                     # Each thing the question asks for, whether this item needs it (decided first: the model writes the fields in this order), and the words that show it ("" when none do).
                     "parts": {
                         "type": "array",
@@ -244,14 +242,16 @@ CHECK_ANSWERS_SPEC = KeyedSpec(
                             "additionalProperties": False,
                         },
                     },
+                    "quote": {"type": "string"},
+                    "answer": {"type": "string", "enum": list(CHECK_ANSWERS)},
                 },
-                "required": ["id", "answer", "quote", "parts"],
+                "required": ["id", "parts", "quote", "answer"],
                 "additionalProperties": False,
             },
         }
     },
     field_prompts={
-        "answers": "'answers' (a list of {\"id\", \"answer\", \"quote\", \"parts\"} objects, one for every question of that item; "
+        "answers": "'answers' (a list of {\"id\", \"parts\", \"quote\", \"answer\"} objects, one for every question of that item; "
         "'parts' is a list of {\"asks\", \"needed\", \"quote\"}, one for each thing the question asks for)"
     },
     id_noun="item id",

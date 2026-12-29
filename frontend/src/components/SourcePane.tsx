@@ -17,7 +17,8 @@ export const SOURCE_KIND_LABEL: Record<'text' | 'table' | 'section', string> = {
 // (unavailable, or the request failed). Keyed by job and item: when J/K moves on before an answer arrives, the late answer is
 // dropped twice over (the effect's cleanup flag, and the key check), so item A's words never appear under item B.
 export function useEntrySource(jobId: string | undefined, entry: DryRunDiffEntry): Extract<EntrySource, { text: string }> | null | undefined {
-  const key = jobId && entry.sourceRef ? `${jobId}\u0000${entry.localId}` : null;
+  // A spreadsheet item names its sheet and row, which is where to look: quoting its row (or the whole table) added nothing (owner, 2026-12-29).
+  const key = jobId && entry.sourceRef && entry.sourceRef.row == null ? `${jobId}\u0000${entry.localId}` : null;
   const [answer, setAnswer] = useState<{ key: string; source: Extract<EntrySource, { text: string }> | null } | null>(null);
   useEffect(() => {
     if (!key || !jobId) return;

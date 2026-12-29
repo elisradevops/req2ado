@@ -1,0 +1,3 @@
+# v2: ends in a newline, so the next bullet starts on its own line.
+  - rationale (the organization's standard requires a stated rationale): 4 = states why, or no reason is needed; 1 or less = the reason is not self-evident and is not stated.
+

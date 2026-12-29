@@ -279,6 +279,8 @@ export interface DryRunDiffEntry {
     sectionPath?: string[];
     pageEnd?: number | null;
     pageProvenance?: string | null;
+    sheet?: string | null;
+    row?: number | null;
   } | null;
   // Which JobFigureFile row(s) (see orchestrator's DryRunDiffEntry.figureIds
   // doc comment) this entry's description cited -- lets NodeDetailPanel show
