@@ -135,6 +135,7 @@ import { CollapsibleWarnings } from '../components/CollapsibleWarnings';
 import { normalizeWarning, type WarningRecord } from '../utils/warnings';
 import {
   buildKindGroups,
+  warningRecordText,
   kindMeta,
   RETRY_ENHANCEMENT_BATCH_SIZE,
   type ReasonTone,
@@ -160,7 +161,7 @@ import { ReviewWizardDialog } from '../components/reviewWizard/ReviewWizardDialo
 import { PhaseChips } from '../components/reviewWizard/PhaseChips';
 import { firstOpenStep, reviewCtaLabel } from '../components/reviewWizard/wizardLabels';
 import { RunNotes, runNotesSummary } from '../components/RunNotes';
-import { buildWizardModel, type WizardPhaseId, type WizardStepId } from '../utils/reviewWizard';
+import { buildWizardModel, type WizardPhaseId, type WizardStepId, itemsToCheck } from '../utils/reviewWizard';
 import { EmptyState } from '../ui/EmptyState';
 import { DocumentOverviewCard } from '../components/DocumentOverviewCard';
 import { FileContextPanel } from '../components/FileContextPanel';
@@ -3677,6 +3678,7 @@ export function JobDetail(): React.ReactElement {
         <WriteSummary
           state={writeSummary}
           warnings={writeWarningCounts}
+          missing={itemsToCheck(warningKindGroups).flatMap((group) => group.records.map(warningRecordText))}
           noticeCount={noticeExcludedCount}
           destination={{
             areaPath,

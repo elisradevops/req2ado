@@ -32,6 +32,7 @@ import {
 import { cn } from '../lib/cn';
 import { moveValidationReason as sharedMoveValidationReason } from '../lib/moveValidation';
 import { actionLabel } from '../utils/labels';
+import { coveredHeadingIds } from '../utils/reviewQueue';
 import { matchesDiffFilter } from '../utils/diffFilterMatch';
 import { groupByParent } from '../utils/diffTreeOrder';
 import { flaggedDiffEntryReason, isFlaggedDiffEntry, isNotCreated } from '../utils/diffFlagging';
@@ -921,6 +922,9 @@ export function DiffTree({
     return false;
   }
 
+  // Headings the write leaves out because everything under them already exists (utils/reviewQueue.ts).
+  const coveredHeadings = useMemo(() => coveredHeadingIds(entries), [entries]);
+
   const sensors = useSensors(
     // MouseSensor, not PointerSensor -- this is a desktop reviewer tool
     // (touch input was never supported by the native HTML5 DnD this
@@ -1122,6 +1126,7 @@ export function DiffTree({
               byLocalId,
               moveValidationReason,
               hasExcludedAncestor,
+              coveredHeadings,
               dragSourceId,
               dropTarget,
               justCompletedDragRef,
@@ -1191,6 +1196,7 @@ function DiffTreeRow({
   byLocalId,
   moveValidationReason,
   hasExcludedAncestor,
+  coveredHeadings,
   dragSourceId,
   dropTarget,
   justCompletedDragRef,
@@ -1222,6 +1228,7 @@ function DiffTreeRow({
   byLocalId: Map<string, DryRunDiffEntry>;
   moveValidationReason: (dragId: string, targetParentId: string | null) => 'self' | 'cycle' | 'tier' | 'root-tier' | null;
   hasExcludedAncestor: (entry: DryRunDiffEntry) => boolean;
+  coveredHeadings: ReadonlySet<string>;
   dragSourceId: string | null;
   dropTarget: { id: string; position: DropPosition } | null;
   justCompletedDragRef: React.MutableRefObject<string | null>;
@@ -1296,6 +1303,7 @@ function DiffTreeRow({
     dragSourceId != null &&
     !!moveValidationReason(dragSourceId, dropTarget!.position === 'inside' ? entry.localId : entry.parentLocalId);
   const isSameTierParent = !!entry.parentLocalId && byLocalId.get(entry.parentLocalId)?.type === entry.type;
+  const headingLeftOut = coveredHeadings.has(entry.localId) && !entry.excluded;
   const parentIsExcluded = hasExcludedAncestor(entry);
 
   // dnd-kit's MouseSensor listens for mousedown on whatever this spreads
@@ -1500,6 +1508,11 @@ function DiffTreeRow({
         <EyeOff className="h-3.5 w-3.5" />
       </span>
     )}
+    {headingLeftOut && (
+      <span className="flex-none text-xs text-ink-3" title="Everything under this heading is already in Azure DevOps.">
+        Not created
+      </span>
+    )}
     </>
   );
 
@@ -1514,7 +1527,7 @@ function DiffTreeRow({
       : entry.action === 'dedup_skip'
         ? `near-duplicate${entry.existingAdoId != null ? ` of WI-${entry.existingAdoId}` : ''}, skipped`
         : 'new';
-  const description = [typeName, entry.customerId, parentContextLabel, actionText, entry.excluded ? 'excluded' : null].filter(Boolean).join(', ');
+  const description = [typeName, entry.customerId, parentContextLabel, actionText, entry.excluded ? 'excluded' : null, headingLeftOut ? 'not created' : null].filter(Boolean).join(', ');
   const position = siblingPositions.get(entry.localId);
   const expandable = row.hasChildren && !isFiltering;
 
@@ -1603,9 +1616,9 @@ function DiffTreeRow({
             everything under it out. Under a left-out parent the box is unchecked and disabled: the parent decides. */}
         <Checkbox
           tabIndex={controlTab}
-          ariaLabel={`Write ${entry.title}${parentIsExcluded && !entry.excluded ? ' (its parent is left out)' : ''}`}
-          checked={!entry.excluded && !parentIsExcluded}
-          disabled={parentIsExcluded && !entry.excluded}
+          ariaLabel={`Write ${entry.title}${parentIsExcluded && !entry.excluded ? ' (its parent is left out)' : headingLeftOut ? ' (everything under it already exists)' : ''}`}
+          checked={!entry.excluded && !parentIsExcluded && !headingLeftOut}
+          disabled={(parentIsExcluded && !entry.excluded) || headingLeftOut}
           onCheckedChange={(checked) => onToggleExclude(entry.localId, !checked)}
         />
       </span>

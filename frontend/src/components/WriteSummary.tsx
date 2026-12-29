@@ -60,6 +60,7 @@ export function WriteSummary({
   onReviewUnreviewed,
   onShowWarnings,
   onShowExcluded,
+  missing = [],
 }: {
   state: WriteSummaryState;
   warnings: WarningCounts;
@@ -73,6 +74,8 @@ export function WriteSummary({
   onReviewUnreviewed?: () => void;
   onShowWarnings?: () => void;
   onShowExcluded?: () => void;
+  // What may be missing from the items (the findings' own words): listed first, to check before writing.
+  missing?: ReadonlyArray<string>;
 }): React.ReactElement {
   const warningText = warningSentence(warnings);
   const ready = state.status === 'ready' ? state : null;
@@ -99,6 +102,7 @@ export function WriteSummary({
     excludedVia > 0 ? `${excludedVia.toLocaleString()} under an excluded parent` : null,
   ].filter((part): part is string => part !== null);
   const checks: CheckRow[] = [
+    ...missing.map((text, i) => ({ id: `missing-${i}`, text })),
     unreviewed > 0
       ? {
           id: 'review',

@@ -138,11 +138,11 @@ export const DECISION_ICON: Record<DecisionKind, LucideIcon> = {
 };
 
 // "Details" opens the real item dialog (decisions 11, 13, 14): the tree's own icon and its aria-label.
-export function DetailsButton({ title, onOpen }: { title: string; onOpen: (opener: HTMLElement) => void }): React.ReactElement {
+export function DetailsButton({ title, onOpen, label = 'Details' }: { title: string; onOpen: (opener: HTMLElement) => void; label?: string }): React.ReactElement {
   return (
-    <Button size="sm" variant="ghost" aria-label={`Details for ${title}`} onClick={(event) => onOpen(event.currentTarget)}>
+    <Button size="sm" variant="ghost" aria-label={`${label} for ${title}`} onClick={(event) => onOpen(event.currentTarget)}>
       <SquareArrowOutUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-      Details
+      {label}
     </Button>
   );
 }

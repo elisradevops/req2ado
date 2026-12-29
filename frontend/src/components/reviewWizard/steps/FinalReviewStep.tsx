@@ -6,15 +6,16 @@ import { Checkbox } from '../../../ui/Checkbox';
 import { Chip } from '../../../ui/Chip';
 import { failedCategoriesOf } from '../../../utils/diffFlagging';
 import { categoryLabel } from '../../../utils/qualityCategories';
-import { decisionTargets, finalGroups, type WizardStep } from '../../../utils/reviewWizard';
+import { decisionTargets, finalGroups, underneathCount, type WizardStep } from '../../../utils/reviewWizard';
 import type { WarningKindGroup } from '../../../utils/warningKinds';
 import type { DryRunDiffEntry } from '../../DiffTree';
 import { TreeQualityCell } from '../../TreeQualityCell';
 import { DecidedList, type DecidedItem } from '../DecidedList';
 import { DoThisNowCard } from '../DoThisNowCard';
+import { HEADINGS_HIDE, ROW_STACKS } from '../rowLayout';
 import { useRowSelection } from '../useRowSelection';
 import type { WizardDecision } from '../useWizardDecisions';
-import { DECISION_MEANING, DECISION_VARIANT, MEANING_TONE, decidedOfItem, decisionButtonLabel } from '../wizardLabels';
+import { DECISION_MEANING, DECISION_VARIANT, MEANING_TONE, decidedOfItem, decisionButtonLabel, underSuffix } from '../wizardLabels';
 import { DECISION_ICON, DetailsButton, TONE_CHIP } from '../wizardVisuals';
 
 // Step "Final items review" (plan P3 U1, decision 7): a table of the items the write creates, not one at a time. Action 1 shows the items that
@@ -118,6 +119,7 @@ export function FinalReviewStep({
           <Button size="sm" variant={DECISION_VARIANT.excludeFinal} disabled={busy} onClick={() => run({ decision: 'exclude', localIds: targets })}>
             <ExcludeIcon className="h-4 w-4" aria-hidden="true" />
             {decisionButtonLabel('excludeFinal', targets.length, selectedCount)}
+            {underSuffix(underneathCount(targets, entries, leftOutIds), targets.length)}
           </Button>
           <Button size="sm" variant="ghost" onClick={() => selection.setSelected(visibleIds)}>
             <ListChecks className="h-4 w-4" aria-hidden="true" />
@@ -130,7 +132,7 @@ export function FinalReviewStep({
 
       {action > 0 && (
         <div role="grid" aria-label="Items to review" aria-multiselectable="true" className="flex flex-col">
-          <div role="row" className="flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3">
+          <div role="row" className={cn('flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3', HEADINGS_HIDE)}>
             <span role="columnheader" className="w-[15px]">
               <span className="sr-only">Selected</span>
             </span>
@@ -159,6 +161,7 @@ export function FinalReviewStep({
                 {...rowProps}
                 className={cn(
                   'hoverable-row flex cursor-pointer items-center gap-3 border-t border-hairline px-5 py-2 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                  ROW_STACKS,
                   rowProps['aria-selected'] && 'bg-accent-soft',
                 )}
               >

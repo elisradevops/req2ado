@@ -1,3 +1,4 @@
+import { coveredHeadingIds } from './diff-summary';
 import { csvCell } from './csv-cell';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PrismaClient } from '@prisma/client';
@@ -154,8 +155,9 @@ export function closingEvents(
   event: 'write_approved' | 'rejected',
   isLeftOut: (entry: DryRunDiffEntry) => boolean,
 ): ReviewEvent[] {
+  const covered = coveredHeadingIds(diff);
   return (diff as Entry[]).map((entry) => ({
-    ...of(entry, event === 'rejected' ? 'Rejected: nothing written' : isLeftOut(entry) ? 'Left out' : (PLANNED[entry.action] ?? entry.action)),
+    ...of(entry, event === 'rejected' ? 'Rejected: nothing written' : isLeftOut(entry) ? 'Left out' : covered.has(entry.localId) ? 'Not created: everything under it already exists' : (PLANNED[entry.action] ?? entry.action)),
     event,
     reviewed: entry.reviewed === true,
     adoId: entry.existingAdoId ?? null,

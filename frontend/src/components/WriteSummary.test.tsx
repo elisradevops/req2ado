@@ -27,6 +27,11 @@ const props = {
 };
 
 describe('WriteSummary', () => {
+  it('lists what may be missing, to check before writing', () => {
+    render(<WriteSummary {...props} missing={['2 requirements are in no item.']} state={{ status: 'ready', preview, review }} />);
+    expect(screen.getByText('2 requirements are in no item.')).toBeInTheDocument();
+  });
+
   it('says it is checking while the preview loads', () => {
     render(<WriteSummary {...props} state={{ status: 'loading' }} />);
     expect(screen.getByRole('status')).toHaveTextContent('Checking what will be written');

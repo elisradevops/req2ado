@@ -1,4 +1,5 @@
 import type { ButtonVariant } from '../../ui/Button';
+import type { WarningAsks } from '../../utils/warningKinds';
 import type { WizardModel, WizardPhase, WizardStep, WizardStepId } from '../../utils/reviewWizard';
 
 // The review wizard's words and colours (plan decisions 4, 14 and 16), copied from the prototype
@@ -121,13 +122,15 @@ export const STEP_TEXT: Partial<Record<WizardStepId, StepText>> = {
     changes: 'Keep creates them as separate work items. Exclude creates nothing.',
   },
   'warn:headings_to_check': {
-    why: 'With your decisions so far, nothing under these headings would be created.',
+    why: 'With your decisions so far, every requirement under these headings is left out.',
     changes: 'Keep creates an empty section. Exclude leaves it out, with everything under it.',
   },
 };
 
 // The buttons a step offers, in the prototype's order.
-export function decisionsOf(stepId: WizardStepId): DecisionKind[] {
+// `asks` 'change': the items need an edit, so there is no bulk Exclude to mistake for the answer.
+export function decisionsOf(stepId: WizardStepId, asks?: WarningAsks): DecisionKind[] {
+  if (asks === 'change' && stepId.startsWith('warn:')) return ['keep'];
   if (stepId === 'skips') return ['approve', 'create'];
   if (stepId === 'customerLinks') return ['link', 'nolink'];
   if (stepId === 'figures') return ['attach', 'notneeded'];
@@ -142,13 +145,19 @@ export function scopeSuffix(targetCount: number, selectedCount: number): string 
   return targetCount === 1 ? '' : `all ${targetCount}`;
 }
 
-export function decisionButtonLabel(kind: DecisionKind, targetCount: number, selectedCount: number): string {
+export function decisionButtonLabel(kind: DecisionKind, targetCount: number, selectedCount: number, asks?: WarningAsks): string {
   if (kind === 'attach') {
     if (selectedCount === 0 && targetCount === 1) return 'Attach to its item';
     return `Attach ${selectedCount > 0 ? `${targetCount} selected` : `all ${targetCount}`}, each to its item`;
   }
   const scope = scopeSuffix(targetCount, selectedCount);
-  return scope ? `${LABEL[kind]} · ${scope}` : LABEL[kind];
+  const label = kind === 'keep' && asks === 'change' ? 'Keep as is' : LABEL[kind];
+  return scope ? `${label} · ${scope}` : label;
+}
+
+// Added to an Exclude button when headings among its targets take items with them.
+export function underSuffix(under: number, targetCount: number): string {
+  return under > 0 ? ` (+${under} under ${targetCount === 1 ? 'it' : 'them'})` : '';
 }
 
 const STEP_HINT: Partial<Record<WizardStepId, string>> = {
@@ -191,7 +200,11 @@ const CHOICES: Record<'skips' | 'figures' | 'warn' | 'item', ChoiceWords> = {
   },
 };
 
-export function nowCardText(stepId: WizardStepId, openCount: number, selectedCount: number): { title: string; hint: string } {
+export function nowCardText(stepId: WizardStepId, openCount: number, selectedCount: number, asks?: WarningAsks): { title: string; hint: string } {
+  if (asks === 'change' && stepId.startsWith('warn:')) {
+    const who = selectedCount > 0 ? `the ${selectedCount} selected` : openCount === 1 ? 'this item' : `all ${openCount} items`;
+    return { title: `Open what needs a change, or keep ${who} as written`, hint: 'Open item shows its text and fields.' };
+  }
   const words = CHOICES[stepId === 'skips' ? 'skips' : stepId === 'figures' ? 'figures' : stepId.startsWith('warn:') ? 'warn' : 'item'];
   const stepHint = STEP_HINT[stepId] ?? '';
   const join = (...parts: string[]) => parts.filter(Boolean).join(' ');

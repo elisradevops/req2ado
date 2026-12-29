@@ -3,12 +3,13 @@ import { Pencil, Split } from 'lucide-react';
 import { cn } from '../../../lib/cn';
 import { Button } from '../../../ui/Button';
 import { Checkbox } from '../../../ui/Checkbox';
-import { decisionTargets, type WizardStep } from '../../../utils/reviewWizard';
+import { decisionTargets, underneathCount, type WizardStep } from '../../../utils/reviewWizard';
 import { warningRecordText, type WarningKindGroup } from '../../../utils/warningKinds';
 import type { DryRunDiffEntry } from '../../DiffTree';
 import { SplitDialog } from '../SplitDialog';
 import { DecidedList, type DecidedItem } from '../DecidedList';
 import { DoThisNowCard } from '../DoThisNowCard';
+import { HEADINGS_HIDE, ROW_STACKS } from '../rowLayout';
 import { useRowSelection } from '../useRowSelection';
 import type { WizardDecision } from '../useWizardDecisions';
 import {
@@ -21,6 +22,7 @@ import {
   decisionButtonLabel,
   decisionsOf,
   nowCardText,
+  underSuffix,
   type DecisionKind,
 } from '../wizardLabels';
 import { DECISION_ICON, DetailsButton } from '../wizardVisuals';
@@ -59,7 +61,7 @@ export function ItemDecisionStep({
   const records = useMemo(() => new Map((kindGroup?.records ?? []).map((record) => [record.raw, record] as const)), [kindGroup]);
   // The item being split, on the steps about requirements read together.
   const [splitting, setSplitting] = useState<string | null>(null);
-  const canSplit = step.id === 'readWrong' || step.id === 'fix:requirement_holds_others';
+  const canSplit = step.id === 'readWrong' || step.id === 'fix:requirement_holds_others' || step.id === 'warn:oversized_requirement';
   const splitEntry = splitting ? entries.get(splitting) : undefined;
   const heldCodes = useMemo(() => {
     const byItem = (holdsOthers?.records[0]?.detail?.byItem ?? {}) as Record<string, string[]>;
@@ -75,7 +77,7 @@ export function ItemDecisionStep({
 
   const targets = decisionTargets(openIds, selection.selected);
   const selectedCount = selection.selected.size;
-  const now = nowCardText(step.id, openIds.length, selectedCount);
+  const now = nowCardText(step.id, openIds.length, selectedCount, step.asks);
   // The items a decision on these findings leaves out, each once, in the order the findings name them.
   const itemsOf = (raws: string[]) => [...new Set(raws.flatMap((raw) => records.get(raw)?.nodeIds ?? []))];
 
@@ -125,7 +127,7 @@ export function ItemDecisionStep({
       const leftOut = leftOutIds.has(row.id);
       // Decided neither by its own review nor by leaving it out: the whole kind was accepted at once, so Undo takes the acceptance back.
       if (!leftOut && !reviewedIds.has(row.id) && !entry.splitUndo) {
-        const approving = decisionsOf(step.id).find((k) => k !== 'exclude') ?? 'reviewed';
+        const approving = decisionsOf(step.id, step.asks).find((k) => k !== 'exclude') ?? 'reviewed';
         return [
           {
             id: row.id,
@@ -185,13 +187,14 @@ export function ItemDecisionStep({
               Enter an ID
             </Button>
           )}
-          {decisionsOf(step.id).map((decision) => {
+          {decisionsOf(step.id, step.asks).map((decision) => {
             const Icon = DECISION_ICON[decision];
             const request = requestOf(decision);
             return (
               <Button size="sm" key={decision} variant={decisionVariant(step.id, decision)} disabled={busy || !request} onClick={() => request && run(request)}>
                 <Icon className="h-4 w-4" aria-hidden="true" />
-                {decisionButtonLabel(decision, targets.length, selectedCount)}
+                {decisionButtonLabel(decision, targets.length, selectedCount, step.asks)}
+                {decision === 'exclude' && request?.decision === 'exclude' && underSuffix(underneathCount(request.localIds, entries, leftOutIds), request.localIds.length)}
               </Button>
             );
           })}
@@ -200,7 +203,7 @@ export function ItemDecisionStep({
 
       {openIds.length > 0 && (
         <div role="grid" aria-label={step.title} aria-multiselectable="true" className="flex flex-col">
-          <div role="row" className="flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3">
+          <div role="row" className={cn('flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3', HEADINGS_HIDE)}>
             <span role="columnheader" className="w-[15px]">
               <span className="sr-only">Selected</span>
             </span>
@@ -230,6 +233,7 @@ export function ItemDecisionStep({
                 {...rowProps}
                 className={cn(
                   'hoverable-row flex cursor-pointer items-start gap-3 border-t border-hairline px-5 py-2.5 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                  ROW_STACKS,
                   rowProps['aria-selected'] && 'bg-accent-soft',
                 )}
               >
@@ -249,14 +253,16 @@ export function ItemDecisionStep({
                 <span role="gridcell" className="min-w-0 flex-1 text-meta text-ink-2">
                   {entry ? whyOf(id) : named.length > 0 ? named.map((item) => item.title).join(' · ') : 'No item'}
                 </span>
-                <span role="gridcell" className={cn('flex flex-none justify-end gap-1', canSplit ? 'w-[180px]' : 'w-[96px]')}>
+                <span role="gridcell" className={cn('flex flex-none justify-end gap-1', canSplit ? 'w-[200px]' : step.asks === 'change' ? 'w-[116px]' : 'w-[96px]')}>
                   {canSplit && entry && entry.type === 'Requirement' && entry.action === 'create' && !entry.splitUndo && (
                     <Button size="sm" variant="outline" aria-label={`Split ${entry.title}`} onClick={() => setSplitting(id)}>
                       <Split className="h-3.5 w-3.5" aria-hidden="true" />
                       Split
                     </Button>
                   )}
-                  {firstItem && <DetailsButton title={firstItem.title} onOpen={() => onOpenDetails(firstItem.localId)} />}
+                  {firstItem && (
+                    <DetailsButton title={firstItem.title} label={step.asks === 'change' ? 'Open item' : undefined} onOpen={() => onOpenDetails(firstItem.localId)} />
+                  )}
                 </span>
               </div>
             );

@@ -4724,3 +4724,21 @@ code, then moving its row up into §18.
   Undo restores the original until the job is written.
 - Every review decision is kept in the review record (CSV, from the job page or the Jobs page), also after the job is deleted.
 - The Write dialog's link for unreviewed items is **Go to Final review**.
+
+## Review wizard: what a warning asks (owner decision 2026-12-29)
+
+A warning is a wizard step only when it asks the reviewer for something. Every kind in `utils/warningKinds.ts` declares which in `asks`; the
+type requires it. How important a finding is (`group`) and what blocks Write are separate and unchanged.
+
+| `asks` | What the reviewer sees |
+|---|---|
+| `decide` | A step: keep the items or exclude them. |
+| `change` | A step: "Keep as is" is the main answer, each row has "Open item", and there is no bulk Exclude. |
+| `tell` | "For your information", with the items named. No step, nothing to click. |
+| `missing` | "Check before you write", above the wizard's step and in the Write dialog. No click, never blocks. |
+
+A Review finding that names no item is never a step. An Exclude button whose targets include a heading says how many items go with it.
+
+**Narrow windows (owner, 2026-12-29).** The app is used beside another window, so the wizard adapts to its own width, not the screen's: its
+step list becomes one selector below 920 px, and below 720 px of step width each row stacks, the item's name on the first line
+(`components/reviewWizard/rowLayout.ts`). A new step's rows use `ROW_STACKS`.

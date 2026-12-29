@@ -1759,7 +1759,7 @@ describe('JobDetail', () => {
         status: 'diff_ready',
         dryRunDiff: [],
         warnings: [
-          { kind: 'low_grounding', severity: 'needs_review', nodeIds: [], detail: {}, raw: 'Some node has low grounding.' },
+          { kind: 'low_grounding', severity: 'needs_review', nodeIds: ['n1'], detail: {}, raw: 'Some node has low grounding.' },
         ],
       } as any);
     const events = await import('../api/events');

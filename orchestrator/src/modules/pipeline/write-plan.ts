@@ -3,7 +3,7 @@
 // reviewer cannot drift from the real write. Pure: no I/O, no ADO calls.
 
 import type { WritePreview } from '@req2ado/shared-ts';
-import { buildExclusionChecker, type DiffEntryForExclusion } from './diff-summary';
+import { buildExclusionChecker, coveredHeadingIds, type DiffEntryForExclusion } from './diff-summary';
 
 export interface WritePlanTraceLink {
   sourceLocalId: string;
@@ -61,8 +61,9 @@ export function selectEntriesToCreate<T extends WritePlanEntry>(
   const resolvedAdoIdByLocalId = new Map<string, number>();
   // One Set for the whole pass, so a large selection is not rescanned per entry. `undefined` means no selection (everything); `[]` means nothing.
   const selected = options.selectedLocalIds === undefined ? undefined : new Set(options.selectedLocalIds);
+  const covered = coveredHeadingIds(diff);
   for (const entry of diff) {
-    if (isExcluded(entry)) continue;
+    if (isExcluded(entry) || covered.has(entry.localId)) continue;
     // 'dedup_skip' is skipped the same as 'reuse': both already have a real ADO id to point at, just with different certainty (exact-hash
     // fact versus embedding-similarity judgment). Neither triggers a create.
     if ((entry.action === 'reuse' || entry.action === 'dedup_skip') && entry.existingAdoId !== null) {
@@ -96,8 +97,9 @@ export function findOrphanedSelections<T extends WritePlanEntry>(
   const entryByLocalId = new Map(diff.map((entry) => [entry.localId, entry] as const));
   const resolvesToExisting = (entry: T) => (entry.action === 'reuse' || entry.action === 'dedup_skip') && entry.existingAdoId !== null;
   const orphans: string[] = [];
+  const covered = coveredHeadingIds(diff);
   for (const entry of diff) {
-    if (isExcluded(entry) || resolvesToExisting(entry) || !selected.has(entry.localId) || entry.parentLocalId === null) continue;
+    if (covered.has(entry.localId) || isExcluded(entry) || resolvesToExisting(entry) || !selected.has(entry.localId) || entry.parentLocalId === null) continue;
     const parent = entryByLocalId.get(entry.parentLocalId);
     if (!parent || isExcluded(parent) || resolvesToExisting(parent)) continue;
     if (selected.has(parent.localId) || options.resumedAdoIdByLocalId.has(parent.localId)) continue;
@@ -123,8 +125,9 @@ export function checkExternalParentRoots<T extends WritePlanEntry>(
 ): ExternalParentRootCheck<T> {
   if (externalParentAdoId == null) return { status: 'none' };
   const selected = selectedLocalIds === undefined ? null : new Set(selectedLocalIds);
+  const covered = coveredHeadingIds(diff);
   const activeRoots = diff.filter((entry) => {
-    if (entry.parentLocalId !== null) return false;
+    if (entry.parentLocalId !== null || covered.has(entry.localId)) return false;
     if (entry.duplicateOverride?.linkTree === false) return false;
     if (isExcluded(entry)) return false;
     if (selected !== null && entry.action === 'create' && !selected.has(entry.localId)) return false;

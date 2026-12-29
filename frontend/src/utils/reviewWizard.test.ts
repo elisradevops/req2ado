@@ -3,7 +3,7 @@ import { buildKindGroups } from './warningKinds';
 import type { WarningRecord } from './warnings';
 import { gradeTone } from './qualityBands';
 import { unchosenCustomerLinkIds } from './writeGate';
-import { buildWizardModel, decisionTargets, finalGroups, mergeChangedEntries, nextOpenStep, type WizardEntry } from './reviewWizard';
+import { buildWizardModel, decisionTargets, finalGroups, mergeChangedEntries, nextOpenStep, type WizardEntry, wizardNotes } from './reviewWizard';
 
 // The review wizard's model (plan P2 C2): its phases and steps, built from the job as it stands, so every count is read from the diff and the
 // warnings and never kept on the side. A step's total is fixed for the job (decided + open): deciding moves rows from open to decided.
@@ -48,6 +48,12 @@ const step = (m: ReturnType<typeof model>, id: string) => m.steps.find((s) => s.
 const statuses = (m: ReturnType<typeof model>, id: string) => Object.fromEntries((step(m, id)?.rows ?? []).map((r) => [r.id, r.status]));
 
 describe('buildWizardModel', () => {
+  it('makes no step of a review finding that names no item: it is information', () => {
+    const warnings: WarningRecord[] = [{ kind: 'spreadsheet_mapped', severity: 'needs_review', nodeIds: [], raw: 'Read row by row.' }];
+    expect(model({ diff: [e('r1')], warnings }).steps.map((s) => s.id)).toEqual(['final']);
+    expect(wizardNotes(buildKindGroups(warnings)).map((group) => group.kind)).toEqual(['spreadsheet_mapped']);
+  });
+
   describe('headings to check', () => {
     const tree = (skip: Partial<WizardEntry> = {}, sub: Partial<WizardEntry> = {}) => [
       e('top', { type: 'Epic' }),
@@ -57,8 +63,13 @@ describe('buildWizardModel', () => {
     ];
     const headings = (m: ReturnType<typeof model>) => step(m, 'warn:headings_to_check')?.rows.map((r) => r.id) ?? [];
 
-    it('lists every level of heading whose requirements are all skipped or excluded, and no heading without requirements', () => {
-      expect(headings(model({ diff: tree() }))).toEqual(['top', 'sub']);
+    it('asks nothing about a heading whose requirements all already exist, in any step', () => {
+      const m = model({ diff: tree({ existingAdoId: 7 }) });
+      expect(headings(m)).toEqual([]);
+      expect(step(m, 'final')?.rows.map((r) => r.id)).toEqual(['bare']);
+    });
+
+    it('lists every level of heading whose requirements are all excluded, and no heading without requirements', () => {
       expect(headings(model({ diff: tree({ action: 'create', excluded: true }), leftOut: ['r1'] }))).toEqual(['top', 'sub']);
     });
 
@@ -252,7 +263,7 @@ describe('buildWizardModel', () => {
     });
     expect(statuses(m, 'warn:low_grounding')).toEqual({ F1: 'open' });
     expect(step(m, 'warn:headings_to_check')).toBeUndefined();
-    expect(step(m, 'warn:low_grounding')?.reasons?.F1).toContain('Nothing under it would be created.');
+    expect(step(m, 'warn:low_grounding')?.reasons?.F1).toContain('Every requirement under it is left out.');
   });
 
   it('an item left out is decided wherever it is still listed, never open', () => {

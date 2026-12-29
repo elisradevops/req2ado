@@ -8,6 +8,7 @@ import { decisionTargets, type WizardStep } from '../../../utils/reviewWizard';
 import type { DryRunDiffEntry } from '../../DiffTree';
 import { DecidedList, type DecidedItem } from '../DecidedList';
 import { DoThisNowCard } from '../DoThisNowCard';
+import { HEADINGS_HIDE, ROW_STACKS } from '../rowLayout';
 import { useRowSelection } from '../useRowSelection';
 import type { WizardDecision } from '../useWizardDecisions';
 import { DECISION_MEANING, DECISION_VARIANT, MEANING_TONE, decidedLabel, decidedOfItem, decisionButtonLabel } from '../wizardLabels';
@@ -209,7 +210,7 @@ export function CustomerLinkStep({
           hint={card.hint}
           extra={
             action === 1 ? (
-              <div className="w-[360px]">
+              <div className="w-[360px] max-w-full">
                 <Select aria-label="Area path where the customer requirements live" value={area} onChange={(event) => fillFromArea(event.target.value)} fullWidth wrap>
                   <option value="">Choose an area path…</option>
                   {areaOptions.map((option) => (
@@ -249,7 +250,7 @@ export function CustomerLinkStep({
 
       {action > 0 && (
         <div role="grid" aria-label="Customer links" aria-multiselectable="true" className="flex flex-col">
-          <div role="row" className="flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3">
+          <div role="row" className={cn('flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3', HEADINGS_HIDE)}>
             <span role="columnheader" className="w-[15px]">
               <span className="sr-only">Selected</span>
             </span>
@@ -287,6 +288,7 @@ export function CustomerLinkStep({
                 {...rowProps}
                 className={cn(
                   'hoverable-row flex cursor-pointer items-start gap-3 border-t border-hairline px-5 py-2 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                  ROW_STACKS,
                   rowProps['aria-selected'] && 'bg-accent-soft',
                 )}
               >

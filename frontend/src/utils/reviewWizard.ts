@@ -1,5 +1,6 @@
 import { failedCategoriesOf } from './diffFlagging';
-import { acknowledgementClears, kindProgress, type WarningKindGroup } from './warningKinds';
+import { coveredHeadingIds } from './reviewQueue';
+import { acknowledgementClears, kindProgress, type WarningKindGroup, type WarningAsks } from './warningKinds';
 import type { WarningRecord } from './warnings';
 import { UNATTACHED_ASSETS_KIND, unapprovedSkipIds, unchosenCustomerLinkIds, unresolvedAssetIds } from './writeGate';
 
@@ -28,6 +29,7 @@ export interface WizardStep {
   title: string;
   // The warning kind the step is for, when it is one.
   kind?: string;
+  asks?: WarningAsks;
   rows: WizardRow[];
   total: number;
   decided: number;
@@ -114,6 +116,7 @@ interface DraftStep {
   phase: WizardPhaseId;
   title: string;
   kind?: string;
+  asks?: WarningAsks;
   rows: DraftRow[];
   reasons?: Record<string, string[]>;
 }
@@ -161,6 +164,26 @@ function hasCustomerChoice(entry: WizardEntry): boolean {
 function itemRows(group: WarningKindGroup, reviewedIds: ReadonlySet<string>, leftOutIds: ReadonlySet<string>): DraftRow[] {
   const acceptedAway = kindProgress(group).allAcknowledged && acknowledgementClears(group);
   return group.nodeIds.map((id) => ({ id, target: 'item', decided: acceptedAway || reviewedIds.has(id) || leftOutIds.has(id) }));
+}
+
+// What the wizard does with a finding (its kind's `asks`). Fix findings are always steps: they are what Write waits for. A Review finding
+// is a step only when it asks for something and names the items to do it on.
+function isReviewStep(group: WarningKindGroup): boolean {
+  return (group.meta.asks === 'decide' || group.meta.asks === 'change') && group.nodeIds.length > 0;
+}
+
+// "For your information": what happened that asks nothing.
+export function wizardNotes(groups: ReadonlyArray<WarningKindGroup>): WarningKindGroup[] {
+  return groups.filter(
+    (group) =>
+      group.meta.asks !== 'missing' &&
+      (group.group === 'info' || (group.group === 'review' && !isReviewStep(group) && group.kind !== UNATTACHED_ASSETS_KIND)),
+  );
+}
+
+// Content that may be missing: shown to check before writing. It asks for no click and never holds the write.
+export function itemsToCheck(groups: ReadonlyArray<WarningKindGroup>): WarningKindGroup[] {
+  return groups.filter((group) => group.meta.asks === 'missing');
 }
 
 // A kind cleared only on purpose, or one that names no items: one row per finding, decided when acknowledged or when one of its items is
@@ -295,8 +318,15 @@ export function buildWizardModel<T extends WizardEntry>({ diff, kindGroups, revi
     ['review', 'warn', 2],
   ] as const) {
     for (const kindGroup of kindGroups) {
-      if (kindGroup.group !== group || OWN_STEP_KINDS.has(kindGroup.kind) || readWrong?.kinds.has(kindGroup.kind)) continue;
-      drafts.push({ id: `${prefix}:${kindGroup.kind}`, phase, title: kindGroup.meta.title, kind: kindGroup.kind, rows: kindRows(kindGroup, reviewedIds, leftOutIds) });
+      if (kindGroup.group !== group || (group === 'review' && !isReviewStep(kindGroup)) || OWN_STEP_KINDS.has(kindGroup.kind) || readWrong?.kinds.has(kindGroup.kind)) continue;
+      drafts.push({
+        id: `${prefix}:${kindGroup.kind}`,
+        phase,
+        title: kindGroup.meta.title,
+        kind: kindGroup.kind,
+        asks: kindGroup.meta.asks,
+        rows: kindRows(kindGroup, reviewedIds, leftOutIds),
+      });
     }
   }
 
@@ -316,14 +346,18 @@ export function buildWizardModel<T extends WizardEntry>({ diff, kindGroups, revi
     ];
   }
 
+  const covered = coveredHeadingIds(diff);
   const emptyHeadings = emptyHeadingIds(diff);
   drafts.push({
     id: 'warn:headings_to_check',
     phase: 2,
     title: TITLES.headings,
     rows: emptyHeadings.map((id) => ({ id, target: 'item', decided: reviewedIds.has(id) || leftOutIds.has(id) })),
-    reasons: Object.fromEntries(emptyHeadings.map((id) => [id, ['Nothing under it would be created.']])),
+    reasons: Object.fromEntries(emptyHeadings.map((id) => [id, ['Every requirement under it is left out.']])),
   });
+
+  // Headings the write leaves out have nothing to decide in any step.
+  for (const draft of drafts) draft.rows = draft.rows.filter((row) => row.target !== 'item' || !covered.has(row.id));
 
   askOnce(drafts);
 
@@ -332,7 +366,7 @@ export function buildWizardModel<T extends WizardEntry>({ diff, kindGroups, revi
     phase: 3,
     title: TITLES.final,
     rows: diff
-      .filter((entry) => entry.action === 'create')
+      .filter((entry) => entry.action === 'create' && !covered.has(entry.localId))
       .map((entry) => ({ id: entry.localId, target: 'item', decided: reviewedIds.has(entry.localId) || leftOutIds.has(entry.localId) })),
   });
 
@@ -414,4 +448,27 @@ export function finalGroups<T extends WizardEntry>(entries: ReadonlyArray<T>, ki
   const gradeKey = (entry: T) => (typeof entry.qualityScore === 'number' ? entry.qualityScore : Number.POSITIVE_INFINITY);
   needsLook.sort((a, b) => gradeKey(a) - gradeKey(b));
   return { needsLook, noIssues };
+}
+
+// Items that leave with the given ones: everything under a heading among them that is not already listed or left out. Said on the Exclude
+// button, so excluding a heading is never a surprise.
+export function underneathCount(
+  ids: ReadonlyArray<string>,
+  entries: ReadonlyMap<string, { localId: string; parentLocalId?: string | null }>,
+  leftOutIds: ReadonlySet<string>,
+): number {
+  const chosen = new Set(ids);
+  let count = 0;
+  for (const entry of entries.values()) {
+    if (chosen.has(entry.localId) || leftOutIds.has(entry.localId)) continue;
+    const seen = new Set<string>();
+    for (let parent = entry.parentLocalId; parent && !seen.has(parent); parent = entries.get(parent)?.parentLocalId) {
+      if (chosen.has(parent)) {
+        count += 1;
+        break;
+      }
+      seen.add(parent);
+    }
+  }
+  return count;
 }

@@ -8,6 +8,7 @@ export interface ReviewQueueEntry {
   action: string;
   reviewed?: boolean;
   excluded?: boolean;
+  existingAdoId?: number | null;
   qualityScore?: number | null;
   groundingScore?: number | null;
   qualityConfidence?: string | null;
@@ -31,16 +32,51 @@ export function isExcludedWithAncestors(
   return result;
 }
 
+// New Epics and Features whose requirements all already exist in Azure DevOps: none under them is to be created and at least one is
+// skipped or reused. A write leaves them out, so nothing is asked about them. Mirrors the orchestrator's coveredHeadingIds
+// (diff-summary.ts), which is what the write follows.
+export function coveredHeadingIds(entries: ReadonlyArray<ReviewQueueEntry>): Set<string> {
+  const byId = new Map(entries.map((entry) => [entry.localId, entry]));
+  const cache = new Map<string, boolean>();
+  const holdsNew = new Set<string>();
+  const holdsExisting = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type !== 'Requirement' || isExcludedWithAncestors(entry, byId, cache)) continue;
+    const exists = (entry.action === 'reuse' || entry.action === 'dedup_skip') && entry.existingAdoId != null;
+    const into = exists ? holdsExisting : entry.action === 'create' ? holdsNew : null;
+    if (into === null) continue;
+    const seen = new Set<string>();
+    for (let id = entry.parentLocalId; id && !seen.has(id); id = byId.get(id)?.parentLocalId ?? null) {
+      seen.add(id);
+      into.add(id);
+    }
+  }
+  const isNewHeading = (entry: ReviewQueueEntry) => entry.type !== 'Requirement' && entry.action === 'create';
+  const covered = new Set(
+    entries.filter((entry) => isNewHeading(entry) && holdsExisting.has(entry.localId) && !holdsNew.has(entry.localId)).map((entry) => entry.localId),
+  );
+  // A heading with no requirements of its own, under a covered one, would be left with no parent.
+  for (let added = true; added; ) {
+    added = false;
+    for (const entry of entries) {
+      if (covered.has(entry.localId) || !isNewHeading(entry) || holdsNew.has(entry.localId)) continue;
+      if (entry.parentLocalId && covered.has(entry.parentLocalId)) added = covered.add(entry.localId).has(entry.localId);
+    }
+  }
+  return covered;
+}
+
 // "N of M reviewed" for the write bar (the Jobs list's count is the same rule, mirrored in the orchestrator's review-progress.ts).
 // Reviewable = a new item (action 'create') that is not excluded, itself or through an excluded ancestor (confirm drops those too);
 // reviewed = of those, the ones marked reviewed. Reuse and near-duplicate entries are not written, so they are not counted.
 export function reviewProgress(entries: ReviewQueueEntry[]): { reviewed: number; reviewable: number } {
   const byId = new Map(entries.map((entry) => [entry.localId, entry]));
   const cache = new Map<string, boolean>();
+  const covered = coveredHeadingIds(entries);
   let reviewed = 0;
   let reviewable = 0;
   for (const entry of entries) {
-    if (entry.action !== 'create' || isExcludedWithAncestors(entry, byId, cache)) continue;
+    if (entry.action !== 'create' || covered.has(entry.localId) || isExcludedWithAncestors(entry, byId, cache)) continue;
     reviewable += 1;
     if (entry.reviewed) reviewed += 1;
   }

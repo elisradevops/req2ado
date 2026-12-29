@@ -68,6 +68,19 @@ function renderStep({
 }
 
 describe('ItemDecisionStep: items', () => {
+  it('says how many items go with an excluded heading', () => {
+    renderStep({ s: step('fix:k', [['p', 'open']]), kindGroup: group([record('Same title', ['p'])]), reviewedIds: new Set(), leftOutIds: new Set(['e']) });
+    // a, b, c, d and f sit under it; e is already left out.
+    expect(screen.getByRole('button', { name: 'Exclude (+5 under it)' })).toBeInTheDocument();
+  });
+
+  it('a step about changing items offers Keep as is and Open item, and no Exclude', () => {
+    renderStep({ s: { ...step('warn:k', ITEM_ROWS), asks: 'change' } });
+    expect(screen.getByRole('button', { name: 'Keep as is · all 3' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Exclude/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Open item for Boiler heats in 90 s' })).toBeInTheDocument();
+  });
+
   it('excludes every open row with one decision when nothing is ticked', () => {
     const { decide } = renderStep();
     fireEvent.click(screen.getByRole('button', { name: 'Exclude · all 3' }));
