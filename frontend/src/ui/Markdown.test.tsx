@@ -305,3 +305,35 @@ describe('markedTokens', () => {
     expect(container.textContent).toContain('10 N and 5N');
   });
 });
+
+describe('DescriptionMarkdown line breaks', () => {
+  it('keeps each line of a paragraph and of a list item on its own line', () => {
+    const { container } = render(<DescriptionMarkdown>{'The unit shall:\nstart on power\nreport its state\n- stop on fault\n  within 1 s'}</DescriptionMarkdown>);
+    expect(container.querySelectorAll('p br')).toHaveLength(2);
+    expect(container.querySelectorAll('li br')).toHaveLength(1);
+  });
+
+  it('leaves chat markdown joining lines, as before', () => {
+    const { container } = render(<Markdown>{'one\ntwo'}</Markdown>);
+    expect(container.querySelector('br')).toBeNull();
+  });
+});
+
+describe('DescriptionMarkdown mixed-direction lines', () => {
+  // jsdom does no bidi layout, so this pins the style that makes the browser pick each line's direction on its own.
+  const PER_LINE = '[unicode-bidi:plaintext]';
+
+  it('gives paragraphs and list items a direction per line, with and without marked words', () => {
+    for (const markedTokens of [undefined, ['TBD']]) {
+      const { container, unmount } = render(<DescriptionMarkdown markedTokens={markedTokens}>{'The unit shall:\nתדווח על מצב תקין.\n\n- עצירה'}</DescriptionMarkdown>);
+      expect(container.querySelector('p')!.className).toContain(PER_LINE);
+      expect(container.querySelector('li')!.className).toContain(PER_LINE);
+      unmount();
+    }
+  });
+
+  it('leaves chat markdown as before', () => {
+    const { container } = render(<Markdown>{'one'}</Markdown>);
+    expect(container.querySelector('p')!.className).not.toContain(PER_LINE);
+  });
+});

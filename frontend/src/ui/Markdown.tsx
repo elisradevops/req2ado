@@ -73,17 +73,44 @@ function markTokens(children: ReactNode, tokens: readonly string[]): ReactNode {
   return walk(children);
 }
 
-export function Markdown({ children, markedTokens }: { children: string; markedTokens?: readonly string[] }): React.ReactElement {
+type MarkdownNode = { type: string; value?: string; children?: MarkdownNode[] };
+
+// A description's line breaks are the author's own layout (the lines of one spreadsheet cell, say), and ADO keeps them as <br>. Markdown
+// would join those lines into one paragraph, so each one becomes a real break.
+function remarkLineBreaks() {
+  const walk = (node: MarkdownNode): void => {
+    if (!node.children) return;
+    node.children = node.children.flatMap((child) => {
+      if (child.type !== 'text') {
+        walk(child);
+        return [child];
+      }
+      return (child.value ?? '')
+        .split('\n')
+        .flatMap((line, index) => [...(index > 0 ? [{ type: 'break' }] : []), ...(line ? [{ type: 'text', value: line }] : [])]);
+    });
+  };
+  return walk;
+}
+
+export function Markdown({ children, markedTokens, keepLineBreaks }: { children: string; markedTokens?: readonly string[]; keepLineBreaks?: boolean }): React.ReactElement {
+  const marked = markedTokens && markedTokens.length > 0 ? markedTokens : undefined;
+  // A description may mix Hebrew and English lines in one paragraph, and dir="auto" reads only the first; plaintext decides line by line.
+  const perLine = keepLineBreaks ? ' [unicode-bidi:plaintext]' : '';
   const components: Components =
-    markedTokens && markedTokens.length > 0
+    marked || keepLineBreaks
       ? {
           ...CHAT_MARKDOWN_COMPONENTS,
-          p: ({ children: inner }) => <p dir="auto" className="mb-1.5 text-sm leading-relaxed text-ink-1 last:mb-0">{markTokens(inner, markedTokens)}</p>,
-          li: ({ children: inner }) => <li>{markTokens(inner, markedTokens)}</li>,
+          p: ({ children: inner }) => (
+            <p dir="auto" className={`mb-1.5 text-sm leading-relaxed text-ink-1 last:mb-0${perLine}`}>
+              {marked ? markTokens(inner, marked) : inner}
+            </p>
+          ),
+          li: ({ children: inner }) => <li className={perLine.trim() || undefined}>{marked ? markTokens(inner, marked) : inner}</li>,
         }
       : CHAT_MARKDOWN_COMPONENTS;
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+    <ReactMarkdown remarkPlugins={keepLineBreaks ? [remarkGfm, remarkLineBreaks] : [remarkGfm]} components={components}>
       {children}
     </ReactMarkdown>
   );
@@ -376,7 +403,11 @@ export function DescriptionMarkdown({ children, markedTokens }: { children: stri
     <>
       {segments.map((segment, index) => (
         <Fragment key={index}>
-          {segment && <Markdown markedTokens={markedTokens}>{segment}</Markdown>}
+          {segment && (
+            <Markdown markedTokens={markedTokens} keepLineBreaks>
+              {segment}
+            </Markdown>
+          )}
           {tables[index] && <TrustedTable tableHtml={tables[index]} />}
         </Fragment>
       ))}
