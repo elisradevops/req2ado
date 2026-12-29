@@ -615,7 +615,7 @@ def build_study(
     if describe:
         glossary = {g["term"]: g["definition"] for g in (found.glossary if found else []) if g.get("term") and g.get("definition")}
         context = (
-            build_file_context(doc.tables, document_format=str(doc.document.format), glossary=glossary, notes=notes)
+            build_file_context(doc.tables, document_format=str(doc.document.format), glossary=glossary, notes=notes, rules=rules)
             if spreadsheet
             else build_document_context(doc, glossary=glossary, notes=notes)
         )

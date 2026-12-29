@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.canonical.model import BlockKind, CanonicalDoc, Table
 from app.leveling.sheet_study import SheetPlan, infer_sheet_plan
+from app.study.file_rules import TableRule, _grid
 
 VERSION = 1
 TEXT_MAX_CHARS = 3000
@@ -42,7 +43,7 @@ _NOT_TERMS = frozenset(
 )
 
 Language = Literal["en", "he", "mixed"]
-Role = Literal["id", "title", "text", "section", "group", "unused"]
+Role = Literal["id", "title", "text", "section", "group", "type", "parent", "tags", "requirement_type", "unused"]
 Origin = Literal["file", "ai"]
 
 
@@ -60,12 +61,18 @@ class Section(BaseModel):
     rows: int = 0
 
 
+class LeftOut(BaseModel):
+    type: str  # the item type the file wrote, or "" when the row could not be read as an item
+    rows: int
+
+
 class Sheet(BaseModel):
     name: str | None
     rows: int
     columns: list[Column]
     sections: list[Section] = Field(default_factory=list)
     idPattern: str | None = None
+    leftOut: list[LeftOut] = Field(default_factory=list)  # rows of an export that are not imported
 
 
 class Term(BaseModel):
@@ -202,6 +209,10 @@ _ROLE_MEANING: dict[Role, str] = {
     "text": "requirement text",
     "section": "section number",
     "group": "section name",
+    "type": "item type",
+    "parent": "parent link",
+    "tags": "tags",
+    "requirement_type": "requirement type",
     "unused": "not used",
 }
 _LANGUAGE_NAME = {"en": "English", "he": "Hebrew", "mixed": "Hebrew and English"}
@@ -219,6 +230,9 @@ def _render(context: FileContext, *, terms: int, depth: int) -> str:
     has_ids = any(s.idPattern for s in context.sheets)
     document = [context.purpose] if context.purpose else []
     document.append(f"Spreadsheet, {_count(rows, 'requirement' if has_ids else 'row')}.")
+    left = [x for sheet in context.sheets for x in sheet.leftOut]
+    if left:
+        document.append("Not imported: " + ", ".join(_count(x.rows, f"{x.type or 'untyped'} row") for x in left) + ".")
     header, content = context.headerLanguage, context.contentLanguage
     if header and content and header != content:
         document.append(f"Headers are in {_LANGUAGE_NAME[header]}, the text is in {_LANGUAGE_NAME[content]}.")
@@ -497,6 +511,76 @@ def build_document_context(
     )
 
 
+def _rule_role(column: int, rule: TableRule) -> Role:
+    """A column's part in an export whose own headings say what each item is (app.study.file_rules)."""
+    if column == rule.type_col:
+        return "type"
+    if column in rule.level_cols or column == rule.title_col:
+        return "title"
+    if column == rule.customer_id_col:
+        return "id"
+    if column in rule.description_cols:
+        return "text"
+    if column == rule.tags_col:
+        return "tags"
+    if column == rule.requirement_type_col:
+        return "requirement_type"
+    if rule.nesting == "id_parent" and column in (rule.id_col, rule.parent_col):
+        return "parent"
+    return "unused"
+
+
+def _rule_sheet(table: Table, rule: TableRule) -> tuple[Sheet, list[str], list[str]]:
+    """The sheet as the rule that builds its items reads it, with its headers and the text of its imported rows. Read this way and no
+    other: a second guess at the columns would tell the reader, and the model, something the items do not show."""
+    grid = _grid(table)
+    headers = grid[rule.header_row]
+    body = grid[rule.header_row + 1 :]
+    columns = [
+        Column(
+            header=_clean(headers[index], 200) or f"Column {index + 1}",
+            role=_rule_role(index, rule),
+            readBy="code",
+            example=_clean(next((r[index] for r in body if r[index].strip()), ""), 120) or None,
+        )
+        for index in range(min(len(headers), MAX_COLUMNS))
+    ]
+    kept = rule.kept
+    by_position = dict(enumerate(rule.rows))
+    paths: dict[int, str] = {}
+    under: dict[int, int] = {}
+    for position, row in by_position.items():
+        if row.type is None or row.skipped is not None:
+            continue
+        if row.type == "Requirement":
+            if row.parent is not None:
+                under[row.parent] = under.get(row.parent, 0) + 1
+            continue
+        names, at, seen = [], position, set()
+        while at is not None and at not in seen:
+            seen.add(at)
+            names.append(_clean(by_position[at].title, 60))
+            at = by_position[at].parent
+        paths[position] = _clean(" / ".join(reversed(names)), 200)
+    skipped: dict[str, int] = {}
+    for row in rule.rows:
+        if row.skipped:
+            label = _clean(row.raw_type, 40)
+            skipped[label] = skipped.get(label, 0) + 1
+    codes = [grid[r.row][rule.customer_id_col].strip() for r in kept] if rule.customer_id_col is not None else []
+    first_code = next((c for c in codes if c), "")
+    sheet = Sheet(
+        name=_clean(table.caption, 200) if table.caption else None,
+        rows=sum(1 for r in kept if r.type == "Requirement"),
+        columns=columns,
+        sections=[Section(number=None, name=name, nameOrigin="file", rows=under.get(at, 0)) for at, name in list(paths.items())[:MAX_SECTIONS]],
+        idPattern=_clean(re.sub(r"\d", "#", first_code), 40) or None,
+        leftOut=[LeftOut(type=t, rows=n) for t, n in list(skipped.items())[:10]],
+    )
+    texts = [r.title for r in kept] + [grid[r.row][c] for r in kept for c in rule.description_cols if grid[r.row][c]]
+    return sheet, headers, texts
+
+
 def build_file_context(
     tables: list[Table],
     *,
@@ -504,14 +588,22 @@ def build_file_context(
     plans: Mapping[str, SheetPlan] | None = None,
     glossary: Mapping[str, str] | None = None,
     notes: str | None = None,
+    rules: Mapping[str, TableRule] | None = None,
 ) -> FileContext | None:
     """The code-only context of a table-based file, or None when no table has rows. `plans` (table id -> plan) are the model's reading of
-    the columns where it gave one; other tables are read by the deterministic rules."""
+    the columns where it gave one; other tables are read by the deterministic rules. A table with a rule in `rules` is read by that rule."""
     sheets: list[Sheet] = []
     headers_seen: list[str] = []
     body_seen: list[str] = []
     for table in tables[:MAX_SHEETS]:
         grid = [[cell.text if cell is not None else "" for cell in row] for row in table.cells]
+        rule = (rules or {}).get(table.id)
+        if rule is not None:
+            sheet, headers, texts = _rule_sheet(table, rule)
+            headers_seen += headers
+            body_seen += texts
+            sheets.append(sheet)
+            continue
         ai_plan = (plans or {}).get(table.id)
         plan = ai_plan or infer_sheet_plan(table)
         header_rows = plan.header_rows if plan else 1

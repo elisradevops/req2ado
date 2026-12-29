@@ -112,6 +112,10 @@
                     "text",
                     "section",
                     "group",
+                    "type",
+                    "parent",
+                    "tags",
+                    "requirement_type",
                     "unused"
                   ]
                 },
@@ -184,6 +188,20 @@
               "null"
             ],
             "maxLength": 40
+          },
+          "leftOut": {
+            "type": "array",
+            "maxItems": 10,
+            "description": "Rows of an export that are not imported, by the item type the file wrote.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "rows"],
+              "properties": {
+                "type": { "type": "string", "maxLength": 40 },
+                "rows": { "type": "integer", "minimum": 0 }
+              }
+            }
           }
         }
       }

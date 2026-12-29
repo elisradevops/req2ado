@@ -46,6 +46,17 @@ describe('FileContextPanel', () => {
     expect(screen.getByTestId('file-context').textContent).not.toContain('§');
   });
 
+  it('shows an export\'s item type column and the rows that are not imported', () => {
+    const sheet = {
+      ...context.sheets[0]!,
+      columns: [{ header: 'Work Item Type', role: 'type' as const, readBy: 'code' as const, example: 'Epic' }],
+      leftOut: [{ type: 'Test Case', rows: 68 }],
+    };
+    render(<FileContextPanel context={{ ...context, sheets: [sheet] }} />);
+    expect(screen.getByText('Item type')).toBeInTheDocument();
+    expect(screen.getByText('Not imported: 68 Test Case rows.')).toBeInTheDocument();
+  });
+
   it('copies the text exactly as sent', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });

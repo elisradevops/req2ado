@@ -161,9 +161,11 @@ export interface FileContext {
   sheets: {
     name: string | null;
     rows: number;
-    columns: { header: string; role: 'id' | 'title' | 'text' | 'section' | 'group' | 'unused'; readBy: 'code' | 'ai'; example: string | null }[];
+    columns: { header: string; role: 'id' | 'title' | 'text' | 'section' | 'group' | 'type' | 'parent' | 'tags' | 'requirement_type' | 'unused'; readBy: 'code' | 'ai'; example: string | null }[];
     sections: { number: string | null; name: string | null; nameOrigin: 'file' | 'ai' | null; rows: number }[];
     idPattern: string | null;
+    // Rows of an export that are not imported, by the item type the file wrote.
+    leftOut?: { type: string; rows: number }[];
   }[];
   terms: { term: string; definition: string | null; origin: 'file' | 'ai' }[];
   standards: string[];

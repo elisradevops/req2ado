@@ -10,6 +10,10 @@ const ROLE_LABEL: Record<FileContext['sheets'][number]['columns'][number]['role'
   text: 'Requirement text',
   section: 'Section number',
   group: 'Section name',
+  type: 'Item type',
+  parent: 'Parent link',
+  tags: 'Tags',
+  requirement_type: 'Requirement type',
   unused: 'Not used',
 };
 
@@ -200,6 +204,11 @@ function Columns({ context }: { context: FileContext }): React.ReactElement {
               ))}
             </tbody>
           </table>
+          {(sheet.leftOut?.length ?? 0) > 0 && (
+            <p className="mt-2 text-sm text-ink-2">
+              Not imported: {sheet.leftOut?.map((x) => counted(x.rows, `${x.type || 'untyped'} row`)).join(', ')}.
+            </p>
+          )}
         </div>
       ))}
     </section>

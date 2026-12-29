@@ -24,7 +24,7 @@ export interface FileContext {
      */
     columns: {
       header: string;
-      role: 'id' | 'title' | 'text' | 'section' | 'group' | 'unused';
+      role: 'id' | 'title' | 'text' | 'section' | 'group' | 'type' | 'parent' | 'tags' | 'requirement_type' | 'unused';
       readBy: 'code' | 'ai';
       example: string | null;
     }[];
@@ -41,6 +41,15 @@ export interface FileContext {
       rows: number;
     }[];
     idPattern: string | null;
+    /**
+     * Rows of an export that are not imported, by the item type the file wrote.
+     *
+     * @maxItems 10
+     */
+    leftOut?: {
+      type: string;
+      rows: number;
+    }[];
   }[];
   /**
    * @maxItems 40

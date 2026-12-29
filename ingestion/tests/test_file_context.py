@@ -29,6 +29,7 @@ from app.leveling.file_context import (
     section_names,
 )
 from app.leveling.study import build_study
+from app.study.file_rules import study_table
 
 SCHEMA = json.loads((Path(__file__).parents[2] / "shared" / "schemas" / "file-context.schema.json").read_text())
 HEADERS = ["מס׳", "סעיף מעודכן", "דרישה", "נושא - כותרת המקור", "נוסח מוצע"]
@@ -266,3 +267,47 @@ def test_pieces_of_ids_are_not_terms_and_an_empty_system_line_is_dropped() -> No
 
     assert context is not None and [t.term for t in context.terms] == ["UDP"]
     assert add_ai(context, {"purpose": "Radio needs.", "system": "The system"}, []).system is None
+
+
+_EXPORT = [
+    ["Work Item Type", "Title 1", "Title 2", "Title 3", "Assigned To", "Customer ID", "Description"],
+    ["Epic", "Customer Software", "", "", "Alex", "", "Software requirements of the unit."],
+    ["Feature", "", "Command Station", "", "Alex", "", "Software of the command station."],
+    ["Requirement", "", "", "Command model", "Alex", "CMD-001", "The software shall implement a command model."],
+    ["Requirement", "", "", "Mission creation", "Alex", "CMD-002", "The software shall create missions."],
+    ["Test Case", "", "", "Verify the command model", "Alex", "CMD-001", "Open the console."],
+]
+
+
+def _export_context():
+    table = _table(_EXPORT[0], _EXPORT[1:])
+    rule = study_table(table)
+    assert rule is not None
+    return build_file_context([table], document_format="csv", rules={table.id: rule})
+
+
+def test_an_export_is_shown_as_the_rule_that_builds_its_items_reads_it() -> None:
+    sheet = _export_context().sheets[0]
+
+    assert {c.header: c.role for c in sheet.columns} == {
+        "Work Item Type": "type",
+        "Title 1": "title",
+        "Title 2": "title",
+        "Title 3": "title",
+        "Assigned To": "unused",
+        "Customer ID": "id",
+        "Description": "text",
+    }
+    assert sheet.rows == 2
+    assert [(s.name, s.rows) for s in sheet.sections] == [("Customer Software", 0), ("Customer Software / Command Station", 2)]
+    assert [(x.type, x.rows) for x in sheet.leftOut] == [("Test Case", 1)]
+    assert sheet.idPattern == "CMD-###"
+
+
+def test_the_text_given_to_the_model_states_the_export_columns_and_what_is_left_out() -> None:
+    text = _export_context().text
+
+    assert "Title 3 = title" in text
+    assert "Work Item Type = item type" in text
+    assert "Not imported: 1 Test Case row" in text
+    assert "Alex" not in text
