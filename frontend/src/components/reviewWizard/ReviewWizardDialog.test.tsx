@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { ReviewWizardDialog } from './ReviewWizardDialog';
 import { applyReviewDecision, setWarningsAcknowledged } from '../../api/jobs';
 import { buildWizardModel, type WizardModel, type WizardStep, type WizardStepId } from '../../utils/reviewWizard';
+import { buildKindGroups } from '../../utils/warningKinds';
 import type { WarningKindGroup } from '../../utils/warningKinds';
 
 vi.mock('../../api/jobs', () => ({ applyReviewDecision: vi.fn(), setWarningsAcknowledged: vi.fn() }));
@@ -51,12 +52,12 @@ function model(steps: WizardStep[]): WizardModel {
 }
 
 const FIXES_OPEN = [
-  step('skips', 1, 'Skips to approve', 2, 1),
+  step('skips', 1, 'Already in Azure DevOps', 2, 1),
   step('imported', 1, 'Imported before, not matched', 0, 3),
   step('warn:near_duplicate', 2, 'Same as an existing item, but another Customer ID or section', 1, 0, 'near_duplicate'),
   step('final', 3, 'Final items review', 4, 0),
 ];
-const FIXES_DONE = [step('skips', 1, 'Skips to approve', 0, 3), ...FIXES_OPEN.slice(1)];
+const FIXES_DONE = [step('skips', 1, 'Already in Azure DevOps', 0, 3), ...FIXES_OPEN.slice(1)];
 
 const kindGroups = [{ kind: 'near_duplicate', group: 'review', nodeIds: [], records: [], meta: { title: 'Same', means: 'Both are kept.' } }] as unknown as WarningKindGroup[];
 
@@ -133,12 +134,25 @@ describe('ReviewWizardDialog', () => {
     expect(screen.getByTestId('step-links')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Figures and tables/ }));
     expect(screen.getByTestId('step-assets')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Skips/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Already in/ }));
     expect(screen.getByTestId('step-skips')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Imported before/ }));
     expect(screen.getByTestId('step-item')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /All items, riskiest first/ }));
     expect(screen.getByTestId('step-final')).toBeInTheDocument();
+  });
+
+  it('shows the notes under "For your information", outside the steps', () => {
+    const notes = buildKindGroups([
+      { kind: 'columns_not_imported', severity: 'auto_fixed', nodeIds: [], detail: {}, raw: 'Two columns were not read.' },
+    ]);
+    setup(FIXES_OPEN, { kindGroups: notes });
+    fireEvent.click(screen.getByRole('button', { name: /For your information/ }));
+    expect(screen.getByRole('heading', { level: 2, name: 'For your information' })).toBeInTheDocument();
+    expect(screen.getByText('Two columns were not read.')).toBeInTheDocument();
+    expect(screen.queryByTestId(/^step-/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Already in/ }));
+    expect(screen.getByTestId('step-skips')).toBeInTheDocument();
   });
 
   it('a decision is sent once with its step, busy shows only in that step, and a refusal shows in that step only', async () => {
@@ -151,7 +165,7 @@ describe('ReviewWizardDialog', () => {
     expect(screen.getByTestId('step-skips')).toHaveAttribute('data-busy', 'true');
     fireEvent.click(screen.getByRole('button', { name: /Same as an existing item/ }));
     expect(screen.getByTestId('step-item')).toHaveAttribute('data-busy', 'false');
-    fireEvent.click(screen.getByRole('button', { name: /Skips/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Already in/ }));
     await act(async () => refuse(new Error('boom')));
     expect(screen.getByRole('alert')).toHaveTextContent('The decision was not saved. Nothing changed. Try again.');
     fireEvent.click(screen.getByRole('button', { name: /Same as an existing item/ }));
@@ -174,7 +188,7 @@ describe('ReviewWizardDialog', () => {
   });
 
   it('says every step is decided when nothing is open anywhere', () => {
-    setup([step('skips', 1, 'Skips to approve', 0, 2), step('final', 3, 'Final items review', 0, 1)]);
+    setup([step('skips', 1, 'Already in Azure DevOps', 0, 2), step('final', 3, 'Final items review', 0, 1)]);
     expect(screen.getByRole('status')).toHaveTextContent('Every step is decided.');
     expect(within(screen.getByRole('status')).queryByRole('button')).not.toBeInTheDocument();
   });

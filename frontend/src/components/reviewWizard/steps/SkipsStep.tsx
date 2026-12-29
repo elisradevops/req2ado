@@ -10,6 +10,7 @@ import type { DryRunDiffEntry } from '../../DiffTree';
 import { FieldCompare } from '../../FieldCompare';
 import { DecidedList } from '../DecidedList';
 import { DoThisNowCard } from '../DoThisNowCard';
+import { HEADINGS_HIDE, ROW_STACKS } from '../rowLayout';
 import { useRowSelection } from '../useRowSelection';
 import type { WizardDecision } from '../useWizardDecisions';
 import { DECISION_MEANING, DECISION_VARIANT, MEANING_TONE, decisionButtonLabel, decidedOfItem, nowCardText } from '../wizardLabels';
@@ -23,6 +24,13 @@ import { DECISION_ICON, DetailsButton } from '../wizardVisuals';
 function matchOf(entry: DryRunDiffEntry): { id: number | null; similarity: number | null } {
   if (entry.duplicateOf) return { id: entry.duplicateOf.existingAdoId, similarity: entry.duplicateOf.similarity };
   return { id: entry.existingAdoId ?? null, similarity: entry.similarity ?? null };
+}
+
+// An item this file wrote before is not a near-duplicate: it is the same item, with other text now.
+function matchLabel(entry: DryRunDiffEntry, id: number | null): string {
+  const what = entry.action === 'reuse' ? 'Already written, text changed' : 'Near-duplicate';
+  if (id === null) return what;
+  return entry.action === 'reuse' ? `${what}: WI-${id}` : `${what} of WI-${id}`;
 }
 
 export function SkipsStep({
@@ -148,7 +156,7 @@ export function SkipsStep({
 
       {openIds.length > 0 && (
         <div role="grid" aria-label="Skips to approve" aria-multiselectable="true" className="flex flex-col">
-          <div role="row" className="flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3">
+          <div role="row" className={cn('flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3', HEADINGS_HIDE)}>
             <span role="columnheader" className="w-[15px]">
               <span className="sr-only">Selected</span>
             </span>
@@ -177,6 +185,7 @@ export function SkipsStep({
                   {...rowProps}
                   className={cn(
                     'hoverable-row flex cursor-pointer items-start gap-3 border-t border-hairline px-5 py-2.5 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                    ROW_STACKS,
                     rowProps['aria-selected'] && 'bg-accent-soft',
                   )}
                 >
@@ -189,7 +198,7 @@ export function SkipsStep({
                   </span>
                   <span role="gridcell" className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-ink-1">{match.id !== null ? `Near-duplicate of WI-${match.id}` : 'Near-duplicate'}</span>
+                      <span className="font-semibold text-ink-1">{matchLabel(entry, match.id)}</span>
                       {match.similarity !== null && <Chip className="bg-surface-alt text-ink-2">{Math.round(match.similarity * 100)}% similar</Chip>}
                     </span>
                     {read?.title && <span className="text-meta text-ink-3">{read.title}</span>}

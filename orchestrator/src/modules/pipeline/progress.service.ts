@@ -1,3 +1,4 @@
+import { liveDoneKey, liveLatestKey } from './live-channels';
 import type { ProgressEvent } from '@req2ado/shared-ts';
 
 // Job transparency (docs/job-transparency-implementation-plan.md, B4): one
@@ -241,6 +242,9 @@ export class ProgressTracker {
     const previous = this.seen.get(units.stage);
     if (units.stage === 'parse' && previous?.unit === 'pages' && units.unit !== 'pages') {
       this.seen.set('parse', { ...previous, complete: previous.complete || units.complete === true });
+    } else if (units.stage === 'score' && previous?.total === units.total && previous.done > units.done) {
+      // Scoring is counted per finished call, so a later batch event can carry an older, smaller count.
+      this.seen.set(units.stage, { ...units, done: previous.done });
     } else {
       this.seen.set(units.stage, units);
     }
@@ -279,6 +283,7 @@ export interface ProgressRedisCommands {
   set(key: string, value: string, mode: 'EX', seconds: number): Promise<unknown>;
   get(key: string): Promise<string | null>;
   hgetall(key: string): Promise<Record<string, string>>;
+  del(...keys: string[]): Promise<unknown>;
 }
 
 export interface ProgressRedisSubscriber {
@@ -295,6 +300,7 @@ export const unitsChannel = (jobId: string): string => `job-events:${jobId}:unit
 export const unitsLatestKey = (jobId: string): string => `job-events:${jobId}:units-latest`;
 export const progressChannel = (jobId: string): string => `job-events:${jobId}:progress`;
 export const progressLatestKey = (jobId: string): string => `job-events:${jobId}:progress-latest`;
+export const progressAttemptKey = (jobId: string): string => `job-events:${jobId}:progress-attempt`;
 
 function parseUnits(raw: string): ProgressUnits | null {
   try {
@@ -355,6 +361,29 @@ export class ProgressService {
     } catch (err) {
       // eslint-disable-next-line no-console -- no structured logger in this module yet
       console.error(`ProgressService failed to publish progress for job ${jobId}:`, err);
+    }
+  }
+
+  /**
+   * A run is starting. When it is a new attempt of the job, what the last one counted and showed is dropped: its percentage
+   * would otherwise be the floor of this one. The same attempt picked up again (a worker restart) keeps it.
+   */
+  async startAttempt(jobId: string, attempt: number): Promise<void> {
+    try {
+      const previous = await this.commands.get(progressAttemptKey(jobId));
+      if (previous === String(attempt)) return;
+      if (previous !== null || attempt > 1) {
+        const lastRaw = await this.commands.get(progressLatestKey(jobId));
+        const seq = lastRaw ? (JSON.parse(lastRaw) as ProgressEvent).seq : 0;
+        this.trackers.delete(jobId);
+        await this.commands.del(unitsLatestKey(jobId), progressLatestKey(jobId), liveLatestKey(jobId), liveDoneKey(jobId));
+        // The sequence carries on: an open page ignores an event numbered below one it has already shown.
+        this.trackerFor(jobId).seed([], { seq, pct: 0, stage: 'parse' });
+      }
+      await this.commands.set(progressAttemptKey(jobId), String(attempt), 'EX', PROGRESS_TTL_SECONDS);
+    } catch (err) {
+      // eslint-disable-next-line no-console -- no structured logger in this module yet
+      console.error(`ProgressService could not reset the progress of job ${jobId}:`, err);
     }
   }
 

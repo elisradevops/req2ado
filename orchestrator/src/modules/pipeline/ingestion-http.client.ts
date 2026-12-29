@@ -252,6 +252,25 @@ export interface StructureProgress {
   secondsLeft?: number;
   sectionsFound?: number;
   requirementsFound?: number;
+  // The call that is open now: what it reads, whether it is a second try, and how far through the file the accepted parts are.
+  fromHeading?: string;
+  toHeading?: string;
+  sectionTitles?: string[];
+  attempt?: number;
+  retryReason?: string;
+  charsRead?: number;
+  charsTotal?: number;
+  callSeconds?: number;
+  overrun?: boolean;
+}
+
+function openCallOf(line: Record<string, unknown>): Partial<StructureProgress> {
+  const out: Record<string, unknown> = {};
+  for (const key of ['fromHeading', 'toHeading', 'retryReason']) if (typeof line[key] === 'string') out[key] = line[key];
+  for (const key of ['attempt', 'charsRead', 'charsTotal', 'callSeconds']) if (typeof line[key] === 'number') out[key] = line[key];
+  if (Array.isArray(line.sectionTitles)) out.sectionTitles = line.sectionTitles.filter((t): t is string => typeof t === 'string');
+  if (line.overrun === true) out.overrun = true;
+  return out as Partial<StructureProgress>;
 }
 
 // Ingestion's streamed structure reading: heartbeat lines (`partsDone`/`partsTotal`, `secondsLeft`, `sectionsFound`/`requirementsFound`), then
@@ -286,6 +305,7 @@ async function readStructureStream(response: Response, onProgress?: (progress: S
             ...(typeof line.secondsLeft === 'number' ? { secondsLeft: line.secondsLeft } : {}),
             ...(typeof line.sectionsFound === 'number' ? { sectionsFound: line.sectionsFound } : {}),
             ...(typeof line.requirementsFound === 'number' ? { requirementsFound: line.requirementsFound } : {}),
+            ...openCallOf(line),
           });
         }
       } else if (line.type === 'result') {
@@ -616,6 +636,8 @@ export class IngestionHttpClient {
     model?: string | null,
     // The item's parents and children: the model grades it with them, as the job did (owner rule, 2026-12-16).
     relatives?: ItemRelatives | null,
+    // The job's scoring background (Job.fileContext.scoringText); ingestion uses it only when its setting says so.
+    background?: string | null,
   ): Promise<{
     qualityScore: number | null;
     qualityIssues: string[];
@@ -638,6 +660,7 @@ export class IngestionHttpClient {
         user_id: userId ?? null,
         model: model ?? null,
         ...(relatives ? { parents: relatives.parents, children: relatives.children } : {}),
+        ...(background ? { background } : {}),
       }),
     });
     if (!response.ok) {
@@ -831,13 +854,14 @@ export class IngestionHttpClient {
   // `jobId`: the job the reading is for, so its study stage counts the windows as they are read.
   async study(
     doc: CanonicalDoc,
-    options: { userId?: string; model?: string; jobId?: string; signal?: AbortSignal } = {},
+    // fileContext: a With AI review job, which also wants a spreadsheet described (Study.file_context).
+    options: { userId?: string; model?: string; jobId?: string; signal?: AbortSignal; fileContext?: boolean; notes?: string } = {},
   ): Promise<Record<string, unknown>> {
     const query = options.jobId ? `?${new URLSearchParams({ job_id: options.jobId }).toString()}` : '';
     const response = await fetch(`${this.baseUrl}/study${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...identityHeaders(options.userId) },
-      body: JSON.stringify({ doc, ...(options.model ? { model: options.model } : {}) }),
+      body: JSON.stringify({ doc, ...(options.model ? { model: options.model } : {}), ...(options.fileContext ? { file_context: true } : {}), ...(options.notes ? { notes: options.notes } : {}) }),
       dispatcher: this.longRunningAgent,
       ...(options.signal ? { signal: options.signal } : {}),
     });

@@ -349,7 +349,7 @@
             "dropped_blocks", "missing_table_group_coverage", "external_reference",
             "scoring_failed", "scoring_missing", "scoring_inconsistent_categories", "scoring_single_vote",
             "enhancement_call_failed", "enhancement_response_incomplete", "document_study_incomplete", "dropped_row",
-            "front_matter_folded", "front_matter_left_out", "informational_section_folded", "trace_link_inference_failed", "trace_links_partial", "items_lost", "requirements_not_items",
+            "front_matter_folded", "front_matter_left_out", "informational_section_folded", "trace_link_inference_failed", "trace_links_partial", "items_lost", "requirements_not_items", "lines_beside_requirements",
             "requirement_holds_others", "item_crosses_heading", "text_unaccounted", "obligation_unaccounted", "oversized_requirement",
             "heading_id_offset_mismatch",
             "unsupported_content_note", "empty_table_content",

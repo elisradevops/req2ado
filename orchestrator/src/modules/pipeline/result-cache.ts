@@ -46,6 +46,8 @@ export interface ResultKeyParts {
   /** The framing of the business-impact field the job drafted for (target-profile.ts): a tree drafted for another field, or for none, does not
    *  apply. Absent: no drafts, same key as before. */
   impactFraming?: string | null;
+  // The notes given to the AI about the file; absent: the key is as before.
+  fileNotes?: string;
 }
 
 const TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -75,7 +77,7 @@ export class JobResultCache {
 
   keyFor(parts: ResultKeyParts): string {
     const digest = createHash('sha256')
-      .update(JSON.stringify([this.codeVersion, parts.fileHash, parts.userId, parts.model, parts.mode, parts.kbVersion, parts.ingestionVersion, parts.profileVersion, ...(parts.rulebookHash ? [parts.rulebookHash] : []), ...(parts.studyPhase ? ['study-phase'] : []), ...(parts.impactFraming ? [`impact:${parts.impactFraming}`] : [])]))
+      .update(JSON.stringify([this.codeVersion, parts.fileHash, parts.userId, parts.model, parts.mode, parts.kbVersion, parts.ingestionVersion, parts.profileVersion, ...(parts.rulebookHash ? [parts.rulebookHash] : []), ...(parts.studyPhase ? ['study-phase'] : []), ...(parts.impactFraming ? [`impact:${parts.impactFraming}`] : []), ...(parts.fileNotes ? [`notes:${parts.fileNotes}`] : [])]))
       .digest('hex');
     return `job-result:${digest}`;
   }

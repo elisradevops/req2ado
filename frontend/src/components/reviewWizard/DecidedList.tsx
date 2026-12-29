@@ -30,8 +30,8 @@ export function DecidedList({ items, busy }: { items: DecidedItem[]; busy: boole
       </h4>
       <ul>
         {items.map((item) => (
-          <li key={item.id} className="flex items-center gap-3 border-t border-hairline px-5 py-2 text-sm">
-            <span className="min-w-0 flex-1 break-words text-ink-2">
+          <li key={item.id} className="flex flex-wrap items-center gap-3 border-t border-hairline px-5 py-2 text-sm">
+            <span className="min-w-0 flex-[1_1_240px] break-words text-ink-2">
               {item.title}
             </span>
             <Chip className={cn('max-w-[340px] whitespace-normal break-words rounded-md text-left font-medium', TONE_CHIP[item.tone])}>

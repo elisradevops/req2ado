@@ -810,7 +810,7 @@ describe('DiffTree signal counts', () => {
     expect(within(screen.getByTestId('row-generated').closest('[role=treeitem]') as HTMLElement).getByText('Subsystem 1', { selector: 'p' })).toBeInTheDocument();
     expect(within(screen.getByText('Module group').closest('[role=treeitem]') as HTMLElement).queryByTestId('row-generated')).toBeNull();
     // Said plainly, not the jargon "Generated" (#8).
-    expect(screen.getByTestId('row-generated')).toHaveTextContent('Not in the document');
+    expect(screen.getByTestId('row-generated')).toHaveTextContent('Auto-added Feature');
     // A structural note, not a decision: the info tone (owner, 2026-12-16).
     expect(screen.getByTestId('row-generated')).toHaveAttribute('data-tone', 'info');
   });

@@ -702,13 +702,14 @@ function contentRelationOf(relation: string | null | undefined): 'same' | 'conta
  * split or merge), so a create can be a requirement already in Azure DevOps under a different identity. When the job shows the document
  * was imported before -- one of its items reused, matched by Customer ID or by exact text -- every item still to be created that has no
  * Customer ID is held ('unreconciled') until the reviewer decides it: never a silent create. Nothing is matched, moved or deleted by
- * similarity. Coded items were already looked up by their Customer ID (reconcileByCustomerId) and are not held again.
+ * similarity. Coded items were already looked up by their Customer ID (reconcileByCustomerId) and are not held again. Requirements only: a
+ * heading has no Customer ID to match by (owner, 2026-12-28); the wizard lists headings with nothing under them.
  */
 export function holdUnreconciledIdentities(diff: DryRunDiffEntry[]): DryRunDiffEntry[] {
   const importedBefore = diff.some((entry) => entry.action === 'reuse' || entry.matchedBy === 'customer_id' || entry.matchedBy === 'content');
   if (!importedBefore) return diff;
   return diff.map((entry) =>
-    entry.action === 'create' && !entry.customerId && !entry.needsIdentityDecision
+    entry.action === 'create' && entry.type === 'Requirement' && !entry.customerId && !entry.needsIdentityDecision
       ? { ...entry, matchedBy: 'unreconciled' as const, needsIdentityDecision: true }
       : entry,
   );

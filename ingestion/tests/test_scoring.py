@@ -972,3 +972,59 @@ def test_structural_flags_cap_high_confidence_in_single_text_scoring() -> None:
     _, _, _, confidence, _status = score_single_requirement_text("TBD", client, None, None, None)
 
     assert confidence is QualityConfidence.MEDIUM
+
+
+def test_the_checked_count_is_out_of_the_requirements_not_the_whole_tree(monkeypatch) -> None:  # noqa: ANN001
+    from app.leveling import scoring
+    from app.leveling.stage_units import note_checked
+
+    seen: list[tuple[int, int]] = []
+
+    class Counter:
+        def checked(self, done: int, total: int) -> None:
+            seen.append((done, total))
+
+    class Client(_FakeScoringClient):
+        def score_requirements_for_document(self, descriptions_by_node_id, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN201
+            note_checked(descriptions_by_node_id)
+            return {}
+
+    monkeypatch.setattr(scoring, "current_stage_counter", lambda: Counter())
+    nodes = [_requirement_node("r1", "a"), _requirement_node("r2", "b")]
+
+    _score_all_requirements(nodes, Client({}), [], None, None, [], None, None, 168, 0)
+
+    assert seen == [(2, 2)]
+
+
+def test_the_canary_is_sent_with_the_first_batch_only() -> None:
+    client = _FakeScoringClient({})
+    nodes = [_requirement_node(f"r{i}", f"text {i}") for i in range(_SCORING_CHUNK_NODE_COUNT + 1)]
+
+    _score_all_requirements(nodes, client, [], None, None, [], None, None, 0, 0)
+
+    assert [_CANARY_NODE_ID in call[0] for call in client.calls] == [True, False]
+
+
+def test_each_finished_check_call_writes_its_own_run_log_line_at_once() -> None:
+    from app.leveling.narration_publisher import _format_message
+    from app.leveling.stage_units import note_check_call, units_from_progress
+
+    class Calls(_FakeScoringClient):
+        def score_requirements_for_document(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+            note_check_call(1, 2, 45.0)
+            assert [e.check_call for e in events if e.check_call] == [(1, 2, 45.0)], "published before the batch ends"
+            note_check_call(2, 2, 190.0)
+            return super().score_requirements_for_document(*args, **kwargs)
+
+    events: list = []
+    _score_all_requirements([_requirement_node("a", "x")], Calls({}), [], None, None, [], events.append, None, 0, 0)
+
+    # A log line proves no units: publishing its batch-start count would move the counter backwards.
+    assert [units_from_progress(e) for e in events if e.check_call] == [None, None]
+
+    lines = [_format_message(e) for e in events if e.check_call]
+    assert lines == [
+        "Call 1 of 2 done in 45 s",
+        "Call 2 of 2 done in 3 min",
+    ]

@@ -20,7 +20,7 @@ from app.canonical.model import (
 )
 from app.config import settings
 from app.distillation.description import assemble_description
-from app.job_cancel import JobCancelled
+from app.job_cancel import JobCancelled, reraise_cancel
 from app.kb.kb_vector_store import KbVectorStore
 from app.kb.profile import KbProfile, scoring_inputs
 from app.kb.retrieval import fetch_always_include_context, retrieve_context
@@ -51,6 +51,7 @@ from app.leveling.document_layout import (
     without_front_matter,
 )
 from app.leveling.document_study import DocumentStudyClient
+from app.leveling.file_context import scoring_background, section_names
 from app.leveling.hierarchy_check import HierarchyFixClient, suggest_hierarchy_fixes
 
 # Extracted to grounding.py (Phase 6, NEW-04) so id_tree_builder.py can use
@@ -187,6 +188,7 @@ def _count_kb_files(user_id: str, vector_store: Any) -> int | None:
     try:
         return len(vector_store.list_documents(user_id))
     except Exception as exc:  # noqa: BLE001 - coverage reporting is best-effort, never fails a job
+        reraise_cancel(exc)
         logger.warning("KB file listing for coverage failed: %s", exc)
         return None
 
@@ -238,6 +240,7 @@ def _resolve_kb_citations(
         try:
             verdicts = kb_relevance_client.judge_kb_relevance(outline, snippets, user_id=user_id)
         except Exception as exc:  # noqa: BLE001 - KB relevance verification must never fail a SURVEY job
+            reraise_cancel(exc)
             logger.warning("KB relevance verification failed: %s", exc)
             if debug_capture is not None:
                 debug_capture.capture(
@@ -1578,8 +1581,10 @@ def build_survey_tree(
     # A Study the orchestrator gave on the document (STUDY_PHASE on) replaces both the background study and the primer: its orientation is the
     # criteria's background, and no study of this run's own is started.
     given = study_of(doc)
+    described = given.file_context if given is not None else None
     if given is not None:
-        arguments["primer_context"] = orientation_text(given.orientation)
+        arguments["primer_context"] = described.text if described is not None else orientation_text(given.orientation)
+    scoring = described.scoringText if described is not None and settings.file_context_in_scoring else None
     # The study is owned here, never by the last step, so no thread of it outlives the job on any exit path (see app.leveling.study_runner).
     study_enabled = settings.survey_study_enabled
     handle: StudyHandle | None = None
@@ -1620,13 +1625,14 @@ def build_survey_tree(
     front = find_front_matter(doc, learned_front_matter(rulebook))
     arguments["doc"] = without_front_matter(doc, front)
     try:
-        tree = _build_survey_tree(
-            **arguments,
-            study_handle=handle,
-            study_enabled=study_enabled,
-            given_study=given,
-            criteria_limiter=study_limiter,
-        )
+        with scoring_background(scoring):
+            tree = _build_survey_tree(
+                **arguments,
+                study_handle=handle,
+                study_enabled=study_enabled,
+                given_study=given,
+                criteria_limiter=study_limiter,
+            )
     except BaseException:
         if (
             handle is not None
@@ -1659,10 +1665,16 @@ def build_survey_tree(
                 doc, tree, {t: r for t, r in study_tables(doc, rulebook).items() if t in rulebook.tables}
             )
         )
-    from app.structure.integration import finalize_canonical, uses_canonical_reading
+    from app.structure.integration import (
+        finalize_canonical,
+        name_synthetic_sections,
+        uses_canonical_reading,
+    )
 
     if uses_canonical_reading(doc):
         tree = finalize_canonical(tree, doc)
+        studied = study_of(doc)
+        name_synthetic_sections(tree, grouping_client, user_id=user_id, known=section_names(studied.file_context if studied else None))
     return assign_identity_v2(tree, doc)
 
 

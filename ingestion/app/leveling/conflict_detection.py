@@ -5,7 +5,8 @@ from typing import Literal, Protocol
 
 import numpy as np
 
-from app.dedup.embedding_blend import blend_embeddings
+from app.dedup.embedding_blend import embed_titles_and_texts
+from app.job_cancel import reraise_cancel
 from app.leveling.description_text import description_for_model
 from app.leveling.live_context import current_live_emitter
 from app.leveling.narration_publisher import LevelingProgress, ProgressCallback
@@ -59,6 +60,7 @@ def _judge_once(
     try:
         answers = conflict_client.judge_parameter_pairs(pairs, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 -- a failed judgment must never fail the job
+        reraise_cancel(exc)
         reason = " ".join(str(exc).split())[:200] or type(exc).__name__
         logger.warning("Near-duplicate pair judgment failed for %d pair(s): %s", len(pairs), reason)
         return {}, reason
@@ -212,22 +214,19 @@ def _detect_conflicting_duplicates(
                 kb_citations=[],
             )
         )
-    node_count = len(requirement_nodes)
     try:
-        raw_embeddings = embed_client.embed(
-            [n.title or description_for_model(n.description) for n in requirement_nodes]
-            + [description_for_model(n.description) for n in requirement_nodes],
-            user_id=user_id,
+        # The shared helper never sends an empty description: /llm/embed refuses one, and the whole check then failed.
+        embeddings = embed_titles_and_texts(
+            lambda texts: embed_client.embed(texts, user_id=user_id),
+            [
+                (n.title or description_for_model(n.description), description_for_model(n.description))
+                for n in requirement_nodes
+            ],
         )
     except Exception as exc:
+        reraise_cancel(exc)
         logger.warning("Duplicate-cluster embedding failed, skipping conflict detection: %s", exc)
         return
-    title_embeddings = raw_embeddings[:node_count]
-    description_embeddings = raw_embeddings[node_count:]
-    embeddings = [
-        blend_embeddings(title_embedding, description_embedding)
-        for title_embedding, description_embedding in zip(title_embeddings, description_embeddings)
-    ]
 
     # Union-find over cosine-similar pairs. The O(n^2) PAIR COUNT is
     # unavoidable (every Requirement must be compared against every other),

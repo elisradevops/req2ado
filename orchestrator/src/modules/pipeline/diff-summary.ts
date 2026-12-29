@@ -50,6 +50,46 @@ export function buildExclusionChecker<T extends DiffEntryForExclusion>(diff: T[]
   };
 }
 
+interface HeadingEntry extends DiffEntryForExclusion {
+  type?: string;
+  action?: string;
+  existingAdoId?: number | null;
+}
+
+// New Epics and Features whose requirements all already exist in Azure DevOps: none under them is to be created and at least one is
+// skipped or reused. Writing one would add an empty second copy of a heading, so a write leaves it out. Never stored: "Create as new"
+// on a requirement under it brings it back. The frontend mirrors this rule (utils/reviewQueue.ts coveredHeadingIds).
+export function coveredHeadingIds(diff: ReadonlyArray<HeadingEntry>): Set<string> {
+  const byId = new Map(diff.map((entry) => [entry.localId, entry] as const));
+  const isExcluded = buildExclusionChecker([...diff]);
+  const holdsNew = new Set<string>();
+  const holdsExisting = new Set<string>();
+  for (const entry of diff) {
+    if (entry.type !== 'Requirement' || isExcluded(entry)) continue;
+    const exists = (entry.action === 'reuse' || entry.action === 'dedup_skip') && entry.existingAdoId != null;
+    const into = exists ? holdsExisting : entry.action === 'create' ? holdsNew : null;
+    if (into === null) continue;
+    const seen = new Set<string>();
+    for (let id = entry.parentLocalId; id && !seen.has(id); id = byId.get(id)?.parentLocalId ?? null) {
+      seen.add(id);
+      into.add(id);
+    }
+  }
+  const isNewHeading = (entry: HeadingEntry) => entry.type !== undefined && entry.type !== 'Requirement' && entry.action === 'create';
+  const covered = new Set(
+    diff.filter((entry) => isNewHeading(entry) && holdsExisting.has(entry.localId) && !holdsNew.has(entry.localId)).map((entry) => entry.localId),
+  );
+  // A heading with no requirements of its own, under a covered one, would be left with no parent.
+  for (let added = true; added; ) {
+    added = false;
+    for (const entry of diff) {
+      if (covered.has(entry.localId) || !isNewHeading(entry) || holdsNew.has(entry.localId)) continue;
+      if (entry.parentLocalId && covered.has(entry.parentLocalId)) added = covered.add(entry.localId).has(entry.localId);
+    }
+  }
+  return covered;
+}
+
 /** A parent or child of a diff entry, as the model reads it beside the entry when it grades it. */
 export interface RelativeItem {
   type: string;

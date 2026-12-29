@@ -71,7 +71,7 @@ interface LiveRunState {
   compare: { payload: ComparePayload; seq: number; receivedAt: number } | null;
   heartbeat: HeartbeatState | null;
   /** How far the open model call has got (the server's model_progress frames): elapsed seconds and about how many tokens. */
-  modelProgress: { prompt: string; stage: string; elapsedS: number; tokens: number | null; pass: string | null; receivedAt: number } | null;
+  modelProgress: { prompt: string; stage: string; elapsedS: number; tokens: number | null; pass: string | null; waiting: number; checked: LiveFrame['checked']; receivedAt: number } | null;
   /** What changed the run (typed notices), one per kind. Low volume, so applied at once. */
   notices: Notice[];
   /** True once any progress or live event has arrived: the server has the feature on. */
@@ -83,6 +83,11 @@ interface LiveRunState {
    * they prove the server is reachable, not that the run produced anything.
    */
   activityAt: number | null;
+  /**
+   * When the run last got further: a new progress event, an item or lane frame, or the open model call writing more. Unlike
+   * `activityAt`, a frame that only says the call is still open does not count, so a hung call shows.
+   */
+  advancedAt: number | null;
   /** Browser clock of the last stream error, if no event has arrived since. */
   errorAt: number | null;
   /** The run has reported nothing for a long while (set by the banner, announced once by the page's one status region). */
@@ -120,6 +125,7 @@ const EMPTY = {
   active: false,
   lastEventAt: null,
   activityAt: null,
+  advancedAt: null,
   errorAt: null,
   waiting: false,
   stillWorkingOn: null,
@@ -210,11 +216,20 @@ export const useLiveRunStore = create<LiveRunState>((set, get) => ({
     let heartbeat = state.heartbeat;
     let modelProgress = state.modelProgress;
     let activityAt = state.activityAt;
+    let advancedAt = state.advancedAt;
+    // A replayed event carries its own time; a page opened late must not count the wait from when it connected.
+    const advance = (at: number): void => {
+      advancedAt = Math.max(advancedAt ?? 0, Math.min(at, now));
+    };
     for (const entry of batch) {
       if (entry.kind !== 'heartbeat') activityAt = now;
       if (entry.kind === 'progress') {
         // Replays and out-of-order delivery: never go back to an older event.
-        if (progress === null || entry.value.seq > progress.seq) progress = entry.value;
+        if (progress === null || entry.value.seq > progress.seq) {
+          progress = entry.value;
+          const emitted = Date.parse(entry.value.emittedAt);
+          advance(Number.isNaN(emitted) ? now : emitted);
+        }
       } else if (entry.kind === 'heartbeat') {
         heartbeat = { idleSeconds: entry.value.idleSeconds, inFlight: entry.value.inFlight, receivedAt: now };
       } else {
@@ -227,6 +242,7 @@ export const useLiveRunStore = create<LiveRunState>((set, get) => ({
             delete lanes[frame.lane];
           }
         } else if (frame.kind === 'item') {
+          advance(now);
           if (frame.ref && !doneRefs[frame.ref] && doneCount < MAX_FINISHED_ITEMS) {
             const finished: FinishedItem = {
               ref: frame.ref, title: frame.title ?? null, itemType: frame.itemType ?? null, lane: frame.lane, seq: frame.seq,
@@ -239,15 +255,27 @@ export const useLiveRunStore = create<LiveRunState>((set, get) => ({
           if (frame.compare) compare = { payload: frame.compare, seq: frame.seq, receivedAt: now };
         } else if (frame.kind === 'model_progress') {
           // Never an item lane: it would show as "working on" with nothing named.
+          const wrote = frame.tokens ?? null;
+          if (
+            modelProgress === null ||
+            wrote !== modelProgress.tokens ||
+            (frame.prompt ?? '') !== modelProgress.prompt ||
+            (frame.pass ?? null) !== modelProgress.pass
+          ) {
+            advance(now);
+          }
           modelProgress = {
             prompt: frame.prompt ?? '',
             stage: frame.stage ?? '',
             elapsedS: frame.elapsedS ?? 0,
             tokens: frame.tokens ?? null,
             pass: frame.pass ?? null,
+            waiting: frame.waiting ?? 0,
+            checked: frame.checked ?? null,
             receivedAt: now,
           };
         } else {
+          advance(now);
           lanes = {
             ...lanes,
             [frame.lane]: {
@@ -278,6 +306,7 @@ export const useLiveRunStore = create<LiveRunState>((set, get) => ({
       active: true,
       lastEventAt: now,
       activityAt,
+      advancedAt,
       errorAt: null,
     });
   },

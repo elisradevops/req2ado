@@ -148,6 +148,7 @@ export class LlmController {
         ...(body.model !== undefined ? { model: body.model } : {}),
         ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
         ...(body.seed !== undefined ? { seed: body.seed } : {}),
+        ...(body.presencePenalty !== undefined ? { presencePenalty: body.presencePenalty } : {}),
         ...(body.responseSchema !== undefined ? { responseSchema: body.responseSchema } : {}),
         ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
         ...(body.numCtx !== undefined ? { numCtx: body.numCtx } : {}),
@@ -224,6 +225,7 @@ export class LlmController {
         ...(body.model !== undefined ? { model: body.model } : {}),
         ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
         ...(body.seed !== undefined ? { seed: body.seed } : {}),
+        ...(body.presencePenalty !== undefined ? { presencePenalty: body.presencePenalty } : {}),
         ...(body.responseSchema !== undefined ? { responseSchema: body.responseSchema } : {}),
         ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
         // The DTO has accepted these since chat()'s own non-streaming path

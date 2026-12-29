@@ -13,6 +13,7 @@ import {
   setSkipApproval,
   undoOverrides,
 } from './review-mutators';
+import { splitRequirement, unsplitRequirement } from './split-requirement';
 import { ACKNOWLEDGE_ONLY_KINDS } from './write-gate';
 
 // One reviewer decision over many items (the Review wizard's "· all N" / "· N selected" buttons), applied all-or-nothing in ONE versioned
@@ -31,6 +32,8 @@ type ByLocalIds = 'exclude' | 'include' | 'reviewed' | 'unreviewed' | 'approve_s
 export type ReviewDecisionRequest = { expectedCount: number } & (
   | { decision: ByLocalIds; localIds: string[] }
   | { decision: 'create_as_new'; localIds: string[]; params: { linkTree: boolean; relateToExisting: boolean } }
+  | { decision: 'split'; localIds: string[]; params: { at: number; customerId: string | null } }
+  | { decision: 'unsplit'; localIds: string[] }
   | { decision: 'customer_link'; items: { localId: string; code: string; adoIds: number[] }[] }
   | { decision: 'attach_asset'; items: { assetId: string; targetLocalId: string }[] }
   | { decision: 'asset_not_needed' | 'asset_undo'; assetIds: string[] }
@@ -47,6 +50,8 @@ export interface ReviewDecisionResult {
   entries: DecoratedEntry[];
   // The whole warnings list, only when the decision changed warnings (assets, acknowledgements).
   warnings?: Warnings;
+  // Items the decision removed (undoing a split).
+  removedLocalIds?: string[];
 }
 
 // What the request names, counted once each: the localIds, the assets, or the acknowledged records.
@@ -96,13 +101,16 @@ export class ReviewDecisionsService {
     private readonly jobs: JobsService,
   ) {}
 
-  async applyReviewDecision(id: string, req: ReviewDecisionRequest): Promise<ReviewDecisionResult> {
+  async applyReviewDecision(id: string, req: ReviewDecisionRequest, credential?: { orgUrl: string; pat: string }): Promise<ReviewDecisionResult> {
     const targets = [...new Set(targetsOf(req))];
+    if ((req.decision === 'split' || req.decision === 'unsplit') && targets.length !== 1) throw new BadRequestException('one item is split at a time');
     if (targets.length === 0) throw new BadRequestException('no items to decide');
     if (targets.length > MAX_DECISION_TARGETS) throw new BadRequestException(`at most ${MAX_DECISION_TARGETS} items can be decided at once`);
     if (req.expectedCount !== targets.length) throw new BadRequestException('expectedCount must equal the number of distinct items sent');
 
     await this.jobs.assertNoneWritten(id, writtenCheckOf(req));
+    if (req.decision === 'unsplit') await this.jobs.assertSplitUnwritten(id, targets[0]);
+    if (req.decision === 'split') await this.jobs.assertCustomerIdFree(id, targets[0], req.params.customerId, credential);
 
     // The mutator may run up to three times on fresh reads; what the last (successful) run saw and reported is what the response compares with.
     let before: DryRunDiffEntry[] = [];
@@ -126,8 +134,16 @@ export class ReviewDecisionsService {
       return raw !== after.diff[index] && JSON.stringify(raw) !== JSON.stringify(after.diff[index]);
     });
 
-    const touchesWarnings = req.decision === 'attach_asset' || req.decision === 'asset_not_needed' || req.decision === 'asset_undo' || req.decision === 'acknowledge';
-    return { decision: req.decision, applied: targets.length, entries, ...(touchesWarnings ? { warnings: after.warnings } : {}) };
+    const touchesWarnings = req.decision === 'split' || req.decision === 'unsplit' || req.decision === 'attach_asset' || req.decision === 'asset_not_needed' || req.decision === 'asset_undo' || req.decision === 'acknowledge';
+    const afterIds = new Set(after.diff.map((entry) => entry.localId));
+    const removedLocalIds = before.filter((entry) => !afterIds.has(entry.localId)).map((entry) => entry.localId);
+    return {
+      decision: req.decision,
+      applied: targets.length,
+      entries,
+      ...(touchesWarnings ? { warnings: after.warnings } : {}),
+      ...(removedLocalIds.length > 0 ? { removedLocalIds } : {}),
+    };
   }
 
   // The pure part: the S1 mutator for the decision. A throw is final and nothing is written.
@@ -139,6 +155,11 @@ export class ReviewDecisionsService {
     reportAcknowledged: (result: { changedRecords: number; changedNodeIds: string[] }) => void,
   ): { diff: DryRunDiffEntry[]; warnings: Warnings } {
     switch (req.decision) {
+      case 'split':
+        return splitRequirement(diff, warnings, { localId: req.localIds[0], ...req.params });
+      case 'unsplit': {
+        return unsplitRequirement(diff, warnings, req.localIds[0]);
+      }
       case 'exclude':
       case 'include':
         return { diff: excludeEntries(diff, req.localIds, req.decision === 'exclude'), warnings };

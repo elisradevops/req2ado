@@ -24,6 +24,51 @@
       "type": "string",
       "maxLength": 1000,
       "description": "How the file is built, for the SURVEY job's AI stage (appended to its document context). One line, no control characters. Carried to the job, never shown."
+    },
+    "spreadsheetSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sheetName", "rowCount", "columnCount", "columnRoles", "sections", "idPattern", "codedRowCount", "obligationRowCount", "standards", "unresolvedCount"],
+      "properties": {
+        "sheetName": { "type": ["string", "null"], "maxLength": 200 },
+        "rowCount": { "type": "integer", "minimum": 0 },
+        "columnCount": { "type": "integer", "minimum": 0 },
+        "columnRoles": {
+          "type": "array",
+          "maxItems": 30,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "header"],
+            "properties": {
+              "role": { "type": "string", "enum": ["ID", "Section", "Title", "Details", "Type", "Group", "Column"] },
+              "header": { "type": "string", "maxLength": 200 }
+            }
+          }
+        },
+        "sections": {
+          "type": "array",
+          "maxItems": 60,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["section", "count"],
+            "properties": {
+              "section": { "type": "string", "maxLength": 80 },
+              "count": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "idPattern": { "type": ["string", "null"], "maxLength": 100 },
+        "codedRowCount": { "type": "integer", "minimum": 0 },
+        "obligationRowCount": { "type": "integer", "minimum": 0 },
+        "standards": {
+          "type": "array",
+          "maxItems": 30,
+          "items": { "type": "string", "maxLength": 100 }
+        },
+        "unresolvedCount": { "type": "integer", "minimum": 0 }
+      }
     }
   }
 }

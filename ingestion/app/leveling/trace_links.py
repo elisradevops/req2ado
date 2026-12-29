@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from app.debug_capture import DebugCapture
 
+from app.job_cancel import reraise_cancel
 from app.leveling.live_context import current_stage_counter
 from app.leveling.narration_publisher import LevelingProgress, ProgressCallback, _sample_titles
 from app.survey.content_filter import kb_blocked_warning, without_kb_when_blocked
@@ -186,6 +187,7 @@ def _infer_chunk_once(
             "infer_trace_links",
         )
     except Exception as exc:  # noqa: BLE001 -- enrichment must never fail the job
+        reraise_cancel(exc)
         reason = " ".join(str(exc).split())[:200] or type(exc).__name__
         logger.warning(
             "Trace-link call failed: nodes=%d chars=%d seconds=%.1f reason=%s",

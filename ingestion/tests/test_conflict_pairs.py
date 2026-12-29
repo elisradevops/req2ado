@@ -167,3 +167,19 @@ def test_a_selected_pair_the_judge_finds_unrelated_is_not_reported_and_nothing_i
     nodes, warnings = _detect(("Payload supply voltage", "Payload supply voltage"), ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), judge)
     assert len(judge.calls) == 1 and warnings == []  # a judge decision: selected, then judged not the same parameter
     assert len(nodes) == 2
+
+
+def test_one_empty_description_does_not_cancel_the_check() -> None:
+    class _StrictEmbed(_Embed):
+        def embed(self, texts: list[str], user_id: str | None = None) -> list[list[float]]:
+            assert all(texts), "/llm/embed refuses an empty string"
+            return super().embed(texts, user_id)
+
+    texts = ["Efficiency shall be at least 85%.", "Efficiency shall be at least 93%."]
+    nodes = [_req(f"n{i}", t) for i, t in enumerate(texts)]
+    bare = _req("n2", "")
+    bare.title = "A heading with no text"
+    vectors = {texts[0]: [1.0, 0.0], texts[1]: [1.0, 0.001], "A heading with no text": [0.0, 1.0]}
+    judge = _Judge("yes", "no")
+    _detect_conflicting_duplicates([*nodes, bare], _StrictEmbed(vectors), judge, [])
+    assert len(judge.calls) == 1

@@ -51,6 +51,17 @@ export async function listJobs(options: { timeoutMs?: number } = {}): Promise<Jo
   return response.data;
 }
 
+// The lasting review record (who decided what) as a CSV file: one job's, or every job of yours. It outlives a deleted job.
+export async function downloadReviewRecord(jobId?: string): Promise<void> {
+  const response = await httpClient.get<Blob>('/review-log', { params: jobId ? { jobId } : {}, responseType: 'blob' });
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = jobId ? `job-${jobId}-review-record.csv` : 'review-record.csv';
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 // DESIGN.md §11.2.3.d -- computed server-side (orchestrator's EtaService),
 // from this deployment's own real completed-job durations. basis is
 // deliberately without a "fitted" state: the shrinkage weight w=n/(n+8) capped at
@@ -106,6 +117,8 @@ export interface PreviewResult {
   fileType: string;
   estimate: EtaEstimate;
   tableCount: number;
+  rowCount?: number;
+  columnCount?: number;
   openTbdCount: number;
   documentMap: DocumentMapSection[];
   /** The step-3 overview, made from the parsed text and structure alone. Absent from a server that predates it. */
@@ -128,6 +141,62 @@ export interface LeftOut {
   titleBlockId: string | null;
 }
 
+export interface SpreadsheetColumnRole {
+  role: 'ID' | 'Section' | 'Title' | 'Details' | 'Type' | 'Group' | 'Column';
+  header: string;
+}
+
+export interface SpreadsheetSectionCount {
+  section: string;
+  count: number;
+}
+
+// What a With AI review run's AI was told about a spreadsheet (shared/schemas/file-context.schema.json; hand-kept copy, like DocumentOverview).
+export interface FileContext {
+  version: 1;
+  aiStatus: 'not_run' | 'complete' | 'unavailable';
+  format: string;
+  headerLanguage: 'en' | 'he' | 'mixed' | null;
+  contentLanguage: 'en' | 'he' | 'mixed' | null;
+  sheets: {
+    name: string | null;
+    rows: number;
+    columns: { header: string; role: 'id' | 'title' | 'text' | 'section' | 'group' | 'type' | 'parent' | 'tags' | 'requirement_type' | 'unused'; readBy: 'code' | 'ai'; example: string | null }[];
+    sections: { number: string | null; name: string | null; nameOrigin: 'file' | 'ai' | null; rows: number }[];
+    idPattern: string | null;
+    // Rows of an export that are not imported, by the item type the file wrote.
+    leftOut?: { type: string; rows: number }[];
+  }[];
+  terms: { term: string; definition: string | null; origin: 'file' | 'ai' }[];
+  standards: string[];
+  purpose: string | null;
+  system: string | null;
+  themes: { title: string; detail: string; sections: string[] }[];
+  // A text document (Word, PDF): its headings as the file marks them, its table count and how it states requirements. Absent on older jobs.
+  outline?: { number: string | null; name: string; level: number }[];
+  tableCount?: number;
+  conventions?: string | null;
+  // The uploader's own words about the file.
+  notes?: string | null;
+  // Exactly what was sent to the model.
+  text: string;
+  scoringText: string;
+  hash: string;
+}
+
+export interface SpreadsheetOverviewSummary {
+  sheetName: string | null;
+  rowCount: number;
+  columnCount: number;
+  columnRoles: SpreadsheetColumnRole[];
+  sections: SpreadsheetSectionCount[];
+  idPattern: string | null;
+  codedRowCount: number;
+  obligationRowCount: number;
+  standards: string[];
+  unresolvedCount: number;
+}
+
 /** The wizard's overview of a document: `lines` is what step 3 shows, each read off the document's text and structure. */
 export interface DocumentOverview {
   synopsis: string;
@@ -137,6 +206,8 @@ export interface DocumentOverview {
   aiSummary?: string;
   /** How the file is built, for the SURVEY job's AI stage; carried to the job, never shown. */
   structureHint?: string;
+  /** Structured spreadsheet summary for table-only files (columns, roles, sections, content signals). */
+  spreadsheetSummary?: SpreadsheetOverviewSummary;
 }
 
 /**
@@ -467,6 +538,8 @@ export interface SubmitJobParams {
   iterationPath?: string;
   // How wide the duplicate check looks: the area path and everything under it (the default; not sent) or the whole project.
   dedupScope?: 'area_path' | 'project';
+  // With AI review on a spreadsheet: facts the file does not state, given to the AI as background.
+  fileNotes?: string;
   // SURVEY-only LLM model override (BASELINE never calls an LLM). Unset
   // means "use whatever the orchestrator is configured with".
   model?: string;
@@ -646,6 +719,7 @@ export async function submitJob(params: SubmitJobParams): Promise<{ jobId: strin
   if (params.state) form.append('state', params.state);
   if (params.iterationPath) form.append('iterationPath', params.iterationPath);
   if (params.dedupScope === 'project') form.append('dedupScope', params.dedupScope);
+  if (params.fileNotes) form.append('fileNotes', params.fileNotes);
   if (params.model) form.append('model', params.model);
   if (params.documentOverview) form.append('documentOverview', JSON.stringify(params.documentOverview));
   if (params.rulebookId) form.append('rulebookId', params.rulebookId);
@@ -1061,7 +1135,8 @@ export async function resolveAsset(
 type ByLocalIds = 'exclude' | 'include' | 'reviewed' | 'unreviewed' | 'approve_skip' | 'unapprove_skip' | 'undo_create_as_new';
 
 export type ReviewDecisionRequest = { expectedCount: number } & (
-  | { decision: ByLocalIds; localIds: string[] }
+  | { decision: ByLocalIds | 'unsplit'; localIds: string[] }
+  | { decision: 'split'; localIds: string[]; params: { at: number; customerId: string | null } }
   | { decision: 'create_as_new'; localIds: string[]; params: { linkTree: boolean; relateToExisting: boolean } }
   | { decision: 'customer_link'; items: { localId: string; code: string; adoIds: number[] }[] }
   | { decision: 'attach_asset'; items: { assetId: string; targetLocalId: string }[] }
@@ -1075,8 +1150,10 @@ export interface ReviewDecisionResult {
   applied: number;
   // Only the entries the decision changed, decorated as a job read decorates them; merge them into the diff by localId.
   entries: Array<{ localId: string } & Record<string, unknown>>;
-  // The whole warnings list, only when the decision changed warnings (assets, acknowledgements).
+  // The whole warnings list, only when the decision changed warnings (assets, acknowledgements, splits).
   warnings?: Array<WarningRecord | string>;
+  // Items the decision removed (undoing a split).
+  removedLocalIds?: string[];
 }
 
 export async function applyReviewDecision(jobId: string, request: ReviewDecisionRequest): Promise<ReviewDecisionResult> {

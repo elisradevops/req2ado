@@ -62,8 +62,10 @@ export interface CurrentPass {
   pass: string | null;
   /** A few of the items in the batch, by their own titles. */
   titles: string[];
-  /** How long the open model call has run. */
-  elapsedLabel: string | null;
+  /** Scoring only: how many of the batch's texts have their quality checks answered. */
+  checkedLine?: string | null;
+  /** How far the open model call has got, as one sentence. */
+  waitingLine: string | null;
 }
 
 export function WorkingOnCard({
@@ -121,7 +123,8 @@ export function WorkingOnCard({
               ))}
             </ul>
           )}
-          {current.elapsedLabel && <p className='text-xs text-ink-3'>Waiting on the model&apos;s answer for this batch, {current.elapsedLabel} so far.</p>}
+          {current.checkedLine && <p className='text-xs tabular-nums text-ink-2'>{current.checkedLine}</p>}
+          {current.waitingLine && <p className='text-xs text-ink-3'>{current.waitingLine}</p>}
         </div>
       ) : (
         <p className='text-xs text-ink-3'>{NO_ACTIVE_WORK_COPY}</p>

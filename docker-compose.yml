@@ -84,6 +84,8 @@ services:
       # Default to off; set OTEL_SDK_DISABLED=false (plus
       # OTEL_EXPORTER_OTLP_ENDPOINT) in .env or the shell to export traces.
       OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-true}
+      # Quality scoring is also told what a spreadsheet's system and abbreviations are. Off until measured.
+      FILE_CONTEXT_IN_SCORING: ${FILE_CONTEXT_IN_SCORING:-false}
     <<: *app-logging
     ports:
       # Host port 8000 is taken by an unrelated container on dev machines

@@ -216,7 +216,7 @@ def units_of(doc: CanonicalDoc, margin_marks: bool = True) -> list[Unit]:
 
 # --- the model contract -------------------------------------------------------------------------------------------------------------
 
-# The instructions live in app/prompts/read_structure.v1.txt (prompt files are the only place prompts are written).
+# The instructions live in app/prompts/read_structure.v2.txt (prompt files are the only place prompts are written).
 PROMPT = "read_structure"
 RETRY_PROMPT = "read_structure_retry"
 # Ends the units of a re-ask: what follows is the comma-separated problem codes of the rejected answer (client_ask says them to the model
@@ -232,7 +232,8 @@ def _system() -> str:
 
 SYSTEM = _system()
 
-_SPAN = {"start": {"type": "string"}, "end": {"type": "string"}}
+# null: the words run from the start of the unit, or to its end, so there is nothing to copy.
+_SPAN = {"start": {"type": ["string", "null"]}, "end": {"type": ["string", "null"]}}
 SCHEMA = {
     "name": "document_structure",
     "schema": {
@@ -342,22 +343,39 @@ def client_ask(client, user_id: str | None, max_tokens: int | None = None) -> As
 # --- locating the model's copies in the text ----------------------------------------------------------------------------------------
 
 
-def _words(text: str) -> re.Pattern | None:
-    words = text.split()
-    return re.compile(r"\s+".join(map(re.escape, words))) if words else None
+def _search(text: str, phrase: str, after: int) -> re.Match | None:
+    """The model's copied words in the text, at or after `after`; whitespace may differ, nothing else. A match on whole words wins.
+    Without one, a phrase of several words may start or end inside a word; a lone word never matches inside another ("and" in
+    "bandwidth"). Scripts written without spaces are matched as they are."""
+    words = phrase.split()
+    if not words:
+        return None
+    body = r"\s+".join(map(re.escape, words))
+    before = r"(?<!\w)" if _spaced_letter(words[0][0]) else ""
+    behind = r"(?!\w)" if _spaced_letter(words[-1][-1]) else ""
+    whole = re.compile(before + body + behind).search(text, after)
+    return whole if whole or len(words) == 1 else re.compile(body).search(text, after)
 
 
-def find_start(text: str, start: str, after: int = 0) -> int:
-    """Where the model's copy of some first words begins in the unit, at or after `after`; whitespace may differ, nothing else."""
-    pattern = _words(start)
-    match = pattern.search(text, after) if pattern else None
+def _spaced_letter(char: str) -> bool:
+    return char.isalnum() and ord(char) < 0x2E80
+
+
+def find_start(text: str, start: str | None, after: int = 0) -> int:
+    """Where the model's copy of some first words begins in the unit, at or after `after`; whitespace may differ, nothing else.
+    None: the words begin where the unit (or `after`) does."""
+    if start is None:
+        return after
+    match = _search(text, start, after)
     return match.start() if match else -1
 
 
-def find_end(text: str, end: str, after: int = 0) -> int:
-    """Where the model's copy of some last words ends in the unit (the first such place at or after `after`); -1 if absent."""
-    pattern = _words(end)
-    match = pattern.search(text, after) if pattern else None
+def find_end(text: str, end: str | None, after: int = 0) -> int:
+    """Where the model's copy of some last words ends in the unit (the first such place at or after `after`); -1 if absent.
+    None: the words run to the end of the unit."""
+    if end is None:
+        return len(text)
+    match = _search(text, end, after) or _search(text, end.lstrip(" ,;:"), after)
     return match.end() if match else -1
 
 
@@ -422,16 +440,47 @@ def window_chars_for(max_chars: int | None, answer_budget_tokens: int | None) ->
 
 
 def windows(units: list[Unit], max_chars: int) -> list[list[Unit]]:
+    """The units in parts of `max_chars` at most. A part ends before a heading, or before a table, when one stands in its second half,
+    so a table keeps its header and a requirement keeps the lines under it."""
     out: list[list[Unit]] = [[]]
     size = 0
     for u in units:
         cost = len(u.text) + 30
         if out[-1] and size + cost > max_chars:
-            out.append([])
-            size = 0
+            cut = _cut_point(out[-1], u, max_chars)
+            carried = out[-1][cut:]
+            carried_size = sum(len(c.text) + 30 for c in carried)
+            if carried and carried_size + cost > max_chars:
+                carried, carried_size = [], 0
+            elif carried:
+                del out[-1][cut:]
+            out.append(carried)
+            size = carried_size
         out[-1].append(u)
         size += cost
     return [w for w in out if w]
+
+
+def _cut_point(part: list[Unit], following: Unit, max_chars: int) -> int:
+    """Where a full part is best ended: an index into it, or its length to end it where it is."""
+    before = [0]
+    for u in part:
+        before.append(before[-1] + len(u.text) + 30)
+    heading = ("heading", "title")
+    if following.kind in heading and part[-1].kind not in heading:
+        return len(part)
+    for i in range(len(part) - 1, 0, -1):
+        if before[i] < max_chars / 2:
+            break
+        if part[i].kind in heading and part[i - 1].kind not in heading:
+            return i
+    if following.kind == "table_row":
+        i = len(part)
+        while i > 0 and part[i - 1].kind == "table_row":
+            i -= 1
+        if 0 < i < len(part) and before[i] >= max_chars / 2:
+            return i
+    return len(part)
 
 
 def validate(
@@ -461,11 +510,11 @@ def validate(
         if unit is None or end_unit is None or end_unit.id < unit.id:
             problems.append("requirement_unit_outside_window")
             continue
-        begin = find_start(unit.text, str(r.get("start") or ""))
+        begin = find_start(unit.text, r.get("start"))
         if begin < 0:
             problems.append("start_not_found")
         elif (
-            find_end(end_unit.text, str(r.get("end") or ""), begin if end_unit.id == unit.id else 0)
+            find_end(end_unit.text, r.get("end"), begin if end_unit.id == unit.id else 0)
             < 0
         ):
             problems.append("end_not_found")
@@ -478,8 +527,8 @@ def validate(
         if unit is None or a.get("owner") not in requirement_keys:
             problems.append("bad_attachment")
             continue
-        begin = find_start(unit.text, str(a.get("start") or ""))
-        if begin < 0 or find_end(unit.text, str(a.get("end") or ""), begin) < 0:
+        begin = find_start(unit.text, a.get("start"))
+        if begin < 0 or find_end(unit.text, a.get("end"), begin) < 0:
             problems.append("attachment_not_found")
     if not problems and _overlapping(answer, ids):
         problems.append("overlapping_spans")
@@ -522,8 +571,8 @@ def _claims(answer: dict, ids: dict[int, Unit]) -> list[Claim]:
             claims.append(Claim("title", i, s["title_unit"], *span))
     for i, r in enumerate(answer["requirements"]):
         unit, end_unit = ids[r["unit"]], ids[r["end_unit"]]
-        begin = find_start(unit.text, str(r.get("start") or ""))
-        end = find_end(end_unit.text, str(r.get("end") or ""), begin if end_unit.id == unit.id else 0)
+        begin = find_start(unit.text, r.get("start"))
+        end = find_end(end_unit.text, r.get("end"), begin if end_unit.id == unit.id else 0)
         if unit.id == end_unit.id:
             claims.append(Claim("requirement", i, unit.id, begin, end))
         else:
@@ -534,8 +583,8 @@ def _claims(answer: dict, ids: dict[int, Unit]) -> list[Claim]:
             claims.append(Claim("requirement", i, end_unit.id, 0, end))
     for i, a in enumerate(answer["attachments"]):
         unit = ids[a["unit"]]
-        begin = find_start(unit.text, str(a.get("start") or ""))
-        claims.append(Claim("attachment", i, unit.id, begin, find_end(unit.text, str(a.get("end") or ""), begin)))
+        begin = find_start(unit.text, a.get("start"))
+        claims.append(Claim("attachment", i, unit.id, begin, find_end(unit.text, a.get("end"), begin)))
     for i, r in enumerate(answer["left_out"]):
         for u in range(int(r.get("from_unit", 0)), int(r.get("to_unit", -1)) + 1):
             if u in ids:
@@ -588,6 +637,16 @@ def overlap_log_detail(o: Overlap, answer: dict, ids: dict[int, Unit]) -> str:
     return f"[{shape}{code_in_text}: {item(o.first)} | {item(o.second)}]"
 
 
+def _bare_keys(open_keys: set[str]) -> dict[str, str]:
+    """An open key without the part prefix the engine gave it ("sec_4" for "w0.sec_4"), when exactly one open key has that name."""
+    found: dict[str, list[str]] = {}
+    for key in open_keys:
+        head, dot, rest = key.partition(".")
+        if dot and re.fullmatch(r"w\d+", head):
+            found.setdefault(rest, []).append(key)
+    return {rest: keys[0] for rest, keys in found.items() if len(keys) == 1}
+
+
 def keep_headings_given_open_keys(answer: dict, open_sections: set[str], ids: dict[int, Unit]) -> tuple[dict, list[int]]:
     """A section listed under a key an earlier part opened, titled on a heading of this part that no other section of the answer titles,
     is a new section the model gave an old key, never a copy (owner run 2026-12-14, the 200-requirement spec on qwen3.6:35b: "2.3 Module
@@ -599,13 +658,14 @@ def keep_headings_given_open_keys(answer: dict, open_sections: set[str], ids: di
     if not isinstance(sections, list) or not open_sections:
         return answer, []
     titled: Counter[object] = Counter(x.get("title_unit") for x in sections if isinstance(x, dict))
+    bare = _bare_keys(open_sections)
     renamed: list[tuple[str, str, int]] = []  # old key, new key, heading unit
     out_sections: list[object] = []
     for x in sections:
         unit = ids.get(x.get("title_unit")) if isinstance(x, dict) else None
         if (
             isinstance(x, dict)
-            and str(x.get("key")) in open_sections
+            and (str(x.get("key")) in open_sections or str(x.get("key")) in bare)
             and unit is not None
             and (unit.kind in ("heading", "title") or unit.level is not None)
             and titled[x.get("title_unit")] == 1
@@ -618,12 +678,20 @@ def keep_headings_given_open_keys(answer: dict, open_sections: set[str], ids: di
     if not renamed:
         return answer, []
 
+    still_listed = {str(x.get("key")) for x in out_sections if isinstance(x, dict)}
+
     def moved(x: object, position: object) -> object:
         if not isinstance(x, dict) or not isinstance(position, int):
             return x
         # The latest kept heading before this item, among those that took the item's parent key.
         under = [(unit, new) for old, new, unit in renamed if str(x.get("parent")) == old and unit < position]
-        return {**x, "parent": max(under)[1]} if under else x
+        if under:
+            return {**x, "parent": max(under)[1]}
+        # Before that heading, the bare key still means the earlier part's section.
+        parent = str(x.get("parent"))
+        if parent in bare and parent not in still_listed and any(old == parent for old, _, _ in renamed):
+            return {**x, "parent": bare[parent]}
+        return x
 
     out = dict(answer)
     out["sections"] = [moved(x, x.get("title_unit") if isinstance(x, dict) else None) for x in out_sections]
@@ -694,12 +762,142 @@ def drop_redeclared_sections(
     return {**answer, "sections": kept}, dropped
 
 
+def drop_redeclared_requirements(answer: dict, open_requirements: set[str], ids: dict[int, Unit]) -> tuple[dict, list[str]]:
+    """Drops the requirements a part's answer lists again from an earlier part: an open requirement's key on a unit outside this part.
+    The earlier part already holds that text, and the key is given here only as a parent or owner, which it stays. A requirement on a
+    unit of this part is never dropped. Answers the answer (a new dict when anything was dropped) and the dropped keys."""
+    requirements = answer.get("requirements") if isinstance(answer, dict) else None
+    if not isinstance(requirements, list) or not open_requirements:
+        return answer, []
+    bare = _bare_keys(open_requirements)
+    kept, dropped = [], []
+    for r in requirements:
+        key = str(r.get("key")) if isinstance(r, dict) else None
+        if key is not None and (key in open_requirements or key in bare) and r.get("unit") not in ids:
+            dropped.append(key)
+        else:
+            kept.append(r)
+    if not dropped:
+        return answer, []
+    out = {**answer, "requirements": kept}
+    renamed = {key: bare[key] for key in dropped if key in bare}
+    if renamed:
+        # Whatever named the dropped copy by its bare key names the earlier part's requirement.
+        for name, field_name in (("requirements", "parent"), ("attachments", "owner")):
+            if isinstance(out.get(name), list):
+                out[name] = [{**x, field_name: renamed[str(x[field_name])]} if isinstance(x, dict) and str(x.get(field_name)) in renamed else x for x in out[name]]
+    return out, dropped
+
+
+def keep_requirements_given_open_keys(answer: dict, open_requirements: set[str], ids: dict[int, Unit]) -> tuple[dict, list[int]]:
+    """A requirement on a unit of this part, listed under a key an earlier part opened, is a requirement of its own the model gave an old
+    key (owner run 2026-12-28: "bit_1" came back under the key of "tst_2"). Two requirements under one key leave one with its identifier
+    only and give the other both texts. It gets a key of its own, and what this part places on it from its unit on follows it. Answers
+    the answer (a new dict when anything changed) and the units concerned."""
+    requirements = answer.get("requirements") if isinstance(answer, dict) else None
+    if not isinstance(requirements, list) or not open_requirements:
+        return answer, []
+    bare = _bare_keys(open_requirements)
+    renamed: list[tuple[str, str, int]] = []  # old key, new key, unit
+    kept: list[object] = []
+    for r in requirements:
+        key = str(r.get("key")) if isinstance(r, dict) else None
+        if key is not None and (key in open_requirements or key in bare) and r.get("unit") in ids:
+            new_key = f"{key}@u{r['unit']}"
+            renamed.append((key, new_key, r["unit"]))
+            kept.append({**r, "key": new_key})
+        else:
+            kept.append(r)
+    if not renamed:
+        return answer, []
+
+    def moved(x: object, field_name: str) -> object:
+        if not isinstance(x, dict) or not isinstance(x.get("unit"), int):
+            return x
+        under = [(unit, new) for old, new, unit in renamed if str(x.get(field_name)) == old and unit <= x["unit"]]
+        return {**x, field_name: max(under)[1]} if under else x
+
+    out = {**answer, "requirements": [moved(r, "parent") for r in kept]}
+    if isinstance(out.get("attachments"), list):
+        out["attachments"] = [moved(a, "owner") for a in out["attachments"]]
+    return out, [unit for _, _, unit in renamed]
+
+
+def drop_identifier_only_requirements(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[int]]:
+    """Drops the requirements whose whole text is one word: an id from a table that only maps ids ("| vts_gen_1"), a label
+    ("Satisfies:"), a list entry ("Home;"). One word says nothing to satisfy. Its text stays section text; what it held moves to its parent. Answers the answer (a new dict when anything
+    was dropped) and the units concerned."""
+    requirements = answer.get("requirements") if isinstance(answer, dict) else None
+    if not isinstance(requirements, list):
+        return answer, []
+
+    # An ID on its own line whose sentence the model attached as the statement is a whole requirement: dropping it would lose the sentence.
+    states = {
+        str(a.get("owner"))
+        for a in (answer.get("attachments") if isinstance(answer.get("attachments"), list) else [])
+        if isinstance(a, dict) and a.get("kind") == "statement"
+    }
+
+    def identifier_only(r: object) -> bool:
+        if isinstance(r, dict) and str(r.get("key")) in states:
+            return False
+        if not isinstance(r, dict) or r.get("unit") != r.get("end_unit") or r.get("unit") not in ids:
+            return False
+        text = ids[r["unit"]].text
+        begin = find_start(text, r.get("start"))
+        end = find_end(text, r.get("end"), begin) if begin >= 0 else -1
+        if end < 0:
+            return False  # words not found: the validator's to report
+        words = text[begin:end].replace("|", " ").split()
+        return len(words) == 1
+
+    dropped = [r for r in requirements if identifier_only(r)]
+    if not dropped:
+        return answer, []
+    moved = {str(r.get("key")): r.get("parent") for r in dropped}
+
+    def above(key: object) -> object:
+        seen: set[str] = set()
+        while key is not None and str(key) in moved and str(key) not in seen:
+            seen.add(str(key))
+            key = moved[str(key)]
+        return key
+
+    out = {**answer, "requirements": [{**r, "parent": above(r.get("parent"))} for r in requirements if not identifier_only(r)]}
+    if isinstance(out.get("attachments"), list):
+        out["attachments"] = [a for a in out["attachments"] if not (isinstance(a, dict) and str(a.get("owner")) in moved)]
+    return out, [r["unit"] for r in dropped]
+
+
 def _overlapping(answer: dict, ids: dict[int, Unit]) -> bool:
     return bool(overlaps(answer, ids))
 
 
 def _same_place(a: Claim, b: Claim) -> bool:
     return a.unit == b.unit and a.start == b.start and a.end == b.end
+
+
+# A line of a table of contents: dot leaders before a page number, or a numbered line ending in a tab and a page number.
+_CONTENTS_LINE = re.compile(r"(?:(?:\.\s?){4,}|…{2,})\s*\d{1,4}\s*$|^\s*\d{1,3}(?:\.\d{1,3})*\.?\s[^\t]*\t\s*\d{1,4}\s*$")
+
+
+def _contents_entries(answer: dict, ids: dict[int, Unit]) -> set[int]:
+    """The sections that are lines of a table of contents: titled on such a line that the answer also leaves out, with no requirement and no other section under them. The text stays left out, so nothing is lost. Answers their indexes."""
+    left = {u for r in answer["left_out"] for u in range(int(r.get("from_unit", 0)), int(r.get("to_unit", -1)) + 1)}
+    sections = answer["sections"]
+    entries = {
+        i for i, s in enumerate(sections)
+        if s.get("title_unit") in left and s["title_unit"] in ids
+        and _CONTENTS_LINE.search(ids[s["title_unit"]].text)
+    }
+    while entries:
+        used = {str(r.get("parent")) for r in answer["requirements"]}
+        used |= {str(s.get("parent")) for i, s in enumerate(sections) if i not in entries}
+        holding = {i for i in entries if str(sections[i].get("key")) in used}
+        if not holding:
+            break
+        entries -= holding
+    return entries
 
 
 def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str]]:
@@ -727,8 +925,14 @@ def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str
     renamed: dict[str, str] = {}  # a dropped item's key -> the key its children now name
     resolved: list[str] = []
     leave_left_out: set[int] = set()  # units that leave the left-out ranges: headings a section titles whole, table rows a requirement claims
+    for index in _contents_entries(answer, ids):
+        drop_sections.add(index)
+        renamed[str(sections[index].get("key"))] = sections[index].get("parent")
+        resolved.append(f"contents entry given as a section on unit {sections[index]['title_unit']}")
     for o in overlaps_found:
         a, b = o.first, o.second
+        if {a.kind, b.kind} == {"title", "left_out"} and (a if a.kind == "title" else b).index in drop_sections:
+            continue
         if {a.kind, b.kind} == {"title", "left_out"}:
             title = a if a.kind == "title" else b
             unit = ids[title.unit]
@@ -808,6 +1012,30 @@ def resolve_overlaps(answer: dict, ids: dict[int, Unit]) -> tuple[dict, list[str
                 left_out.append({**r, "from_unit": run[0], "to_unit": run[-1]})
         out["left_out"] = left_out
     return out, resolved
+
+
+def missing_words_note(answer: dict, ids: dict[int, Unit]) -> str:
+    """What to tell the model on its second try when copied words were not found: which items, by unit id (text-free)."""
+    found: list[str] = []
+    for r in answer.get("requirements") or []:
+        unit, end_unit = ids.get(r.get("unit")), ids.get(r.get("end_unit"))
+        if unit is None or end_unit is None:
+            continue
+        begin = find_start(unit.text, r.get("start"))
+        if begin < 0:
+            found.append(f"requirement at unit {unit.id}: 'start'")
+        elif find_end(end_unit.text, r.get("end"), begin if end_unit.id == unit.id else 0) < 0:
+            found.append(f"requirement at unit {unit.id}: 'end' in unit {end_unit.id}")
+    for a in answer.get("attachments") or []:
+        unit = ids.get(a.get("unit"))
+        if unit is None:
+            continue
+        begin = find_start(unit.text, a.get("start"))
+        if begin < 0 or find_end(unit.text, a.get("end"), begin) < 0:
+            found.append(f"attachment at unit {unit.id}")
+    if not found:
+        return ""
+    return " (words not found in the unit named: " + "; ".join(found[:8]) + ". Give null instead of words where the text runs to the start or end of the unit.)"
 
 
 def overlap_retry_note(answer: dict, ids: dict[int, Unit]) -> str:
@@ -1139,6 +1367,16 @@ def _numbered_section_parents(sections: list[dict], by_id: dict[int, Unit], stat
         parent_of[key] = up
 
 
+_SHOWN_TITLES = 3
+_SHOWN_TITLE_CHARS = 80
+
+
+def _shown(text: str) -> str:
+    """A heading as the live screen shows it: one line, cut to a readable length."""
+    line = " ".join(text.split())
+    return line if len(line) <= _SHOWN_TITLE_CHARS else line[: _SHOWN_TITLE_CHARS - 1].rstrip() + "…"
+
+
 def read_structure(
     units: list[Unit],
     ask: Ask,
@@ -1147,6 +1385,7 @@ def read_structure(
     preset=None,  # noqa: ANN001 -- an app.structure.explicit.Preset: the units code already read, and what it read
     on_progress: Callable[..., None] | None = None,
     pace: Pace | None = None,
+    on_call: Callable[[dict], None] | None = None,
 ) -> Structure:
     """Reads the structure window by window; each window gets the active hierarchy (open sections and requirements) as parents.
 
@@ -1186,6 +1425,25 @@ def read_structure(
             # The work done so far, in the file's own terms: sections and requirements found up to here.
             on_progress(done, done + len(queue), seconds_left(), (len(merged["sections"]), len(merged["requirements"])))
 
+    total_chars = _chars(to_read)
+
+    def call_info(part: list[Unit], attempt: int, problems: list[str]) -> dict:
+        # What the call about to be sent is reading, for the live screen: the part's first and last heading, the latest
+        # sections found, how much of the file the accepted parts cover, and why it is asked again.
+        headings = [u.text for u in part if u.kind in ("heading", "title")]
+        titles = [by_id[s["title_unit"]].text for s in merged["sections"][-_SHOWN_TITLES:] if s.get("title_unit") in by_id]
+        known = speed()
+        return {
+            "fromHeading": _shown(headings[0]) if headings else None,
+            "toHeading": _shown(headings[-1]) if headings else None,
+            "sectionTitles": [_shown(t) for t in titles],
+            "attempt": attempt + 1,
+            "retryReason": problems[0] if attempt and problems else None,
+            "charsRead": max(total_chars - _chars(part) - sum(_chars(p) for p, _ in queue), 0),
+            "charsTotal": total_chars,
+            "expectedSeconds": None if known is None else known * _chars(part) / 1000,
+        }
+
     calls = tokens_in = tokens_out = 0
     w = -1
     if queue:
@@ -1204,6 +1462,8 @@ def read_structure(
         retry_note = ""  # on the second try: which places overlapped (overlap_retry_note)
         for _attempt in range(2):  # asked once more when invalid, with what was wrong; never another model
             text = window_text(part, open_sections, open_requirements)
+            if on_call is not None:
+                on_call(call_info(part, _attempt, problems))
             started = pace.clock() if pace is not None else 0.0
             try:
                 answer, usage = ask(SYSTEM, text + (RETRY_MARKER + ", ".join(problems) + retry_note if problems else ""), SCHEMA)
@@ -1215,7 +1475,8 @@ def read_structure(
                     pace.record(measured[-1])
                 break
             calls += 1
-            if pace is not None:
+            # Cover and contents pages are read many times faster than requirements: they never size the parts after them.
+            if pace is not None and answer.get("requirements"):
                 measured.append((pace.clock() - started) / max(_chars(part), 1) * 1000)
                 pace.record(measured[-1])
             tokens_in += int(usage.get("promptTokens") or 0)
@@ -1227,10 +1488,21 @@ def read_structure(
             answer, redeclared = drop_redeclared_sections(answer, known_sections, open_title_units)
             if redeclared:
                 logger.info("structure part %d (units %d-%d): dropped sections re-declared from earlier parts: %s", w, part[0].id, part[-1].id, ", ".join(redeclared))
+            answer, relisted = drop_redeclared_requirements(answer, known_requirements, {u.id: u for u in part})
+            if relisted:
+                logger.info("structure part %d (units %d-%d): dropped requirements listed again from earlier parts: %s", w, part[0].id, part[-1].id, ", ".join(relisted))
+            answer, kept_requirements = keep_requirements_given_open_keys(answer, known_requirements, {u.id: u for u in part})
+            if kept_requirements:
+                logger.info("structure part %d (units %d-%d): requirements given an earlier part's key kept as new items: units %s", w, part[0].id, part[-1].id, ", ".join(map(str, kept_requirements)))
+            answer, id_rows = drop_identifier_only_requirements(answer, {u.id: u for u in part})
+            if id_rows:
+                logger.info("structure part %d (units %d-%d): dropped %d requirement(s) of a single word", w, part[0].id, part[-1].id, len(id_rows))
             problems = (["cut_off"] if cut_off else []) + validate(
                 answer, part, known_sections, known_requirements
             )
             retry_note = ""
+            if {"start_not_found", "end_not_found", "attachment_not_found"} & set(problems):
+                retry_note = missing_words_note(answer, {u.id: u for u in part})
             if problems == ["overlapping_spans"]:
                 # The overlaps whose owner is certain are resolved here; the result must pass every placement rule again to be used.
                 fixed, resolved = resolve_overlaps(answer, {u.id: u for u in part})
@@ -1241,7 +1513,7 @@ def read_structure(
             if "overlapping_spans" in problems:
                 # Which places claim the same text: unit ids, character ranges and item kinds, never the text itself.
                 found = overlaps(answer, {u.id: u for u in part})
-                retry_note = overlap_retry_note(answer, {u.id: u for u in part})
+                retry_note += overlap_retry_note(answer, {u.id: u for u in part})
                 logger.warning(
                     "structure part %d (units %d-%d, attempt %d): %d overlap(s): %s",
                     w,
@@ -1253,6 +1525,7 @@ def read_structure(
                 )
             if not problems or (cut_off and depth < MAX_SPLIT_DEPTH and len(part) > 1):
                 break
+            logger.info("structure part %d (units %d-%d, attempt %d): answer not used: %s", w, part[0].id, part[-1].id, _attempt + 1, ", ".join(problems[:5]))
         if problems and ("cut_off" in problems or "too_slow" in problems) and depth < MAX_SPLIT_DEPTH and len(part) > 1:
             # Too much answer, or too much time, for one window: read it as two, in order, so the second half sees what the first opened.
             half = len(part) // 2
@@ -1378,6 +1651,12 @@ def assemble(units: list[Unit], answer: dict) -> Structure:
     ] = []  # (unit, offset, order at one place: closing first, then opening, state)
     for sec in answer["sections"]:
         text = by_id[sec["title_unit"]].text
+        if sec.get("synthetic"):
+            # Synthetic container (e.g. "Section 4.1.3" from a dotted section column):
+            # keep a valid 0-length title_ref on the first member's unit, and emit NO
+            # title/context markers so the member row's text stays untouched for its Requirement.
+            s.sections.append(Section(sec["key"], sec["title_unit"], sec.get("parent"), (0, 0)))
+            continue
         if "title_start" in sec:  # read by code (explicit structure): exact offsets
             span = (sec["title_start"], sec["title_end"])
         else:
@@ -1562,3 +1841,24 @@ def _check(s: Structure) -> None:
     for u in s.units:
         if u.id not in starts and any(shape.leading(u.text) for shape in shapes):
             s.findings.append(Finding("coded_unit_not_a_requirement", u.id, True))
+    _check_lines_beside(s)
+
+
+_LETTERED_LINE = re.compile(r"^\s*(?:[a-z]|\d{1,2})[.)]\t")  # "a.<tab>Standard;": a list typed as plain paragraphs
+
+
+def _check_lines_beside(s: Structure) -> None:
+    """A list item or a lone reference id ("SYS_33") that directly follows a requirement's text and belongs to nothing is a finding.
+    It does not block write-back: the line may well be section text."""
+    held = {span.unit for r in s.requirements for span in (*r.statement_spans, *r.notes, *r.trace)}
+    titled = {sec.title_unit for sec in s.sections}
+    previous_belongs = False
+    for u in s.units:
+        if u.id in held or u.id in titled:
+            previous_belongs = u.id in held
+            continue
+        loose = u.kind == "list_item" or bool(_LETTERED_LINE.match(u.text)) or (len(u.text.split()) == 1 and any(c.isdigit() for c in u.text) and any(c.isalpha() for c in u.text))
+        if previous_belongs and loose:
+            s.findings.append(Finding("line_beside_requirement", u.id, False))
+        else:
+            previous_belongs = False

@@ -4,6 +4,9 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,6 +26,93 @@ logger = logging.getLogger(__name__)
 # SSE stream is untouched until the orchestrator routes the new events (B6).
 
 UNITS_TTL_SECONDS = 24 * 3600
+
+# Who wants to hear which entries the quality checks have just finished: set around one scoring batch, so the client that
+# makes several model calls inside it can say so after each, without knowing what the entries stand for.
+_checked_listener: ContextVar[Callable[[list[str]], None] | None] = ContextVar("checked_listener", default=None)
+
+
+def note_checked(entry_ids: Iterable[str]) -> None:
+    listener = _checked_listener.get()
+    if listener is not None:
+        listener(list(entry_ids))
+
+
+_call_listener: ContextVar[Callable[[int, int, float], None] | None] = ContextVar("check_call_listener", default=None)
+
+
+def note_check_call(done: int, total: int, seconds: float) -> None:
+    """One quality-check call of the current batch finished: `done` of `total` calls, this one after `seconds`."""
+    listener = _call_listener.get()
+    if listener is not None:
+        listener(done, total, seconds)
+
+
+@contextmanager
+def listening_for_check_calls(listener: Callable[[int, int, float], None]) -> Iterator[None]:
+    token = _call_listener.set(listener)
+    try:
+        yield
+    finally:
+        _call_listener.reset(token)
+
+
+def checked_tally() -> dict[str, int] | None:
+    """The current batch's checked texts, as written and rewritten; None before any check answered or outside a batch."""
+    tally = getattr(_checked_listener.get(), "tally", None)
+    return tally() if tally is not None else None
+
+
+@contextmanager
+def listening_for_checked(listener: Callable[[list[str]], None]) -> Iterator[None]:
+    token = _checked_listener.set(listener)
+    try:
+        yield
+    finally:
+        _checked_listener.reset(token)
+
+
+class CheckedCount:
+    """How many requirements' worth of quality checks have finished, across all scoring batches. A requirement with an original
+    text and a rewrite counts half for each, so the count moves while only originals are being checked. Thread-safe."""
+
+    def __init__(self, publish: Callable[[int], None]) -> None:
+        self._publish = publish
+        self._lock = threading.Lock()
+        self._share: dict[str, float] = {}
+        self._published = 0
+
+    def watch(self, entries: dict[str, set[str]]) -> Callable[[list[str]], None]:
+        """A listener for one batch: requirement id -> the ids of its texts (its own id, plus one more when it was rewritten)."""
+        checked: set[str] = set()
+        owner = {entry: key for key, ids in entries.items() for entry in ids}
+
+        def listener(entry_ids: list[str]) -> None:
+            with self._lock:
+                new = [e for e in entry_ids if e in owner and e not in checked]
+                checked.update(new)
+                for key in {owner[e] for e in new}:
+                    self._share[key] = len(entries[key] & checked) / len(entries[key])
+                done = int(sum(self._share.values()) + 1e-9)
+                if done > self._published:
+                    # Published under the lock, so a later, higher count can never be overtaken by an earlier one.
+                    self._published = done
+                    self._publish(done)
+
+        def tally() -> dict[str, int] | None:
+            with self._lock:
+                if not checked:
+                    return None
+                return {
+                    "written": sum(1 for e in checked if owner[e] == e),
+                    "writtenTotal": len(entries),
+                    "rewritten": sum(1 for e in checked if owner[e] != e),
+                    "rewrittenTotal": sum(len(ids) - 1 for ids in entries.values()),
+                }
+
+        listener.tally = tally  # type: ignore[attr-defined]
+        return listener
+
 
 # Passes of the deterministic hierarchy builder: "draft" rewrites requirement
 # text (the synthesis pass), "improve" refines titles and tags, "summarize"
@@ -109,6 +199,8 @@ def units_from_progress(progress: LevelingProgress) -> StageUnits | None:
         return StageUnits("map", "passes", 0, 1)
 
     if phase in ("score_requirements", "score_requirements_done"):
+        if progress.check_call is not None:
+            return None  # a run-log line only: its blocks_done is the batch's start, behind the checked count already published
         total = progress.blocks_total
         if total <= 0:
             return None
@@ -231,6 +323,10 @@ class StageCounter:
         with self._lock:
             self._flying.setdefault(stage, {})[key] = max(0, int(count))
         self._publish(stage, force=False)
+
+    def checked(self, done: int, total: int) -> None:
+        """Requirements the quality checks have finished so far, between two scoring batch events."""
+        publish_units(self._redis, self._job_id, StageUnits("score", "requirements", min(done, total), total))
 
     def clear_in_flight(self, stage: str, key: Any) -> None:
         with self._lock:

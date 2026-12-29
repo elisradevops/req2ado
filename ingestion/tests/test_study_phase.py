@@ -430,6 +430,37 @@ def test_the_route_reports_each_window_as_the_jobs_study_stage(no_redis, monkeyp
     assert all(phase == "study_window" for _, phase, _, _ in published)
 
 
+def test_the_route_counts_the_file_summary_as_a_step_of_its_own(no_redis, monkeypatch) -> None:  # noqa: ANN001
+    from app import main
+
+    published: list[tuple[int, int]] = []
+
+    class _Publisher:
+        def __init__(self, redis, job_id) -> None:  # noqa: ANN001
+            pass
+
+        def publish(self, progress) -> None:  # noqa: ANN001
+            published.append((progress.blocks_done, progress.blocks_total))
+
+    monkeypatch.setattr(main, "NarrationPublisher", _Publisher)
+
+    async def fake(model, user_id):  # noqa: ANN001, ANN201
+        return _FakeClient()
+
+    with patch("app.main._survey_client", fake):
+        response = TestClient(app).post(
+            "/study",
+            params={"job_id": "job-8"},
+            json={"doc": _doc(paragraphs=40).model_dump(mode="json"), "file_context": True},
+            headers={"X-Req2Ado-User-Id": USER},
+        )
+    assert response.status_code == 200
+    parts = response.json()["study"]["stats"]["windows_total"] if "study" in response.json() else response.json()["stats"]["windows_total"]
+    # every part read is still one step short of done; only the last report, after the summary, completes it
+    assert published[-2] == (parts, parts + 1)
+    assert published[-1] == (parts + 1, parts + 1)
+
+
 def test_the_route_reports_nothing_without_a_job(no_redis, monkeypatch) -> None:  # noqa: ANN001
     from app import main
 

@@ -1,6 +1,7 @@
 # ingestion/app/survey/orchestrator_llm_client.py
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -35,6 +36,7 @@ from app.language_policy import (
 )
 from app.leveling.checks.grading import TRACE_LOGGER, CategoryCheckSet, grade_item, plan_item
 from app.leveling.checks.model import valid_weight
+from app.leveling.file_context import current_scoring_background
 from app.leveling.live_context import current_stage_counter, live_emitter_for, notice
 from app.leveling.live_stream import DraftingDisplay
 from app.leveling.llm_call_gate import gated
@@ -48,6 +50,8 @@ from app.leveling.score_levels import (
     needs_second_vote,
     overall_of_graded_categories,
 )
+from app.leveling.stage_units import checked_tally, note_check_call, note_checked
+from app.leveling.stream_observer import ObservedItem, StreamObserver
 from app.logging_context import current_job_id
 from app.otel import get_tracer
 from app.prompts import load_prompt, resolve_version
@@ -61,6 +65,7 @@ from app.survey._response_schemas import (
     category_conditions_schema,
     checklist_definitions_schema,
     checklist_extraction_schema,
+    document_context_schema,
     document_orientation_schema,
     document_study_schema,
     duplicate_pair_verdict_schema,
@@ -76,6 +81,7 @@ from app.survey._response_schemas import (
     rule_conformance_schema,
     score_explanation_schema,
     sheet_study_schema,
+    spreadsheet_orientation_schema,
     standard_requirements_schema,
     trace_links_schema,
 )
@@ -106,6 +112,7 @@ from app.survey.keyed_specs import (
     SCORING_SPEC,
     SYNTHESIS_SPEC,
     TITLE_TAGS_SPEC,
+    compact_checks_schema,
 )
 from app.survey.llm_cache import LlmResponseCache, payload_key
 from app.workitem.model import MODEL_KEY, PROMPT_KEY, SINGLE_VOTE_KEY, RequirementTag
@@ -258,6 +265,30 @@ _CHAT_RETRY_BACKOFF_SECONDS = (2.0, 8.0)
 _SLOW_FAILURE_SECONDS = 120.0
 # How often an open model call reports how far it has got on the live screen (LiveEmitter.model_progress).
 _PROGRESS_EVERY_SECONDS = 15.0
+
+
+class _UnansweredCalls:
+    """Streamed calls of each job that are sent and have produced nothing yet: a model server that answers one at a time
+    leaves them waiting their turn, and the live screen says how many."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count: dict[str, int] = {}
+
+    def add(self, job_id: str, step: int) -> None:
+        with self._lock:
+            count = self._count.get(job_id, 0) + step
+            if count > 0:
+                self._count[job_id] = count
+            else:
+                self._count.pop(job_id, None)
+
+    def count(self, job_id: str) -> int:
+        with self._lock:
+            return self._count.get(job_id, 0)
+
+
+_unanswered = _UnansweredCalls()
 # A scoring vote that failed on a transient upstream error is repeated once, after this wait (on top of _post_chat's own retries).
 _VOTE_RETRY_SECONDS = 5.0
 # Longest stretch of the orchestrator's error text kept in a log line or a warning (its text names the upstream failure, never the request).
@@ -578,6 +609,25 @@ class _QuietDisplay:
     def reset(self) -> None: ...
 
     def end(self) -> None: ...
+
+
+class _AnswerDisplay(_QuietDisplay):
+    """A quiet display that also says which entry's answer has just been written in full, so progress can be counted while the
+    call is still open. Display only: the result is parsed from the whole text as before."""
+
+    def __init__(self, on_answered: Callable[[str], None]) -> None:
+        self._on_answered = on_answered
+        self.reset()
+
+    def _on_item(self, item: ObservedItem) -> None:
+        entry_id = item.value.get("id") if isinstance(item.value, dict) else None
+        self._on_answered(entry_id if isinstance(entry_id, str) else item.key)
+
+    def feed(self, text: str) -> None:
+        self._observer.feed(text)
+
+    def reset(self) -> None:
+        self._observer = StreamObserver(self._on_item)
 
 
 # Which pass of its step the calls opened on this thread are ("vote 2 of 2"), read by _beating into every progress frame.
@@ -1022,6 +1072,9 @@ class OrchestratorLlmClient:
         finished = False
         got_output = False
         finish_reason: str | None = None
+        job_id = current_job_id() or ""
+        answering_since: float | None = None
+        waiting_for_first = False
         try:
             timeout = self.request_timeout_seconds or _LLM_REQUEST_TIMEOUT_SECONDS
             # As the plain call: the call gate's lease covers the request, and a cancelled run closes this connection, so the
@@ -1031,6 +1084,8 @@ class OrchestratorLlmClient:
                 unregister = token.on_cancel(lambda: _abort_in_flight(client)) if token is not None else (lambda: None)
                 started = time.monotonic()
                 last_beat = started
+                _unanswered.add(job_id, 1)
+                waiting_for_first = True
                 try:
                     with client.stream(
                         "POST",
@@ -1070,13 +1125,25 @@ class OrchestratorLlmClient:
                                 display.feed(delta)
                                 chars += len(delta)
                                 now = time.monotonic()
+                                if answering_since is None:
+                                    answering_since = now
+                                    waiting_for_first = False
+                                    _unanswered.add(job_id, -1)
                                 if emitter is not None and now - last_beat >= _PROGRESS_EVERY_SECONDS:
                                     last_beat = now
                                     emitter.model_progress(
-                                        prompt=str(call.identity), stage=stage, elapsed_s=now - started, tokens=_approx_tokens(chars)
+                                        prompt=str(call.identity),
+                                        stage=stage,
+                                        elapsed_s=now - answering_since,  # time spent answering, not time queued behind another call
+                                        tokens=_approx_tokens(chars),
+                                        pass_=_current_pass.get(),
+                                        waiting=_unanswered.count(job_id),
+                                        checked=checked_tally(),
                                     )
                         raise_if_cancelled()
                 finally:
+                    if waiting_for_first:
+                        _unanswered.add(job_id, -1)
                     unregister()
         except httpx.HTTPStatusError:
             raise  # a refusal a retry cannot change, already raised as the plain call would (see _refused_stream)
@@ -1103,6 +1170,7 @@ class OrchestratorLlmClient:
         user_id: str | None = None,
         stream_inputs: dict[str, str | None] | None = None,
         stream_stage: str | None = None,
+        on_answered: Callable[[str], None] | None = None,
     ) -> Any:
         """Sends a built call and parses its JSON answer: the shared request + response-parsing shape for this class's simple,
         single-shot structured-extraction calls (schema in, JSON object/array out, no caching, no tracing span, no truncation
@@ -1127,7 +1195,7 @@ class OrchestratorLlmClient:
         elif emitter is not None and settings.llm_stream_progress and params.get("budgetKind") != "study":
             # Streamed only so the screen can show how far the call has got; a study call stays plain, because only the plain path
             # turns a cut-off study answer into StudyLengthCutoff (the window is then split).
-            display = _QuietDisplay()
+            display = _QuietDisplay() if on_answered is None else _AnswerDisplay(on_answered)
         if display is not None:
             try:
                 display.start()
@@ -1546,10 +1614,17 @@ class OrchestratorLlmClient:
         are sent in calls of at most _CHECK_QUESTIONS_PER_CALL questions."""
         spec = CHECK_ANSWERS_SPEC
         prompt = load_prompt("judge_requirement_checks")
+        background = current_scoring_background()
+        # Added only when there is a background, so an answer given without one keeps its cache key.
+        given = {"background": background, "background_rule": load_prompt("fragment_scoring_background")} if background else {}
+        # Only where no other schema mode is in charge of this pass.
+        compact = settings.compact_checks and mode_for(spec, self._model) == "none"
+        if compact:
+            given["answer_format"] = "compact"
 
         def key(item: dict) -> str:
             return payload_key(
-                {"pass": spec.name, "version": self.CHECKS_PASS_VERSION, "prompt": prompt, "model": self._model, "item": item, "rubric": rubric},
+                {"pass": spec.name, "version": self.CHECKS_PASS_VERSION, "prompt": prompt, "model": self._model, "item": item, "rubric": rubric, **given},
                 user_id,
             )
 
@@ -1568,10 +1643,19 @@ class OrchestratorLlmClient:
                 markers={"item_count": str(len(payload)), "output_format": describe_output(spec, mode)},
                 blocks=[
                     *([DataBlock("rubric", rubric)] if isinstance(rubric, RubricText) else []),
+                    *([DataBlock("background", background)] if background else []),
                     DataBlock("source", json.dumps(payload, ensure_ascii=False)),
                 ],
+                after=[
+                    *([Fragment("fragment_scoring_background")] if background else []),
+                    *([Fragment("fragment_checks_one_line")] if compact else []),
+                ],
             )
-            return self._chat_json(call, self._params(schema=schema_for(spec, mode)), user_id=user_id)
+            params = self._params(schema=compact_checks_schema(payload) if compact else schema_for(spec, mode))
+            return self._chat_json(
+                call, {**params, **({"presencePenalty": 0} if compact else {})}, user_id=user_id,
+                on_answered=lambda entry_id: note_checked([entry_id]) if entry_id in payload else None,
+            )
 
         chunks: list[dict[str, dict]] = [{}]
         count = 0
@@ -1602,16 +1686,26 @@ class OrchestratorLlmClient:
         def suspect(answers: dict[str, dict]) -> bool:
             return len(answers) >= self._SUSPECT_ALL_NO_MIN_QUESTIONS and not any(a["answer"] == "yes" for a in answers.values())
 
-        for chunk in (c for c in chunks if c):
-            with model_call_pass("quality checks"):
+        non_empty_chunks = [c for c in chunks if c]
+        # Answers kept from an earlier run are already checked.
+        asked_now = {item_id for chunk in non_empty_chunks for item_id in chunk}
+        note_checked(item_id for item_id in out if item_id not in asked_now)
+
+        calls_done = itertools.count(1)  # two calls run at once and may finish out of order
+
+        def run_one_chunk(number: int, chunk: dict[str, dict]) -> dict[str, dict[str, dict]]:
+            started = time.monotonic()
+            with model_call_pass(f"quality checks, call {number} of {len(non_empty_chunks)}"):
                 entries = run_keyed(send, chunk, spec, model=self._model)
+            chunk_out: dict[str, dict[str, dict]] = {}
             for item_id, entry in dict(entries).items():
                 if item_id not in chunk or not isinstance(entry, dict):
                     continue
                 asked = chunk[item_id]["questions"]
                 answers = answers_of(entry, asked, item_id)
                 doubted = suspect(answers)
-                if doubted and len(chunk) > 1:
+                # The drift probe (scoring._CANARY_NODE_ID) is written to fail everything: an all-"no" answer is its right one.
+                if doubted and len(chunk) > 1 and not item_id.startswith("__req2ado_"):
                     # Asked again on its own, once: a run that answered "no" to everything in a batch is not trusted, and not remembered.
                     try:
                         with model_call_pass("quality checks (again)"):
@@ -1624,11 +1718,26 @@ class OrchestratorLlmClient:
                         raise
                     except Exception:  # noqa: BLE001 - the first answer stands; the grade is never lost to a failed second look
                         logger.warning("judge_requirement_checks: the second look at %s failed; its first answer stands", item_id, exc_info=True)
-                out[item_id] = answers
+                chunk_out[item_id] = answers
                 # Only a complete answer is reused: a cached partial one would repeat the same gap on every re-run. An answer with no "yes"
                 # at all is never reused: the same file would then be graded 0% again by a run that may have simply not read it.
                 if self._cache is not None and user_id and len(answers) == len(asked) and not doubted:
                     self._cache.set(key(chunk[item_id]), answers)
+            note_checked(chunk)
+            note_check_call(next(calls_done), len(non_empty_chunks), time.monotonic() - started)
+            return chunk_out
+
+        if len(non_empty_chunks) <= 1:
+            for chunk in non_empty_chunks:
+                out.update(run_one_chunk(1, chunk))
+        else:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            from app.job_cancel import submit_in_context
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for future in as_completed([submit_in_context(pool, run_one_chunk, number, chunk) for number, chunk in enumerate(non_empty_chunks, 1)]):
+                    out.update(future.result())
         return out
 
     def extract_quality_checklist(
@@ -2094,6 +2203,35 @@ class OrchestratorLlmClient:
         parsed = self._chat_json(
             call,
             self._params(schema=document_orientation_schema(), max_tokens=800, budget_kind="study"),
+            user_id=user_id,
+        )
+        if not isinstance(parsed, dict):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return parsed
+
+    def orient_file(self, outline: str, first_window: str, user_id: str | None = None) -> dict:
+        """orient_document for a job that shows the file's context, in the same single call: also the topics it covers."""
+        source = json.dumps({"outline": outline, "text": first_window}, ensure_ascii=False)
+        after, _ = self._language(script=dominant_script(first_window))
+        call = build_call("orient_file", blocks=[DataBlock("source", source)], after=after)
+        parsed = self._chat_json(
+            call,
+            self._params(schema=document_context_schema(), max_tokens=1500, budget_kind="study"),
+            user_id=user_id,
+        )
+        if not isinstance(parsed, dict):
+            raise ValueError(f"malformed JSON in LLM response content: {parsed!r}")
+        return parsed
+
+    def orient_spreadsheet(self, outline: str, first_rows: str, user_id: str | None = None) -> dict:
+        """orient_document for a spreadsheet, in the same single call: also its topics and a name for each numbered section. The caller
+        drops whatever the file does not bear out (app.leveling.file_context.add_ai). Not cached here: the caller caches the whole Study."""
+        source = json.dumps({"outline": outline, "text": first_rows}, ensure_ascii=False)
+        after, _ = self._language(script=dominant_script(first_rows))
+        call = build_call("orient_spreadsheet", blocks=[DataBlock("source", source)], after=after)
+        parsed = self._chat_json(
+            call,
+            self._params(schema=spreadsheet_orientation_schema(), max_tokens=2000, budget_kind="study"),
             user_id=user_id,
         )
         if not isinstance(parsed, dict):

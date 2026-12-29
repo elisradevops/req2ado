@@ -15,6 +15,7 @@ import { FigureImage } from '../../FigureImage';
 import { useSeenOnce } from '../../../hooks/useSeenOnce';
 import { DecidedList, type DecidedItem } from '../DecidedList';
 import { DoThisNowCard } from '../DoThisNowCard';
+import { HEADINGS_HIDE, ROW_STACKS } from '../rowLayout';
 import { useRowSelection } from '../useRowSelection';
 import type { WizardDecision } from '../useWizardDecisions';
 import { DECISION_MEANING, DECISION_VARIANT, MEANING_TONE, decidedLabel, decisionButtonLabel, nowCardText } from '../wizardLabels';
@@ -202,7 +203,7 @@ export function AssetsStep({
 
       {openIds.length > 0 && (
         <div role="grid" aria-label="Figures and tables" aria-multiselectable="true" className="flex flex-col">
-          <div role="row" className="flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3">
+          <div role="row" className={cn('flex items-center gap-3 px-5 pb-1.5 text-meta font-semibold text-ink-3', HEADINGS_HIDE)}>
             <span role="columnheader" className="w-[15px]">
               <span className="sr-only">Selected</span>
             </span>
@@ -212,7 +213,7 @@ export function AssetsStep({
             <span role="columnheader" className="min-w-0 flex-1">
               Figure or table
             </span>
-            <span role="columnheader" className="w-[340px]">
+            <span role="columnheader" className="w-[280px]">
               Goes to
             </span>
           </div>
@@ -230,6 +231,7 @@ export function AssetsStep({
                 {...rowProps}
                 className={cn(
                   'hoverable-row flex cursor-pointer items-center gap-3 border-t border-hairline px-5 py-2.5 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                  ROW_STACKS,
                   rowProps['aria-selected'] && 'bg-accent-soft',
                 )}
               >
@@ -260,7 +262,7 @@ export function AssetsStep({
                   {asset.place && <span className="text-meta text-ink-2">{asset.place}</span>}
                   <span className="text-meta text-ink-3">{asset.why}</span>
                 </span>
-                <span role="gridcell" className="flex w-[340px] flex-none flex-col gap-0.5">
+                <span role="gridcell" className="flex w-[280px] flex-none flex-col gap-0.5">
                   <Select aria-label={`Goes to, for ${asset.title}`} value={target} onChange={(event) => setPicked((prev) => ({ ...prev, [id]: event.target.value }))} fullWidth wrap>
                     <option value="">Choose an item…</option>
                     {eligible.map((entry) => (

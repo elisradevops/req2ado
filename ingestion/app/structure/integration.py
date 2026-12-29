@@ -16,6 +16,7 @@ import re
 from dataclasses import dataclass, field
 
 from app.canonical.model import Block, BlockKind, CanonicalDoc, DocumentFormat, Figure, Table
+from app.leveling.file_context import strip_own_number
 from app.leveling.hierarchy_rules import ensure_ladder, scope_with_ancestors
 from app.leveling.rule_builder import is_rule_built
 from app.leveling.tree_builder import _figure_line, figure_id_by_block_id
@@ -834,8 +835,8 @@ def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkIt
     )
 
     # Their own text: kept as the document's context, but a reviewer decides before writing (obligation words cannot catch every
-    # requirement: a value or limit stated without "shall"). One Write-blocking record names every left-out section that still holds text
-    # of its own; a section whose whole text is "None" / "N/A" / "Not applicable" holds nothing to decide.
+    # requirement: a value or limit stated without "shall"). A second notice counts the left-out sections that still hold text of
+    # their own (the notice above has already named them); a section whose whole text is "None" / "N/A" / "Not applicable" holds nothing to decide.
     def own_text(node: WorkItemNode) -> str:
         text = node.description or ""
         for html in node.table_html.values():  # a table is decided as an asset (below), not here
@@ -847,13 +848,11 @@ def leave_out_ineligible(tree: WorkItemTree, doc: CanonicalDoc | None) -> WorkIt
     ]
     if with_text:
         own_blocks = sorted({b for n in with_text for b in context_blocks.get(n.local_id, [])})
-        named = "; ".join(f'"{n.title}"' for n in with_text[:8]) + (f", and {len(with_text) - 8} more" if len(with_text) > 8 else "")
         tree.warnings.append(
             IntegrityWarning.make(
                 WarningKind.TEXT_UNACCOUNTED,
-                f"{len(with_text)} section(s) not written as items still hold text of their own: {named}. It is kept with the document "
-                "but not written to Azure DevOps. Check it holds no requirement (a value or limit can be one without \"shall\"), then "
-                "mark this handled.",
+                f"{len(with_text)} of the left-out sections still hold text of their own. It is kept with the document "
+                "but not written to Azure DevOps.",
                 node_ids=[],
                 detail={
                     "count": len(with_text),
@@ -957,6 +956,70 @@ def _split_generated(text: str | None) -> tuple[str, list[str]]:
         return text or "", []
     sections = [m.group(0).lstrip("\n") for m in _GENERATED_SECTION.finditer(text)]
     return (_GENERATED_SECTION.sub("", text).rstrip() if sections else text), sections
+
+
+_SYNTHETIC_SECTION_TITLE = re.compile(r"^Section\s+(\d+(?:\.\d+)*)$")
+
+
+def name_synthetic_sections(tree: WorkItemTree, client: object | None, user_id: str | None = None, known: dict[str, str] | None = None) -> None:
+    """In SURVEY mode, best-effort naming for synthetic dotted-section containers
+    ('Section 4.1.3' -> 'Power Input') using the existing name_root_groups client. The section number is never part of a given
+    name; a container left unnamed keeps 'Section 4.1.3', the only thing the file says about it.
+    `known` (section number -> name) holds names already given when the file was studied: they are used as they are, and the model is
+    asked only about the rest. Never modifies BASELINE trees or raises on LLM failure."""
+    known = known or {}
+    can_ask = client is not None and hasattr(client, "name_root_groups")
+    if not known and not can_ask:
+        return
+    by_parent: dict[str, list[WorkItemNode]] = {}
+    for node in tree.nodes:
+        if node.parent_local_id:
+            by_parent.setdefault(node.parent_local_id, []).append(node)
+
+    def descendant_req_titles(local_id: str) -> list[str]:
+        titles: list[str] = []
+        stack = list(by_parent.get(local_id, []))
+        while stack and len(titles) < 10:
+            cur = stack.pop(0)
+            if cur.type == WorkItemType.REQUIREMENT:
+                titles.append(cur.title)
+            else:
+                stack.extend(by_parent.get(cur.local_id, []))
+        return titles
+
+    targets: dict[str, tuple[WorkItemNode, str]] = {}
+    titles_by_group: dict[str, list[str]] = {}
+    for node in tree.nodes:
+        if node.type == WorkItemType.REQUIREMENT:
+            continue
+        match = _SYNTHETIC_SECTION_TITLE.match(node.title.strip())
+        if not match:
+            continue
+        if name := known.get(match.group(1)):
+            node.title = name
+            continue
+        if not can_ask:
+            continue
+        child_titles = descendant_req_titles(node.local_id)
+        if not child_titles:
+            continue
+        targets[node.local_id] = (node, match.group(1))
+        titles_by_group[node.local_id] = child_titles
+
+    if not titles_by_group:
+        return
+    try:
+        names = client.name_root_groups(titles_by_group, user_id=user_id)
+    except Exception:  # noqa: BLE001 -- naming is best-effort enrichment
+        return
+    if not isinstance(names, dict):
+        return
+    for local_id, (node, prefix) in targets.items():
+        label = names.get(local_id)
+        if isinstance(label, str) and label.strip():
+            cleaned = strip_own_number(label, prefix)
+            if cleaned:
+                node.title = cleaned
 
 
 def finalize_canonical(tree: WorkItemTree, doc: CanonicalDoc) -> WorkItemTree:

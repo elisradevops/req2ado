@@ -64,6 +64,8 @@ describe('JobsController.preview', () => {
       documentTokens: expect.any(Number),
       estimate: { mode: 'baseline', estimateMinutes: 1 },
       tableCount: 1,
+      rowCount: 1,
+      columnCount: 2,
       openTbdCount: 0,
       // Each section's heading block itself counts toward that section's
       // own blockCount (it's a real content block, not just a divider) --
@@ -144,6 +146,8 @@ describe('JobsController.preview', () => {
       documentTokens: expect.any(Number),
       estimate: { mode: 'baseline', estimateMinutes: 1 },
       tableCount: 0,
+      rowCount: 0,
+      columnCount: 0,
       openTbdCount: 0,
       documentMap: [],
       overview: expect.objectContaining({ lines: expect.any(Array) }),

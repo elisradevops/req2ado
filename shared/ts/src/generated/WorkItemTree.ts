@@ -319,6 +319,7 @@ export interface IntegrityWarning {
     | 'trace_links_partial'
     | 'items_lost'
     | 'requirements_not_items'
+    | 'lines_beside_requirements'
     | 'requirement_holds_others'
     | 'item_crosses_heading'
     | 'text_unaccounted'

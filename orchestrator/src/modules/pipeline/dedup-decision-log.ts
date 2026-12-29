@@ -1,3 +1,4 @@
+import { csvCell } from './csv-cell';
 import type { PrismaClient } from '@prisma/client';
 
 // Why an item was (or was nearly) skipped as a duplicate, kept for a while after the job is gone (see DedupDecisionLog in the Prisma schema).
@@ -140,12 +141,6 @@ const CSV_COLUMNS = [
   'id', 'jobId', 'localId', 'itemType', 'areaPath', 'scope', 'candidateTitle', 'candidateText', 'matchedAdoId', 'matchedText', 'similarity',
   'threshold', 'judgeVerdict', 'decision', 'reviewerOutcome', 'reviewerAt', 'createdAt',
 ] as const;
-
-const csvCell = (value: unknown): string => {
-  if (value === null || value === undefined) return '';
-  const text = value instanceof Date ? value.toISOString() : String(value);
-  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-};
 
 export function toCsv(rows: Record<(typeof CSV_COLUMNS)[number], unknown>[]): string {
   return [CSV_COLUMNS.join(','), ...rows.map((row) => CSV_COLUMNS.map((column) => csvCell(row[column])).join(','))].join('\r\n');

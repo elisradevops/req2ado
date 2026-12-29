@@ -16,7 +16,27 @@ export interface StructureProgressView {
   sectionsFound?: number;
   requirementsFound?: number;
   secondsLeft?: number;
+  fromHeading?: string;
+  toHeading?: string;
+  sectionTitles?: string[];
+  readingTry?: number;
+  retryReason?: string;
+  charsRead?: number;
+  charsTotal?: number;
+  callSeconds?: number;
+  overrun?: boolean;
 }
+
+/** Why a part is asked again, in words; ingestion sends a short code. */
+function retryWords(code: string | undefined): string {
+  if (code === 'end_not_found' || code === 'start_not_found') return 'the first answer did not match the file’s text';
+  if (code === 'overlapping_spans') return 'the first answer used the same text twice';
+  if (code === 'cut_off') return 'the first answer was cut short';
+  return 'the first answer could not be used';
+}
+
+/** "4m 32s", "45s": how long the open call has run. */
+const callTime = (seconds: number): string => (seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`);
 
 export interface JobStateView {
   status: string;
@@ -103,7 +123,12 @@ export function describeJobState(props: JobStateView): {
       tone: 'working',
       heading: `Finding sections and requirements: part ${Math.min(structure.done + 1, structure.total)} of ${structure.total}`,
       lines: [
-        ...(found.length ? [`${found.join(' · ')} so far`] : []),
+        ...(structure.fromHeading
+          ? [structure.toHeading && structure.toHeading !== structure.fromHeading ? `Reading “${structure.fromHeading}” to “${structure.toHeading}”` : `Reading “${structure.fromHeading}”`]
+          : []),
+        ...((structure.readingTry ?? 1) > 1 ? [`Second try: ${retryWords(structure.retryReason)}.`] : []),
+        ...(found.length ? [`${found.join(' · ')} in the parts read so far`] : []),
+        ...(structure.sectionTitles?.length ? [`Latest sections: ${structure.sectionTitles.join(' · ')}`] : []),
       ],
     };
   }
@@ -129,6 +154,9 @@ export function StructureReadingPanel({
 }): React.ReactElement {
   const view = describeJobState({ status: 'running', queued: false, stage: 'structure', stageFromRow, structure });
   const measured = structure && structure.total > 0;
+  // By text read where ingestion says how much: a file cut again into fewer or more parts never moves the bar back.
+  const byText = measured && structure.charsTotal ? Math.round(((structure.done >= structure.total ? structure.charsTotal : (structure.charsRead ?? 0)) / structure.charsTotal) * 100) : null;
+  const read = measured ? (byText ?? Math.round((Math.min(structure.done, structure.total) / structure.total) * 100)) : 0;
   return (
     <section aria-labelledby="structure-reading-heading" className="rounded-md border border-hairline bg-surface shadow-card" data-testid="structure-reading">
       <div className="flex flex-col gap-1 border-b border-hairline px-4 py-3">
@@ -146,15 +174,25 @@ export function StructureReadingPanel({
       <div className="flex flex-col gap-2 px-4 py-3">
         {measured && (
           <ProgressBar
-            value={Math.round((Math.min(structure.done, structure.total) / structure.total) * 100)}
+            value={read}
             label={`${phaseLabel} progress`}
-            valueText={`${phaseLabel}: ${structure.done} of ${structure.total} parts read`}
+            valueText={byText === null ? `${phaseLabel}: ${structure.done} of ${structure.total} parts read` : `${phaseLabel}: ${byText}% of the text read`}
           />
         )}
         {/* Outside the status region: a clock announced every second would drown the counts. */}
         <p className="text-meta tabular-nums text-ink-2" data-testid="structure-reading-time">
-          {measured && structure.secondsLeft !== undefined ? (
-            `${phaseLabel}: ${timeLeftWords(structure.secondsLeft)} left`
+          {measured && (structure.secondsLeft !== undefined || structure.overrun || structure.callSeconds !== undefined) ? (
+            [
+              byText !== null ? `${byText}% of the text read` : null,
+              structure.callSeconds !== undefined ? `${callTime(structure.callSeconds)} on this part` : null,
+              structure.overrun
+                ? `${phaseLabel}: taking longer than estimated`
+                : structure.secondsLeft !== undefined
+                  ? `${phaseLabel}: ${timeLeftWords(structure.secondsLeft)} left`
+                  : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')
           ) : startedAt ? (
             // The page knows when the job started, not when this phase did: said as such, never as the phase's own time.
             <>

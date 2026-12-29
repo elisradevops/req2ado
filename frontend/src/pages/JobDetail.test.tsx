@@ -1650,6 +1650,26 @@ describe('JobDetail', () => {
     expect(screen.getAllByText(sharedMessage).length).toBeLessThanOrEqual(2);
   });
 
+  it('times a retried run from its own start, although it repeats the sentences of the earlier one', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    const yesterday = new Date(Date.now() - 15 * 3_600_000).toISOString();
+    const justNow = new Date(Date.now() - 90_000).toISOString();
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({ id: 'job-32', status: 'running', mode: 'survey', dryRunDiff: null, createdAt: yesterday, attempt: 2 } as any);
+    const said = { phase: 'preparing_analysis', branchIndex: null, branchCount: 0, blocksDone: 0, blocksTotal: 0, kbGrounded: false, kbCitations: [], message: 'Preparing analysis' };
+    const recorded = (id: string, createdAt: string, attempt: number) => ({ id, jobId: 'job-32', phase: said.phase, severity: 'info', createdAt, message: said.message, detail: { ...said, attempt } });
+    vi.spyOn(jobsApi, 'getEventHistory').mockResolvedValue([recorded('evt-1', yesterday, 1), recorded('evt-2', justNow, 2)] as any);
+    const events = await import('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockImplementation((_id, _base, onStage, onNarration) => {
+      onStage('infer_hierarchy_start');
+      onNarration?.({ ...said, attempt: 2 } as any);
+      return () => {};
+    });
+
+    renderAt('job-32');
+
+    await waitFor(() => expect(screen.getByText(/^\d{2}:\d{2}$/).textContent).toMatch(/^01:3/));
+  });
+
   it('shows "How this run went" from the stored notices of a finished job and keeps them out of the audit list', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
     vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
@@ -1739,7 +1759,7 @@ describe('JobDetail', () => {
         status: 'diff_ready',
         dryRunDiff: [],
         warnings: [
-          { kind: 'low_grounding', severity: 'needs_review', nodeIds: [], detail: {}, raw: 'Some node has low grounding.' },
+          { kind: 'low_grounding', severity: 'needs_review', nodeIds: ['n1'], detail: {}, raw: 'Some node has low grounding.' },
         ],
       } as any);
     const events = await import('../api/events');
@@ -2159,6 +2179,22 @@ describe('JobDetail', () => {
     const cancel = screen.getByRole('button', { name: /Cancel run/ });
     expect(cancel.className).not.toMatch(/text-danger/);
     expect(within(screen.getByTestId('leave-while-running')).getByRole('link', { name: 'Back to Jobs' })).toHaveAttribute('href', '/jobs');
+  });
+
+  // The server keeps the last stage for an hour; scoring runs for longer, and a refresh then replays no stage.
+  it('a page reloaded long into a run shows its phases from the job record when no stage is replayed', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ apiBaseUrl: 'http://localhost' }) }));
+    vi.mocked(jobsApi.getEventHistory).mockReset().mockResolvedValue([]);
+    vi.mocked(jobsApi.getJob).mockReset();
+    const events = await import('../api/events');
+    vi.mocked(events.subscribeToJobEvents).mockReset().mockImplementation(() => () => {});
+    vi.spyOn(jobsApi, 'getJob').mockResolvedValue({
+      id: 'job-long', status: 'running', mode: 'survey', dryRunDiff: null, areaPath: 'Project\\Area1', teamProject: 'Project', attempt: 1,
+      queued: false, phasesDone: ['parse', 'structure'], createdAt: new Date(Date.now() - 7_200_000).toISOString(),
+      startedAt: new Date(Date.now() - 7_200_000).toISOString(),
+    } as any);
+    renderAt('job-long');
+    expect((await screen.findAllByRole('tab', {}, { timeout: 5000 })).length).toBeGreaterThan(1);
   });
 
   // Finding 2026-12-14 (live): the rail drew the legacy steps ("Parse") while the file's layout was read, then switched to "File read" and
@@ -2646,7 +2682,7 @@ describe('JobDetail', () => {
       vi.spyOn(jobsApi, 'getWritePreview').mockResolvedValue(previewOf());
       const user = await openWriteDialog('job-ws21');
       const headerButton = headerWriteButton();
-      await user.click(await screen.findByRole('button', { name: 'Review unreviewed items' }));
+      await user.click(await screen.findByRole('button', { name: 'Go to Final review' }));
       await waitFor(() => expect(writeDialog()).toBeNull());
       expect(await screen.findByRole('dialog')).toBeInTheDocument();
       expect(document.activeElement).not.toBe(headerButton);

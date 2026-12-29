@@ -318,6 +318,8 @@ class LevelingProgress:
     # free-form per failure (which chunk, which pass, how many items
     # affected). _format_message returns this verbatim for chunk_warning.
     warning_message: str | None = None
+    # score_requirements only: (calls finished, calls in the batch, seconds the latest took).
+    check_call: tuple[int, int, float] | None = None
 
 
 # Caps sample_titles's payload size on a large scoring chunk -- draft_count/
@@ -505,12 +507,18 @@ def _format_message(progress: LevelingProgress) -> str:
             base += f" -- {progress.issues_found} quality issue(s) flagged"
         if progress.sample_titles:
             base += f" ({', '.join(progress.sample_titles)})"
-    elif progress.phase == "score_requirements" and progress.draft_count is not None:
-        if progress.chunk_index is not None and progress.chunk_count is not None:
+    elif progress.phase == "score_requirements" and progress.check_call is not None:
+        # The call number leads: the run log cuts a line off, and these lines differ only in it.
+        done, total, seconds = progress.check_call
+        took = f"{round(seconds)} s" if seconds < 90 else f"{round(seconds / 60)} min"
+        base = f"Call {done} of {total} done in {took}"
+        if progress.chunk_count is not None and progress.chunk_count > 1 and progress.chunk_index is not None:
             base += f" (batch {progress.chunk_index + 1} of {progress.chunk_count})"
-        base += f" -- scoring {progress.draft_count} drafted requirement(s)"
-        if progress.sample_titles:
-            base += f": {', '.join(progress.sample_titles)}"
+    elif progress.phase == "score_requirements" and progress.draft_count is not None:
+        # No titles here: the screen lists them under the headline, where they are not cut off.
+        if progress.chunk_count is not None and progress.chunk_count > 1 and progress.chunk_index is not None:
+            base += f" (batch {progress.chunk_index + 1} of {progress.chunk_count})"
+        base += f" -- checking {progress.draft_count} requirement(s) against your quality rules"
     elif progress.phase == "section_complete":
         if progress.section_nodes is not None:
             base += f" -- {len(progress.section_nodes)} item(s) drafted"

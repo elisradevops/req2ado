@@ -17,12 +17,8 @@ export const FIX_WARNING_KINDS: ReadonlySet<string> = new Set([
   'dropped_row',
   'trace_link_write_failed',
   'rulebook_mismatch',
-  'requirements_not_items',
   'requirement_holds_others',
   'item_crosses_heading',
-  'text_unaccounted',
-  // A canonical reading's paragraph in no item that states an obligation: one record each, acknowledged one by one (ACKNOWLEDGE_ONLY_KINDS).
-  'obligation_unaccounted',
   // Confirmed conflicts only: two near-duplicate items the judge found state different values for the same parameter. Each item needs a
   // decision (reviewed, edited or left out); nothing is resolved automatically. Similarity alone never raises it (an unsure judgment is
   // conflict_judgment_skipped, a "Check" kind).
@@ -44,7 +40,7 @@ export const COUNTED_ACK_KINDS: ReadonlySet<string> = new Set(['missing_source_r
 // Kinds decided record by record, only on purpose: a record is open until the reviewer acknowledges it (for a confirmed conflict: keep
 // both items as they are) or leaves one of its items out of the write. Marking an item reviewed is a general progress mark, not a
 // decision about this finding, so it never clears one. The browser's list is `ackPolicy: 'acknowledge'` in warningKinds.ts.
-export const ACKNOWLEDGE_ONLY_KINDS: ReadonlySet<string> = new Set(['near_duplicate_conflict', 'obligation_unaccounted']);
+export const ACKNOWLEDGE_ONLY_KINDS: ReadonlySet<string> = new Set(['near_duplicate_conflict']);
 
 // Not a warning record: a 'dedup_skip' entry the reviewer has not approved. A skip leaves a requirement uncreated on a similarity match, so
 // it needs an explicit decision -- approve the skip, create the item anyway, or leave it out -- and marking the item reviewed is not one.

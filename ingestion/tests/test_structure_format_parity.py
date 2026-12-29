@@ -926,7 +926,7 @@ def test_a_title_inside_a_range_left_out_is_an_invalid_answer() -> None:
 
 def test_front_matter_is_kept_as_context_but_an_obligation_in_it_is_never_waved_through() -> None:
     """Document text outside every section (front matter) is the document's context: no item is invented for it. A paragraph of it that
-    states an obligation is its own record, decided on its own; the rest of the unplaced text stays one notice."""
+    states an obligation is its own record, decided on its own; the rest of the front matter is not counted."""
     from app.leveling.tree_proof import proof_warnings
 
     def ref(offset: int) -> SourceRef:
@@ -948,8 +948,8 @@ def test_front_matter_is_kept_as_context_but_an_obligation_in_it_is_never_waved_
     found = proof_warnings(read, tree)
     [obligation] = [w for w in found if w.kind == WarningKind.OBLIGATION_UNACCOUNTED]
     assert obligation.detail["blockIds"] == ["b1"] and "40 g shock" in obligation.raw
-    [rest] = [w for w in found if w.kind == WarningKind.TEXT_UNACCOUNTED]
-    assert rest.detail["blockIds"] == ["b0"]
+    # The rest of the front matter (cover and contents pages) is not counted as missing text (owner, 2026-12-28).
+    assert not [w for w in found if w.kind == WarningKind.TEXT_UNACCOUNTED]
 
 # -- general spreadsheets: what a customer workbook says about its structure reaches the reader, and a correct reading is built exactly --
 

@@ -22,6 +22,7 @@ from typing import Protocol
 
 from app.canonical.model import Table
 from app.job_cancel import JobCancelled
+from app.leveling.customer_id import extract_customer_requirement_code
 from app.leveling.id_hierarchy import HierarchyRow
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,139 @@ MAX_GROUP_DISTINCT_FRACTION = 0.5
 MAX_HEADER_ROWS = 5
 
 _SHALL = re.compile(r"\bshall\b", re.IGNORECASE)
+_OBLIGATION = re.compile(r"\b(?:shall|must)\b", re.IGNORECASE)
+_PLAIN_INT = re.compile(r"^\d+$")
+_DOTTED_SECTION = re.compile(r"^\s*(\d+(?:\.\d+)+)\.?\s*$")
+MIN_SECTION_MATCH_FRACTION = 0.6
+
+
+def infer_sheet_plan(table: Table) -> SheetPlan | None:
+    """Deterministic fallback plan when the model declines a sheet (e.g. Hebrew headers
+    with English cells) that clearly holds requirements (coded IDs or >=50% obligation
+    statements). Language-independent: relies only on cell shapes and statistics."""
+    grid = _grid(table)
+    if len(grid) < 2 or not grid[0]:
+        return None
+    width = len(grid[0])
+    header_rows = 1
+    data = [row for row in grid[header_rows:] if any(c.strip() for c in row)]
+    if len(data) < 2:
+        return None
+
+    # 1. Coded customer requirement ID column (e.g. RR-REQ-104)
+    id_column: int | None = None
+    best_id_share = 0.0
+    for col in range(width):
+        vals = [row[col].strip() for row in data if col < len(row) and row[col].strip()]
+        if not vals:
+            continue
+        matched = sum(1 for v in vals if extract_customer_requirement_code(v) == v)
+        share = matched / len(vals)
+        if share >= 0.5 and share > best_id_share:
+            best_id_share = share
+            id_column = col
+
+    # 2. Dotted section column (e.g. 4.1.1, 4.1.3.1)
+    section_column = _detect_section_column(data, width, {id_column} if id_column is not None else set())
+
+    # 3. Obligation / long-text statement column
+    taken = {c for c in (id_column, section_column) if c is not None}
+    details_col: int | None = None
+    best_details_avg = 0.0
+    obligation_rows = sum(1 for row in data if any(_OBLIGATION.search(c) for c in row))
+    for col in range(width):
+        if col in taken:
+            continue
+        vals = [row[col].strip() for row in data if col < len(row) and row[col].strip()]
+        if not vals:
+            continue
+        avg_len = sum(len(v) for v in vals) / len(vals)
+        ob_share = sum(1 for v in vals if _OBLIGATION.search(v)) / len(vals)
+        if (avg_len >= 50 or ob_share >= 0.5) and avg_len > best_details_avg:
+            best_details_avg = avg_len
+            details_col = col
+
+    if id_column is None and obligation_rows / len(data) < 0.5:
+        return None
+
+    # 4. Short title column (non-integer, distinct, medium length)
+    taken_with_details = taken | ({details_col} if details_col is not None else set())
+    title_column: int | None = None
+    best_title_avg = 0.0
+    for col in range(width):
+        if col in taken_with_details:
+            continue
+        vals = [row[col].strip() for row in data if col < len(row) and row[col].strip()]
+        if not vals or all(_PLAIN_INT.match(v) for v in vals):
+            continue
+        avg_len = sum(len(v) for v in vals) / len(vals)
+        distinct_ratio = len(set(vals)) / len(vals)
+        if 6 <= avg_len <= 80 and distinct_ratio >= 0.5 and avg_len > best_title_avg:
+            best_title_avg = avg_len
+            title_column = col
+
+    text_columns = (details_col,) if details_col is not None else ()
+    if title_column is None and not text_columns:
+        return None
+
+    # 5. Low-cardinality group columns (only when no dotted section column was found)
+    group_columns: list[int] = []
+    if section_column is None:
+        used = taken_with_details | ({title_column} if title_column is not None else set())
+        for col in range(width):
+            if col in used:
+                continue
+            vals = [row[col].strip() for row in data if col < len(row) and row[col].strip()]
+            if not vals or all(_PLAIN_INT.match(v) for v in vals):
+                continue
+            distinct = len(set(vals))
+            if 1 <= distinct <= max(2, int(len(data) * MAX_GROUP_DISTINCT_FRACTION)):
+                group_columns.append(col)
+
+    return SheetPlan(
+        header_rows=header_rows,
+        id_column=id_column,
+        title_column=title_column,
+        text_columns=text_columns,
+        group_columns=tuple(group_columns[:MAX_GROUP_COLUMNS]),
+        summary=f"Requirements sheet ({len(data)} rows)",
+        section_column=section_column,
+    )
+
+
+def _prefix_chain(code: str) -> list[str]:
+    """Parent prefixes of a dotted section number, outermost first:
+    '4.1.1' -> ['4', '4.1'], '4.1.3.1' -> ['4', '4.1', '4.1.3']."""
+    parts = code.strip().rstrip(".").split(".")
+    return [".".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def _detect_section_column(data: list[list[str]], width: int, excluded: set[int]) -> int | None:
+    """Finds a column of dotted leaf section numbers (e.g. 4.1.1, 4.1.3.1) that was not
+    chosen as a group_column (typically because every row is unique). Requires at least one
+    dot so plain row counters (1, 2, 3...) never match."""
+    best: tuple[float, int] | None = None
+    for column in range(width):
+        if column in excluded:
+            continue
+        values = [row[column].strip() for row in data if column < len(row) and row[column].strip()]
+        if not values:
+            continue
+        matched = [m.group(1) for v in values if (m := _DOTTED_SECTION.match(v))]
+        fraction = len(matched) / len(values)
+        if fraction < MIN_SECTION_MATCH_FRACTION:
+            continue
+        parent_counts: dict[str, int] = {}
+        for code in matched:
+            chain = _prefix_chain(code)
+            if chain:
+                parent_counts[chain[-1]] = parent_counts.get(chain[-1], 0) + 1
+        has_shared_parent = any(c >= 2 for c in parent_counts.values())
+        if not has_shared_parent and len(parent_counts) < 2:
+            continue
+        if best is None or fraction > best[0]:
+            best = (fraction, column)
+    return best[1] if best is not None else None
 
 
 class SheetStudyClient(Protocol):
@@ -57,6 +191,7 @@ class SheetPlan:
     text_columns: tuple[int, ...]
     group_columns: tuple[int, ...]  # outermost section first
     summary: str  # the model's one-line reading of the sheet, shown to the reviewer
+    section_column: int | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +289,8 @@ def validate_sheet_plan(raw: dict, grid: list[list[str]]) -> SheetPlan | str:
         fewest = 1 if not groups else 2
         if fewest <= len(values) <= max(2, int(len(data) * MAX_GROUP_DISTINCT_FRACTION)):
             groups.append(column)
+    excluded = {c for c in (id_column, title_column, *text_columns, *groups) if c is not None}
+    section_column = _detect_section_column(data, width, excluded) if not groups else None
     summary = raw.get("summary")
     return SheetPlan(
         header_rows=header_rows,
@@ -162,6 +299,7 @@ def validate_sheet_plan(raw: dict, grid: list[list[str]]) -> SheetPlan | str:
         text_columns=tuple(c for c in text_columns if c != title_column),
         group_columns=tuple(groups[:MAX_GROUP_COLUMNS]),
         summary=" ".join(summary.split())[:300] if isinstance(summary, str) else "",
+        section_column=section_column,
     )
 
 
@@ -253,18 +391,27 @@ def rows_from_sheet_plan(table: Table, plan: SheetPlan) -> SheetMapping:
         # A section cell left empty by a merge belongs to the section above; a section cell that is really blank ends the nesting there.
         parent: int | None = None
         path: list[str] = []
-        for level, column in enumerate(plan.group_columns):
-            spanned = table.cells[number][column] is None
-            value = row[column].strip() or (last_group_values[level] if spanned else "")
-            if not value:
-                break
-            if value != last_group_values[level]:
-                last_group_values[level:] = [value] + [""] * (len(last_group_values) - level - 1)
-            path.append(value)
-            key = tuple(path)
-            if key not in group_index:
-                group_index[key] = add(value, "Feature", parent, f"{table.id}_g{len(group_index)}", title_only=True)
-            parent = group_index[key]
+        if plan.group_columns:
+            for level, column in enumerate(plan.group_columns):
+                spanned = table.cells[number][column] is None
+                value = row[column].strip() or (last_group_values[level] if spanned else "")
+                if not value:
+                    break
+                if value != last_group_values[level]:
+                    last_group_values[level:] = [value] + [""] * (len(last_group_values) - level - 1)
+                path.append(value)
+                key = tuple(path)
+                if key not in group_index:
+                    group_index[key] = add(value, "Feature", parent, f"{table.id}_g{len(group_index)}", title_only=True)
+                parent = group_index[key]
+        elif plan.section_column is not None and plan.section_column < len(row):
+            sec_match = _DOTTED_SECTION.match(row[plan.section_column].strip())
+            if sec_match:
+                for prefix in _prefix_chain(sec_match.group(1)):
+                    key = (prefix,)
+                    if key not in group_index:
+                        group_index[key] = add(f"Section {prefix}", "Feature", parent, f"{table.id}_s{prefix}", title_only=True)
+                    parent = group_index[key]
         description = described(row, text_columns)
         if not description:
             # Content only outside the chosen columns: still an item, never a dropped row.
@@ -313,7 +460,7 @@ def describe_plan(table: Table, plan: SheetPlan) -> dict:
         "id": name(plan.id_column),
         "title": name(plan.title_column),
         "text": [name(c) for c in plan.text_columns],
-        "sections": [name(c) for c in plan.group_columns],
+        "sections": [name(c) for c in plan.group_columns] if plan.group_columns else ([name(plan.section_column)] if plan.section_column is not None else []),
         "summary": plan.summary,
     }
 

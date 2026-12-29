@@ -1,0 +1,326 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://req2ado/schemas/file-context.schema.json",
+  "title": "FileContext",
+  "description": "What a SURVEY job's AI is told about the whole file, and what the job page shows. Built by ingestion/app/leveling/file_context.py and stored in Job.fileContext. `text` and `scoringText` are exactly what is sent to the model; the other fields are what they were written from. Context only, never a source of values.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "aiStatus",
+    "format",
+    "headerLanguage",
+    "contentLanguage",
+    "sheets",
+    "terms",
+    "standards",
+    "purpose",
+    "system",
+    "themes",
+    "text",
+    "scoringText",
+    "hash"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "aiStatus": {
+      "type": "string",
+      "enum": [
+        "not_run",
+        "complete",
+        "unavailable"
+      ]
+    },
+    "format": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "headerLanguage": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "en",
+        "he",
+        "mixed",
+        null
+      ]
+    },
+    "contentLanguage": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "en",
+        "he",
+        "mixed",
+        null
+      ]
+    },
+    "sheets": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "rows",
+          "columns",
+          "sections",
+          "idPattern"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "array",
+            "maxItems": 30,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "header",
+                "role",
+                "readBy",
+                "example"
+              ],
+              "properties": {
+                "header": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "id",
+                    "title",
+                    "text",
+                    "section",
+                    "group",
+                    "type",
+                    "parent",
+                    "tags",
+                    "requirement_type",
+                    "unused"
+                  ]
+                },
+                "readBy": {
+                  "type": "string",
+                  "enum": [
+                    "code",
+                    "ai"
+                  ]
+                },
+                "example": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 120
+                }
+              }
+            }
+          },
+          "sections": {
+            "type": "array",
+            "maxItems": 60,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "number",
+                "name",
+                "nameOrigin",
+                "rows"
+              ],
+              "properties": {
+                "number": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 40
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 200
+                },
+                "nameOrigin": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "file",
+                    "ai",
+                    null
+                  ]
+                },
+                "rows": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Rows directly under this section, not under its subsections."
+                }
+              }
+            }
+          },
+          "idPattern": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 40
+          },
+          "leftOut": {
+            "type": "array",
+            "maxItems": 10,
+            "description": "Rows of an export that are not imported, by the item type the file wrote.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "rows"],
+              "properties": {
+                "type": { "type": "string", "maxLength": 40 },
+                "rows": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "terms": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "term",
+          "definition",
+          "origin"
+        ],
+        "properties": {
+          "term": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "definition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "file",
+              "ai"
+            ]
+          }
+        }
+      }
+    },
+    "standards": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "string",
+        "maxLength": 60
+      }
+    },
+    "notes": { "type": ["string", "null"], "maxLength": 1000, "description": "The uploader's own words about the file." },
+    "outline": {
+      "type": "array",
+      "maxItems": 200,
+      "description": "The headings of a text document (Word, PDF), as the file marks them. Empty or absent for a spreadsheet.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["number", "name", "level"],
+        "properties": {
+          "number": { "type": ["string", "null"] },
+          "name": { "type": "string" },
+          "level": { "type": "integer" }
+        }
+      }
+    },
+    "tableCount": { "type": "integer" },
+    "conventions": { "type": ["string", "null"], "description": "How the file states its requirements, in the model's words." },
+    "purpose": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 600
+    },
+    "system": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 600
+    },
+    "themes": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "detail",
+          "sections"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "detail": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "sections": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string",
+              "maxLength": 40
+            }
+          }
+        }
+      }
+    },
+    "text": {
+      "type": "string",
+      "maxLength": 3000
+    },
+    "scoringText": {
+      "type": "string",
+      "maxLength": 1200
+    },
+    "hash": {
+      "type": "string",
+      "maxLength": 64
+    }
+  }
+}

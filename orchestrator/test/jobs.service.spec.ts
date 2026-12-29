@@ -1052,7 +1052,7 @@ describe('JobsService.confirm', () => {
   });
 
   it('does not re-parent an existing item matched by dedup_skip when IT is the child', async () => {
-    const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 100 }); // only the new parent gets created
+    const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 100 }).mockResolvedValueOnce({ id: 101 });
     const linkParentChild = jest.fn().mockResolvedValue(undefined);
     const prisma = {
       job: {
@@ -1064,6 +1064,8 @@ describe('JobsService.confirm', () => {
             // A probable duplicate that would otherwise be re-parented under the new n0 —
             // must NOT happen, since its match is a similarity guess, not a certainty.
             { localId: 'n1', parentLocalId: 'n0', type: 'Requirement', title: 'Child', description: 'd1', action: 'dedup_skip', existingAdoId: 42, similarity: 0.95, skipApproved: true, sourceHash: 'h1', customerId: null, sourceRef: null, tags: [] },
+            // A new sibling, so the Feature has something to hold and is created.
+            { localId: 'n2', parentLocalId: 'n0', type: 'Requirement', title: 'New', description: 'd2', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h2', customerId: null, sourceRef: null, tags: [] },
           ],
         }),
         update: jest.fn().mockResolvedValue(undefined),
@@ -1082,7 +1084,9 @@ describe('JobsService.confirm', () => {
 
     await service.confirm('job-1');
 
-    expect(linkParentChild).not.toHaveBeenCalled();
+    // Only the new sibling is linked; the existing item keeps its own parent.
+    expect(linkParentChild).toHaveBeenCalledTimes(1);
+    expect(linkParentChild.mock.calls[0]).not.toContain(42);
   });
 
   it('does not re-link a reuse-matched item that IS the child -- it already has a Parent relation from its original creation', async () => {
@@ -1093,7 +1097,7 @@ describe('JobsService.confirm', () => {
     // the same document) violates ADO's one-Parent-per-item rule and 400s
     // with a generic, non-obvious error. Same suppression as dedup_skip's
     // child case, for a different (certain, not probabilistic) reason.
-    const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 100 }); // only the new parent gets created
+    const createWorkItem = jest.fn().mockResolvedValueOnce({ id: 100 }).mockResolvedValueOnce({ id: 101 });
     const linkParentChild = jest.fn().mockResolvedValue(undefined);
     const prisma = {
       job: {
@@ -1105,6 +1109,8 @@ describe('JobsService.confirm', () => {
             // An exact-hash match to an item already created (and already
             // parented) in a prior job -- must NOT be re-linked here.
             { localId: 'n1', parentLocalId: 'n0', type: 'Requirement', title: 'Child', description: 'd1', action: 'reuse', existingAdoId: 42, similarity: null, sourceHash: 'h1', customerId: null, sourceRef: null, tags: [] },
+            // A new sibling, so the Feature has something to hold and is created.
+            { localId: 'n2', parentLocalId: 'n0', type: 'Requirement', title: 'New', description: 'd2', action: 'create', existingAdoId: null, similarity: null, sourceHash: 'h2', customerId: null, sourceRef: null, tags: [] },
           ],
         }),
         update: jest.fn().mockResolvedValue(undefined),
@@ -1123,7 +1129,9 @@ describe('JobsService.confirm', () => {
 
     await service.confirm('job-1');
 
-    expect(linkParentChild).not.toHaveBeenCalled();
+    // Only the new sibling is linked; the existing item keeps its own parent.
+    expect(linkParentChild).toHaveBeenCalledTimes(1);
+    expect(linkParentChild.mock.calls[0]).not.toContain(42);
   });
 
   // Investigation finding (the actual gap this test closes): every other
@@ -1328,7 +1336,7 @@ describe('JobsService.confirm', () => {
       'redis://unused',
     );
 
-    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+    (service as any).jobWrite.dedupUpsertRetryDelaysMs = [0, 0];
 
     const result = await service.confirm('job-1');
 
@@ -1364,7 +1372,7 @@ describe('JobsService.confirm', () => {
       { upsertDedupEntriesBatch } as any,
       'redis://unused',
     );
-    (service as any).dedupUpsertRetryDelaysMs = [0, 0];
+    (service as any).jobWrite.dedupUpsertRetryDelaysMs = [0, 0];
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
     const result = await service.confirm('job-1');
@@ -6526,6 +6534,7 @@ describe('JobsService.getById', () => {
       id: 'job-1',
       status: 'diff_ready',
       mode: 'survey',
+      fileContext: null,
       dryRunDiff: [{ localId: 'n0', attachFigureIds: [] }],
       warnings: [],
       kbCitations: ['doc-a.docx'],

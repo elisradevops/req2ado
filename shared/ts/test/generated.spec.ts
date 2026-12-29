@@ -31,16 +31,18 @@ const SCHEMAS = [
   { schemaFile: 'document-overview.schema.json', generatedFile: 'DocumentOverview.ts' },
   { schemaFile: 'job-live.schema.json', generatedFile: 'JobLive.ts' },
   { schemaFile: 'write-preview.schema.json', generatedFile: 'WritePreview.ts' },
+  { schemaFile: 'file-context.schema.json', generatedFile: 'FileContext.ts', options: { ignoreMinAndMaxItems: true } },
 ];
 
 describe('generated types match the checked-in schemas', () => {
-  for (const { schemaFile, generatedFile } of SCHEMAS) {
+  for (const { schemaFile, generatedFile, options } of SCHEMAS) {
     it(`${generatedFile} is a fresh regeneration of ${schemaFile}`, async () => {
       const schema = JSON.parse(await readFile(path.join(schemasDir, schemaFile), 'utf8'));
       const freshlyGenerated = await compile(schema, schema.title, {
         bannerComment: banner(schemaFile),
         style: { singleQuote: true },
         additionalProperties: false,
+        ...options,
       });
       const committed = await readFile(path.join(generatedDir, generatedFile), 'utf8');
       expect(committed).toBe(freshlyGenerated);

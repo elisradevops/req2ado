@@ -1,0 +1,1 @@
+Return the JSON minified on one line: no line breaks, no indentation, no spaces between keys, values and punctuation.

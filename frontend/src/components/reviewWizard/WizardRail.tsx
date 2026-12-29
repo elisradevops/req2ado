@@ -1,3 +1,4 @@
+import { Info } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { Chip } from '../../ui/Chip';
 import type { WizardModel, WizardPhaseId, WizardStepId } from '../../utils/reviewWizard';
@@ -13,10 +14,12 @@ export function WizardRail({
   model,
   currentStepId,
   onSelectStep,
+  info,
 }: {
   model: WizardModel;
-  currentStepId: WizardStepId;
+  currentStepId: WizardStepId | null;
   onSelectStep: (id: WizardStepId) => void;
+  info?: { count: number; selected: boolean; onSelect: () => void };
 }): React.ReactElement {
   return (
     <nav aria-label="Review steps" className="flex w-[264px] flex-none flex-col gap-3 overflow-y-auto overscroll-contain border-r border-hairline bg-surface-alt p-3">
@@ -81,6 +84,21 @@ export function WizardRail({
           </section>
         );
       })}
+      {info && (
+        <button
+          type="button"
+          aria-current={info.selected ? 'step' : undefined}
+          onClick={info.onSelect}
+          className={cn(
+            'hoverable-row flex flex-none cursor-pointer items-center gap-2.5 rounded-md border bg-surface px-3 py-2.5 text-left text-sm text-ink-1',
+            info.selected ? 'border-accent ring-1 ring-accent' : 'border-hairline',
+          )}
+        >
+          <Info className="h-4 w-4 flex-none text-ink-3" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words font-semibold">For your information</span>
+          <span className="flex-none text-meta tabular-nums text-ink-3">{info.count === 1 ? '1 note' : `${info.count} notes`}</span>
+        </button>
+      )}
     </nav>
   );
 }

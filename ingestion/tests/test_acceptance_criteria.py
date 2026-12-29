@@ -1175,7 +1175,7 @@ def test_the_primer_is_bounded_and_sent_only_when_there_is_one() -> None:
         [_node("b")], _study(), _Recording(), [], lambda _id: None, background="x" * 5000
     )
 
-    assert seen[0] is None and len(seen[1]) <= 2000
+    assert seen[0] is None and len(seen[1]) <= 3000
 
 
 def test_a_context_that_cannot_be_built_fails_only_its_chunk(monkeypatch) -> None:

@@ -11,7 +11,7 @@ function step(id: WizardStep['id'], phase: 1 | 2 | 3, title: string, total: numb
 }
 
 function model(): WizardModel {
-  const skips = step('skips', 1, 'Skips to approve', 4, 1);
+  const skips = step('skips', 1, 'Already in Azure DevOps', 4, 1);
   const figures = step('figures', 1, 'Figures and tables to place', 3, 0);
   const warn = step('warn:low_grounding', 2, 'Low grounding: possible fabrication', 2, 2);
   const final = step('final', 3, 'Final items review', 5, 5);
@@ -76,7 +76,7 @@ describe('WizardRail (decision 2)', () => {
   it('lists the steps with decided / total, marks the current one, and selects a step on click', () => {
     const onSelectStep = vi.fn();
     render(<WizardRail model={model()} currentStepId="skips" onSelectStep={onSelectStep} />);
-    const current = screen.getByRole('button', { name: /Skips to approve/ });
+    const current = screen.getByRole('button', { name: /Already in Azure DevOps/ });
     expect(current).toHaveAttribute('aria-current', 'step');
     expect(current).toHaveTextContent('3/4');
     expect(screen.getByRole('button', { name: /Figures and tables/ })).not.toHaveAttribute('aria-current');

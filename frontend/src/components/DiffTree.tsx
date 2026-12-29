@@ -32,6 +32,7 @@ import {
 import { cn } from '../lib/cn';
 import { moveValidationReason as sharedMoveValidationReason } from '../lib/moveValidation';
 import { actionLabel } from '../utils/labels';
+import { coveredHeadingIds } from '../utils/reviewQueue';
 import { matchesDiffFilter } from '../utils/diffFilterMatch';
 import { groupByParent } from '../utils/diffTreeOrder';
 import { flaggedDiffEntryReason, isFlaggedDiffEntry, isNotCreated } from '../utils/diffFlagging';
@@ -150,6 +151,8 @@ export interface DryRunDiffEntry {
   duplicateOverride?: { linkTree: boolean; relateToExisting: boolean };
   // A reuse whose text differs from the item it matched in Azure DevOps (content-aware identity). Nothing there is updated automatically.
   changedSinceWritten?: boolean;
+  splitUndo?: unknown;
+  splitFromLocalId?: string;
   customerId: string | null;
   // Manually-entered forward reference to a Systems Engineering
   // requirements-layer artifact, never auto-populated -- see ingestion's
@@ -919,6 +922,9 @@ export function DiffTree({
     return false;
   }
 
+  // Headings the write leaves out because everything under them already exists (utils/reviewQueue.ts).
+  const coveredHeadings = useMemo(() => coveredHeadingIds(entries), [entries]);
+
   const sensors = useSensors(
     // MouseSensor, not PointerSensor -- this is a desktop reviewer tool
     // (touch input was never supported by the native HTML5 DnD this
@@ -1120,6 +1126,7 @@ export function DiffTree({
               byLocalId,
               moveValidationReason,
               hasExcludedAncestor,
+              coveredHeadings,
               dragSourceId,
               dropTarget,
               justCompletedDragRef,
@@ -1151,7 +1158,8 @@ function DiffTreeListRow({ index, style, data }: ListChildComponentProps<DiffTre
 // Row chips by meaning (owner, 2026-12-16: informative colour): a decision still to make is amber (review), a decision made is green (done),
 // a structural note about where the item sits is blue (info). The words carry the meaning too; colour is never the only cue.
 const CHIP_TONE: Record<'review' | 'done' | 'info', { bg: string; color: string; border: string }> = {
-  review: { bg: 'var(--color-warning-soft)', color: 'var(--color-warning-ink)', border: 'border-warning-border' },
+  // Drafted text waiting for a decision: not a problem, so it is neutral. Warning colours stay for findings.
+  review: { bg: 'var(--color-surface-sunken)', color: 'var(--color-ink-2)', border: 'border-hairline-strong' },
   done: { bg: 'var(--color-ok-soft)', color: 'var(--color-ok-ink)', border: 'border-ok-border' },
   info: { bg: 'var(--color-info-soft)', color: 'var(--color-info-ink)', border: 'border-info-border' },
 };
@@ -1188,6 +1196,7 @@ function DiffTreeRow({
   byLocalId,
   moveValidationReason,
   hasExcludedAncestor,
+  coveredHeadings,
   dragSourceId,
   dropTarget,
   justCompletedDragRef,
@@ -1219,6 +1228,7 @@ function DiffTreeRow({
   byLocalId: Map<string, DryRunDiffEntry>;
   moveValidationReason: (dragId: string, targetParentId: string | null) => 'self' | 'cycle' | 'tier' | 'root-tier' | null;
   hasExcludedAncestor: (entry: DryRunDiffEntry) => boolean;
+  coveredHeadings: ReadonlySet<string>;
   dragSourceId: string | null;
   dropTarget: { id: string; position: DropPosition } | null;
   justCompletedDragRef: React.MutableRefObject<string | null>;
@@ -1293,6 +1303,7 @@ function DiffTreeRow({
     dragSourceId != null &&
     !!moveValidationReason(dragSourceId, dropTarget!.position === 'inside' ? entry.localId : entry.parentLocalId);
   const isSameTierParent = !!entry.parentLocalId && byLocalId.get(entry.parentLocalId)?.type === entry.type;
+  const headingLeftOut = coveredHeadings.has(entry.localId) && !entry.excluded;
   const parentIsExcluded = hasExcludedAncestor(entry);
 
   // dnd-kit's MouseSensor listens for mousedown on whatever this spreads
@@ -1398,7 +1409,7 @@ function DiffTreeRow({
   // A Feature the Azure DevOps hierarchy needed (Requirements directly under a section): marked on the row itself, so it is never taken for
   // a section of the document while reviewing. Written to Azure DevOps like any Feature.
   const generatedEl = entry.mappingArtifact ? (
-    <Tooltip content="Not a section of the document: added because Requirements need a Feature above them. It is written to Azure DevOps as a Feature; rename or exclude it like any item.">
+    <Tooltip content="Added automatically so these Requirements have a parent Feature in Azure DevOps. Rename or exclude it like any other item.">
       <Chip
         tabIndex={chipTab}
         bg={CHIP_TONE.info.bg}
@@ -1407,7 +1418,7 @@ function DiffTreeRow({
         data-tone="info"
         data-testid="row-generated"
       >
-        Not in the document
+        Auto-added Feature
       </Chip>
     </Tooltip>
   ) : null;
@@ -1497,6 +1508,11 @@ function DiffTreeRow({
         <EyeOff className="h-3.5 w-3.5" />
       </span>
     )}
+    {headingLeftOut && (
+      <span className="flex-none text-xs text-ink-3" title="Everything under this heading is already in Azure DevOps.">
+        Not created
+      </span>
+    )}
     </>
   );
 
@@ -1511,7 +1527,7 @@ function DiffTreeRow({
       : entry.action === 'dedup_skip'
         ? `near-duplicate${entry.existingAdoId != null ? ` of WI-${entry.existingAdoId}` : ''}, skipped`
         : 'new';
-  const description = [typeName, entry.customerId, parentContextLabel, actionText, entry.excluded ? 'excluded' : null].filter(Boolean).join(', ');
+  const description = [typeName, entry.customerId, parentContextLabel, actionText, entry.excluded ? 'excluded' : null, headingLeftOut ? 'not created' : null].filter(Boolean).join(', ');
   const position = siblingPositions.get(entry.localId);
   const expandable = row.hasChildren && !isFiltering;
 
@@ -1600,9 +1616,9 @@ function DiffTreeRow({
             everything under it out. Under a left-out parent the box is unchecked and disabled: the parent decides. */}
         <Checkbox
           tabIndex={controlTab}
-          ariaLabel={`Write ${entry.title}${parentIsExcluded && !entry.excluded ? ' (its parent is left out)' : ''}`}
-          checked={!entry.excluded && !parentIsExcluded}
-          disabled={parentIsExcluded && !entry.excluded}
+          ariaLabel={`Write ${entry.title}${parentIsExcluded && !entry.excluded ? ' (its parent is left out)' : headingLeftOut ? ' (everything under it already exists)' : ''}`}
+          checked={!entry.excluded && !parentIsExcluded && !headingLeftOut}
+          disabled={(parentIsExcluded && !entry.excluded) || headingLeftOut}
           onCheckedChange={(checked) => onToggleExclude(entry.localId, !checked)}
         />
       </span>

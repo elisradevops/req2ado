@@ -36,9 +36,15 @@ export const SEVERITY_LABEL: Record<WarningSeverity, string> = {
   pipeline_issue: 'Pipeline issue',
 };
 
+// decide: keep the items or exclude them. change: the items need an edit, never a bulk Exclude. tell: nothing to decide.
+// missing: content may be lost, shown to check before writing. `group` says how important a finding is and what blocks; this does not.
+export type WarningAsks = 'decide' | 'change' | 'tell' | 'missing';
+
 export interface KindMeta {
   title: string;
   group: WarningGroup;
+  // What the review wizard asks of the reviewer. Required, so a new kind cannot fall back to a question it does not have.
+  asks: WarningAsks;
   // One-line subtitle on the collapsed row.
   short: string;
   // Details: what the warning means for the output, and what (if anything)
@@ -70,6 +76,7 @@ export const KIND_META: Record<string, KindMeta> = {
   missing_source_reference: {
     title: 'Requirement has no Customer ID',
     group: 'fix',
+    asks: 'decide',
     short: 'No Customer ID was found for these requirements in the document. None was invented.',
     means: 'These requirements will be created in Azure DevOps without a Customer ID.',
     todo: 'If the source document has an ID for them, open each item and add it before you write.',
@@ -81,6 +88,7 @@ export const KIND_META: Record<string, KindMeta> = {
   duplicate_customer_id: {
     title: 'Customer ID removed: reported on several requirements',
     group: 'fix',
+    asks: 'decide',
     short: 'The same Customer ID appeared on more than one requirement, so it was removed from all of them.',
     means: 'These requirements will be created without a Customer ID rather than with a wrong one.',
     todo: 'Check the source document and add the real ID to the right requirement before you write.',
@@ -90,6 +98,7 @@ export const KIND_META: Record<string, KindMeta> = {
   parent_title_collision: {
     title: 'Epic/Feature title matches a child requirement',
     group: 'fix',
+    asks: 'decide',
     short: "An Epic or Feature was given the same title as one of the requirements under it, so its original heading was kept.",
     means: 'The parent and child may still read the same in Azure DevOps if the heading is identical too.',
     todo: 'Open the parent item and give it a title that names the broader capability before you write.',
@@ -99,6 +108,7 @@ export const KIND_META: Record<string, KindMeta> = {
   criteria_value_ungrounded: {
     title: 'Acceptance criteria left out',
     group: 'review',
+    asks: 'change',
     short: 'Some proposed acceptance criteria were left out because they named values not found in the document.',
     means: 'Nothing wrong was written. These items have no proposed criteria, or fewer than the model suggested.',
     todo: 'If the item needs acceptance criteria, add them by hand before writing to Azure DevOps.',
@@ -108,6 +118,7 @@ export const KIND_META: Record<string, KindMeta> = {
   requirement_heading_is_section: {
     title: 'Statement kept as a section',
     group: 'review',
+    asks: 'change',
     short: 'A heading that states a requirement has sub-sections, so it is a section, not a Requirement.',
     means: 'The statement is at the top of the section\'s description, so nothing is lost. The tree has one Requirement fewer than the document has statements.',
     todo: 'Open the section and check its statement. Add a Requirement under it if the statement should be tracked on its own.',
@@ -117,6 +128,7 @@ export const KIND_META: Record<string, KindMeta> = {
   changed_since_written: {
     title: 'Changed since it was written',
     group: 'review',
+    asks: 'change',
     short: 'An item matches one already in Azure DevOps, but its text is different now.',
     means: 'The item matches one already in Azure DevOps whose text differs from this file. It is linked to that item as it is: nothing is updated automatically.',
     todo: 'Open the item in Azure DevOps and compare. Update the Azure DevOps item by hand, or leave it.',
@@ -126,6 +138,7 @@ export const KIND_META: Record<string, KindMeta> = {
   spreadsheet_mapped: {
     title: 'Spreadsheet read row by row',
     group: 'review',
+    asks: 'tell',
     short: 'The model chose which columns hold each item\'s id, title and text. Check them.',
     means: 'Every row of the sheet became one item, with its text copied word for word. Which column is the id, the title, the text and the section was the model\'s reading of the sheet.',
     todo: 'Compare the columns named in the details with the sheet. If one is wrong, fix the headings in the file and resubmit the job.',
@@ -135,6 +148,7 @@ export const KIND_META: Record<string, KindMeta> = {
   spreadsheet_not_mapped: {
     title: 'Spreadsheet not read row by row',
     group: 'review',
+    asks: 'missing',
     short: 'A sheet could not be read as a list of requirements, so it was analysed as ordinary content.',
     means: 'The model could not map this sheet row by row (the details say why). A large sheet read as ordinary content can lose rows.',
     todo: 'Compare the number of items with the number of rows in the sheet. If rows are missing, fix the sheet\'s headings and resubmit, or add the items by hand.',
@@ -144,6 +158,7 @@ export const KIND_META: Record<string, KindMeta> = {
   source_type_skipped: {
     title: 'Rows not imported',
     group: 'review',
+    asks: 'tell',
     short: 'The file has rows of a type this tool does not create (for example Test Case), or rows that state no usable type or title.',
     means: 'Only Epic, Feature and Requirement are created. Those rows were not imported and nothing was retyped to fit: every item that was imported has the type the file states.',
     todo: 'Check the count in the details against the file. Add the skipped rows by hand if they are wanted.',
@@ -153,6 +168,7 @@ export const KIND_META: Record<string, KindMeta> = {
   source_structure_violation: {
     title: 'Structure the ladder does not allow',
     group: 'review',
+    asks: 'change',
     short: 'The file nests items in a way Epic > Feature > Requirement does not allow, for example a Requirement directly under an Epic.',
     means: 'The items were kept exactly as the file states them: no type or parent was changed. When the job runs With AI review, each item also has a suggested fix (a place to move it, or another type) with the reason; nothing was applied. Azure DevOps may refuse a link the ladder does not allow when the job is written.',
     todo: 'Check each item and its suggested fix. Fix the nesting in the file and resubmit, or move the items by hand before writing.',
@@ -162,6 +178,7 @@ export const KIND_META: Record<string, KindMeta> = {
   rulebook_mismatch: {
     title: 'Result differs from the file',
     group: 'fix',
+    asks: 'decide',
     short: 'An item\'s type or parent in the result is not what the file states.',
     means: 'The file states these items\' types and nesting, and a later step changed them. Nothing is meant to do that, so the result for these items cannot be trusted.',
     todo: 'Compare the listed items with the file, correct them by hand, and report the job so the cause can be fixed.',
@@ -171,6 +188,7 @@ export const KIND_META: Record<string, KindMeta> = {
   prestudy_applied: {
     title: 'File conventions read by the model',
     group: 'review',
+    asks: 'tell',
     short: 'The model read how this file states its item types and nesting; the answer was checked against every row or heading.',
     means: 'The file does not use headings the tool already knows, so the model named its conventions (which column is the type, how rows nest, which labels state a type). Code checked that answer against the whole file and built the items from it. The items themselves were not written by the model.',
     todo: 'Compare the rules in the details with the file. If one is wrong, fix the file\'s headings or labels and resubmit.',
@@ -180,6 +198,7 @@ export const KIND_META: Record<string, KindMeta> = {
   prestudy_rejected: {
     title: 'Model\'s reading of the file not used',
     group: 'review',
+    asks: 'tell',
     short: 'The model\'s answer about how this file states its items failed a check, so the file was read by its recognised headings and shape.',
     means: 'The details say why. Nothing from the answer was applied: the result is the same as if the model had not been asked.',
     todo: 'Check the type and nesting of the items against the file. If they are wrong, rename the file\'s headings to the usual ones (Work Item Type, Title 1/2/3, ID/Parent) and resubmit.',
@@ -189,6 +208,7 @@ export const KIND_META: Record<string, KindMeta> = {
   zero_nodes: {
     title: 'A section produced no items',
     group: 'fix',
+    asks: 'decide',
     short: 'A section with real content produced no work items.',
     means: 'Requirements from this section are missing from the tree.',
     todo: 'Resubmit the job (the button at the top of this page), or add the items manually after you write.',
@@ -198,6 +218,7 @@ export const KIND_META: Record<string, KindMeta> = {
   output_truncated: {
     title: 'Model output truncated',
     group: 'fix',
+    asks: 'decide',
     short: 'The model hit its output limit, so a section may be incomplete.',
     means: 'Results for this section may be missing items.',
     todo: 'Resubmit the job, or add any missing items by hand. If it keeps happening, ask your administrator to raise the model\'s output limit.',
@@ -207,6 +228,7 @@ export const KIND_META: Record<string, KindMeta> = {
   dropped_row: {
     title: 'Row not represented in the tree',
     group: 'fix',
+    asks: 'decide',
     short: 'A source row had no item to fold into, so its content is not in the proposed tree.',
     means: 'The content of these rows is not represented anywhere in the tree.',
     todo: 'Check the source table. Add an item for any row that matters.',
@@ -216,6 +238,7 @@ export const KIND_META: Record<string, KindMeta> = {
   trace_link_write_failed: {
     title: 'Trace links failed to write to Azure DevOps',
     group: 'fix',
+    asks: 'decide',
     short: 'The work items were created, but some trace links could not be written.',
     means: 'Every work item exists in Azure DevOps. Only these links are missing.',
     todo: 'Open the affected item and use the retry control next to its link.',
@@ -228,6 +251,7 @@ export const KIND_META: Record<string, KindMeta> = {
     // Fix before writing: a confirmed conflict (the judge found the same parameter with different values) needs a decision on each item.
     // Both items stay; nothing is resolved automatically. An unsure judgment is conflict_judgment_skipped, which does not block.
     group: 'fix',
+    asks: 'decide',
     short: 'Items that describe the same thing but state different values.',
     means: 'The source restates one parameter inconsistently, or the model split one requirement in two. Both items are kept until you decide.',
     todo: 'Open both items. Keep the correct value, then edit or exclude the other. To keep both as they are, press "Acknowledge" on the conflict: only that unblocks Write. Marking an item reviewed does not.',
@@ -240,6 +264,7 @@ export const KIND_META: Record<string, KindMeta> = {
   identity_check_failed: {
     title: 'Not checked against Azure DevOps by Customer ID',
     group: 'fix',
+    asks: 'decide',
     short: 'These items could not be looked up by their Customer ID, so they may already exist in Azure DevOps.',
     means: 'Writing them without a check could create a second item for the same requirement.',
     todo: 'Search Azure DevOps for each Customer ID, then exclude the item or mark it reviewed to create it.',
@@ -249,6 +274,7 @@ export const KIND_META: Record<string, KindMeta> = {
   identity_unreconciled: {
     title: 'Imported before, not matched',
     group: 'fix',
+    asks: 'decide',
     short: 'This file was imported before, and these items without a Customer ID matched nothing already in Azure DevOps.',
     means: 'The file was read differently this time, so one of them may already exist under other wording, a split or a merge.',
     todo: 'Search Azure DevOps for each item, then exclude it or mark it reviewed to create it.',
@@ -258,6 +284,7 @@ export const KIND_META: Record<string, KindMeta> = {
   canonical_change_reverted: {
     title: 'Changes to the document\'s own reading put back',
     group: 'info',
+    asks: 'tell',
     short: 'A later step tried to change a requirement\'s statement, Customer ID, parent or the set of requirements; the change was put back.',
     means: 'The items keep the document\'s own reading. Wording proposals stay as suggestions.',
     todo: 'Nothing to do.',
@@ -267,6 +294,7 @@ export const KIND_META: Record<string, KindMeta> = {
   near_duplicate_kept: {
     title: 'Same as an existing item, but another Customer ID or section',
     group: 'review',
+    asks: 'decide',
     short: 'The duplicate check found these items equivalent to existing work items, but their Customer IDs or sections differ.',
     means: 'Both are kept: the same wording can be a different requirement in another part of the system. Nothing was skipped.',
     todo: 'Compare each item with the existing one. Keep it, or exclude it if it really is the same requirement.',
@@ -276,6 +304,7 @@ export const KIND_META: Record<string, KindMeta> = {
   assets_unattached: {
     title: 'Figures or tables not in any item',
     group: 'review',
+    asks: 'decide',
     short: 'These figures or tables are not inside any requirement or section of the reading, so no item carries them.',
     means: 'They were kept, not attached by position: one may belong to an item, or be document-level material such as a logo.',
     todo: 'Look at each one, then attach it to the item it belongs to or mark it not needed. Write waits for a decision on each one that may matter.',
@@ -287,6 +316,7 @@ export const KIND_META: Record<string, KindMeta> = {
   asset_reference_unresolved: {
     title: 'References to figures or tables not found',
     group: 'review',
+    asks: 'change',
     short: 'These items refer to a figure or table by its number ("see Figure 7"), but the document has no such caption, or has several.',
     means: 'Nothing was attached for these references: a guess could put the wrong drawing or table on a requirement.',
     todo: 'Check each reference against the document. If a figure or table belongs to the item, attach it from "Figures and tables not in any item" or in Azure DevOps.',
@@ -298,6 +328,7 @@ export const KIND_META: Record<string, KindMeta> = {
   asset_unresolved: {
     title: 'Figures and tables to place',
     group: 'fix',
+    asks: 'decide',
     short: 'These figures or tables are not in any item, and one may hold requirement content.',
     means: 'Nothing was attached by guess. Until you decide, Write would leave them out without anyone having looked at them.',
     todo: 'Open "Figures and tables not in any item", look at each one, then attach it to its item or mark it not needed.',
@@ -307,6 +338,7 @@ export const KIND_META: Record<string, KindMeta> = {
   duplicate_skip_unapproved: {
     title: 'Skips to approve: matches existing work items',
     group: 'fix',
+    asks: 'decide',
     short: 'These items match an existing work item (by similarity, or by identity with changed text) and are not created unless you decide otherwise.',
     means: 'A similarity match is a judgment, not proof; an identity match whose text changed may now be a different requirement. Nothing is skipped until you approve it.',
     todo: 'Open each item, compare it with the existing one, then approve the skip or create it as a new item. You can approve all of them at once.',
@@ -319,6 +351,7 @@ export const KIND_META: Record<string, KindMeta> = {
   customer_link_unchosen: {
     title: 'Choose the customer requirement to link',
     group: 'fix',
+    asks: 'decide',
     short: 'These items name a customer requirement that more than one existing work item carries.',
     means: 'Linking to the wrong one is worse than not linking, so nothing is linked by guess. Until you choose, Write waits.',
     todo: 'Open each item, tick the existing requirements it should Affect, or choose not to link.',
@@ -329,6 +362,7 @@ export const KIND_META: Record<string, KindMeta> = {
   conflict_judgment_skipped: {
     title: 'Near-duplicates not checked for conflicts',
     group: 'review',
+    asks: 'decide',
     short: 'The model could not compare these near-duplicate items for conflicting values.',
     means: 'The check failed, so these items may still state different values for the same thing.',
     todo: 'Compare the listed items yourself and keep the correct value.',
@@ -339,6 +373,7 @@ export const KIND_META: Record<string, KindMeta> = {
   low_grounding: {
     title: 'Low grounding: possible fabrication',
     group: 'review',
+    asks: 'decide',
     short: "These items' descriptions share little wording with their source text.",
     means: 'The model may have added detail that is not in your document.',
     todo: "Read each item against its source. Edit or exclude anything the document doesn't say.",
@@ -348,6 +383,7 @@ export const KIND_META: Record<string, KindMeta> = {
   dropped_blocks: {
     title: 'Content the model may have dropped',
     group: 'review',
+    asks: 'missing',
     short: "Source text that no generated item refers to, even paraphrased.",
     means: 'Some source text did not end up in any work item. Often these are labels, captions or cross-references that need nothing.',
     todo: 'Read each passage. If it is real technical content, add it as an item by hand.',
@@ -357,6 +393,7 @@ export const KIND_META: Record<string, KindMeta> = {
   vision_captioning_disabled: {
     title: 'Figures were not described',
     group: 'review',
+    asks: 'tell',
     short: 'The figures in this document have no AI-written description.',
     means:
       'Figure captioning was off for this run, or it stopped after several failed calls. Items that rely on a figure have only the figure itself, with no description of what it shows.',
@@ -367,6 +404,7 @@ export const KIND_META: Record<string, KindMeta> = {
   missing_requirement_row_coverage: {
     title: 'A numbered source requirement is missing',
     group: 'review',
+    asks: 'missing',
     short: 'A source row has its own requirement ID, but no generated item claims it.',
     means: 'It may have been merged into another requirement or dropped.',
     todo: 'Check the source table for this section and add the requirement if it is missing.',
@@ -376,6 +414,7 @@ export const KIND_META: Record<string, KindMeta> = {
   missing_table_group_coverage: {
     title: 'Table group missing from output',
     group: 'review',
+    asks: 'missing',
     short: "A table group with 2+ items didn't produce its own distinct item.",
     means: 'Its children may have been folded into a broader item.',
     todo: 'Check that the group appears the way you expect in the tree.',
@@ -385,6 +424,7 @@ export const KIND_META: Record<string, KindMeta> = {
   invalid_figure_ids: {
     title: 'Invalid figure reference dropped',
     group: 'review',
+    asks: 'change',
     short: "The model referenced a figure that wasn't offered in its section.",
     means: 'The invalid reference was dropped. Real content may have been expected there.',
     todo: "Check the item's attached figures against the source.",
@@ -394,6 +434,7 @@ export const KIND_META: Record<string, KindMeta> = {
   invalid_table_ids: {
     title: 'Invalid table reference dropped',
     group: 'review',
+    asks: 'change',
     short: "The model referenced a table that wasn't offered in its section.",
     means: 'The invalid reference was dropped. Real content may have been expected there.',
     todo: "Check the item's attached tables against the source.",
@@ -403,6 +444,7 @@ export const KIND_META: Record<string, KindMeta> = {
   invalid_node_type: {
     title: 'Invalid item type defaulted',
     group: 'review',
+    asks: 'change',
     short: 'The model returned a type outside Epic, Feature and Requirement.',
     means: 'These items were set to Requirement.',
     todo: 'Change the type in the item if it should be an Epic or Feature.',
@@ -412,6 +454,7 @@ export const KIND_META: Record<string, KindMeta> = {
   dangling_parent: {
     title: 'Unresolved parent reference',
     group: 'review',
+    asks: 'change',
     short: "The model named a parent that doesn't exist in its section.",
     means: "These items were attached as their section's root instead.",
     todo: 'Move each item under the right parent if the placement is wrong.',
@@ -421,6 +464,7 @@ export const KIND_META: Record<string, KindMeta> = {
   external_reference: {
     title: 'References to documents not in your knowledge base',
     group: 'review',
+    asks: 'tell',
     short: "The source points to documents that were never ingested.",
     means: "With AI review can't verify or use content it doesn't have.",
     todo: 'Add the referenced documents to your knowledge base so future runs can ground against them.',
@@ -430,6 +474,7 @@ export const KIND_META: Record<string, KindMeta> = {
   classification_not_representable: {
     title: "Classification not available in this project's field",
     group: 'review',
+    asks: 'tell',
     short: "No matching value in this project's Requirement Type field.",
     means: "The requirement was left at Azure DevOps' default value.",
     todo: 'Set the classification manually if it matters.',
@@ -439,6 +484,7 @@ export const KIND_META: Record<string, KindMeta> = {
   customer_id_field_not_configured: {
     title: 'Customer ID field not configured in this project',
     group: 'review',
+    asks: 'tell',
     short: 'No matching field exists on the Requirement type in this project.',
     means: "The Customer ID can't be written to Azure DevOps. It is still saved in this app's review UI.",
     todo: 'Add the field in Azure DevOps if you need the ID there.',
@@ -448,6 +494,7 @@ export const KIND_META: Record<string, KindMeta> = {
   business_impact_field_missing: {
     title: 'Business impact not written',
     group: 'review',
+    asks: 'tell',
     short: 'The field chosen for the business impact is no longer on the Requirement type.',
     means: 'The accepted business impact was not written to Azure DevOps. The text is still in this review.',
     todo: 'Add the field back to the Requirement type in Azure DevOps, or copy the text in by hand.',
@@ -457,6 +504,7 @@ export const KIND_META: Record<string, KindMeta> = {
   customer_code_not_found: {
     title: 'Customer requirement not found',
     group: 'review',
+    asks: 'tell',
     short: 'A customer code names a requirement that Azure DevOps does not have.',
     means: 'These requirements name a customer code that no item in the project carries in its Customer ID, so they are created without an Affects link.',
     todo: 'Check the code in the file, or add the customer requirement in Azure DevOps and start the job again.',
@@ -466,6 +514,7 @@ export const KIND_META: Record<string, KindMeta> = {
   customer_lookup_failed: {
     title: 'Customer lookup failed',
     group: 'review',
+    asks: 'tell',
     short: 'The customer requirement could not be looked up in Azure DevOps.',
     means: 'The search for the customer requirement failed, so these requirements are created without an Affects link.',
     todo: 'Start the job again when Azure DevOps answers, or link them by hand after writing.',
@@ -475,6 +524,7 @@ export const KIND_META: Record<string, KindMeta> = {
   customer_code_missing: {
     title: 'No customer code',
     group: 'info',
+    asks: 'tell',
     short: 'These rows name no customer requirement.',
     means: 'The column the customer code is read from holds no code in these rows, so they are created without an Affects link.',
     todo: 'Nothing to do unless a row should name a customer requirement: then add the code to the file and start the job again.',
@@ -484,6 +534,7 @@ export const KIND_META: Record<string, KindMeta> = {
   other: {
     title: 'Other analysis notices',
     group: 'review',
+    asks: 'tell',
     short: 'Notices from an earlier run, before warning types were tracked.',
     means: 'Lower-level signals. Usually safe to ignore unless the affected item looks wrong.',
     todo: 'Read the details. Check the item in the tree only if something looks off.',
@@ -494,6 +545,7 @@ export const KIND_META: Record<string, KindMeta> = {
   enhancement_call_failed: {
     title: 'Enhanced wording unavailable',
     group: 'info',
+    asks: 'tell',
     short: 'An optional text-enhancement step failed, so these items keep their extracted text.',
     means: 'These items use their original extracted text. Only their wording is affected: this step never adds or removes items.',
     todo: 'Nothing required. To get enhanced wording, resubmit the job.',
@@ -503,6 +555,7 @@ export const KIND_META: Record<string, KindMeta> = {
   overview_reused: {
     title: 'Saved overview reused',
     group: 'info',
+    asks: 'tell',
     short: 'This run reused a saved overview of the same file instead of reading it again.',
     means: 'The overview was built by an earlier run on identical content. Nothing is missing.',
     todo: 'Nothing required.',
@@ -512,6 +565,7 @@ export const KIND_META: Record<string, KindMeta> = {
   boilerplate_excluded: {
     title: 'Notices left out',
     group: 'info',
+    asks: 'tell',
     short: 'These items look like a notice (a disclaimer, copyright line or revision table), not a requirement, so they were left out.',
     means: 'The text starts like document furniture and states no obligation. Nothing was deleted: each item is still in the tree, marked Excluded.',
     todo: 'Nothing required. If one of them is a real requirement, Include it.',
@@ -524,6 +578,7 @@ export const KIND_META: Record<string, KindMeta> = {
   clean_items: {
     title: 'Clean items',
     group: 'info',
+    asks: 'tell',
     short: 'Items that were not flagged.',
     means: 'Not flagged: no score or warning asks for a closer look. That does not replace reading the item.',
     todo: 'Nothing required.',
@@ -535,6 +590,7 @@ export const KIND_META: Record<string, KindMeta> = {
   excluded_items: {
     title: 'Excluded items',
     group: 'info',
+    asks: 'tell',
     short: 'Items left out of the write.',
     means: 'Excluded by you, or under an excluded parent. They are not written to Azure DevOps.',
     todo: 'Nothing required. Include an item again if it should be written.',
@@ -544,6 +600,7 @@ export const KIND_META: Record<string, KindMeta> = {
   document_study_incomplete: {
     title: 'Document study incomplete',
     group: 'info',
+    asks: 'tell',
     short: 'The study of the document did not read every part of the file, so some steps had less context.',
     means: 'The unread parts gave no context to the figure descriptions and the acceptance-criteria proposals. The items are built from the document itself, not from the study, so the study does not decide which items exist.',
     todo: 'Nothing required. Resubmit the job to read the unread parts again.',
@@ -553,6 +610,7 @@ export const KIND_META: Record<string, KindMeta> = {
   enhancement_response_incomplete: {
     title: 'Enhanced wording incomplete',
     group: 'info',
+    asks: 'tell',
     short: "An enhancement response didn't cover every item, so those keep their extracted text.",
     means: 'These items use their original extracted text. Only their wording is affected: this step never adds or removes items.',
     todo: 'Nothing required.',
@@ -562,6 +620,7 @@ export const KIND_META: Record<string, KindMeta> = {
   kb_context_blocked: {
     title: 'Knowledge base left out',
     group: 'info',
+    asks: 'tell',
     short: "The model provider's content filter blocked the knowledge-base text, so one step ran without it for these items.",
     means: "These items are complete, but the step named in the details did not use your organization's knowledge base for them.",
     todo: 'Nothing required. If it repeats, check the knowledge-base document for text that reads like an instruction to the model.',
@@ -571,6 +630,7 @@ export const KIND_META: Record<string, KindMeta> = {
   kb_conflicts_with_organisation: {
     title: "Your knowledge base conflicts with the organisation's",
     group: 'info',
+    asks: 'tell',
     short: "Entries of your own knowledge base were overridden by your organisation's.",
     means: "Where your knowledge base and your organisation's say different things (a category, a pinned or removed category, a definition, a term, how an obligation is stated), the organisation's was used to score this job. The details list each one with both versions.",
     todo: "Nothing required for this job. To end the conflict, change your own documents or rubric on the Knowledge base page.",
@@ -580,6 +640,7 @@ export const KIND_META: Record<string, KindMeta> = {
   columns_not_imported: {
     title: 'Columns not imported',
     group: 'info',
+    asks: 'tell',
     short: 'The file has columns with values that were not read into any work item field.',
     means: 'Only the type, title, nesting, Customer ID and Description columns are read. The values of the columns named in the details are in no work item; nothing was changed or guessed from them.',
     todo: 'Nothing required. If a listed column matters, add its values to the items by hand for now.',
@@ -589,6 +650,7 @@ export const KIND_META: Record<string, KindMeta> = {
   scoring_failed: {
     title: 'Quality scoring failed',
     group: 'info',
+    asks: 'tell',
     short: 'Scoring failed for a batch of items. Their content is unaffected.',
     means: 'These items show no quality score.',
     todo: 'Optional: open an item and use Rescore, or resubmit the job.',
@@ -598,6 +660,7 @@ export const KIND_META: Record<string, KindMeta> = {
   scoring_missing: {
     title: 'No valid score returned',
     group: 'info',
+    asks: 'tell',
     short: "The scoring response didn't include a usable score for some items.",
     means: 'These items show no quality score.',
     todo: 'Optional: open an item and use Rescore.',
@@ -607,6 +670,7 @@ export const KIND_META: Record<string, KindMeta> = {
   scoring_single_vote: {
     title: 'Scores rest on one vote',
     group: 'info',
+    asks: 'tell',
     short: "A second scoring pass failed, so these items' scores come from one pass.",
     means: 'The scores are shown but are less certain. The details name the failure.',
     todo: 'Optional: open an item and use Rescore.',
@@ -616,6 +680,7 @@ export const KIND_META: Record<string, KindMeta> = {
   scoring_inconsistent_categories: {
     title: 'Inconsistent scoring categories',
     group: 'info',
+    asks: 'tell',
     short: 'Different category names were used across items in one scoring batch.',
     means: 'Category gauges may look inconsistent for this batch.',
     todo: 'Nothing required.',
@@ -625,6 +690,7 @@ export const KIND_META: Record<string, KindMeta> = {
   trace_link_inference_failed: {
     title: 'No trace links suggested',
     group: 'info',
+    asks: 'tell',
     short: 'Whole-document trace-link inference failed for this run.',
     means: 'Every proposed item is complete. None of them has suggested trace links.',
     todo: 'Add links in Azure DevOps after you write, or resubmit the job to retry.',
@@ -634,24 +700,37 @@ export const KIND_META: Record<string, KindMeta> = {
   items_lost: {
     title: 'Items restored after a processing step',
     group: 'review',
+    asks: 'missing',
     short: 'A processing step dropped items that came straight from your document.',
     means: 'The listed items were put back automatically. A bug may be behind it.',
     todo: 'Check the listed items, and report the job if this appears again.',
     chip: 'Restored',
     unit: ['item', 'items'],
   },
+  lines_beside_requirements: {
+    title: 'Lines not attached to a requirement',
+    group: 'info',
+    asks: 'tell',
+    short: 'List or reference lines stand directly under a requirement, but are not part of it.',
+    means: 'They were kept as section text or left out, so the requirement may be missing part of its text or its references.',
+    todo: 'Nothing to decide. If a requirement is missing a line, add it in that item\'s Details.',
+    chip: 'Loose lines',
+    unit: ['line', 'lines'],
+  },
   requirements_not_items: {
     title: 'Numbered requirements with no item',
-    group: 'fix',
+    group: 'info',
+    asks: 'missing',
     short: 'The document numbers these requirements with its own code, but no Requirement item holds them.',
     means: 'Their text is inside another item or was not read, so they would not be written as items of their own.',
-    todo: 'Check the codes listed in the notice against the document, and add the missing requirements before you write.',
+    todo: 'Nothing to decide. If one of these codes should be an item of its own, read the file again.',
     chip: 'Not an item',
     unit: ['requirement', 'requirements'],
   },
   requirement_holds_others: {
     title: 'Item holds other requirements',
     group: 'fix',
+    asks: 'decide',
     short: 'These Requirement items hold other requirements the document numbers with its own code.',
     means: 'Each of those requirements would be written inside another item, not as an item of its own.',
     todo: 'Compare each item with the document. Split out the requirements it holds, or leave the item out of the write.',
@@ -661,6 +740,7 @@ export const KIND_META: Record<string, KindMeta> = {
   item_crosses_heading: {
     title: 'Item runs past a heading',
     group: 'fix',
+    asks: 'decide',
     short: 'These items run on past a heading of the document that is not their own.',
     means: 'The text after that heading belongs to its own item, but would be written inside this one.',
     todo: 'Compare each item with the document, and move the text after the heading to its own item before you write.',
@@ -669,29 +749,29 @@ export const KIND_META: Record<string, KindMeta> = {
   },
   text_unaccounted: {
     title: 'Document text in no item',
-    group: 'fix',
+    group: 'info',
+    asks: 'tell',
     short: 'Some paragraphs of the document are in no item and were not reported as left out.',
     means: 'Their text would not be written to Azure DevOps.',
-    todo: 'Check the pages listed in the notice against the document, and add the missing text before you write.',
+    todo: 'Nothing to decide. If a requirement is among this text, read the file again.',
     chip: 'Not written',
     unit: ['paragraph', 'paragraphs'],
   },
   obligation_unaccounted: {
-    title: 'Obligation in no item',
-    // Fix before writing, one paragraph at a time: front matter is kept as the document's context, but a paragraph of it that states an
-    // obligation ("shall", "must") may be a requirement the reading missed, so it is never cleared with the rest of the unplaced text.
-    group: 'fix',
+    title: 'Possible missed requirement',
+    // Information only, like every finding that names no item (owner, 2026-12-28): there is nothing to decide.
+    group: 'info',
+    asks: 'missing',
     short: 'A paragraph that states an obligation is in no item.',
     means: 'If it is a requirement, it would not be written to Azure DevOps.',
-    todo: 'Read the paragraph in the notice against the document. If it is a requirement, read the file again or add the item. If it is not, press "Acknowledge" on this paragraph: only that unblocks Write.',
+    todo: 'Nothing to decide. If it is a requirement, read the file again or add the item.',
     chip: 'Obligation not written',
     unit: ['paragraph', 'paragraphs'],
-    ackPolicy: 'acknowledge',
-    countedAckLabel: 'confirming it is not a requirement',
   },
   oversized_requirement: {
     title: 'Requirement much longer than the others',
     group: 'review',
+    asks: 'change',
     short: "These Requirement items are much longer than the document's other requirements and state several obligations.",
     means: 'Each may hold more than one requirement.',
     todo: 'Check each one against the document. Split it if it holds several requirements.',
@@ -701,6 +781,7 @@ export const KIND_META: Record<string, KindMeta> = {
   trace_links_partial: {
     title: 'Trace links missing for some items',
     group: 'review',
+    asks: 'tell',
     short: 'Link inference failed for part of the document.',
     means: 'The listed items have no suggested trace links. All other items were processed normally.',
     todo: 'Add the missing links in Azure DevOps after you write.',
@@ -710,6 +791,7 @@ export const KIND_META: Record<string, KindMeta> = {
   ado_verification_failed: {
     title: 'Could not verify Azure DevOps items',
     group: 'info',
+    asks: 'tell',
     short: 'A check that matched items still exist in Azure DevOps failed.',
     means: 'The matched items are shown unverified instead of blocked.',
     todo: 'Nothing required. Check the item in Azure DevOps if it matters.',
@@ -719,6 +801,7 @@ export const KIND_META: Record<string, KindMeta> = {
   dedup_check_failed: {
     title: 'Duplicate check did not run',
     group: 'review',
+    asks: 'missing',
     short: 'Some items could not be compared with the items already in Azure DevOps.',
     means: 'Those items are proposed as new without being checked, so one of them may already exist in Azure DevOps.',
     todo: 'Search Azure DevOps for the affected items before you write, or resubmit the job later.',
@@ -728,6 +811,7 @@ export const KIND_META: Record<string, KindMeta> = {
   figure_caption_failed: {
     title: 'Figures without a description',
     group: 'review',
+    asks: 'tell',
     short: 'The vision model could not describe some figures.',
     means: 'These figures have no caption, so items that rely on them were written without that detail.',
     todo: 'Open the figures in the source document and add what matters to the affected items, or resubmit the job.',
@@ -737,6 +821,7 @@ export const KIND_META: Record<string, KindMeta> = {
   primer_unavailable: {
     title: 'Document overview unavailable',
     group: 'info',
+    asks: 'tell',
     short: 'The whole-document overview could not be generated.',
     means: 'The analysis ran without that orientation hint, so figure descriptions and how items are grouped may differ from a run that had it. The text of the items is unchanged.',
     todo: 'Resubmit later for a run with the overview (after a timeout the same document is skipped for an hour), or ask your administrator if it happens on every job.',
@@ -746,6 +831,7 @@ export const KIND_META: Record<string, KindMeta> = {
   reparented_to_feature: {
     title: 'Re-parented under a Feature',
     group: 'info',
+    asks: 'tell',
     short: 'Moved to keep Epic → Feature → Requirement valid. Text unchanged.',
     means: 'Only the structure changed. No text was edited.',
     todo: 'Nothing required. Open them in the tree if you want to check the new parent.',
@@ -755,6 +841,7 @@ export const KIND_META: Record<string, KindMeta> = {
   group_reparented: {
     title: 'Table group re-parented',
     group: 'info',
+    asks: 'tell',
     short: "Moved to match the table's own ID hierarchy.",
     means: 'Only the structure changed.',
     todo: 'Nothing required.',
@@ -764,6 +851,7 @@ export const KIND_META: Record<string, KindMeta> = {
   bridge_feature_synthesized: {
     title: 'Grouping Feature inserted',
     group: 'info',
+    asks: 'tell',
     short: 'Sections with requirements and no Feature above them got a grouping Feature.',
     means: 'The new Feature carries no requirement text of its own.',
     todo: 'Nothing required. Rename it if you want a clearer title.',
@@ -773,6 +861,7 @@ export const KIND_META: Record<string, KindMeta> = {
   roots_regrouped: {
     title: 'Sections grouped by topic',
     group: 'info',
+    asks: 'tell',
     short: 'No single top heading or cover title was found, so root sections were grouped by topic.',
     means: 'The group items are new: their titles and descriptions were written from the sections they hold. The sections themselves are unchanged.',
     todo: 'Nothing required.',
@@ -782,6 +871,7 @@ export const KIND_META: Record<string, KindMeta> = {
   catchall_epic_wrap: {
     title: 'Wrapped under a catch-all Epic',
     group: 'info',
+    asks: 'tell',
     short: 'Root Features with no Epic were wrapped under a new Epic.',
     means: 'Every Feature now traces to an Epic.',
     todo: 'Nothing required. Rename the Epic if you want a clearer title.',
@@ -791,6 +881,7 @@ export const KIND_META: Record<string, KindMeta> = {
   parent_chosen: {
     title: 'Placed by AI',
     group: 'info',
+    asks: 'tell',
     short: 'Items left without a parent when the tree was built were placed by AI under the item they belong to.',
     means: 'Each item moved, with its children. The warning says where each one went and why.',
     todo: 'Check each place. Move an item in its dialog if it belongs elsewhere.',
@@ -800,6 +891,7 @@ export const KIND_META: Record<string, KindMeta> = {
   no_model_title: {
     title: 'Title derived from description',
     group: 'info',
+    asks: 'tell',
     short: "The model didn't return a title, so one was taken from the description.",
     means: 'The title changed. The description is the model output.',
     todo: 'Nothing required.',
@@ -809,6 +901,7 @@ export const KIND_META: Record<string, KindMeta> = {
   survey_title_distilled: {
     title: 'Title replaced automatically',
     group: 'info',
+    asks: 'tell',
     short: 'Generic titles were replaced with one distilled from the description.',
     means: 'The title changed. The description is unchanged.',
     todo: 'Nothing required.',
@@ -818,6 +911,7 @@ export const KIND_META: Record<string, KindMeta> = {
   front_matter_folded: {
     title: 'Front matter folded automatically',
     group: 'info',
+    asks: 'tell',
     short: 'Content before the first heading was folded into a front-matter item.',
     means: 'Nothing was dropped.',
     todo: 'Nothing required.',
@@ -827,6 +921,7 @@ export const KIND_META: Record<string, KindMeta> = {
   front_matter_left_out: {
     title: 'Left out of the items',
     group: 'info',
+    asks: 'tell',
     short: 'Front matter (cover, notices, revision history, contents), back matter, and sections with nothing to plan ("None.", "Reserved") were not made into items.',
     means: 'They are not requirements. Each part is listed with its pages.',
     todo: 'Check the list. If a part holds requirements, tell us the file shape.',
@@ -836,6 +931,7 @@ export const KIND_META: Record<string, KindMeta> = {
   informational_section_folded: {
     title: 'Descriptive sections kept as context',
     group: 'info',
+    asks: 'tell',
     short: 'Sections such as Scope or Purpose describe the document and state no requirement, so their text is kept in the parent item.',
     means: 'They are not made Requirements, and no requirement is written from them.',
     todo: 'Check the list. If one of them does state a requirement, edit the parent item.',
@@ -845,6 +941,7 @@ export const KIND_META: Record<string, KindMeta> = {
   heading_id_offset_mismatch: {
     title: 'Heading ID offset mismatch',
     group: 'info',
+    asks: 'tell',
     short: "Some headings' IDs didn't match the document's dominant level offset.",
     means: 'Those headings were handled by the model path instead of deterministic detection.',
     todo: 'Nothing required.',
@@ -899,6 +996,7 @@ export function kindMeta(kind: string, severity?: WarningSeverity): KindMeta {
   return {
     title: humanizeKind(kind),
     group: groupFromSeverity(severity),
+    asks: 'tell',
     short: 'See the details for this notice.',
     means: 'See the details below.',
     todo: 'Check the affected items in the tree, if any are listed.',

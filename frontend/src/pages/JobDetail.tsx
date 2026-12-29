@@ -51,12 +51,14 @@ import {
   type AuditEntry,
   type TokenUsageRow,
   type DebugCaptureEntry,
-  type DocumentOverview,
+  type FileContext,
+  DocumentOverview,
   type JobEventRecord,
   type JobSummaryReport,
   type MoveDiffEntryInput,
   type ValidationResult,
   getJobFileReading,
+  downloadReviewRecord,
   type FileReading,
 } from '../api/jobs';
 import { appendNarration } from '../utils/narrationLog';
@@ -85,7 +87,7 @@ import { lifecyclePhases, type LifecycleKey } from '../components/JobLifecycleSt
 import { PhaseRail, type PhaseRailRow } from '../components/jobPhase/PhaseRail';
 import { StepsFold } from '../components/jobPhase/StepsFold';
 import { PhaseSummary } from '../components/jobPhase/PhaseSummary';
-import { stepSubLabelsFor } from '../utils/liveStage';
+import { stepSubLabelsFor, stageFromJobRow } from '../utils/liveStage';
 import { DiffTree, type DryRunDiffEntry } from '../components/DiffTree';
 import { NodeDetailDialog } from '../components/NodeDetailDialog';
 import { AddChildCard } from '../components/AddChildCard';
@@ -105,6 +107,7 @@ import {
 import { structureFindingsFor } from '../utils/itemIssues';
 import { QUEUED_COPY } from '../utils/labels';
 import { describeFailureCause, describeStoredFailure, failureAuditMessage } from '../utils/failureCause';
+import { runStartedAt } from '../utils/runStartedAt';
 import { isExcludedWithAncestors, reviewProgress } from '../utils/reviewQueue';
 import { WriteSummary, type WriteSummaryState } from '../components/WriteSummary';
 import { approvalBreakdown, type ApprovalMethod } from '../utils/approvalBreakdown';
@@ -132,6 +135,7 @@ import { CollapsibleWarnings } from '../components/CollapsibleWarnings';
 import { normalizeWarning, type WarningRecord } from '../utils/warnings';
 import {
   buildKindGroups,
+  warningRecordText,
   kindMeta,
   RETRY_ENHANCEMENT_BATCH_SIZE,
   type ReasonTone,
@@ -150,16 +154,18 @@ import { isRunDetailStatus, shouldShowTiles, shouldShowTabs, shouldShowFilterBar
 import { SafetyLine } from '../components/SafetyLine';
 import { itemsCsv } from '../utils/itemsCsv';
 import { jobReport } from '../utils/jobReport';
-import { Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, X } from 'lucide-react';
+import { ClipboardList, Download, Ellipsis, FileX2, RotateCw, Sheet, ShieldCheck, Trash2, X } from 'lucide-react';
 import { IconButton } from '../ui/IconButton';
 import { WriteBar } from '../components/WriteBar';
 import { ReviewWizardDialog } from '../components/reviewWizard/ReviewWizardDialog';
 import { PhaseChips } from '../components/reviewWizard/PhaseChips';
 import { firstOpenStep, reviewCtaLabel } from '../components/reviewWizard/wizardLabels';
 import { RunNotes, runNotesSummary } from '../components/RunNotes';
-import { buildWizardModel, type WizardPhaseId, type WizardStepId } from '../utils/reviewWizard';
+import { buildWizardModel, type WizardPhaseId, type WizardStepId, itemsToCheck } from '../utils/reviewWizard';
 import { EmptyState } from '../ui/EmptyState';
 import { DocumentOverviewCard } from '../components/DocumentOverviewCard';
+import { FileContextPanel } from '../components/FileContextPanel';
+import { RunTimeline } from '../components/RunTimeline';
 import { TokenUsagePanel } from '../components/TokenUsagePanel';
 
 // WID 300578's own field/expected/actual can carry the item's full
@@ -234,6 +240,7 @@ export function JobDetail(): React.ReactElement {
   }, [fading]);
   const [mode, setMode] = useState<string | null>(null);
   const [documentOverview, setDocumentOverview] = useState<DocumentOverview | null>(null);
+  const [fileContext, setFileContext] = useState<FileContext | null>(null);
   const [kbCitations, setKbCitations] = useState<KbCitation[]>([]);
   const [kbCoverage, setKbCoverage] = useState<KbCoverage | null>(null);
   // Items an earlier failed write already created in Azure DevOps (the server refuses changes to them): locks them in the details dialog.
@@ -509,6 +516,7 @@ export function JobDetail(): React.ReactElement {
         setStatus(job.status);
         setMode(job.mode);
         setDocumentOverview(job.documentOverview ?? null);
+        setFileContext(job.fileContext ?? null);
         setKbCitations(job.kbCitations ?? []);
         setKbCoverage(job.kbCoverage ?? null);
         setWrittenLocalIds(job.writtenLocalIds ?? []);
@@ -741,6 +749,7 @@ export function JobDetail(): React.ReactElement {
       attemptRef.current = job.attempt;
       setJobRun({ attempt: job.attempt ?? 1, queued: job.queued ?? true, phasesDone: job.phasesDone ?? [], phaseRunning: job.phaseRunning ?? null });
       setTableDescriptions(job.tableDescriptions ?? []);
+      setFileContext(job.fileContext ?? null);
     };
     // BE-016: before the stream is opened again (after a drop, or when this tab is shown again) the job is read over plain HTTP. A finished
     // job is shown as finished and no stream is reopened; a 401 here goes to login through httpClient. While our own write runs, the server
@@ -886,33 +895,55 @@ export function JobDetail(): React.ReactElement {
   // message) -- a historical entry already represented in the live tail
   // (the common case: the history fetch and an in-flight SSE connection
   // both cover the same recent window) is dropped rather than shown twice.
+  const latestPhase = narrations.at(-1)?.phase;
+  // Only a job that showed an overview at Start is read again for it: every With AI review job from the New job page.
+  const awaitsFileContext = mode === 'survey' && status === 'running' && !fileContext && Boolean(documentOverview);
+  useEffect(() => {
+    if (!id || !awaitsFileContext) return;
+    let cancelled = false;
+    getJob(id).then(
+      (job) => {
+        if (!cancelled && job.fileContext) setFileContext(job.fileContext);
+      },
+      () => undefined, // the run's own refresh reads it again
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [id, awaitsFileContext, stage, latestPhase]);
+
   const mergedNarrations = useMemo<NarrationEvent[]>(() => {
-    const seen = new Set(narrations.map((n) => `${n.phase}|${n.message}`));
-    // Recorded times per event content, in order, so two identical events each get their own time.
+    // A run that is retried says the same sentences again, so the attempt is part of what makes two events the same one.
+    const keyOf = (e: NarrationEvent) => `${(e as { attempt?: number }).attempt ?? ''}|${e.phase}|${e.message}`;
+    const seen = new Set(narrations.map(keyOf));
+    // Recorded times per event, in order, so two identical events each get their own time.
     const recordedAt = new Map<string, string[]>();
     for (const event of eventHistory) {
       if (!isValidNarrationEvent(event.detail)) continue;
-      const key = `${event.detail.phase}|${event.detail.message}`;
+      const key = keyOf(event.detail);
       const times = recordedAt.get(key);
       if (times) times.push(event.createdAt);
       else recordedAt.set(key, [event.createdAt]);
     }
     const historical: NarrationEvent[] = [];
     for (const event of eventHistory) {
-      if (isValidNarrationEvent(event.detail) && !seen.has(`${event.detail.phase}|${event.detail.message}`)) {
+      if (isValidNarrationEvent(event.detail) && !seen.has(keyOf(event.detail))) {
         historical.push({ ...event.detail, at: event.createdAt });
       }
     }
     // A live event also in the history keeps its place, with the time the server recorded it (the more accurate of the two).
+    // Matched from the newest record back: an event that carries no attempt belongs to the current run, not to an earlier one.
+    const liveCount = new Map<string, number>();
+    for (const n of narrations) liveCount.set(keyOf(n), (liveCount.get(keyOf(n)) ?? 0) + 1);
     const used = new Map<string, number>();
     const live = narrations.map((n) => {
-      const key = `${n.phase}|${n.message}`;
+      const key = keyOf(n);
       const times = recordedAt.get(key);
       if (!times) return n;
       const nth = used.get(key) ?? 0;
       used.set(key, nth + 1);
-      const recorded = times[Math.min(nth, times.length - 1)];
-      return { ...n, at: recorded };
+      const first = Math.max(0, times.length - (liveCount.get(key) ?? 0));
+      return { ...n, at: times[Math.min(first + nth, times.length - 1)] };
     });
     return [...historical, ...live];
   }, [eventHistory, narrations]);
@@ -2610,6 +2641,24 @@ export function JobDetail(): React.ReactElement {
     return message === null ? null : describeFailureCause(message);
   }, [storedFailure, failureAudit, audit]);
 
+  // The elapsed clock restarts with each attempt and each write: it never counts an earlier run or the wait for review.
+  const isWriting = status === 'writing';
+  // Until this run records its first event: a first attempt started with the job; a later run starts where this page first saw it.
+  const runSeenAt = useMemo(() => new Date().toISOString(), [id, isWriting, jobRun.attempt]);
+  const recordedRunStart = useMemo(
+    () =>
+      runStartedAt(
+        [
+          ...eventHistory.map((e) => ({ phase: e.phase, at: e.createdAt, attempt: (e.detail as { attempt?: number } | null)?.attempt })),
+          ...mergedNarrations,
+        ],
+        isWriting,
+        jobRun.attempt,
+      ),
+    [eventHistory, mergedNarrations, isWriting, jobRun.attempt],
+  );
+  const activeRunStartedAt = recordedRunStart ?? (isLive && (isWriting || jobRun.attempt > 1) ? runSeenAt : startedAt);
+
   const navIndex = navList.findIndex((entry) => entry.localId === selectedId);
   const hasPrevEntry = navIndex > 0;
   const hasNextEntry = navIndex !== -1 && navIndex < navList.length - 1;
@@ -2678,7 +2727,7 @@ export function JobDetail(): React.ReactElement {
   const liveLayout = isLive && !!mode && !!status;
   // The stage the event stream reported, or, until it replays it (a reopened page), the job row's running phase: the rail, its panel and
   // the reading view all read this one value, so they never name different phases (finding 2026-12-14).
-  const effectiveStage = stage ?? (jobRun.phaseRunning === 'structure' ? 'structure' : null);
+  const effectiveStage = stage ?? stageFromJobRow(status, jobRun.phasesDone, jobRun.phaseRunning);
   const readingStructureNow = status === 'running' && effectiveStage === 'structure';
   const latestPhaseForSteps =
     latestNarrationForSteps?.phase === 'job_failed' ? (latestNarrationForSteps.lastPhase ?? null) : (latestNarrationForSteps?.phase ?? null);
@@ -2731,7 +2780,12 @@ export function JobDetail(): React.ReactElement {
   // What belongs to one phase, shown with that phase instead of in a global stack.
   const phaseBody = (key: LifecycleKey): React.ReactNode => (
     <>
-      {key === 'parse' && mode === 'survey' && documentOverview && <DocumentOverviewCard overview={documentOverview} />}
+      {/* The run's own reading of the file replaces the wizard's overview once it is saved. */}
+      {key === 'parse' && mode === 'survey' && fileContext && <FileContextPanel context={fileContext} />}
+      {key === 'parse' && mode === 'survey' && !fileContext && documentOverview && <DocumentOverviewCard overview={documentOverview} />}
+      {key === 'parse' && awaitsFileContext && (
+        <p className="mb-4 text-sm text-ink-3">Still reading the content. What the AI understood appears here when it has.</p>
+      )}
       {key === 'parse' && (
         <FigureDescriptions jobId={id!} items={figureDescriptions} outcomes={figureOutcomesByIndex} reasons={figureReasonsByIndex} />
       )}
@@ -2944,10 +2998,10 @@ export function JobDetail(): React.ReactElement {
           </span>
         </Alert>
       )}
-      {isRunDetailStatus(status) && stage && mode && startedAt && !liveLayout && (
+      {isRunDetailStatus(status) && effectiveStage && mode && activeRunStartedAt && !liveLayout && (
         <ProgressBanner
-          stage={stage}
-          startedAt={startedAt}
+          stage={effectiveStage}
+          startedAt={activeRunStartedAt}
           mode={mode as 'baseline' | 'survey'}
           narrations={mergedNarrations}
           completedSectionIndices={completedSectionIndices}
@@ -3327,18 +3381,21 @@ export function JobDetail(): React.ReactElement {
               )
             }
             action={
-              <Button variant="outline" size="sm" onClick={handleShowAudit}>
-                {audit.length > 0 ? 'Refresh audit' : 'View audit'}
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {(jobFailedEvent || status === 'failed') && (
+                  <Button size="sm" onClick={() => navigate('/new')}>
+                    Try another model
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={handleShowAudit}>
+                  {audit.length > 0 ? 'Refresh audit' : 'View audit'}
+                </Button>
+              </div>
             }
           />
-          {/* Prefers the durable full event history (JobEventRecord's shape
-              is a structural superset of AuditEntry's -- id/message/
-              createdAt) over the coarse AuditEntry list once it's loaded;
-              falls back to `audit` for a job that predates this change or
-              while the event-history fetch is still in flight. */}
-          <AuditEntryList
-            entries={eventHistory.length > 0 ? eventHistory.filter((event) => event.phase !== 'notice') : audit}
+          <RunTimeline
+            events={eventHistory.filter((event) => event.phase !== 'notice')}
+            fallbackAudit={audit}
             className="border-t border-hairline p-4"
           />
         </Card>
@@ -3489,6 +3546,14 @@ export function JobDetail(): React.ReactElement {
             <div role="group" aria-label="Job tools" className="flex flex-wrap items-center gap-0.5 max-md:w-full">
               <IconButton label="Download report" compactLabel="Report" icon={Download} onClick={handleDownloadReport} />
               {diff.length > 0 && <IconButton label="Download items (CSV)" compactLabel="Items CSV" icon={Sheet} onClick={handleDownloadItems} />}
+              {diff.length > 0 && (
+                <IconButton
+                  label="Download review record"
+                  compactLabel="Review record"
+                  icon={ClipboardList}
+                  onClick={() => id && void downloadReviewRecord(id).catch(() => setMutationError('The review record could not be downloaded. Please try again.'))}
+                />
+              )}
               {status !== 'pending' && status !== 'running' && status !== 'writing' && createdItemCount > 0 && (
                 <IconButton label={isValidating ? 'Validating…' : 'Validate'} compactLabel={isValidating ? 'Validating…' : 'Validate'} icon={ShieldCheck} onClick={handleValidate} loading={isValidating} />
               )}
@@ -3613,6 +3678,7 @@ export function JobDetail(): React.ReactElement {
         <WriteSummary
           state={writeSummary}
           warnings={writeWarningCounts}
+          missing={itemsToCheck(warningKindGroups).flatMap((group) => group.records.map(warningRecordText))}
           noticeCount={noticeExcludedCount}
           destination={{
             areaPath,
@@ -3782,16 +3848,16 @@ export function JobDetail(): React.ReactElement {
                     structure={(() => {
                       const last = [...narrations].reverse().find((n) => n.phase === 'structure');
                       return last
-                        ? { done: last.blocksDone, total: last.blocksTotal, sectionsFound: last.sectionsFound, requirementsFound: last.requirementsFound, secondsLeft: last.secondsLeft }
+                        ? { ...last, done: last.blocksDone, total: last.blocksTotal }
                         : null;
                     })()}
-                    startedAt={startedAt}
+                    startedAt={activeRunStartedAt ?? undefined}
                   />
-                ) : isRunDetailStatus(status) && stage && mode && startedAt && (
+                ) : isRunDetailStatus(status) && effectiveStage && mode && activeRunStartedAt && (
                   <ProgressBanner
-                    stage={stage}
+                    stage={effectiveStage}
                     status={status}
-                    startedAt={startedAt}
+                    startedAt={activeRunStartedAt}
                     mode={mode as 'baseline' | 'survey'}
                     narrations={mergedNarrations}
                     completedSectionIndices={completedSectionIndices}

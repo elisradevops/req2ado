@@ -44,6 +44,8 @@ def retrieve_context(
     always [] when context is None. Any exception is caught and logged
     here; this is the single seam that makes KB failure non-fatal for
     callers."""
+    if not query_text or not query_text.strip():
+        return None, []
     try:
         [embedding] = embed_client.embed([query_text], user_id=user_id)
         hits = vector_store.query(user_id, embedding, top_k * _OVERFETCH_FACTOR)

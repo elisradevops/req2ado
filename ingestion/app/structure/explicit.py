@@ -18,12 +18,26 @@ or nesting columns, is not explicit and is read by the model like any other docu
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 from app.canonical.markup import html_to_plain
-from app.canonical.model import CanonicalDoc, plain_text_rows
+from app.canonical.model import CanonicalDoc, DocumentFormat, Table, plain_text_rows
+from app.leveling.sheet_study import (
+    _DOTTED_SECTION,
+    SheetPlan,
+    SheetStudyClient,
+    _header_labels,
+    _prefix_chain,
+    describe_plan,
+    infer_sheet_plan,
+    study_sheet,
+)
 from app.structure.engine import Unit, row_text
 from app.study.file_rules import TableRule, study_table
+from app.workitem.model import IntegrityWarning, WarningKind
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -57,15 +71,220 @@ def _title_col(rule: TableRule, row: list[str]) -> int | None:
     return rule.title_col
 
 
-def explicit_preset(doc: CanonicalDoc, units: list[Unit]) -> Preset | None:
+def _apply_sheet_plan(
+    preset: Preset,
+    table_index: int,
+    table: Table,
+    plan: SheetPlan,
+    by_source: dict[str, Unit],
+) -> None:
+    """Converts a validated SheetPlan (from sheet_study) into exact SSE Preset entries.
+    Every data row becomes a Requirement with exact row_text spans; repeated group columns
+    or dotted section prefixes (e.g. 4.1, 4.1.3) become synthetic Epic/Feature containers."""
+    preset.tables.append(table.id)
+    grid = plain_text_rows(table)
+    width = max((len(r) for r in grid), default=0)
+    padded = [r + [""] * (width - len(r)) for r in grid]
+    labels = _header_labels(padded, plan.header_rows, width)
+    unit_of = {r: by_source.get(f"table:{table.id}:row:{r}") for r in range(len(grid))}
+    preset.units |= {u.id for u in unit_of.values() if u is not None}
+
+    caption = by_source.get(f"table:{table.id}:caption")
+    if caption is not None:
+        preset.units.add(caption.id)
+        preset.answer["left_out"].append({"from_unit": caption.id, "to_unit": caption.id})
+
+    for r in range(min(plan.header_rows, len(grid))):
+        u = unit_of.get(r)
+        if u is not None:
+            preset.answer["left_out"].append({"from_unit": u.id, "to_unit": u.id})
+
+    # Track synthetic containers in insertion order (parents always precede children).
+    containers: dict[tuple[str, ...], dict] = {}
+    holds_requirements: set[tuple[str, ...]] = set()
+    last_group_values: list[str] = [""] * len(plan.group_columns)
+    seen_codes: set[str] = set()
+    item_count = 0
+
+    def ensure_container(ckey: tuple[str, ...], label: str, parent_ckey: tuple[str, ...] | None, anchor_unit_id: int) -> dict:
+        if ckey not in containers:
+            key = f"xs{table_index}.{len(containers)}"
+            containers[ckey] = {
+                "key": key,
+                "label": label,
+                "parent_ckey": parent_ckey,
+                "parent_key": containers[parent_ckey]["key"] if parent_ckey is not None else None,
+                "anchor_unit": anchor_unit_id,
+                "type": "Feature",
+            }
+        return containers[ckey]
+
+    for row_idx in range(plan.header_rows, len(padded)):
+        row = padded[row_idx]
+        unit = unit_of.get(row_idx)
+        if unit is None:
+            continue
+        if not any(cell.strip() for cell in row):
+            preset.answer["left_out"].append({"from_unit": unit.id, "to_unit": unit.id})
+            continue
+
+        parent_ckey: tuple[str, ...] | None = None
+        if plan.group_columns:
+            path: list[str] = []
+            for level, col in enumerate(plan.group_columns):
+                spanned = col < len(table.cells[row_idx]) and table.cells[row_idx][col] is None
+                value = row[col].strip() or (last_group_values[level] if spanned else "")
+                if not value:
+                    break
+                if value != last_group_values[level]:
+                    last_group_values[level:] = [value] + [""] * (len(last_group_values) - level - 1)
+                path.append(value)
+                ckey = tuple(path)
+                ensure_container(ckey, value, parent_ckey, unit.id)
+                parent_ckey = ckey
+        elif plan.section_column is not None and plan.section_column < len(row):
+            sec_match = _DOTTED_SECTION.match(row[plan.section_column].strip())
+            if sec_match:
+                for prefix in _prefix_chain(sec_match.group(1)):
+                    ckey = (prefix,)
+                    ensure_container(ckey, f"Section {prefix}", parent_ckey, unit.id)
+                    parent_ckey = ckey
+
+        _, spans = row_text(table.cells[row_idx])
+        statement_col = next(
+            (c for c in plan.text_columns if c < len(spans) and spans[c] and row[c].strip()),
+            None,
+        )
+        if statement_col is None and plan.title_column is not None and plan.title_column < len(spans) and spans[plan.title_column] and row[plan.title_column].strip():
+            statement_col = plan.title_column
+        if statement_col is None:
+            statement_col = next(
+                (c for c in range(width) if c != plan.id_column and c < len(spans) and spans[c] and row[c].strip()),
+                None,
+            )
+        statement_span = spans[statement_col] if statement_col is not None else None
+        if statement_span is None or statement_span[1] <= statement_span[0]:
+            preset.answer["left_out"].append({"from_unit": unit.id, "to_unit": unit.id})
+            continue
+
+        title_col = (
+            plan.title_column
+            if plan.title_column is not None and plan.title_column < len(row) and row[plan.title_column].strip()
+            else statement_col
+        )
+        title_text = html_to_plain(row[title_col]).strip()
+        extra_parts: list[str] = []
+        for col in plan.text_columns:
+            if col == statement_col or col >= len(row):
+                continue
+            val = html_to_plain(row[col]).strip()
+            if val:
+                extra_parts.append(f"{labels[col]}: {val}" if labels[col] else val)
+        statement_text = html_to_plain(row[statement_col]).strip()
+        description_text = "\n".join([statement_text, *extra_parts]) if extra_parts else statement_text
+
+        customer_id = ""
+        code_span = None
+        if plan.id_column is not None and plan.id_column < len(row):
+            raw_id = html_to_plain(row[plan.id_column]).strip()
+            if raw_id and raw_id not in seen_codes:
+                seen_codes.add(raw_id)
+                customer_id = raw_id
+                code_span = spans[plan.id_column] if plan.id_column < len(spans) else None
+        code_at = None
+        if code_span is not None and unit.text[code_span[0] : code_span[1]] == customer_id:
+            before = code_span[1] <= statement_span[0] and not unit.text[code_span[1] : statement_span[0]].replace("|", "").strip()
+            after = code_span[0] >= statement_span[1]
+            code_at = code_span[0] if before or after else None
+
+        req_key = _key(table_index, row_idx)
+        parent_key = containers[parent_ckey]["key"] if parent_ckey is not None else None
+        if parent_ckey is not None:
+            holds_requirements.add(parent_ckey)
+        preset.answer["requirements"].append(
+            {
+                "key": req_key,
+                "unit": unit.id,
+                "end_unit": unit.id,
+                "start_at": statement_span[0],
+                "end_at": statement_span[1],
+                "code": customer_id or None,
+                "code_at": code_at,
+                "parent": parent_key,
+            }
+        )
+        req_meta: dict = {
+            "origin": "explicit",
+            "type": "Requirement",
+            "title": title_text or statement_text,
+            "description": description_text,
+            "tags": [],
+        }
+        if title_col < len(spans) and spans[title_col] is not None:
+            req_meta["title_span"] = (unit.id, *spans[title_col])
+        preset.explicit[req_key] = req_meta
+        item_count += 1
+
+    # Assign container types using the same ladder rule as rows_from_sheet_plan:
+    # parents precede children in insertion order.
+    for ckey, info in containers.items():
+        parent_ckey = info["parent_ckey"]
+        under_feature = parent_ckey is not None and containers[parent_ckey]["type"] == "Feature"
+        info["type"] = "Feature" if ckey in holds_requirements or under_feature else "Epic"
+        preset.answer["sections"].append(
+            {
+                "key": info["key"],
+                "title_unit": info["anchor_unit"],
+                "title": None,
+                "parent": info["parent_key"],
+                "synthetic": True,
+            }
+        )
+        preset.explicit[info["key"]] = {
+            "origin": "explicit",
+            "type": info["type"],
+            "title": info["label"],
+            "description": "",
+            "tags": [],
+            "synthesized": True,
+        }
+
+    preset.notices.append(
+        IntegrityWarning.make(
+            WarningKind.SPREADSHEET_MAPPED,
+            raw=f'Sheet "{table.caption or table.id}" was read row by row: {item_count} item(s).',
+            detail=describe_plan(table, plan),
+        ).model_dump(mode="json")
+    )
+
+
+def explicit_preset(
+    doc: CanonicalDoc,
+    units: list[Unit],
+    *,
+    sheet_client: SheetStudyClient | None = None,
+    user_id: str | None = None,
+) -> Preset | None:
     from app.leveling.rule_builder import _warnings
     from app.structure.adapter import _local_id
 
     by_source = {u.source: u for u in units}
     preset = Preset(answer={"sections": [], "requirements": [], "attachments": [], "left_out": []}, units=set())
+    is_spreadsheet = not doc.blocks and doc.document.format in (DocumentFormat.XLSX, DocumentFormat.CSV)
     for table_index, table in enumerate(doc.tables):
         rule = study_table(table)
         if rule is None:
+            if is_spreadsheet and sheet_client is not None:
+                mapping = study_sheet(table, sheet_client, user_id)
+                if mapping.rows is not None and mapping.plan is not None:
+                    _apply_sheet_plan(preset, table_index, table, mapping.plan, by_source)
+                else:
+                    rescued = infer_sheet_plan(table)
+                    if rescued is not None:
+                        logger.info("explicit_preset: rescued %s deterministically after study_sheet declined (%s)", table.id, mapping.reason)
+                        _apply_sheet_plan(preset, table_index, table, rescued, by_source)
+                    else:
+                        logger.info("explicit_preset: study_sheet declined %s: %s", table.id, mapping.reason)
             continue
         preset.tables.append(table.id)
         grid = plain_text_rows(table)

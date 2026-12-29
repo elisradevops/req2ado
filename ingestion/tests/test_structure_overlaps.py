@@ -486,3 +486,17 @@ def test_a_reading_with_the_recorded_table_row_overlap_completes_in_one_call_wit
     structure = E.read_structure(_row_units(), ask)
     assert len(prompts) == 1
     assert [r.code for r in structure.requirements] == ["REQ-4.1-01"]
+
+
+def test_contents_lines_given_as_sections_and_left_out_stay_left_out() -> None:
+    units = [E.Unit(0, "paragraph", "1 Scope ..... 3", None, 1), E.Unit(1, "paragraph", "1.1 Purpose ..... 3", None, 1),
+             E.Unit(2, "paragraph", "Intro text.", None, 1)]
+    answer = {"sections": [{"key": "a", "title_unit": 0, "title": "1 Scope", "parent": None},
+                           {"key": "b", "title_unit": 1, "title": None, "parent": "a"}],
+              "requirements": [], "attachments": [], "left_out": [{"from_unit": 0, "to_unit": 1}]}
+    ids = {u.id: u for u in units}
+
+    fixed, resolved = E.resolve_overlaps(answer, ids)
+
+    assert fixed["sections"] == [] and fixed["left_out"] == answer["left_out"] and len(resolved) == 2
+    assert E.validate(fixed, units, set(), set()) == []

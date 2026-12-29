@@ -7,7 +7,7 @@ import { useNow } from '../../hooks/useNow';
 import {
   CONNECTION_LOST_COPY,
   LIMITS_HEADING,
-  WAITING_ON_MODEL_COPY,
+  NO_ANSWER_COPY, WAITING_ON_MODEL_COPY,
 } from '../../utils/liveCopy';
 import { DocumentMetrics } from './DocumentMetrics';
 import { DocumentOutline } from './DocumentOutline';
@@ -19,6 +19,8 @@ import { RunNotices } from './RunNotices';
 export const CONNECTION_LOST_AFTER_MS = 30000;
 /** A model request that has been the only thing running for this long is called out. */
 export const LONG_WAIT_AFTER_SECONDS = 60;
+/** No new output for this long is warned about. A quality-check call takes about 3 minutes on the local model. */
+export const NO_ANSWER_AFTER_SECONDS = 8 * 60;
 
 // The live view of what a running SURVEY job is doing: the document in numbers,
 // what the model is on now, an outline with progress, and (when the run finds
@@ -45,6 +47,9 @@ export function LiveRunPanel({
   const lastEventAt = useLiveRunStore((s) => s.lastEventAt);
   const errorAt = useLiveRunStore((s) => s.errorAt);
   const notices = useLiveRunStore((s) => s.notices);
+  const advancedAt = useLiveRunStore((s) => s.advancedAt);
+  // Only where the server reports model calls; without that, silence between steps would look like a hang.
+  const reportsCalls = useLiveRunStore((s) => s.modelProgress !== null);
   const { map } = useDocumentMap(jobId, active, running);
   const now = useNow();
 
@@ -79,6 +84,9 @@ export function LiveRunPanel({
   const idle = heartbeat ? heartbeat.idleSeconds + Math.max(0, (now - heartbeat.receivedAt) / 1000) : 0;
   const longWait = !lost && heartbeat !== null && heartbeat.inFlight.length > 0 && idle >= LONG_WAIT_AFTER_SECONDS;
 
+  const silent = advancedAt === null ? 0 : (now - advancedAt) / 1000;
+  const noAnswer = running && !lost && reportsCalls && silent >= NO_ANSWER_AFTER_SECONDS;
+
   return (
     <div className='mt-2.5 flex flex-col gap-2.5' data-testid='live-run-panel'>
       {lost && (
@@ -86,7 +94,12 @@ export function LiveRunPanel({
           {CONNECTION_LOST_COPY}
         </p>
       )}
-      {longWait && heartbeat && (
+      {noAnswer && (
+        <p role='alert' className='rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-ink'>
+          {NO_ANSWER_COPY(silent)}
+        </p>
+      )}
+      {longWait && !noAnswer && heartbeat && (
         <p className='rounded-md border border-hairline-strong bg-surface-alt px-3 py-2 text-xs text-ink-2' data-testid='long-wait-note'>
           {WAITING_ON_MODEL_COPY(idle)}
         </p>

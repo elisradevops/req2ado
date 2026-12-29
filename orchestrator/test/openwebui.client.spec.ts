@@ -156,6 +156,16 @@ describe('OpenWebUiClient', () => {
     expect(fakeCreate).toHaveBeenCalledWith(expect.objectContaining({ options: { top_k: 50, min_p: 0.05 } }));
   });
 
+  it.each([0, undefined])('sends presence_penalty only when the caller gives one (%s)', async (presencePenalty) => {
+    const client = new OpenWebUiClient(config);
+    const fakeCreate = jest.fn().mockResolvedValue({ choices: [{ message: { content: 'ok' } }] });
+    // @ts-expect-error -- reaching into the private SDK client for a test double
+    client.openai.chat.completions.create = fakeCreate;
+
+    await client.chat([{ role: 'user', content: 'hi' }], { presencePenalty });
+    expect(fakeCreate.mock.calls[0][0].presence_penalty).toBe(presencePenalty);
+  });
+
   it('omits options.top_k/options.min_p when not provided', async () => {
     const client = new OpenWebUiClient(config);
     const fakeCreate = jest.fn().mockResolvedValue({ choices: [{ message: { content: 'ok' } }] });

@@ -238,6 +238,9 @@ def nodes_from_contract(
             )
         )
     _disambiguate_positions(nodes, first_unit)
+    # Everything after this, restore_canonical first, looks an item up by its ID: two under one ID would be mixed into each other.
+    if len({n.local_id for n in nodes}) != len(nodes):
+        raise ValueError("The document could not be read reliably: two items share one internal ID. Run the job again.")
     # What the code that read a stated structure reported (rows not imported, a nesting the ladder does not allow), as it reported it.
     warnings += [IntegrityWarning.model_validate(notice) for notice in contract.get("notices") or []]
     blocking = [f for f in contract.get("findings", []) if f.get("blocks_write")]
@@ -246,8 +249,17 @@ def nodes_from_contract(
             IntegrityWarning.make(
                 WarningKind.REQUIREMENTS_NOT_ITEMS,
                 f"{len(blocking)} line(s) open with one of the document's own requirement codes but were not read as requirements. "
-                "Confirm them before writing.",
+                "Check them against the document.",
                 detail={"units": [f.get("unit") for f in blocking], "source": "structure_engine"},
+            )
+        )
+    beside = [f.get("unit") for f in contract.get("findings", []) if f.get("code") == "line_beside_requirement"]
+    if beside:
+        warnings.append(
+            IntegrityWarning.make(
+                WarningKind.LINES_BESIDE_REQUIREMENTS,
+                f"{len(beside)} list or reference line(s) directly under a requirement were not attached to it.",
+                detail={"units": beside, "source": "structure_engine"},
             )
         )
     # The canonical nodes reflect the document exactly: no node is inserted here. What the Azure DevOps hierarchy needs beyond it (a

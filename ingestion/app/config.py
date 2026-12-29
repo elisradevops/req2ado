@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     #                   passes; only passes that have been migrated honour it (see
     #                   app.survey.keyed_calls) -- the rest behave as "none".
     keyed_schema_mode: Literal["none", "legacy_map", "array"] = "none"
+    # Quality-check answers: a fixed shape (one entry per question), on one line, no repeat penalty (owner, 2026-12-28). About 2.4x faster
+    # on qwen3.6:35b, where 32 of 315 pass results differed from the long form. COMPACT_CHECKS=false restores the long form.
+    compact_checks: bool = True
     # Comma-separated pass names forced to "array" regardless of keyed_schema_mode, so a
     # deployment can enable ONE pass at a time and roll back with a config change only
     # (KEYED_SCHEMA_PASSES=title_tag). Unknown names are ignored. Pass names: title_tag, synthesis,
@@ -301,6 +304,9 @@ class Settings(BaseSettings):
     # and exact stage units, and lets the orchestrator compute a counted
     # percentage. Read-only observation; never changes a job's result.
     live_progress: bool = False
+    # file_context_in_scoring: With AI review on a spreadsheet, quality scoring is also told what the system is and what its abbreviations
+    # mean (app.leveling.file_context). Off until measured to make the findings better.
+    file_context_in_scoring: bool = False
     # llm_stream_drafting: stream the large drafting calls so the screen can
     # show items as the model writes them. The streamed text only feeds a
     # display observer -- the returned value still comes from the existing

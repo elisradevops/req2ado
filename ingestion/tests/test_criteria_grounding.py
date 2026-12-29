@@ -222,3 +222,8 @@ def test_a_hebrew_unit_word_is_the_unit_it_names(criterion: str, given: str) -> 
 def test_a_hebrew_unit_word_that_names_another_unit_is_reported() -> None:
     assert _check("Verify the current is 28 A.", "המתח יהיה 28 וולט.") == ["unit:a"]
     assert has_quantity("המתח יהיה 28 וולט.")
+
+
+@pytest.mark.parametrize("text", ["The unit shall accept 22 VDC to 32 VDC.", "Storage shall be from -20 C to +55 C.", "Alert when it exceeds 80 C."])
+def test_vdc_and_celsius_written_as_c_are_stated_values(text: str) -> None:
+    assert has_quantity(text)

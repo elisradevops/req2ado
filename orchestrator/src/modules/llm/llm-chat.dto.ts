@@ -51,6 +51,8 @@ export const llmChatRequestSchema = z.object({
   // openwebui.client.ts, and every call site ran on the backend's default
   // (non-deterministic) seed regardless of temperature=0.
   seed: z.number().int().optional(),
+  // 0 for calls whose reply repeats the same keys many times (compact quality checks): a repeat penalty distorts them.
+  presencePenalty: z.number().min(-2).max(2).optional(),
   responseSchema: z
     .object({
       name: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),

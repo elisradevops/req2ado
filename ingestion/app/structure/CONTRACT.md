@@ -41,7 +41,7 @@ text the model did not attach to a requirement. It is kept and shown, never drop
 Whole units that are not content: the title page, contents, revision history, page furniture.
 
 ## `findings[]`
-Each finding has a `code`, a `unit` and `blocks_write`. Today the only finding is `coded_unit_not_a_requirement` (`blocks_write:
+Each finding has a `code`, a `unit` and `blocks_write`. Findings: `line_beside_requirement` (`blocks_write: false`: a list or reference line under a requirement that belongs to nothing), and `coded_unit_not_a_requirement` (`blocks_write:
 true`): a line that opens with one of the document's own code shapes but is not a requirement. Write-back must wait until a person
 confirms it.
 

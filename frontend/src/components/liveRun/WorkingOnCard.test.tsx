@@ -51,7 +51,7 @@ describe('WorkingOnCard', () => {
         lanes={[]}
         recent={[]}
         now={NOW}
-        current={{ line: 'Scoring requirement batch 2 of 3', pass: 'vote 2 of 2', titles: ['Input voltage', 'Transient'], elapsedLabel: '0:41' }}
+        current={{ line: 'Scoring requirement batch 2 of 3', pass: 'vote 2 of 2', titles: ['Input voltage', 'Transient'], waitingLine: 'Answering for 0:41 so far.' }}
       />,
     );
     const current = screen.getByTestId('working-on-current');

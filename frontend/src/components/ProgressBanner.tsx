@@ -208,7 +208,7 @@ function describeModelCallTarget(latest: NarrationEvent): string {
     case 'map_scope':
       return 'mapping figures and tables to their work items';
     case 'score_requirements':
-      return latest.chunkIndex != null && latest.chunkCount
+      return latest.chunkIndex != null && latest.chunkCount != null && latest.chunkCount > 1
         ? `scoring requirement batch ${latest.chunkIndex + 1} of ${latest.chunkCount}`
         : 'scoring requirement quality';
     case 'detect_conflicts':
@@ -496,15 +496,28 @@ export function ProgressBanner({
   const modelProgressMs = modelProgress ? modelProgress.elapsedS * 1000 + Math.max(0, tickingNow - modelProgress.receivedAt) : 0;
   // The Now card's subject while a batched step's call is open (no live lane): the batch, its pass ("vote 2 of 2"), a few of its items
   // and how long the call has run. The separate "Waiting on the model" note is then not shown: one place says it (DESIGN.md §11.3.5).
+  // A streamed call reports the time it has been answering and what it has written; a call waiting its turn reports nothing.
+  const answering = modelProgress !== null && modelProgress.tokens !== null;
+  const answeringNote =
+    modelProgress && answering
+      ? `, about ${modelProgress.tokens!.toLocaleString('en-US')} tokens written so far.` +
+        (modelProgress.waiting > 0 ? ` ${modelProgress.waiting} more group${modelProgress.waiting === 1 ? ' is' : 's are'} waiting.` : '')
+      : ' so far.';
   const currentPass: CurrentPass | null =
     liveActive && liveLaneCount === 0 && modelProgressShown && modelProgress && latest && modelCallTarget
       ? {
           line: modelCallTarget.charAt(0).toUpperCase() + modelCallTarget.slice(1),
           pass: modelProgress.pass,
           titles: (latest.sampleTitles ?? []).slice(0, 3),
-          elapsedLabel:
-            formatDuration(modelProgressMs) +
-            (modelProgress.tokens !== null ? `, about ${modelProgress.tokens.toLocaleString('en-US')} tokens written` : ''),
+          checkedLine: modelProgress.checked
+            ? `Checked in this batch: ${modelProgress.checked.written} of ${modelProgress.checked.writtenTotal} as written` +
+              (modelProgress.checked.rewrittenTotal > 0
+                ? ` · ${modelProgress.checked.rewritten} of ${modelProgress.checked.rewrittenTotal} rewritten`
+                : '')
+            : null,
+          waitingLine: answering
+            ? `The model has been answering for ${formatDuration(modelProgressMs)}${answeringNote}`
+            : `Waiting on the model's answer for this batch, ${formatDuration(modelProgressMs)} so far.`,
         }
       : null;
   // "Time left in THIS step", from progress observed during the step only (see utils/stepEta.ts).
@@ -742,7 +755,7 @@ export function ProgressBanner({
                   {latest.blocksDone} / {latest.blocksTotal} {isScoringPhase ? 'requirements' : 'blocks'}
                 </Chip>
               )}
-              {isScoringPhase && latest?.chunkIndex != null && latest.chunkCount != null && (
+              {isScoringPhase && latest?.chunkIndex != null && latest.chunkCount != null && latest.chunkCount > 1 && (
                 <Chip
                   bg='var(--color-surface)'
                   color='var(--color-ink-2)'
@@ -757,7 +770,7 @@ export function ProgressBanner({
                   color='var(--color-ink-2)'
                   className='border border-hairline-strong text-meta font-normal tabular-nums'
                 >
-                  {latest.draftCount} drafted
+                  {latest.draftCount} {isScoringPhase ? 'in this batch' : 'drafted'}
                 </Chip>
               )}
               {latest?.issuesFound != null && (
@@ -783,7 +796,7 @@ export function ProgressBanner({
                           key={file.sourceFile}
                           bg='var(--color-surface)'
                           color='var(--color-ink-2)'
-                          className='border border-hairline-strong font-mono text-meta font-normal tabular-nums'
+                          className='h-auto min-w-0 max-w-full whitespace-normal rounded-md [overflow-wrap:anywhere] border border-hairline-strong font-mono text-meta font-normal tabular-nums'
                         >
                           {file.sourceFile} · {similaritiesText(file.citations)}
                         </Chip>
@@ -858,8 +871,9 @@ export function ProgressBanner({
 
         {modelProgressShown && modelProgress && !currentPass && (
           <p className='mt-2.5 rounded-md border border-hairline-strong bg-surface-alt p-3 text-xs text-ink-2' data-testid='model-progress'>
-            Waiting on the model{modelCallTarget ? `, ${modelCallTarget}` : ''} — {formatDuration(modelProgressMs)} so far
-            {modelProgress.tokens !== null ? `, about ${modelProgress.tokens.toLocaleString('en-US')} tokens written` : ''}.
+            {answering ? 'Answering' : 'Waiting on the model'}
+            {modelCallTarget ? `, ${modelCallTarget}` : ''} — {formatDuration(modelProgressMs)}
+            {answeringNote}
           </p>
         )}
 

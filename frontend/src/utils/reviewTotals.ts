@@ -1,4 +1,4 @@
-import { isExcludedWithAncestors, type ReviewQueueEntry } from './reviewQueue';
+import { coveredHeadingIds, isExcludedWithAncestors, type ReviewQueueEntry } from './reviewQueue';
 import { plural } from './plural';
 
 // The one set of numbers the review page states (header, Write bar, Write button), counted once from the diff as it stands so they cannot
@@ -16,9 +16,10 @@ export interface ReviewTotals {
 export function reviewTotals(diff: ReviewQueueEntry[]): ReviewTotals {
   const byId = new Map(diff.map((entry) => [entry.localId, entry]));
   const cache = new Map<string, boolean>();
+  const covered = coveredHeadingIds(diff);
   const totals: ReviewTotals = { total: diff.length, toCreate: 0, skipped: 0, reused: 0, leftOut: 0, toCreateByType: { Epic: 0, Feature: 0, Requirement: 0 } };
   for (const entry of diff) {
-    if (isExcludedWithAncestors(entry, byId, cache)) totals.leftOut += 1;
+    if (covered.has(entry.localId) || isExcludedWithAncestors(entry, byId, cache)) totals.leftOut += 1;
     else if (entry.action === 'create') {
       totals.toCreate += 1;
       if (entry.type === 'Epic' || entry.type === 'Feature' || entry.type === 'Requirement') totals.toCreateByType[entry.type] += 1;

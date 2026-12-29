@@ -39,6 +39,16 @@ export interface NarrationEvent {
   requirementsFound?: number;
   secondsLeft?: number;
   attempt?: number;
+  // 'structure' only: the call open now (what it reads, whether it is a second try, how far the accepted parts reach).
+  fromHeading?: string;
+  toHeading?: string;
+  sectionTitles?: string[];
+  readingTry?: number;
+  retryReason?: string;
+  charsRead?: number;
+  charsTotal?: number;
+  callSeconds?: number;
+  overrun?: boolean;
   // Client-side annotation, not part of the server payload: when the server recorded the event (from the stored history) or
   // when this page received it live. Lets the activity feed show real times (DESIGN.md section 11.3.2).
   at?: string;

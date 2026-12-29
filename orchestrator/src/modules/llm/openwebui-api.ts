@@ -164,7 +164,7 @@ export type OpenWebUiCompletionRequest = z.infer<typeof openWebUiCompletionReque
 /** The request fields this app sends (the rest of the schema documents the route for the web client and for mocks). */
 export const APP_REQUEST_KEYS: readonly (keyof OpenWebUiCompletionRequest)[] = [
   'model', 'messages', 'stream', 'stream_options', 'temperature', 'seed', 'max_tokens', 'max_completion_tokens',
-  'reasoning_effort', 'frequency_penalty', 'response_format', 'files', 'options',
+  'reasoning_effort', 'frequency_penalty', 'presence_penalty', 'response_format', 'files', 'options',
 ];
 
 /**

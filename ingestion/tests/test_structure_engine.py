@@ -4,6 +4,7 @@ model."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -413,7 +414,7 @@ def test_a_part_that_runs_out_of_time_is_read_as_two_and_the_reading_is_the_same
     sizes: list[int] = []
 
     def slow_on_large_parts(system: str, user: str, schema: dict) -> tuple[dict, dict]:
-        size = user.count("\n[")
+        size = user.count("\n[") + user.startswith("[")  # every unit line, the first one too
         sizes.append(size)
         if size > 60:
             raise E.CallTimedOut()
@@ -539,3 +540,177 @@ def test_the_reading_says_what_it_has_found_so_far(units) -> None:
     assert found[0] == (0, 0)
     assert all(a[0] <= b[0] and a[1] <= b[1] for a, b in zip(found, found[1:]))  # only grows
     assert found[-1][1] == len(st.requirements)
+
+
+def test_each_call_says_what_it_is_reading_before_it_is_sent() -> None:
+    units = [
+        E.Unit(id=0, kind="heading", text="1 Scope", level=1, page=None),
+        E.Unit(id=1, kind="paragraph", text="About the unit.", level=None, page=None),
+        E.Unit(id=2, kind="heading", text="2 " + "Video input " * 20, level=1, page=None),
+    ]
+    seen: list[dict] = []
+
+    def ask(system, text, schema):  # noqa: ANN001, ANN202
+        raise E.CallTimedOut("too long")
+
+    with pytest.raises(E.StructureReadFailed):
+        E.read_structure(units, ask, max_chars=12_000, on_call=seen.append)
+
+    first = seen[0]
+    assert (first["fromHeading"], first["attempt"], first["retryReason"], first["charsRead"]) == ("1 Scope", 1, None, 0)
+    assert first["toHeading"].startswith("2 Video input") and len(first["toHeading"]) <= 80
+    assert first["charsTotal"] > 0 and first["sectionTitles"] == []
+
+
+def test_a_null_start_or_end_is_the_units_own_start_or_end() -> None:
+    units = [
+        E.Unit(id=0, kind="heading", text="1 Scope", level=1, page=None),
+        E.Unit(id=1, kind="paragraph", text="R_1 The unit shall start at power-on.", level=None, page=None),
+        E.Unit(id=2, kind="paragraph", text="R_2 The unit shall keep running and", level=None, page=None),
+        E.Unit(id=3, kind="paragraph", text="shall log each restart.", level=None, page=None),
+        E.Unit(id=4, kind="paragraph", text="Satisfies: SYS_1", level=None, page=None),
+    ]
+    answer = {
+        "sections": [{"key": "s1", "title_unit": 0, "title": None, "parent": None}],
+        "requirements": [
+            {"key": "r1", "unit": 1, "start": None, "code": "R_1", "end_unit": 1, "end": None, "parent": "s1"},
+            {"key": "r2", "unit": 2, "start": None, "code": "R_2", "end_unit": 3, "end": None, "parent": "s1"},
+        ],
+        "attachments": [{"unit": 4, "start": None, "end": None, "kind": "trace", "owner": "r2"}],
+        "left_out": [],
+    }
+    assert E.validate(answer, units, set(), set()) == []
+
+    read = E.read_structure(units, lambda *_: (answer, {}), max_chars=12_000)
+    text = json.dumps(read.contract())
+    assert len(read.contract()["requirements"]) == 2 and "start_not_found" not in text
+
+
+def test_words_the_model_did_copy_are_still_checked() -> None:
+    assert E.find_end("at the factory.", "at the warehouse.") == -1
+    assert E.find_start("at the factory.", "") == -1
+
+
+def test_an_earlier_requirement_listed_again_outside_the_part_is_dropped() -> None:
+    ids = {5: E.Unit(id=5, kind="paragraph", text="R_2 New.", level=None, page=None)}
+    old = {"key": "w0.r1", "unit": 1, "start": None, "end": None}
+    new = {"key": "r2", "unit": 5, "start": None, "end": None}
+
+    answer, dropped = E.drop_redeclared_requirements({"requirements": [old, new]}, {"w0.r1"}, ids)
+
+    assert dropped == ["w0.r1"] and answer["requirements"] == [new]
+    assert E.drop_redeclared_requirements({"requirements": [{**old, "unit": 5}]}, {"w0.r1"}, ids)[1] == []
+
+
+def _u(i: int, text: str, kind: str = "paragraph") -> E.Unit:
+    return E.Unit(id=i, kind=kind, text=text, level=1 if kind == "heading" else None, page=None)
+
+
+def test_copied_words_are_never_found_inside_another_word() -> None:
+    assert E.find_end("low bandwidth and then stop", "and") == len("low bandwidth and")
+    assert E.find_end("low bandwidth", "and") == -1
+
+
+def test_a_part_ends_before_a_heading_in_its_second_half() -> None:
+    units = [_u(0, "a" * 100), _u(1, "b" * 100), _u(2, "2 Next", "heading"), _u(3, "c" * 100), _u(4, "d" * 100)]
+    assert [[u.id for u in w] for w in E.windows(units, 420)] == [[0, 1], [2, 3, 4]]
+
+
+def test_a_new_section_reusing_an_earlier_bare_key_keeps_its_heading() -> None:
+    ids = {5: _u(5, "3 New chapter", "heading"), 6: _u(6, "3.1 Child", "heading")}
+    answer = {"sections": [{"key": "sec-1", "title_unit": 5, "title": None, "parent": None},
+                           {"key": "c", "title_unit": 6, "title": None, "parent": "sec-1"}], "requirements": []}
+
+    out, kept = E.keep_headings_given_open_keys(answer, {"w0.sec-1"}, ids)
+
+    assert kept == [5] and out["sections"][1]["parent"] == out["sections"][0]["key"] != "sec-1"
+
+
+def test_a_later_parts_requirement_under_an_earlier_key_is_a_requirement_of_its_own() -> None:
+    # Owner run 2026-12-28 (tv_twin_spec.doc): part 6 listed "bit_1" under the key part 5 gave "tst_2". Both items then carried one key:
+    # one was left with its code only, the other got both statements, and the item was listed twice in the diff.
+    units = [_u(0, "R_1 The remote shall pass a test. " + "a" * 300), _u(1, "R_2 The receiver shall run a self-test. " + "b" * 300)]
+
+    def ask(system: str, user: str, schema: dict) -> tuple[dict, dict]:
+        second = "R_2" in user.split("[1]")[-1] and "[1]" in user
+        key, unit, code = ("w0.r1", 1, "R_2") if second else ("r1", 0, "R_1")
+        requirement = {"key": key, "unit": unit, "start": None, "code": code, "end_unit": unit, "end": None, "parent": None}
+        return {"sections": [], "attachments": [], "left_out": [], "requirements": [requirement]}, {}
+
+    st = E.read_structure(units, ask, max_chars=400)
+
+    assert st.windows == 2
+    assert len({r.key for r in st.requirements}) == 2
+    assert [(r.code, r.statement.split()[0]) for r in st.requirements] == [("R_1", "R_1"), ("R_2", "R_2")]
+
+
+def test_a_loose_list_line_under_a_requirement_is_flagged_without_blocking() -> None:
+    units = [_u(0, "R_1 The unit shall support:"), _u(1, "a.\tHDMI"), _u(2, "SYS_33"), _u(3, "Plain text.")]
+    answer = {"sections": [], "attachments": [], "left_out": [],
+              "requirements": [{"key": "r1", "unit": 0, "start": None, "code": "R_1", "end_unit": 0, "end": None, "parent": None}]}
+
+    found = E.read_structure(units, lambda *_: (answer, {}), max_chars=12_000).contract()["findings"]
+
+    assert [(f["unit"], f["blocks_write"]) for f in found if f["code"] == "line_beside_requirement"] == [(1, False), (2, False)]
+
+
+def test_the_second_try_is_told_which_item_had_words_not_found() -> None:
+    ids = {0: _u(0, "R_1 The unit shall start.")}
+    note = E.missing_words_note({"requirements": [{"unit": 0, "end_unit": 0, "start": None, "end": "io1"}], "attachments": []}, ids)
+    assert "requirement at unit 0: 'end'" in note and "io1" not in note
+
+
+def test_every_warning_kind_has_a_severity() -> None:
+    from app.workitem.model import WARNING_SEVERITY, WarningKind
+
+    assert set(WarningKind) - set(WARNING_SEVERITY) == set()
+
+
+def test_loose_lines_become_a_warning_on_the_items() -> None:
+    from app.structure.adapter import nodes_from_contract
+    from app.workitem.model import WorkItemMode
+
+    units = [_u(0, "R_1 The unit shall support:"), _u(1, "a.\tHDMI")]
+    answer = {"sections": [], "attachments": [], "left_out": [],
+              "requirements": [{"key": "r1", "unit": 0, "start": None, "code": "R_1", "end_unit": 0, "end": None, "parent": None}]}
+    contract = E.read_structure(units, lambda *_: (answer, {}), max_chars=12_000).contract()
+
+    _, warnings = nodes_from_contract(contract, document_path="a.docx", doc_title="a", mode=WorkItemMode.BASELINE)
+
+    assert [w.kind.value for w in warnings if w.kind.value == "lines_beside_requirements"] == ["lines_beside_requirements"]
+
+
+def test_a_row_that_is_only_an_identifier_never_becomes_a_requirement() -> None:
+    units = [_u(0, "gen_1\tThe set shall ship with a remote."), _u(1, " | vts_gen_1", "table_row"), _u(2, "Status: R2 ready", "table_row")]
+
+    def row(key: str, unit: int) -> dict:
+        return {"key": key, "unit": unit, "start": None, "code": None, "end_unit": unit, "end": None, "parent": None}
+
+    answer = {"sections": [], "left_out": [], "requirements": [row("a", 0), row("b", 1), row("c", 2)],
+              "attachments": [{"unit": 2, "start": None, "end": None, "kind": "note", "owner": "b"}]}
+
+    out, rows = E.drop_identifier_only_requirements(answer, {u.id: u for u in units})
+
+    assert rows == [1] and [r["key"] for r in out["requirements"]] == ["a", "c"] and out["attachments"] == []
+
+
+def test_a_comma_copied_before_the_last_words_does_not_reject_them() -> None:
+    text = "men_1\tThe menu shall open within 300 ms of the button being pressed."
+    assert E.find_end(text, ", the button being pressed.") == len(text)
+    assert E.find_end(text, ", the button being released.") == -1
+
+
+def test_an_identifier_on_its_own_line_keeps_the_sentence_attached_as_its_statement() -> None:
+    units = {0: _u(0, "SRS-12"), 1: _u(1, "The pump shall stop within 2 s.")}
+    answer = {"sections": [], "requirements": [{"key": "a", "unit": 0, "end_unit": 0, "start": None, "end": None}],
+              "attachments": [{"unit": 1, "start": None, "end": None, "kind": "statement", "owner": "a"}]}
+
+    out, dropped = E.drop_identifier_only_requirements(answer, units)
+
+    assert dropped == [] and out == answer
+
+
+def test_a_bare_label_is_not_a_requirement() -> None:
+    units = {0: _u(0, "Satisfies:")}
+    answer = {"sections": [], "attachments": [], "requirements": [{"key": "a", "unit": 0, "end_unit": 0, "start": None, "end": None}]}
+    assert E.drop_identifier_only_requirements(answer, units)[1] == [0]

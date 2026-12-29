@@ -148,7 +148,10 @@ def _unaccounted(
     doc: CanonicalDoc, tree: WorkItemTree, spans: dict[str, range]
 ) -> list[IntegrityWarning]:
     held = (
-        {i for span in spans.values() for i in span} | _left_out(doc, tree) | _section_context(doc)
+        {i for span in spans.values() for i in span}
+        | _left_out(doc, tree)
+        | _section_context(doc)
+        | _requirement_lines(doc)
     )
     missing = [
         b for i, b in enumerate(doc.blocks) if b.kind in _BODY and b.text.strip() and i not in held
@@ -161,14 +164,15 @@ def _unaccounted(
         IntegrityWarning.make(
             WarningKind.OBLIGATION_UNACCOUNTED,
             f"A paragraph that states an obligation is in no item{f' (page {b.source_ref.page})' if b.source_ref.page else ''}: "
-            f"\"{' '.join(b.text.split())[:200]}\". Check it against the document: if it is a requirement, read the file again or add it; "
-            "if it is not, acknowledge it.",
+            f"\"{' '.join(b.text.split())[:200]}\". If it is a requirement, read the file again or add it.",
             node_ids=[],
             detail={"blockIds": [b.id], "page": b.source_ref.page},
         )
         for b in obligations
     ]
-    missing = [b for b in missing if b not in obligations]
+    # The cover and contents pages are never items and are not counted (owner, 2026-12-28); an obligation among them was asked about above.
+    front = {doc.blocks[i].id for i in _front_matter(doc)}
+    missing = [b for b in missing if b not in obligations and b.id not in front]
     if not missing:
         return warnings
     pages = sorted({b.source_ref.page for b in missing if b.source_ref.page is not None})
@@ -218,6 +222,31 @@ def _section_context(doc: CanonicalDoc) -> set[int]:
         and str(entry.get("source", "")).startswith("block:")
         and entry["source"][len("block:") :] in index_of_id
     }
+
+
+def _ref_blocks(doc: CanonicalDoc, refs: list[dict]) -> set[int]:
+    index_of_id = {b.id: i for i, b in enumerate(doc.blocks)}
+    named = (str(ref.get("source", "")) for ref in refs if ref)
+    return {index_of_id[s[len("block:") :]] for s in named if s.startswith("block:") and s[len("block:") :] in index_of_id}
+
+
+def _requirement_lines(doc: CanonicalDoc) -> set[int]:
+    """The blocks a canonical reading gives a requirement as its statement, notes or trace: written in that item's description, even
+    where they are printed outside the item's own run of blocks."""
+    contract = (doc.structure_reading or {}).get("contract") or {}
+    refs = [ref for r in contract.get("requirements", []) for field in ("statement_refs", "notes", "trace") for ref in r.get(field) or []]
+    return _ref_blocks(doc, refs)
+
+
+def _front_matter(doc: CanonicalDoc) -> set[int]:
+    """The blocks before the first section's heading that a canonical reading recorded as outside every section (left out, or the
+    document's own context): the cover and contents pages. Empty when the reading has no section heading."""
+    contract = (doc.structure_reading or {}).get("contract") or {}
+    titles = _ref_blocks(doc, [s.get("title_ref") for s in contract.get("sections", [])])
+    if not titles:
+        return set()
+    outside = [c for c in contract.get("context", []) if c.get("section") is None] + list(contract.get("left_out", []))
+    return {i for i in _ref_blocks(doc, outside) if i < min(titles)}
 
 
 def _norm(text: str) -> str:

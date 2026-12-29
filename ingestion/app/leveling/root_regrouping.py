@@ -9,6 +9,7 @@ import numpy as np
 if TYPE_CHECKING:
     from app.debug_capture import DebugCapture
 
+from app.job_cancel import reraise_cancel
 from app.leveling.narration_publisher import LevelingProgress, ProgressCallback
 from app.leveling.rule_builder import is_rule_built
 from app.leveling.tree_builder import _hash_identity_for_synthesized_node
@@ -187,6 +188,7 @@ def _deterministic_raw_groups(
     try:
         vectors = embed_client.embed([titles_by_id[n.local_id] for n in ordered], user_id=user_id)  # type: ignore[attr-defined]
     except Exception as exc:  # noqa: BLE001 -- structure only: no embeddings, no grouping, never a failed job
+        reraise_cancel(exc)
         logger.warning("Root grouping skipped, title embeddings unavailable: %s", exc)
         if debug_capture is not None:
             debug_capture.capture("root_grouping_embeddings", "document", str(exc))
@@ -204,6 +206,7 @@ def _deterministic_raw_groups(
         try:
             names = namer(titles_by_group, user_id=user_id) or {}
         except Exception as exc:  # noqa: BLE001 -- a name never changes the structure
+            reraise_cancel(exc)
             logger.warning("Naming root groups failed, using fallback titles: %s", exc)
             if debug_capture is not None:
                 debug_capture.capture("name_root_groups", "document", str(exc))
