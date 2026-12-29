@@ -58,10 +58,57 @@ function escapeAngleBrackets(text: string): string {
  * background, including dark mode) to whatever markup lives in this field;
  * baking in our own font/color would fight that instead of matching it.
  * `breaks: true` turns a single '\n' (not just a blank line) into a line
- * break, matching what a reviewer typing into a plain <textarea> expects.
+ * break, matching what a reviewer typing into a plain <textarea> expects. Hebrew text also gets its direction (withDirection).
  */
 export function toAdoDescriptionHtml(text: string): string {
-  return marked.parse(escapeAngleBrackets(text), { gfm: true, breaks: true, async: false }) as string;
+  return withDirection(marked.parse(escapeAngleBrackets(text), { gfm: true, breaks: true, async: false }) as string);
+}
+
+// Hebrew letters and their presentation forms.
+const HEBREW = /[\u0590-\u05FF\uFB1D-\uFB4F]/;
+
+type Direction = 'rtl' | 'ltr';
+
+// The direction of the first letter, as dir="auto" reads it; null when there is no letter to read.
+function directionOf(html: string): Direction | null {
+  const letter = /\p{L}/u.exec(html.replace(/<[^>]*>|&[#a-z0-9]+;/gi, ''))?.[0];
+  return letter === undefined ? null : HEBREW.test(letter) ? 'rtl' : 'ltr';
+}
+
+// Every tag opened in the line is closed in it, so the line can stand in an element of its own.
+function isBalanced(line: string): boolean {
+  return (line.match(/<(?!br|img|hr)[a-z][^>]*>/gi)?.length ?? 0) === (line.match(/<\//g)?.length ?? 0);
+}
+
+// One block's lines. They share the block's dir, unless their directions differ: then each line gets its own, because a browser gives one
+// direction to a whole paragraph.
+function directedBlock(tag: string, content: string): string {
+  const first = directionOf(content);
+  if (!first) return `<${tag}>${content}`;
+  const lines = content.split(/<br\s*\/?>\n?/);
+  const mixed = lines.some((line) => (directionOf(line) ?? first) !== first);
+  if (!mixed || !lines.every(isBalanced)) return `<${tag} dir="${first}">${content}`;
+  const divs = lines.map((line) => `<div dir="${directionOf(line) ?? first}">${line}</div>`).join('');
+  return tag === 'p' ? `<div>${divs}</div>` : `<${tag} dir="${first}">${divs}`;
+}
+
+/**
+ * ADO shows its rich-text field left to right, which misplaces the punctuation and alignment of Hebrew. Text with no Hebrew is
+ * returned unchanged.
+ */
+function withDirection(html: string): string {
+  if (!HEBREW.test(html)) return html;
+  return html
+    .replace(/<p>([\s\S]*?)<\/p>/g, (_block, content: string) => {
+      const directed = directedBlock('p', content);
+      return directed.startsWith('<p') ? `${directed}</p>` : directed;
+    })
+    .replace(/<li>([\s\S]*?)(?=<\/li>|<ul|<ol)/g, (_block, content: string) => directedBlock('li', content))
+    // A list takes its bullets' side from its first item.
+    .replace(/<(ul|ol)([^>]*)>/g, (tag: string, name: string, attributes: string, offset: number, whole: string) => {
+      const direction = directionOf(whole.slice(offset + tag.length));
+      return direction ? `<${name}${attributes} dir="${direction}">` : tag;
+    });
 }
 
 /**
@@ -123,7 +170,7 @@ export type DiffImpact = {
 
 /** The value written to the business-impact field (HTML): the reviewer's text, escaped, its line breaks kept. No AI label: the description carries it. */
 export function composeImpactHtml(text: string): string {
-  return `<p>${escapeHtml(text.trim()).replace(/\r?\n/g, '<br>')}</p>`;
+  return withDirection(`<p>${escapeHtml(text.trim()).replace(/\r?\n/g, '<br>')}</p>`);
 }
 
 /**
@@ -253,6 +300,8 @@ function canonicalTag(tag: string): { text: string; name: string | null; closing
   let attrs = '';
   for (const m of rest.matchAll(ATTRIBUTE_PATTERN)) {
     const attrName = m[1].toLowerCase();
+    // Text direction is presentation; ADO dropping it is not a change to the text.
+    if (attrName === 'dir') continue;
     const rawValue = m[2] ?? m[3] ?? m[4];
     if (rawValue === undefined) {
       attrs += ` ${attrName}`;

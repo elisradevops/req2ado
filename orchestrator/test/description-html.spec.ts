@@ -429,3 +429,38 @@ describe('composeAdoDiscussionHtml', () => {
     expect(html).toContain('&amp;');
   });
 });
+
+describe('right-to-left text', () => {
+  it('leaves text with no Hebrew exactly as before', () => {
+    expect(toAdoDescriptionHtml('The unit shall:\nstart\n\n- stop')).not.toContain('dir=');
+  });
+
+  it('marks Hebrew paragraphs, lists and items right to left', () => {
+    const html = toAdoDescriptionHtml('היחידה תפעל:\nהפעלה (BIT).\n\n- עצירה\n- רישום');
+    expect(html).toContain('<p dir="rtl">היחידה תפעל:<br>');
+    expect(html).toContain('<ul dir="rtl">');
+    expect(html.match(/<li dir="rtl">/g)).toHaveLength(2);
+  });
+
+  it('gives each line of a mixed paragraph its own direction', () => {
+    const html = toAdoDescriptionHtml('The unit shall:\nתדווח על מצב תקין.\nStore the event.');
+    expect(html).toContain('<div dir="ltr">The unit shall:</div>');
+    expect(html).toContain('<div dir="rtl">תדווח על מצב תקין.</div>');
+    expect(html).toContain('<div dir="ltr">Store the event.</div>');
+  });
+
+  it('keeps a paragraph whole when formatting runs across its lines', () => {
+    const html = toAdoDescriptionHtml('**The unit\nתדווח** עכשיו');
+    expect(html).toContain('<p dir="ltr"><strong>The unit<br>');
+  });
+
+  it('sets the direction of the business impact too', () => {
+    expect(composeImpactHtml('השבתה של התחנה')).toBe('<p dir="rtl">השבתה של התחנה</p>');
+    expect(composeImpactHtml('Station outage')).toBe('<p>Station outage</p>');
+  });
+
+  it('does not report a mismatch when Azure DevOps drops the direction', () => {
+    const sent = toAdoDescriptionHtml('היחידה תפעל.');
+    expect(canonicalizeForCompare(sent.replace(' dir="rtl"', ''))).toBe(canonicalizeForCompare(sent));
+  });
+});
