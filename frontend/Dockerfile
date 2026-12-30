@@ -6,7 +6,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM nginx:1.27-alpine
+FROM nginx:1.30-alpine
 COPY --from=build /app/dist /usr/share/nginx/html
 # Overwrite the dev placeholder (public/config.json has "http://localhost:3001")
 # with the correct production default. The entrypoint script (40-req2ado-config.sh)
