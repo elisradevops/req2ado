@@ -91,4 +91,4 @@ The Helm chart is in `deploy/helm/req2ado`; read its README. Before an upgrade:
 
 ## Other documents
 
-`DESIGN.md` is the design system. `docs/` also holds dated hand-offs and plans: history, not current specification. `docs/architecture.md` is the original planning document.
+`DESIGN.md` is the design system. Dated hand-offs, plans and reports are history, not current specification; most are in `docs/archive/`. `docs/architecture.md` is the original planning document.
