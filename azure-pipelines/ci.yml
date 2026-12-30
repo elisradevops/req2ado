@@ -1,0 +1,47 @@
+# Checks every pull request (from .github/workflows/ci.yml).
+# Attach as a Build Validation policy on main (Azure Repos ignores `pr:` in YAML).
+# The agent needs Node 22, Python 3.13, poppler-utils, tesseract-ocr with tesseract-ocr-heb, and a Docker
+# engine, with npm and pip pointed at JFrog. Draft: not yet run on a TFS server.
+trigger: none
+variables:
+  - template: vars.yml
+pool: $(agentPool)
+jobs:
+  - job: node
+    displayName: Node (frontend, orchestrator, mcp-ado-server)
+    timeoutInMinutes: 20
+    steps:
+      - bash: |
+          docker run -d --name "redis-$(Build.BuildId)" -p 6379:6379 redis:7-alpine
+          npm install -g pnpm@9
+          pnpm install --frozen-lockfile
+          pnpm build
+        displayName: Redis, install and build
+      - bash: pnpm test
+        displayName: Test
+        timeoutInMinutes: 8
+      - bash: docker rm -f "redis-$(Build.BuildId)"
+        displayName: Stop Redis
+        condition: always()
+  - job: ingestion
+    displayName: Ingestion (pytest)
+    steps:
+      - bash: |
+          for tool in pdftoppm tesseract; do command -v $tool >/dev/null || { echo "The agent is missing $tool"; exit 1; }; done
+          tesseract --list-langs | grep -q '^heb$' || { echo "The agent is missing tesseract-ocr-heb"; exit 1; }
+          python3 -m venv .venv
+          .venv/bin/pip install -e ".[dev]"
+          .venv/bin/pytest
+        workingDirectory: ingestion
+        displayName: Install and test
+  - job: golden
+    displayName: Golden end to end (advisory, mock ADO)
+    continueOnError: true
+    timeoutInMinutes: 15
+    steps:
+      - bash: |
+          npm install -g pnpm@9
+          pnpm install --frozen-lockfile
+          (cd ingestion && python3 -m venv .venv && .venv/bin/pip install -e ".[dev]")
+          bash scripts/run-golden-e2e.sh --baseline-only
+        displayName: Run

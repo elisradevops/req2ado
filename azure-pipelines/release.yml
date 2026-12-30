@@ -1,0 +1,36 @@
+# Publishes the req2ado images (from .github/workflows/release.yml).
+# Manual, and a dry run by default, until the first release has been proven. The build service needs
+# Contribute and Create tag on the repo, and permission to push the version commit past the main policy.
+# Draft: not yet run on a TFS server.
+trigger: none
+pr: none
+parameters:
+  - name: dryRun
+    type: boolean
+    default: true
+  - name: packages
+    type: string
+    default: ' '
+variables:
+  - template: vars.yml
+pool: $(agentPool)
+steps:
+  - checkout: self
+    fetchDepth: 0
+    persistCredentials: true
+  - task: Docker@2
+    displayName: Sign in to the registry
+    inputs:
+      command: login
+      containerRegistry: $(registryConnection)
+  - bash: bash azure-pipelines/release.sh
+    displayName: Version, build and push
+    env:
+      DRY_RUN: ${{ parameters.dryRun }}
+      DOCKER_REGISTRY: $(dockerRegistry)
+      BRANCH: main
+      GIT_AUTHOR_NAME: 'Azure Pipelines'
+      GIT_AUTHOR_EMAIL: 'pipelines@localhost'
+      GIT_COMMITTER_NAME: 'Azure Pipelines'
+      GIT_COMMITTER_EMAIL: 'pipelines@localhost'
+      PACKAGES: ${{ parameters.packages }}

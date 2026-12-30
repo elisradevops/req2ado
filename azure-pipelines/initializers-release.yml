@@ -1,0 +1,32 @@
+# Publishes req2ado-postgres or req2ado-valkey at the version in its VERSION file
+# (from the two *-init-release.yml workflows). Draft: not yet run on a TFS server.
+trigger: none
+pr: none
+parameters:
+  - name: name
+    type: string
+    values: [postgres, valkey]
+  - name: dryRun
+    type: boolean
+    default: true
+variables:
+  - template: vars.yml
+pool: $(agentPool)
+steps:
+  - checkout: self
+  - task: Docker@2
+    displayName: Sign in to the registry
+    inputs:
+      command: login
+      containerRegistry: $(registryConnection)
+  - bash: |
+      set -euo pipefail
+      DRY_RUN="$(echo "$DRY_RUN" | tr '[:upper:]' '[:lower:]')"
+      . azure-pipelines/publish-image.sh
+      dir="$NAME-initializer"
+      publish_image "req2ado-$NAME" "$(tr -d '[:space:]' < "$dir/VERSION")" "$dir/dockerfile" "$dir"
+    displayName: Build and push
+    env:
+      NAME: ${{ parameters.name }}
+      DRY_RUN: ${{ parameters.dryRun }}
+      DOCKER_REGISTRY: $(dockerRegistry)
