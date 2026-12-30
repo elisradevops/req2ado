@@ -10,10 +10,9 @@
     "generate": "node scripts/generate.mjs",
     "test": "vitest run"
   },
-  "dependencies": {},
   "devDependencies": {
     "json-schema-to-typescript": "^15.0.4",
     "typescript": "^5.6.2",
-    "vitest": "^2.1.1"
+    "vitest": "^2.1.9"
   }
 }
