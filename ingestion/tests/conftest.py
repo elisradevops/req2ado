@@ -28,7 +28,34 @@ except Exception:  # noqa: BLE001 -- not installed, or no such switch: nothing t
     pass
 
 
+# The app demands this from its caller, so every TestClient sends it unless a test passes its own header.
+os.environ["LLM_PROXY_BEARER"] = "dev-local-only"
+
+import httpx  # noqa: E402
 import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+
+class _ServiceBearer(httpx.Auth):
+    """Read when the request is sent: some tests replace the setting."""
+
+    def auth_flow(self, request):
+        if "authorization" not in request.headers:
+            from app.main import settings
+
+            request.headers["Authorization"] = f"Bearer {settings.llm_proxy_bearer}"
+        yield request
+
+
+_init = TestClient.__init__
+
+
+def _with_service_bearer(self, *args, **kwargs):
+    _init(self, *args, **kwargs)
+    self.auth = _ServiceBearer()
+
+
+TestClient.__init__ = _with_service_bearer
 
 
 @pytest.fixture(autouse=True)

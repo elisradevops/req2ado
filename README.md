@@ -96,3 +96,7 @@ The Helm chart is in `deploy/helm/req2ado`; read its README. Before an upgrade:
 ## Allowed Azure DevOps servers
 
 Set `ADO_ALLOWED_ORG_URLS` (Helm: `config.ADO_ALLOWED_ORG_URLS`) before deploying. The server named at sign-in decides who the person is, so only listed collections are accepted, and with the value empty nobody can sign in. When upgrading from a release without this check, also end existing sessions (empty the `Session` table) so that everyone signs in again.
+
+## The ingestion service key
+
+`LLM_PROXY_BEARER` is shared by the orchestrator and ingestion, and each now requires it from the other. Ingestion does not start while it is empty; its `/health` and `/ready` probes need no key. Release the orchestrator and ingestion together.

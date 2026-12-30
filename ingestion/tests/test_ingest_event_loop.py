@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 import app.main as main_module
-from app.main import app
+from app.main import app, settings
 from app.vision.orchestrator_vision_client import FigureVisionResult
 from tests.identity import identity_headers
 
@@ -69,7 +69,7 @@ async def test_health_stays_responsive_during_the_figure_captioning_pass(
     monkeypatch.setattr(main_module.settings, "vision_caption_concurrency", concurrency)
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"Authorization": f"Bearer {settings.llm_proxy_bearer}"}
     ) as client:
         with open(FIXTURES / "multi_figure.docx", "rb") as f:
             upload = asyncio.ensure_future(
@@ -96,7 +96,7 @@ async def test_health_stays_responsive_during_the_figure_captioning_pass(
 
 async def _health_stall_during(request_coro_factory) -> tuple[httpx.Response, float]:
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"Authorization": f"Bearer {settings.llm_proxy_bearer}"}
     ) as client:
         work = asyncio.ensure_future(request_coro_factory(client))
         slowest = await _max_health_stall_while(work, client)

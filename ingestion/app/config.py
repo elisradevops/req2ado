@@ -18,7 +18,8 @@ class Settings(BaseSettings):
     actually comes from at runtime."""
 
     orchestrator_url: str = "http://localhost:3001"
-    llm_proxy_bearer: str = "dev-local-only"
+    # Required: sent to the orchestrator, and demanded from it (app/main.py). Empty stops the service at start.
+    llm_proxy_bearer: str = ""
     # Off by default. When on, error responses and chat error events also carry
     # a Python traceback so the UI's error-details dialog can show it. Keep off
     # in production: tracebacks expose internal paths and code structure.

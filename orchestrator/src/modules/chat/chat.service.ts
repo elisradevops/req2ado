@@ -118,8 +118,12 @@ export class ChatService implements OnModuleDestroy {
     // ingestion. Never await the full turn here — it can take tens of
     // seconds and the REST response's only job is "the turn started".
     const orgScope = this.orgScopeFor && job.userId ? await this.orgScopeFor(job.userId).catch(() => null) : null;
+    const headers: Record<string, string> = {};
+    if (orgScope) headers[KB_ORG_SCOPE_HEADER] = orgScope;
+    // Ingestion answers only callers that present the shared bearer.
+    if (process.env.LLM_PROXY_BEARER) headers.Authorization = `Bearer ${process.env.LLM_PROXY_BEARER}`;
     void axios
-      .post(`${this.ingestionBaseUrl}/chat/${jobId}/${localId}/turn`, payload, ...(orgScope ? [{ headers: { [KB_ORG_SCOPE_HEADER]: orgScope } }] : []))
+      .post(`${this.ingestionBaseUrl}/chat/${jobId}/${localId}/turn`, payload, ...(Object.keys(headers).length ? [{ headers }] : []))
       .catch((err) => this.logger.error(`ingestion chat turn call failed: ${err}`));
   }
 

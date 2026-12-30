@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -180,6 +181,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    if not settings.llm_proxy_bearer.strip():
+        raise RuntimeError("LLM_PROXY_BEARER is not set: ingestion only answers callers that present it")
     yield
     # Container logs are lost on a pod restart and the k8s events expire
     # quickly, so this single line is the only breadcrumb that the process
@@ -202,6 +205,20 @@ setup_otel(app)
 # on the job_failed narration event) -- request.state is the standard
 # per-request scratch space for exactly this kind of cross-cutting timing,
 # not persisted or used anywhere else.
+_OPEN_PATHS = frozenset({"/health", "/ready"})  # the kubelet's probes send no header
+
+
+# Only the orchestrator calls this service, and it already shares LLM_PROXY_BEARER with it for the calls in the other direction.
+@app.middleware("http")
+async def _require_service_bearer(request: Request, call_next):
+    if request.url.path not in _OPEN_PATHS:
+        expected = settings.llm_proxy_bearer.strip()
+        sent = request.headers.get("authorization", "")
+        if not expected or not secrets.compare_digest(sent.encode(), f"Bearer {expected}".encode()):
+            return JSONResponse(status_code=401, content={"detail": "missing or invalid service token"})
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def _stamp_request_start_time(request: Request, call_next):
     request.state.start_time = time.monotonic()
