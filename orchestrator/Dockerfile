@@ -53,6 +53,8 @@ RUN npx prisma generate
 RUN npm run build
 
 FROM node:22-alpine AS runtime
+# Security updates released since the base image was built
+RUN apk upgrade --no-cache
 WORKDIR /app
 RUN apk add --no-cache openssl
 COPY orchestrator/package.json orchestrator/package-lock.json ./
@@ -66,6 +68,10 @@ COPY orchestrator/package.json orchestrator/package-lock.json ./
 # postinstall fails the whole image build with "Could not find Prisma
 # Schema" / prisma CLI not found.
 RUN npm ci --omit=dev --ignore-scripts
+# npm is only needed while building, and the copy in the base image carries known vulnerabilities
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
+# The migration step runs `npx prisma migrate deploy`; this stands in for npx and runs the installed tool
+RUN printf '#!/bin/sh\ntool=$1; shift; exec "/app/node_modules/.bin/$tool" "$@"\n' > /usr/local/bin/npx && chmod 755 /usr/local/bin/npx
 # The generated Prisma client (node_modules/.prisma/client) is produced by
 # `prisma generate` in the builder stage, keyed to that stage's full
 # node_modules -- copying it over the fresh prod-only install here rather

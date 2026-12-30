@@ -1,5 +1,7 @@
 # ingestion/Dockerfile
 FROM python:3.12-slim
+# Security updates released since the base image was built
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # libreoffice-draw: headless EMF/WMF->PNG conversion (see app/vision/emf_converter.py) --
 # Word embeds these vector metafiles for pasted Visio/PowerPoint diagrams, and they
