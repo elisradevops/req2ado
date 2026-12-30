@@ -1,5 +1,8 @@
 import { AdoCredentialResolver } from '../src/modules/auth/ado-credential.resolver';
 
+// Only listed servers are contacted or used (allowed-org-urls.ts); this is the one these tests name.
+process.env.ADO_ALLOWED_ORG_URLS = 'https://ado.example';
+
 describe('AdoCredentialResolver', () => {
   it('returns undefined when the user has no vaulted ADO credential', async () => {
     const vault = { get: jest.fn().mockResolvedValue(null) };

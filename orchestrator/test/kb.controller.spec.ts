@@ -55,14 +55,14 @@ describe('KbController', () => {
 
   it('ingestItem() forwards retrievalMode to the service', async () => {
     const ingestResult = { documentName: 'standards.docx', driveitemId: 'drive-3', mimeType: null, sizeBytes: 10, chunksStored: 1, skippedUnchanged: false, ingestedDocumentId: 'doc-1' };
-    const kbService = { ingestItem: jest.fn().mockResolvedValue(ingestResult) };
+    const kbService = { ingestDriveItem: jest.fn().mockResolvedValue(ingestResult) };
     const controller = new KbController(kbService as any);
 
     await controller.ingestItem(TEST_USER, 'standards.docx', 'item-1', 'https://download.example/x', undefined, undefined, 'always_include', 'drive-1');
 
-    expect(kbService.ingestItem).toHaveBeenCalledWith(
-      'standards.docx', 'item-1', 'https://download.example/x', 'standards.docx', TEST_USER.userId, null, 'always_include', 'drive-1',
-    );
+    expect(kbService.ingestDriveItem).toHaveBeenCalledWith({
+      userId: TEST_USER.userId, driveId: 'drive-1', itemId: 'item-1', relativePath: 'standards.docx', docType: null, retrievalMode: 'always_include',
+    });
   });
 
   it('ingestUrl() accepts a 1drv.ms short link', async () => {
@@ -236,14 +236,16 @@ describe('KbController', () => {
     });
   });
   it('ingestItem() requires the library (driveId) and passes it on', async () => {
-    const kbService = { ingestItem: jest.fn().mockResolvedValue({}) };
+    const kbService = { ingestDriveItem: jest.fn().mockResolvedValue({}) };
     const controller = new KbController(kbService as any);
 
     await expect(controller.ingestItem(TEST_USER, 'a.pdf', 'item-1', 'https://dl', undefined, undefined, undefined, undefined)).rejects.toThrow(/driveId/);
-    expect(kbService.ingestItem).not.toHaveBeenCalled();
+    expect(kbService.ingestDriveItem).not.toHaveBeenCalled();
 
     await controller.ingestItem(TEST_USER, 'a.pdf', 'item-1', 'https://dl', undefined, undefined, undefined, 'drive-1');
-    expect(kbService.ingestItem).toHaveBeenCalledWith('a.pdf', 'item-1', 'https://dl', 'a.pdf', TEST_USER.userId, null, null, 'drive-1');
+    expect(kbService.ingestDriveItem).toHaveBeenCalledWith({
+      userId: TEST_USER.userId, driveId: 'drive-1', itemId: 'item-1', relativePath: 'a.pdf', docType: null, retrievalMode: null,
+    });
   });
 
   it('switchSource() removes the other libraries\' documents for the session user', async () => {

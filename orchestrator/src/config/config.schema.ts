@@ -20,6 +20,8 @@ export const configSchema = z.object({
   // SDK's own 60s request default.
   MCP_REQUEST_TIMEOUT_MS: z.coerce.number().default(60000),
   ADO_CA_CERT: z.string().optional(),
+  // The Azure DevOps collections people may sign in against (modules/auth/allowed-org-urls.ts). Empty allows nobody.
+  ADO_ALLOWED_ORG_URLS: z.string().default(''),
   LLM_BASE_URL: z.string().min(1),
   // Optional: overrides LLM_BASE_URL as the OpenAI SDK's baseURL for chat/completions
   // calls only. Use to switch to Open WebUI's /api/chat path without breaking native-

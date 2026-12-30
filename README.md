@@ -92,3 +92,7 @@ The Helm chart is in `deploy/helm/req2ado`; read its README. Before an upgrade:
 ## Other documents
 
 `DESIGN.md` is the design system. Dated hand-offs, plans and reports are history, not current specification; most are in `docs/archive/`. `docs/architecture.md` is the original planning document.
+
+## Allowed Azure DevOps servers
+
+Set `ADO_ALLOWED_ORG_URLS` (Helm: `config.ADO_ALLOWED_ORG_URLS`) before deploying. The server named at sign-in decides who the person is, so only listed collections are accepted, and with the value empty nobody can sign in. When upgrading from a release without this check, also end existing sessions (empty the `Session` table) so that everyone signs in again.

@@ -289,23 +289,30 @@ export class KbController {
     @CurrentUser() user: SessionUser,
     @Body('name') name: string | undefined,
     @Body('itemId') itemId: string | undefined,
-    @Body('downloadUrl') downloadUrl: string | undefined,
+    // Still sent by the browser, and ignored: fetching an address the caller chooses would reach internal services.
+    @Body('downloadUrl') _downloadUrl: string | undefined,
     @Body('relativePath') relativePath: string | undefined,
     @Body('docType') docType: string | undefined,
     @Body('retrievalMode') retrievalMode?: string,
     @Body('driveId') driveId?: string,
     @Query('scope') scope?: string,
   ): Promise<IngestUrlResult> {
-    if (!name || !itemId || !downloadUrl) {
-      throw new BadRequestException('name, itemId, and downloadUrl are required');
+    if (!name || !itemId) {
+      throw new BadRequestException('name and itemId are required');
     }
     if (!driveId) {
       throw new BadRequestException('driveId is required');
     }
     try {
-      return await this.kbService.ingestItem(
-        name, itemId, downloadUrl, relativePath ?? name, await this.owner(user, scope, 'write'), docType ?? null, retrievalMode ?? null, driveId,
-      );
+      const owner = await this.owner(user, scope, 'write');
+      return await this.kbService.ingestDriveItem({
+        ...(typeof owner === 'string' ? { userId: owner } : { userId: owner.actorId, scopeKey: owner.scopeKey }),
+        driveId,
+        itemId,
+        relativePath: relativePath ?? name,
+        docType: docType ?? null,
+        retrievalMode: (retrievalMode ?? null) as 'retrieve' | 'always_include' | null,
+      });
     } catch (err) {
       if (err instanceof IngestionHttpError) {
         throw new HttpException(err.message, mapIngestionErrorStatus(err.status));

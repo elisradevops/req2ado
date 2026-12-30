@@ -1,3 +1,4 @@
+import { isAllowedOrgUrl } from './allowed-org-urls';
 import { Injectable } from '@nestjs/common';
 
 /**
@@ -63,12 +64,17 @@ export class AdoPatProvider {
    * out of scope for this round.
    */
   async validateAndIdentify(orgUrl: string, pat: string): Promise<AdoIdentity> {
+    if (!isAllowedOrgUrl(orgUrl)) {
+      // eslint-disable-next-line no-console
+      console.warn('Sign-in refused: the server address is not listed in ADO_ALLOWED_ORG_URLS');
+      throw new Error('ADO organization URL is not allowed');
+    }
     const authHeader = buildBasicAuthHeader(pat);
     let lastFailure: { status: number; url: string; bodyText: string } | null = null;
 
     for (const version of CONNECTION_DATA_VERSION_LADDER) {
       const url = connectionDataUrl(orgUrl, version);
-      const response = await fetch(url, { headers: { Authorization: authHeader } });
+      const response = await fetch(url, { headers: { Authorization: authHeader }, redirect: 'manual' });
 
       if (response.ok) {
         const body = (await response.json()) as {

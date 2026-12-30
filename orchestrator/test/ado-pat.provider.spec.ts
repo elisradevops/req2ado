@@ -1,5 +1,8 @@
 import { AdoPatProvider } from '../src/modules/auth/ado-pat.provider';
 
+// Only listed servers are contacted or used (allowed-org-urls.ts); this is the one these tests name.
+process.env.ADO_ALLOWED_ORG_URLS = 'https://tfs.internal/tfs/Collection';
+
 describe('AdoPatProvider', () => {
   afterEach(() => {
     jest.restoreAllMocks();
@@ -26,7 +29,7 @@ describe('AdoPatProvider', () => {
     });
     expect(fetch).toHaveBeenCalledWith(
       'https://tfs.internal/tfs/Collection/_apis/connectionData?api-version=7.2-preview',
-      { headers: { Authorization: expect.stringMatching(/^Basic /) } },
+      { headers: { Authorization: expect.stringMatching(/^Basic /) }, redirect: 'manual' },
     );
   });
 

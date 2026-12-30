@@ -229,6 +229,9 @@ config:
   MAX_BATCH_FILES: "50"
   MAX_UPLOAD_SIZE_MB: "50"
   MCP_REQUEST_TIMEOUT_MS: "60000"
+  # REQUIRED. The Azure DevOps collections people may sign in against, comma separated
+  # (e.g. "https://tfs.example/tfs/Collection"). Empty means nobody can sign in.
+  ADO_ALLOWED_ORG_URLS: ""
   OCR_LANGUAGES: "eng,heb"
   # Tracing off until a collector exists. An empty OTEL_EXPORTER_OTLP_ENDPOINT
   # does NOT disable export (it yields a schemeless /v1/traces and errors every

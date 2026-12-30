@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { CredentialVaultService, userOwnerKey } from './credential-vault.service';
+import { isAllowedOrgUrl } from './allowed-org-urls';
 
 export interface StoredAdoCredential {
   orgUrl: string;
@@ -23,7 +24,9 @@ export class AdoCredentialResolver {
     const raw = await this.vault.get(userOwnerKey(userId), 'ado_pat');
     if (!raw) return undefined;
     try {
-      return JSON.parse(raw) as StoredAdoCredential;
+      const stored = JSON.parse(raw) as StoredAdoCredential;
+      // Credentials saved before the allow-list existed may point anywhere.
+      return isAllowedOrgUrl(stored.orgUrl) ? stored : undefined;
     } catch {
       return undefined;
     }
